@@ -518,10 +518,9 @@ The CLI is generated from the config models (#453), so a config field is a flag 
 same holds for `preview` and `validate`.
 - What to do: move the strategy name, or `rewrite`, right after the command, and drop `--replace` and `--rewrite`.
 
-**A flag of another mode or strategy is an unknown option.** For example `run redact --digest-length 8`,
-`run rewrite --format-template ...` and `run rewrite --instructions ...` exit with `Unknown option`. They used to be
-dropped, most without a warning. `--instructions` now belongs to `substitute` only: `Rewrite.instructions` was never
-read and has no flag.
+**A flag of another mode or strategy is an unknown option.** For example `run redact --digest-length 8` and
+`run rewrite --format-template ...` exit with `Unknown option`. They used to be dropped, most without a warning.
+`--instructions` belongs to `substitute` and `rewrite`.
 - What to do: remove the flag, or use the subcommand it belongs to (`run substitute --help` lists its flags).
 
 **New flags from the models.** `substitute` gains `--consistency`; `rewrite` gains `--use-combined-graph` and
@@ -579,3 +578,11 @@ every other config field reachable as a flag.
 
 **Updated dependency.** `cyclopts` moves from `>=3` to `>=5.1,<6`.
 - What to do: nothing, unless you pin this package yourself.
+
+### #454: Rewrite.instructions and user text in prompts
+
+**`Rewrite.instructions` reaches the rewrite.** It used to be accepted and never read. It is now given to the rewrite
+and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,
+the disposition and domain steps and the judges do not see it. `run rewrite --instructions ...` sets it.
+- What to do: nothing, unless you set it before; then expect it to change the rewritten text.
+- Changed in: #NNN.
