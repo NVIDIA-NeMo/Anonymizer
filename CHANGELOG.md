@@ -556,3 +556,6 @@ every other config field reachable as a flag.
   used to be required.
 - `Hash.algorithm` is typed `Literal["sha256"]`. It used to list `sha1` and `md5`, which validation refused.
   - What to do: nothing at run time; code that passed `sha1` or `md5` already failed. Type checkers now flag it.
+
+**Updated dependency.** `cyclopts` moves from `>=3` to `>=5.1,<6`.
+- What to do: nothing, unless you pin this package yourself.
