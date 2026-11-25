@@ -508,3 +508,10 @@ not when the run starts.
 
 **#419: detector facts are checked privately.** No user-visible change. The detector declaration fields removed from
 `Detect` in #418 were never released.
+
+### #453: CLI and config surface
+
+The CLI is generated from the config models, so a config field is a flag under the field's own name.
+
+- `RegexLimits.max_matches_per_rule` accepts a string of digits, such as `"5"`. Floats and bools are still refused.
+  `--regex-limits.max-matches-per-rule` used to reject every value.
