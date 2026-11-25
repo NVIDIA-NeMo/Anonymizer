@@ -591,3 +591,9 @@ the disposition and domain steps and the judges do not see it. `run rewrite --in
 rendered by the prompt template, so it was dropped, changed, or failed the run. It now reaches the model verbatim.
 - What to do: nothing.
 - Changed in: #NNN.
+
+**`data_summary` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be rendered by
+the detection, rewrite and evaluation prompt templates, so it was dropped, changed, or failed the run. It now reaches
+every model verbatim.
+- What to do: nothing.
+- Changed in: #NNN.
