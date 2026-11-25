@@ -586,3 +586,8 @@ and repair models as literal text, after the privacy goal, which takes precedenc
 the disposition and domain steps and the judges do not see it. `run rewrite --instructions ...` sets it.
 - What to do: nothing, unless you set it before; then expect it to change the rewritten text.
 - Changed in: #NNN.
+
+**`Substitute.instructions` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be
+rendered by the prompt template, so it was dropped, changed, or failed the run. It now reaches the model verbatim.
+- What to do: nothing.
+- Changed in: #NNN.
