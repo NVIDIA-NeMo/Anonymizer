@@ -606,3 +606,9 @@ it was dropped, changed, or failed the run. It now reaches each model verbatim. 
 are unchanged.
 - What to do: nothing.
 - Changed in: #NNN.
+
+**Custom label names are sent as written.** Template syntax in a custom entity label, such as `{{ x }}`, used to be
+rendered by the augmentation, validation, latent-detection and entity-coverage prompt templates. It now reaches each
+model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
+- What to do: nothing.
+- Changed in: #NNN.
