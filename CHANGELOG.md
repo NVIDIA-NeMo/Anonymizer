@@ -599,3 +599,10 @@ the detection, rewrite and evaluation prompt templates, so it was dropped, chang
 every model verbatim.
 - What to do: nothing.
 - Changed in: #NNN.
+
+**The privacy goal is sent as written.** Template syntax in `PrivacyGoal.protect` or `.preserve`, such as `{{ x }}`
+or `{% ... %}`, used to be rendered by the rewrite, disposition, latent-detection and final-judge prompt templates, so
+it was dropped, changed, or failed the run. It now reaches each model verbatim. Prompts built from a goal with no `{`
+are unchanged.
+- What to do: nothing.
+- Changed in: #NNN.
