@@ -34,7 +34,8 @@ def _given(model: BaseModel | None) -> dict[str, Any]:
     flag's default never stands in for a value from the config file."""
     # An after-validator that fills a field also adds it to ``model_fields_set``: Rewrite fills ``privacy_goal``
     # with ``PrivacyGoal()``. That nested model has no fields set, so it contributes an empty mapping, which the
-    # merge lays over the file's ``privacy_goal`` without changing it. A validator that filled a plain value would
+    # merge lays over the file's ``privacy_goal`` mapping without changing it; a file value that is not a mapping is
+    # refused by ``_check_file_fields`` before the merge could replace it. A validator that filled a plain value would
     # replace the file's value; none does today (pinned by a test).
     # cyclopts parses the flags into partial models, and this recovers what was given. If pydantic-settings also read
     # the command line, as one more source over the file, the partial flag models and this function would go.
@@ -69,9 +70,11 @@ def _drop_replaced(file: dict[str, Any], given: dict[str, Any], model: type[Base
             file.pop(key, None)
 
 
-def _unknown_fields(path: Path, data: dict[str, Any], model: type[BaseModel], where: str) -> None:
-    """Refuse a key the target model does not have, recursing into model-typed fields. The SDK models still ignore
-    unknown keys; a file is checked here so that a misspelt setting is not silently dropped."""
+def _check_file_fields(path: Path, data: dict[str, Any], model: type[BaseModel], where: str) -> None:
+    """Refuse a key the target model does not have, and a value that is not a mapping where a model is expected,
+    recursing into model-typed fields. The SDK models still ignore unknown keys; a file is checked here so that a
+    misspelt setting is not silently dropped. A model-typed value is checked before the merge because a flag for the
+    model, or the empty mapping ``_given`` reports for a model a validator filled, would replace it unseen."""
     # extra="forbid" on the settings model reaches only its top-level keys. If the SDK models forbade unknown keys
     # themselves, validation would refuse them at every depth and this walk would go.
     for key, value in data.items():
@@ -79,8 +82,12 @@ def _unknown_fields(path: Path, data: dict[str, Any], model: type[BaseModel], wh
         if info is None:
             raise InvalidConfigError(f"{path}: {where}.{key}: unknown field")
         nested = _model_of(info.annotation)
-        if nested is not None and isinstance(value, dict):
-            _unknown_fields(path, value, nested, f"{where}.{key}")
+        if nested is None or value is None:
+            continue
+        if not isinstance(value, dict):
+            # Rewrite and Detect refuse it too; the value is not echoed.
+            raise InvalidConfigError(f"{path}: {where}.{key}: expected a mapping")
+        _check_file_fields(path, value, nested, f"{where}.{key}")
 
 
 _CONFIG_SECTIONS = ("input", "detect", "replace", "rewrite", "emit_telemetry")
@@ -183,7 +190,7 @@ def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> P
             continue
         if not isinstance(data[name], dict):
             raise InvalidConfigError(f"{path}: {name}: expected a mapping")
-        _unknown_fields(
+        _check_file_fields(
             path, {k: v for k, v in data[name].items() if not (name == "replace" and k == "kind")}, model, name
         )
     return source

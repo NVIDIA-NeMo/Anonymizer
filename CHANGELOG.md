@@ -555,9 +555,10 @@ nested settings merge field by field, while a list or mapping given by a flag re
 left out keeps the file's value. A relative `input.source` is read from the working directory. Telemetry is off if
 either the file or `--no-emit-telemetry` turns it off. A file whose mode differs from the subcommand, a hash key in the
 file (the key is read from `ANONYMIZER_HASH_KEY` only; a dump's `null` or masked key is ignored), an unknown key at any
-level, or a bad value is refused with one line naming the file and the field, exit 2. A dump of an SDK config works as a
-file; its `null` sections are ignored. `--source` is no longer marked required in help: it may come from the file, and
-is required when neither gives it.
+level, a value that is not a mapping where the config takes one (a `privacy_goal` written as a string), or a bad value
+is refused with one line naming the file and the field, exit 2. A dump of an SDK config works as a file; its `null`
+sections are ignored. `--source` is no longer marked required in help: it may come from the file, and is required
+when neither gives it.
 
 **SDK-only.** A `RegexRule.validator` given as a Python callable, the `Anonymizer` arguments that take live objects
 (`data_designer`, `detection_workflow`, the runners) and in-memory `TextRecordsInput` have no CLI form. A test keeps

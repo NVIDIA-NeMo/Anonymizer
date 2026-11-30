@@ -259,6 +259,35 @@ def test_an_unknown_key_in_the_file_is_refused(
     assert _error(capsys) == f"Error: {config_path}: {where}: unknown field"
 
 
+_GOAL_STRING = {"rewrite": {"privacy_goal": "Protect patient names and admission dates"}}
+
+
+@pytest.mark.parametrize(
+    ("mode", "data", "flags", "where"),
+    [
+        ("rewrite", _GOAL_STRING, [], "rewrite.privacy_goal"),
+        ("rewrite", _GOAL_STRING, ["--protect", "Names, addresses and phone numbers"], "rewrite.privacy_goal"),
+        ("rewrite", _GOAL_STRING, ["--risk-tolerance", "high"], "rewrite.privacy_goal"),
+        ("redact", {"detect": {"regex_limits": "max matches 7"}}, [], "detect.regex_limits"),
+    ],
+)
+def test_a_value_that_is_not_a_mapping_where_the_file_needs_one_is_refused(
+    csv_file: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    data: dict[str, Any],
+    flags: list[str],
+    where: str,
+) -> None:
+    """A privacy goal given as a string is refused, as Rewrite refuses it, with or without flags for the goal."""
+    config_path = _write(tmp_path, data)
+    code, config = _validated([mode, "--config", str(config_path), "--source", str(csv_file), *flags])
+    assert code == 2 and config is None
+    line = _error(capsys)
+    assert line == f"Error: {config_path}: {where}: expected a mapping"
+
+
 @pytest.mark.parametrize("spelling", ["Key", "KEY"])
 def test_a_case_variant_of_the_key_is_the_key(
     csv_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], spelling: str
