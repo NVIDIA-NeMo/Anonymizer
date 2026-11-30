@@ -154,6 +154,31 @@ def test_thousand_target_cycle_is_rejected() -> None:
     assert info.value.code == "dependency_cycle"
 
 
+@pytest.mark.parametrize(
+    "deps, cyclic",
+    [
+        (((0, 0),), True),  # a target that depends on itself
+        (((0, 1), (1, 2), (2, 1)), True),  # a cycle that leaves another target outside it
+        (((0, 1), (0, 1)), False),  # a repeated dependency
+        (((0, 1), (0, 2), (1, 3), (2, 3)), False),  # a diamond
+    ],
+    ids=["self", "partial", "repeated", "diamond"],
+)
+def test_only_a_dependency_cycle_is_rejected(deps: tuple[tuple[int, int], ...], cyclic: bool) -> None:
+    scope = GraphScope()
+    ts = tuple(scope.datum(f"t{i}") for i in range(4))
+
+    def build() -> ProtectionGraph:
+        return ProtectionGraph(scope, ts, dependencies=tuple(Dependency(ts[a], ts[b]) for a, b in deps))
+
+    if not cyclic:
+        build()
+        return
+    with pytest.raises(GraphRejection) as info:
+        build()
+    assert info.value.code == "dependency_cycle"
+
+
 # --- final candidate and release cause ---
 
 

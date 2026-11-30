@@ -11,6 +11,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
@@ -327,20 +328,13 @@ class ProtectionGraph:
                     second = (i.end, i.subject)
 
     def _check_acyclic(self) -> None:
-        """Iterative topological sort: a target left with an unsatisfied dependency lies on a cycle."""
-        edges: dict[Datum, list[Datum]] = {}
-        waiting = dict.fromkeys(self.targets, 0)
+        sorter: TopologicalSorter[Datum] = TopologicalSorter()
         for dep in self.dependencies:
-            edges.setdefault(dep.dependent, []).append(dep.on)
-            waiting[dep.on] += 1
-        ready = [d for d, n in waiting.items() if n == 0]
-        for d in ready:  # grows while iterating
-            for on in edges.get(d, ()):
-                waiting[on] -= 1
-                if waiting[on] == 0:
-                    ready.append(on)
-        if len(ready) != len(waiting):
-            raise GraphRejection("dependency_cycle")
+            sorter.add(dep.dependent, dep.on)
+        try:
+            sorter.prepare()
+        except CycleError:
+            raise GraphRejection("dependency_cycle") from None
 
     def _check_records(self, targets: set[Datum]) -> None:
         if not isinstance(self.records, tuple):
