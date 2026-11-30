@@ -365,7 +365,8 @@ def _reject_runner_without_session(runner: ReplacementWorkflow, config: Anonymiz
                 f"A custom replace runner that overrides {name} cannot take part in a stable Session: Anonymizer "
                 "cannot verify that an override passes the Session on, and one that does not would give substitutes "
                 "the Session never records. This includes an override that forwards **kwargs. To change the replace "
-                "model, set it through model_configs; to keep a custom runner, run without a stable Session."
+                "model, set it through model_configs; to keep a custom runner, pass no stable Session and, for "
+                "Substitute, use consistency 'record'."
             )
 
 

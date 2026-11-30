@@ -1493,6 +1493,10 @@ def test_validate_config_checks_the_session_that_session_consistency_starts(cons
     if consistency == "record":
         custom.validate_config(config)
     else:
-        with pytest.raises(InvalidConfigError, match=re.escape("overrides run() cannot take part in a stable Session")):
+        with pytest.raises(InvalidConfigError) as raised:
             custom.validate_config(config)
+        message = str(raised.value)
+        assert "overrides run() cannot take part in a stable Session" in message
+        assert message.endswith("pass no stable Session and, for Substitute, use consistency 'record'.")
+        assert "\n" not in message
     assert _Detector.calls == before
