@@ -6,12 +6,22 @@
 from __future__ import annotations
 
 import pickle
+import random
+import time
 from typing import Any
 
 import pytest
 
 from anonymizer.engine.edits import Conflicting, Edit, Edits, OutOfBounds, Prefer, Strict, check, conflicts
-from anonymizer.engine.spans import BY_START, BY_START_END, CONTENT_ORDER, OUTER_FIRST, Order, Span
+from anonymizer.engine.spans import (
+    BY_START,
+    BY_START_END,
+    CONTENT_ORDER,
+    OUTER_FIRST,
+    Order,
+    Span,
+    group_overlapping_spans,
+)
 
 
 def _e(start: int, end: int, replacement: str, label: str = "") -> Edit:
@@ -156,3 +166,50 @@ def test_assemble_regions_refuses_a_bool_or_float_offset() -> None:
     assert result.assemble_regions("abcd", [(0, 2, head)]) == "ABCDcd"
     assert rejected(lambda: result.assemble_regions("abcd", [(True, 2, head)])) == "region_out_of_bounds"
     assert rejected(lambda: result.assemble_regions("abcd", [(0, 2.0, head)])) == "region_out_of_bounds"
+
+
+def _admit_by_scan(source: str, edits: list[Edit], order: Order) -> list[tuple[int, str]]:
+    """The rejections ``Prefer(order)`` gives, as (input index, reason), by comparing each edit in a conflicting
+    group with every edit kept so far."""
+    reasons = {i: "out_of_bounds" for i, edit in enumerate(edits) if edit.span.end > len(source)}
+    live = BY_START_END.sorted([i for i in range(len(edits)) if i not in reasons], span=lambda i: edits[i].span)
+    for group in group_overlapping_spans(live, span=lambda i: edits[i].span):
+        kept: list[Span] = []
+        for i in order.sorted(sorted(group), span=lambda i: edits[i].span, label=lambda i: edits[i].label):
+            if any(conflicts(edits[i].span, k) for k in kept):
+                reasons[i] = "conflict"
+            else:
+                kept.append(edits[i].span)
+    return sorted(reasons.items())
+
+
+@pytest.mark.parametrize(
+    "order",
+    [BY_START, BY_START_END, OUTER_FIRST, CONTENT_ORDER, Order(("end", "position")), Order(("label", "position"))],
+    ids=["by_start", "by_start_end", "outer_first", "content", "by_end", "by_label"],
+)
+def test_prefer_rejects_what_a_scan_of_every_kept_edit_rejects(order: Order) -> None:
+    """The one-pass walk for orders that sort by start first rejects exactly what comparing each edit with every kept
+    edit rejects: nested, crossing, identical and touching spans, and insertions at edges and inside."""
+    rng = random.Random(455)
+    for _ in range(2000):
+        edits = []
+        for _ in range(rng.randint(1, 9)):
+            start = rng.randint(0, 8)
+            end = start + rng.choice([0, 0, 1, 2, 3, 5])
+            edits.append(_e(start, end, "X", rng.choice(["a", "b", "c"])))
+        _, rejected = Edits.admit("abcdefghij", edits, Prefer(order))
+        by_identity = [(next(i for i, e in enumerate(edits) if e is r.edit), r.reason) for r in rejected]
+        assert by_identity == _admit_by_scan("abcdefghij", edits, order), edits
+
+
+def test_prefer_on_a_long_chain_of_overlapping_edits_is_not_quadratic() -> None:
+    """20,000 spans shaped like [i, i+2) form one conflicting group that keeps every other span. Comparing each span
+    with every kept span took about 19 s on a loaded machine; the one-pass walk takes well under a second."""
+    n = 20_000
+    edits = [_e(i, i + 2, "yy") for i in range(n)]
+    began = time.perf_counter()
+    kept, rejected = Edits.admit("x" * (n + 1), edits, Prefer(BY_START_END))
+    elapsed = time.perf_counter() - began
+    assert (len(kept), len(rejected)) == (n // 2, n // 2)
+    assert elapsed < 3.0

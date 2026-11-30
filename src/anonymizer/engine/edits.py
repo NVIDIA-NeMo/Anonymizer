@@ -20,7 +20,7 @@ Characters outside every edit pass through unchanged: ``pieces()`` yields gaps a
 from __future__ import annotations
 
 import operator
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain, pairwise, takewhile
 from typing import Literal, NoReturn, SupportsIndex, overload
@@ -131,6 +131,41 @@ def _index(value: object) -> int | None:
     return operator.index(value)
 
 
+def _blocked(ordered: Sequence[int], span_of: Callable[[int], Span]) -> list[int]:
+    """The items of ``ordered`` that conflict with an earlier item not blocked itself, by comparing each item with
+    every item kept so far."""
+    kept: list[Span] = []
+    blocked: list[int] = []
+    for i in ordered:
+        if any(conflicts(span_of(i), k) for k in kept):
+            blocked.append(i)
+        else:
+            kept.append(span_of(i))
+    return blocked
+
+
+def _blocked_by_start(ordered: Sequence[int], span_of: Callable[[int], Span]) -> list[int]:
+    """``_blocked`` for items in an order that sorts by start first, in one pass.
+
+    Walked by start, every kept span starts at or before the current one and each kept span precedes the next, so
+    their ends only grow. A span that holds a character conflicts with a kept span when the kept spans reach past its
+    start. An insertion conflicts only with a kept span it lies strictly inside: one that starts before it and ends
+    after it."""
+    blocked: list[int] = []
+    reach = 0  # the furthest end of the kept spans
+    reach_before = 0  # the furthest end of the kept spans that start before the current start
+    start: int | None = None
+    for i in ordered:
+        span = span_of(i)
+        if span.start != start:
+            reach_before, start = reach, span.start
+        if (reach if span.length else reach_before) > span.start:
+            blocked.append(i)
+        else:
+            reach = max(reach, span.end)
+    return blocked
+
+
 class Edits(Sequence[Edit]):
     """Edits on one source text, which it holds: each inside it, in ``BY_START_END`` order, each preceding the next."""
 
@@ -180,12 +215,12 @@ class Edits(Sequence[Edit]):
                 first, second = group[:2]
                 raise Conflicting(span_of(first), span_of(second))
             members = sorted(group)  # input order, which every Order ends with
-            kept: list[Span] = []
-            for i in policy.order.sorted(members, span=span_of, label=lambda i: items[i].label):
-                if any(conflicts(span_of(i), k) for k in kept):
-                    reasons[i] = "conflict"
-                else:
-                    kept.append(span_of(i))
+            ordered = policy.order.sorted(members, span=span_of, label=lambda i: items[i].label)
+            blocked = (
+                _blocked_by_start(ordered, span_of) if policy.order.fields[0] == "start" else _blocked(ordered, span_of)
+            )
+            for i in blocked:
+                reasons[i] = "conflict"
         standing = cls(source, (items[i] for i in range(len(items)) if i not in reasons))
         return standing, tuple(Rejected(items[i], reasons[i]) for i in sorted(reasons))
 
