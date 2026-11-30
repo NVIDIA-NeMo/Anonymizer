@@ -120,11 +120,29 @@ def _apply_span_entries(
     *,
     allow_value_fallback: bool,
 ) -> tuple[str, ReplacementApplication]:
-    """Each span that is a non-empty range of ``text`` holding its value, and has a substitute, becomes an edit;
-    among edits that overlap, the one that starts first stands (``Prefer(BY_START)``: at one start, the first in
-    input order). Every span that does not stand is counted as skipped under its label."""
     if not spans:
         return text, ReplacementApplication(0, 0, 0, {})
+    edits, skipped = replacement_edits(text, spans, replacements, allow_value_fallback=allow_value_fallback)
+    return edits.apply(), ReplacementApplication(
+        targeted_span_count=len(spans),
+        applied_span_count=len(edits),
+        skipped_span_count=sum(skipped.values()),
+        skipped_span_label_counts=dict(sorted(skipped.items())),
+    )
+
+
+def replacement_edits(
+    text: str,
+    spans: tuple[tuple[int, int, str, str], ...],
+    replacements: list[ReplacementEntry],
+    *,
+    allow_value_fallback: bool,
+) -> tuple[Edits, Counter[str]]:
+    """The edits replacement applies to ``text``, and the spans it skips counted per label.
+
+    Each ``(start, end, value, label)`` span that is a non-empty range of ``text`` holding its value, and has a
+    substitute, becomes an edit; among edits that overlap, the one that starts first stands (``Prefer(BY_START)``: at
+    one start, the first in input order). Every span that does not stand is counted as skipped under its label."""
     by_value_label, by_value = _index_replacements(replacements)
     skipped: Counter[str] = Counter()
     candidates: list[Edit] = []
@@ -147,12 +165,7 @@ def _apply_span_entries(
             candidates.append(Edit(span, synthetic, label))
     edits, rejected = Edits.admit(text, candidates, Prefer(BY_START))
     skipped.update(r.edit.label or "unknown" for r in rejected)
-    return edits.apply(), ReplacementApplication(
-        targeted_span_count=len(spans),
-        applied_span_count=len(edits),
-        skipped_span_count=sum(skipped.values()),
-        skipped_span_label_counts=dict(sorted(skipped.items())),
-    )
+    return edits, skipped
 
 
 def _index_replacements(

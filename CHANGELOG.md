@@ -484,6 +484,13 @@ result:
 comparisons, `repr()` and serialized output are unchanged.
 - What to do: nothing, unless your code parses the `ClassName.member` form; use the value or `.name` instead.
 
+**Replace previews highlight each substitute where it landed.** `display_record()` places the highlights in the
+replaced text from the edits Replace applied. Before, it searched the replaced text for each substitute and could
+highlight an earlier occurrence of the same string: in `Kim said Bob left` with `Bob` → `Kim`, it marked the first
+`Kim`. It also matched the replacement map case-insensitively, which Replace does not. The highlights in the original
+text are unchanged.
+- What to do: nothing.
+
 ### #NNN: privacy coverage reason
 
 **A Rewrite row whose final privacy evaluation left a question unanswered is withheld.** An omitted question or a
