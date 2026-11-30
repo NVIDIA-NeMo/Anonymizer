@@ -103,7 +103,7 @@ class RegexLimits(BaseModel):
 class BuiltinRegex(BaseModel):
     """Configuration for one recognizer from the built-in regex registry."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     label: str
     enabled: bool = True
@@ -121,16 +121,15 @@ class BuiltinRegex(BaseModel):
     def validate_label(cls, value: str) -> str:
         cleaned = normalize_entity_label(value)
         if cleaned not in BUILTIN_REGEX_LABELS:
-            raise ValueError(
-                f"Unsupported built-in regex label {cleaned!r}. Supported labels are {list(BUILTIN_REGEX_LABELS)!r}."
-            )
+            raise ValueError(f"Unsupported built-in regex label. Supported labels are {list(BUILTIN_REGEX_LABELS)!r}.")
         return cleaned
 
 
 class RegexRule(BaseModel):
     """A user-defined regex rule for producing entity candidates."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+    # Errors never show the pattern, which can hold the very text the rule is meant to find.
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid", hide_input_in_errors=True)
 
     label: str
     pattern: str
@@ -165,9 +164,9 @@ class RegexRule(BaseModel):
         try:
             regex.compile(value)
         except regex.error as exc:
-            raise ValueError(f"Invalid regex pattern {value!r}: {exc}") from exc
+            raise ValueError(f"Invalid regex pattern: {_syntax_problem(exc)}.") from exc
         if _minimum_match_width(value) == 0:
-            raise ValueError(f"Regex pattern must not produce zero-width matches: {value!r}")
+            raise ValueError("Regex pattern must not produce zero-width matches.")
         return value
 
     @field_validator("validator")
@@ -199,6 +198,14 @@ class RegexRule(BaseModel):
                 "and pass its registered name instead."
             )
         return value
+
+
+def _syntax_problem(error: regex.error) -> str:
+    """The problem ``regex`` found and its position, without the pattern's text. ``regex`` quotes pattern text only
+    after the problem's name, as an escape (``bad escape \\q``) or a list name (``missing named list: 'x'``), so
+    that part is dropped."""
+    problem = regex.split(r" \\|: ", str(error.msg), maxsplit=1)[0]
+    return problem if error.pos is None else f"{problem} at position {error.pos}"
 
 
 def _minimum_match_width(pattern: str) -> int:

@@ -572,6 +572,11 @@ every other config field reachable as a flag.
   `validator` from the CLI is a registered validator name; a Python callable is SDK-only.
 - `PrivacyGoal` gives `protect` and `preserve` the default texts, so `PrivacyGoal(protect=...)` alone is valid. Both
   used to be required.
+- `RegexRule` and `BuiltinRegex` errors no longer print the pattern or the label, in the message or as `input_value`:
+  `Invalid regex pattern: missing ) at position 19.` A pattern can hold the text the rule is meant to find, and errors
+  are printed and logged.
+  - What to do: code that matched the pattern text in these messages should read `ValidationError.errors()`, whose
+    `input` still holds it.
 - `Hash.algorithm` is typed `Literal["sha256"]`. It used to list `sha1` and `md5`, which validation refused.
   - What to do: nothing at run time; code that passed `sha1` or `md5` already failed. Type checkers now flag it.
 

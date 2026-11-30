@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -211,3 +212,29 @@ def test_a_missing_hash_key_is_one_line_naming_the_variable(
     lines = _error_lines(capsys.readouterr().err)
     assert lines == [lines[0]] and lines[0].startswith("Error: ANONYMIZER_HASH_KEY is not set")
     assert "errors.pydantic.dev" not in lines[0] and "validation error" not in lines[0]
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["SECRET-4111-(1111", r"SECRET-4111\q", r"\x1SECRET", "(?:SECRET-4111)?"],
+    ids=["unbalanced", "bad-escape", "incomplete-escape", "zero-width"],
+)
+@pytest.mark.parametrize("given_by", ["flag", "file"])
+def test_a_refused_regex_rule_is_one_line_without_its_pattern_or_label(
+    csv_file: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], pattern: str, given_by: str
+) -> None:
+    """A pattern can hold sensitive text, so an invalid one is named by its flag or file field, never quoted."""
+    rule = {"label": "patient_mrn", "pattern": pattern}
+    if given_by == "flag":
+        args, where = ["--regex-rules", json.dumps([rule])], "Error: --regex-rules: "
+    else:
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(json.dumps({"detect": {"regex_rules": [rule]}}), encoding="utf-8")
+        args, where = ["--config", str(config_path)], f"Error: {config_path}: detect.regex_rules.0"
+    with patch("anonymizer.interface.cli.commands.Anonymizer"), pytest.raises(SystemExit) as exc_info:
+        app(["validate", "redact", "--source", str(csv_file), *args])
+    assert exc_info.value.code == 2
+    out = capsys.readouterr()
+    lines = _error_lines(out.err)
+    assert len(lines) == 1 and lines[0].startswith(where), out.err
+    assert "SECRET" not in out.err + out.out and "patient_mrn" not in out.err + out.out

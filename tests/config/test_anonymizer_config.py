@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import pickle
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -710,6 +711,41 @@ def test_regex_rule_rejects_invalid_and_zero_width_patterns() -> None:
     ):
         with pytest.raises(ValidationError, match="must not produce zero-width matches"):
             RegexRule(label="case_id", pattern=pattern)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "message"),
+    [
+        ("SECRET-4111-(1111", "Invalid regex pattern: missing ) at position 17."),
+        (r"SECRET-4111\q", "Invalid regex pattern: bad escape at position 13."),
+        ("(?:SECRET-4111)?", "Regex pattern must not produce zero-width matches."),
+    ],
+)
+def test_regex_rule_errors_do_not_quote_the_pattern(pattern: str, message: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        RegexRule(label="case_id", pattern=pattern)
+    assert [error["msg"] for error in exc_info.value.errors()] == [f"Value error, {message}"]
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda pattern: RegexRule(label="case_id", pattern=pattern),
+        lambda pattern: Detect(regex_rules=[{"label": "case_id", "pattern": pattern}]),
+    ],
+    ids=["RegexRule", "Detect"],
+)
+@pytest.mark.parametrize("pattern", ["SECRET-MARKER-7731-(", r"SECRET-MARKER-7731\q", "(?:SECRET-MARKER-7731)?"])
+def test_a_refused_pattern_never_appears_in_the_error(build: Callable[[str], object], pattern: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        build(pattern)
+    assert "SECRET-MARKER-7731" not in str(exc_info.value)
+
+
+def test_builtin_regex_error_does_not_quote_the_label() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        BuiltinRegex(label="patient_mrn")
+    assert "patient_mrn" not in exc_info.value.errors(include_input=False)[0]["msg"]
 
 
 @pytest.mark.parametrize(
