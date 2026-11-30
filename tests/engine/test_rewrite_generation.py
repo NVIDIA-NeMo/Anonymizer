@@ -647,6 +647,22 @@ def test_prepare_rewrite_tagged_text_keeps_the_substitution_when_entities_overla
     assert result[COL_REWRITE_TAGGED_TEXT] == tagged
 
 
+def test_prepare_rewrite_tagged_text_keeps_the_first_of_two_overlapping_replaced_entities() -> None:
+    """Both overlapping entities are to be replaced; the baseline applies the first at their shared start, as Replace
+    does, and the row is ready. The displaced entity is tagged around the substitute that covers it."""
+    row = _overlap_row(
+        "Alice Lee met Bob", [("Alice", "first_name", 0), ("Alice Lee", "person", 0)], ("Alice", "first_name", "Maria")
+    )
+    row[COL_REPLACEMENT_MAP]["replacements"].append({"original": "Alice Lee", "label": "person", "synthetic": "Sam"})
+    row[COL_REWRITE_DISPOSITION_BLOCK].append(
+        {"entity_value": "Alice Lee", "entity_label": "person", "protection_method_suggestion": "replace"}
+    )
+    result = _prepare_rewrite_tagged_text(row)
+    assert result[COL_REWRITE_REPLACEMENT_READY] is True
+    assert result[COL_REWRITE_BASELINE_TEXT] == "Maria Lee met Bob"
+    assert result[COL_REWRITE_TAGGED_TEXT] == "[[Maria|first_name]] Lee met Bob"
+
+
 def test_prepare_rewrite_tagged_text_keeps_an_empty_range_as_an_insertion() -> None:
     row = {
         COL_TEXT: "Alice met Bob",

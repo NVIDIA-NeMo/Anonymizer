@@ -68,7 +68,7 @@ _KINDS = (
 
 
 def _disposition(prompt: str) -> str:
-    """``replace`` for the first name and ``generalize`` for the city, by the order the prompt lists them."""
+    """Each label's method from ``_METHOD``, by the order the prompt lists the labels."""
     order = sorted(
         _METHOD, key=lambda label: prompt.find(f'"{label}"') if f'"{label}"' in prompt else prompt.find(label)
     )
@@ -219,10 +219,15 @@ def _run(tmp_path: Path, mode: str) -> Any:
     return anonymizer.run(config=config, data=AnonymizerInput(source=str(path), text_column="text"))
 
 
+@pytest.mark.parametrize("city", ["generalize", "replace"])
 @pytest.mark.parametrize("mode", ["staged", "combined"])
 def test_a_substitution_nested_in_another_entity_is_kept(
-    tmp_path: Path, prompts: dict[str, list[str]], mode: str
+    tmp_path: Path, prompts: dict[str, list[str]], monkeypatch: pytest.MonkeyPatch, mode: str, city: str
 ) -> None:
+    """The first name's substitute stands whether the city around it is generalized or replaced too: two overlapping
+    replaced entities at one start give the first in input order, as Replace does."""
+    monkeypatch.setitem(_METHOD, "city", city)
+
     result = _run(tmp_path, mode)
 
     assert result.failed_records == []

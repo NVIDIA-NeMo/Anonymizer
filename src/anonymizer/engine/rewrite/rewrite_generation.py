@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_right
+from collections import Counter
 from itertools import accumulate
 from typing import Any
 
@@ -32,7 +33,7 @@ from anonymizer.engine.constants import (
     _jinja,
 )
 from anonymizer.engine.detection.postprocess import EntitySpan, build_tagged_text
-from anonymizer.engine.edits import Conflicting, Edit, Edits
+from anonymizer.engine.edits import Edits
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
 from anonymizer.engine.ndd.model_response import no_response
 from anonymizer.engine.prompt_utils import substitute_placeholders
@@ -40,6 +41,7 @@ from anonymizer.engine.replace.strategies import (
     ReplacementEntry,
     _parse_replacements,
     apply_replacements_to_spans,
+    replacement_edits,
 )
 from anonymizer.engine.rewrite.parsers import parse_sensitivity_disposition
 from anonymizer.engine.schemas import (
@@ -215,15 +217,24 @@ def _prepare_rewrite_tagged_text(row: dict[str, Any]) -> dict[str, Any]:
     replace_pairs = _replace_pairs(row.get(COL_REWRITE_DISPOSITION_BLOCK, []))
     target_entities = EntitiesSchema(entities=[e for e in entities.entities if (e.value, e.label) in replace_pairs])
     replacements = _parse_replacements(row.get(COL_REPLACEMENT_MAP))
-    baseline, application = apply_replacements_to_spans(
-        str(row.get(COL_TEXT, "")), target_entities, replacements, allow_value_fallback=False
-    )
+    text = str(row.get(COL_TEXT, ""))
+    baseline, application = apply_replacements_to_spans(text, target_entities, replacements, allow_value_fallback=False)
     metrics: dict[str, Any] = application.to_metrics()
     row[COL_REPLACEMENT_APPLICATION] = metrics
     admitted_pairs = {(entity.value, entity.label) for entity in target_entities.entities}
     placed = None
-    if replace_pairs <= admitted_pairs and application.applied_span_count == application.targeted_span_count:
-        placed = _placed_entities(str(row.get(COL_TEXT, "")), entities, replace_pairs, replacements)
+    # Ready when every entity to replace has a substitute. One that overlaps another, replaced first, is skipped as
+    # Replace skips it: the substitute that stands covers it.
+    if replace_pairs <= admitted_pairs and all(
+        _has_substitute(text, e, replacements) for e in target_entities.entities
+    ):
+        substitutes, _ = replacement_edits(
+            text,
+            tuple((e.start_position, e.end_position, e.value, e.label) for e in target_entities.entities),
+            replacements,
+            allow_value_fallback=False,
+        )
+        placed = _placed_entities(text, entities, replace_pairs, substitutes)
     row[COL_REWRITE_REPLACEMENT_READY] = placed is not None
     if placed is None:
         # Use the original tagged text so the rewrite can protect unresolved entities;
@@ -248,35 +259,38 @@ def _replace_pairs(disposition_block: object) -> set[tuple[str, str]]:
     }
 
 
+def _has_substitute(text: str, entity: EntitySchema, replacements: list[ReplacementEntry]) -> bool:
+    """Whether replacement can apply to ``entity``: its range is a non-empty range of ``text`` holding its value, and
+    its value and label have exactly one substitute."""
+    span = entity.span_in(text)
+    return (
+        span is not None
+        and text[span.slice] == entity.value
+        and (entity.value, entity.label) in _unique_replacements(replacements)
+    )
+
+
 def _placed_entities(
     text: str,
     entities: EntitiesSchema,
     replace_pairs: set[tuple[str, str]],
-    replacements: list[ReplacementEntry],
-) -> list[EntitySpan] | None:
+    substitutes: Edits,
+) -> list[EntitySpan]:
     """Each entity's span in the baseline text: a replaced entity at its substitute, the others at their own text.
 
-    The replaced entities are the edits the baseline applied, so their substitutes always stand. Another entity is
-    placed by moving its ends past the substitutes before it: one that holds a substitute whole spans it, and one with
-    an end inside a substitute (it crosses a replaced entity or lies inside one) gets no tag, since the baseline no
-    longer holds its text. Where tags still overlap, ``build_tagged_text`` keeps one. An entity whose range is not in
-    ``text`` gets no tag; an empty range stays an insertion, as in tagged text. ``None`` when two replaced entities
-    conflict, which a baseline that applied every replacement rules out: the row is then not ready.
+    ``substitutes`` are the edits the baseline applied, so they always stand. Every other entity, a replaced entity
+    that a substitute overlapping it displaced included, is placed by moving its ends past the substitutes before it:
+    one that holds a substitute whole spans it, and one with an end inside a substitute gets no tag, since the baseline
+    no longer holds its text. Where tags still overlap, ``build_tagged_text`` keeps one. An entity whose range is not
+    in ``text`` gets no tag; an empty range stays an insertion, as in tagged text.
     """
-    replacement_by_pair = _unique_replacements(replacements)
-    replaced: list[Edit] = []
+    applied = Counter((edit.span, edit.label) for edit in substitutes)
     others: list[tuple[EntitySchema, Span]] = []
     for entity, span in within(len(text), entities.entities):
-        pair = (entity.value, entity.label)
-        synthetic = replacement_by_pair.get(pair) if pair in replace_pairs else None
-        if synthetic is None:
-            others.append((entity, span))
+        if (entity.value, entity.label) in replace_pairs and applied[(span, entity.label)] > 0:
+            applied[(span, entity.label)] -= 1  # this entity is the substitute's own
         else:
-            replaced.append(Edit(span, synthetic, entity.label))
-    try:
-        substitutes = Edits(text, replaced)
-    except Conflicting:
-        return None
+            others.append((entity, span))
     baseline = substitutes.apply()
     ends = [edit.span.end for edit in substitutes]
     shifts = list(accumulate((len(edit.replacement) - edit.span.length for edit in substitutes), initial=0))
