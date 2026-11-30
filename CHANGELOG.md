@@ -526,6 +526,16 @@ same holds for `preview` and `validate`.
 `PrivacyGoal`. Help text is each field's description. Help panels read Input and output (with `--source` and
 `--output`), then the mode, Detect and Run; `run hash --help` says the key is read from `ANONYMIZER_HASH_KEY`.
 
+**`Substitute.consistency` takes `"record"` or `"session"`; `"run"` is refused.** `"record"` stays the default.
+`"session"` gives each value, by label and value, one substitute across the call: each `run` or `preview` call starts a
+fresh `Session(stable_replacements=True)`, and each CLI invocation starts its own. A stable Session passed with
+`session=` is kept, whatever `consistency` says, and `"session"` with a Session whose `stable_replacements` is off is
+refused before detection. `--consistency` and `replace.consistency` in a `--config` file take the same values, and a
+flag replaces the file's value in either direction. `"run"` in Python, in a config file or as a flag is refused with a
+message that points to `"session"`.
+- What to do: replace `consistency="run"` with `consistency="session"` for one substitute per value within a call. To
+  share substitutes across calls, pass your own `Session(stable_replacements=True)` to each call with `session=`.
+
 **`--algorithm` takes only `sha256`, as before; the hash key still comes from `ANONYMIZER_HASH_KEY` only.** There is
 no `--key` flag, so the key stays out of argv and shell history.
 

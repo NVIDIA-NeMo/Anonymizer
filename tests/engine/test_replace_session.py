@@ -1409,3 +1409,90 @@ def test_placeholders_are_counted_once_per_call_in_run_mode(tmp_path: Path) -> N
     assert len(requests) == 2
     assert list(second["text_replaced"]) == ["[SUBSTITUTE_FIRST_NAME_1] met Eve."]
     assert kept[0].session_changes == SessionCallChanges(added=2, placeholders_session=1)
+
+
+# -- Substitute(consistency=...): "record" by default, "session" resolved to a Session in preflight -----------------
+
+_TWO_RECORDS = ["Alice arrived.", "ALICE left."]
+_ROBIN_MORGAN = {"Alice": "Robin", "ALICE": "Morgan"}
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
+def test_record_consistency_is_the_default_and_keeps_each_record_apart(tmp_path: Path, preview: bool) -> None:
+    for strategy in (Substitute(), Substitute(consistency="record")):
+        output = _protect(tmp_path, _TWO_RECORDS, _ROBIN_MORGAN, preview=preview, strategy=strategy)
+        assert list(output["text_replaced"]) == ["Robin arrived.", "Morgan left."]
+    assert Substitute().consistency == "record"
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
+def test_session_consistency_shares_one_substitute_across_the_records_of_a_call(tmp_path: Path, preview: bool) -> None:
+    results: list[Any] = []
+    strategy = Substitute(consistency="session")
+    output = _protect(tmp_path, _TWO_RECORDS, _ROBIN_MORGAN, None, results, preview=preview, strategy=strategy)
+    assert list(output["text_replaced"]) == ["Robin arrived.", "ROBIN left."]
+    assert results == [SessionCallChanges(added=1)]
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
+def test_session_consistency_starts_a_fresh_session_for_every_call(tmp_path: Path, preview: bool) -> None:
+    strategy, results = Substitute(consistency="session"), []
+    # One Anonymizer for both calls, so a Session kept on it would show too.
+    shared: dict[str, Any] = {"results": results, "preview": preview, "strategy": strategy}
+    shared["anonymizer"] = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _Detector()))
+    _protect(tmp_path, _TWO_RECORDS, _ROBIN_MORGAN, **shared)
+    second = _protect(tmp_path, ["Alice arrived."], {"Alice": "Taylor"}, **shared)
+    # A Session shared between the calls would give Alice her first call's Robin again, and count her as reused.
+    assert list(second["text_replaced"]) == ["Taylor arrived."]
+    assert results == [SessionCallChanges(added=1), SessionCallChanges(added=1)]
+
+
+@pytest.mark.parametrize("consistency", [None, "session"], ids=["default", "session"])
+@pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
+def test_a_callers_stable_session_is_kept_whatever_the_consistency(
+    tmp_path: Path, preview: bool, consistency: Any
+) -> None:
+    session = Session(stable_replacements=True)
+    strategy = Substitute() if consistency is None else Substitute(consistency=consistency)
+    first = _protect(tmp_path, _TWO_RECORDS, _ROBIN_MORGAN, session, preview=preview, strategy=strategy)
+    second = _protect(tmp_path, ["Alice arrived."], {"Alice": "Taylor"}, session, preview=preview, strategy=strategy)
+    assert list(first["text_replaced"]) == ["Robin arrived.", "ROBIN left."]
+    assert list(second["text_replaced"]) == ["Robin arrived."]
+    assert _slots(session) == {("first_name", "alice"): "Robin"}
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
+def test_session_consistency_refuses_a_session_without_stable_replacements(tmp_path: Path, preview: bool) -> None:
+    source = tmp_path / "in.csv"
+    pd.DataFrame({"text": _TWO_RECORDS}).to_csv(source, index=False)
+    anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _Detector()))
+    call = anonymizer.preview if preview else anonymizer.run
+    config = AnonymizerConfig(replace=Substitute(consistency="session"))
+    before = _Detector.calls
+    with patch.object(NddAdapter, "run_workflow") as model, pytest.raises(InvalidConfigError) as raised:
+        call(config=config, data=AnonymizerInput(source=str(source)), session=Session())
+    message = str(raised.value)
+    assert "\n" not in message and "replace.consistency" in message and "stable_replacements" in message
+    assert "Alice" not in message and "ALICE" not in message
+    assert _Detector.calls == before
+    assert model.call_count == 0
+
+
+@pytest.mark.parametrize("given", [{"consistency": "run"}, {"kind": "substitute", "consistency": "run"}])
+def test_the_retired_run_consistency_is_refused_in_python(given: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="'run' is no longer a consistency value; use 'session'"):
+        Substitute.model_validate(given) if "kind" not in given else AnonymizerConfig(replace=given)
+
+
+@pytest.mark.parametrize("consistency", ["record", "session"])
+def test_validate_config_checks_the_session_that_session_consistency_starts(consistency: Any) -> None:
+    config = AnonymizerConfig(replace=Substitute(consistency=consistency))
+    before = _Detector.calls
+    Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _Detector())).validate_config(config)
+    custom = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _Detector()), replace_runner=_OwnReplace())
+    if consistency == "record":
+        custom.validate_config(config)
+    else:
+        with pytest.raises(InvalidConfigError, match=re.escape("overrides run() cannot take part in a stable Session")):
+            custom.validate_config(config)
+    assert _Detector.calls == before

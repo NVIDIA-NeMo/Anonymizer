@@ -172,12 +172,12 @@ def _substitute_map_step(
             rows = sorted(range(len(owners)), key=lambda row: order[owners[row]])
             source, owners = source.iloc[rows], [owners[row] for row in rows]
         # Only a stable view is passed: without one, an override with the signature before ``session`` is called
-        # exactly as before.
+        # exactly as before. ``consistency="session"`` arrives as that view, which the Anonymizer resolves in
+        # preflight, so the fold reads no public consistency value.
         stable: dict[str, Any] = {"session": session[0]} if session and session[0].mode.stable_replacements else {}
         result = llm_workflow.generate_validated_maps(
             source,
             instructions=replace_method.instructions,
-            consistency=replace_method.consistency,
             **stable,
             **map_arguments,
         )

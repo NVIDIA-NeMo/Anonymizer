@@ -66,18 +66,29 @@ class Substitute(ReplaceMethodBase):
         default=None,
         description="Additional instructions for the LLM replacement generator, sent as literal text (template syntax is not interpreted).",
     )
-    consistency: Literal["record", "run"] = Field(
+    consistency: Literal["record", "session"] = Field(
         default="record",
         description=(
             "'record' gives each value (with its case and whitespace variants) one substitute within its record;"
-            " two different values of a record can get the same substitute. 'run' gives each value one substitute"
-            " across the whole run, and two different values never share one. A substitute equal to a real value"
-            " of the record is replaced by [SUBSTITUTE_<LABEL>_<n>]; in 'run', so is a substitute another value"
-            " already uses. A mention can still get a different substitute where the shared one would clash with"
-            " another value, or another value's substitute, in the same record; in 'record' this happens only to"
-            " case or whitespace variants."
+            " two different values of a record can get the same substitute. 'session' gives each value, by label and"
+            " value, one substitute across the whole call, and two different values never share one. Each call starts"
+            " a fresh Session; in Python, pass the same stable Session to run or preview to share it across calls. A"
+            " substitute equal to a real value of the record is replaced by [SUBSTITUTE_<LABEL>_<n>]; in 'session',"
+            " so is a substitute another value already uses. A mention can still get a different substitute where the"
+            " shared one would clash with another value, or another value's substitute, in the same record; in"
+            " 'record' this happens only to case or whitespace variants."
         ),
     )
+
+    @field_validator("consistency", mode="before")
+    @classmethod
+    def _retired_run(cls, value: Any) -> Any:
+        if value == "run":
+            raise ValueError(
+                "'run' is no longer a consistency value; use 'session', which gives each call a fresh Session, or"
+                " pass your own Session(stable_replacements=True) to share substitutes across calls"
+            )
+        return value
 
 
 class Redact(ReplaceMethodBase):

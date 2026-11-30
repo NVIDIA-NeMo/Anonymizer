@@ -178,7 +178,7 @@ Keep instructions short (one or two sentences). Long instructions compete with t
 
 !!! note "Substitute is per-row by default"
 
-    Within a single row, repeated mentions of the same value get one consistent replacement (entities are grouped by value before the LLM call). **Across rows the LLM has no shared memory** — each row has an independent request context, so "Alice" in row 1 and "Alice" in row 47 will likely get different replacements. If you need stable cross-row mappings (e.g. to re-join records by an identifier), use `Hash`, or `Substitute(consistency="run")` when linking records across the output is acceptable (it also preserves value frequencies).
+    Within a single row, repeated mentions of the same value get one consistent replacement (entities are grouped by value before the LLM call). **Across rows the LLM has no shared memory** — each row has an independent request context, so "Alice" in row 1 and "Alice" in row 47 will likely get different replacements. If you need stable cross-row mappings (e.g. to re-join records by an identifier), use `Hash`, or `Substitute(consistency="session")` when linking records across the output is acceptable (it also preserves value frequencies).
 
 ---
 
