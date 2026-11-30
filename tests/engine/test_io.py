@@ -425,6 +425,30 @@ def test_anonymizer_input_missing_path_raises_validation_error(tmp_path: Path) -
         AnonymizerInput(source=str(missing_file))
 
 
+def test_anonymizer_input_names_where_a_relative_path_was_looked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "folder.csv").mkdir()
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source="data.csv")
+    assert exc_info.value.errors()[0]["msg"] == (
+        f"Value error, Input path does not exist: data.csv (resolved from the working directory: {tmp_path / 'data.csv'})"
+    )
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source="folder.csv")
+    assert exc_info.value.errors()[0]["msg"] == (
+        "Value error, Input path is not a file: folder.csv "
+        f"(resolved from the working directory: {tmp_path / 'folder.csv'})"
+    )
+
+
+def test_anonymizer_input_names_an_absolute_path_as_given(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source=str(tmp_path / "data.csv"))
+    assert exc_info.value.errors()[0]["msg"] == f"Value error, Input path does not exist: {tmp_path / 'data.csv'}"
+
+
 def test_write_output_creates_parent_directories(stub_dataframe: pd.DataFrame, tmp_path: Path) -> None:
     out_path = tmp_path / "nested" / "deep" / "out.csv"
     write_output(stub_dataframe, out_path)

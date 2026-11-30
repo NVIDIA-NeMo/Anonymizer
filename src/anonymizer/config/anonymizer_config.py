@@ -104,10 +104,12 @@ class AnonymizerInput(BaseModel):
             scheme = urlparse(value).scheme
             raise ValueError(f"Unsupported input URL scheme: {scheme!r}. Use http:// or https:// URLs.")
         source = Path(value)
+        # A relative path is read from the working directory; the error names where it looked.
+        where = "" if source.is_absolute() else f" (resolved from the working directory: {source.absolute()})"
         if not source.exists():
-            raise ValueError(f"Input path does not exist: {source}")
+            raise ValueError(f"Input path does not exist: {source}{where}")
         if not source.is_file():
-            raise ValueError(f"Input path is not a file: {source}")
+            raise ValueError(f"Input path is not a file: {source}{where}")
         return value
 
 

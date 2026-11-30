@@ -238,6 +238,23 @@ def test_without_a_source_anywhere_the_error_names_both_places(
     assert _error(capsys) == "Error: --source is required"
 
 
+def test_a_relative_source_in_the_file_is_named_as_resolved_from_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A relative input.source is read from the working directory, not from beside the file; the error says so."""
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "data.csv").write_text("text\nAlice\n", encoding="utf-8")
+    config_path = tmp_path / "configs" / "run.yaml"
+    config_path.write_text(yaml.safe_dump({"input": {"source": "data.csv"}}), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    code, config = _validated(["redact", "--config", "configs/run.yaml"])
+    assert code == 2 and config is None
+    assert _error(capsys) == (
+        "Error: configs/run.yaml: input.source: Input path does not exist: data.csv "
+        f"(resolved from the working directory: {tmp_path / 'data.csv'})"
+    )
+
+
 @pytest.mark.parametrize(
     ("mode", "data", "where"),
     [
