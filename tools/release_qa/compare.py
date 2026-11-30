@@ -8,7 +8,7 @@
 Each field of each record is read from every repeat on both sides:
 
 - same: every run on both sides gave the same value.
-- noise: the values differ, and at least one side gave more than one value across its own repeats.
+- noise: at least one side gave more than one value across its own repeats, even when both sides gave the same set.
 - changed: each side gave one value in all of its runs (at least two), and the two values differ.
 - unconfirmed: the values differ and one side has a single run, so noise cannot be ruled out.
 
@@ -76,7 +76,7 @@ def view(cell: dict[str, Any], record_id: str) -> dict[str, Any]:
 
 def classify(a: list[str], b: list[str]) -> str:
     """One field's verdict from its serialized value in each run of side a and side b."""
-    if set(a) == set(b):
+    if len(set(a) | set(b)) == 1:
         return "same"
     if len(a) < 2 or len(b) < 2:
         return "unconfirmed"

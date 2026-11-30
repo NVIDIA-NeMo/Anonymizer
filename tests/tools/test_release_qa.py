@@ -175,12 +175,33 @@ def test_compare_needs_two_runs_a_side_to_call_a_change(
     assert _table(capsys.readouterr().out)[("a", "redact")] == "unconfirmed (entities,output)"
 
 
-def test_compare_of_a_directory_with_itself_is_all_same(
+def test_compare_of_a_directory_with_itself_changes_nothing(
     compare_tool: ModuleType, builds: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
     a, _ = builds
     assert compare_tool.main([str(a), str(a)]) == 0
-    assert set(_table(capsys.readouterr().out).values()) == {"same"}
+    table = _table(capsys.readouterr().out)
+    # The synthetic values vary across repeats, so sampled output is noise even against itself; nothing else differs.
+    assert set(table.values()) <= {"same", "noise (output)"}
+    assert {mode for (_, mode), verdict in table.items() if verdict != "same"} <= {"substitute", "rewrite"}
+    assert "noise (output)" in table.values()
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "verdict"),
+    [
+        (["x", "x", "x"], ["x", "x"], "same"),
+        (["x", "x", "y"], ["x", "y", "y"], "noise"),
+        (["x", "y"], ["x", "y"], "noise"),
+        (["x", "x"], ["y", "y"], "changed"),
+        (["x"], ["y", "y"], "unconfirmed"),
+        (["x"], ["x"], "same"),
+    ],
+)
+def test_classify_calls_same_only_when_every_run_agrees(
+    compare_tool: ModuleType, a: list[str], b: list[str], verdict: str
+) -> None:
+    assert compare_tool.classify(a, b) == verdict
 
 
 def test_run_keeps_the_error_type_and_not_its_message(

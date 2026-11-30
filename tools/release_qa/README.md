@@ -106,7 +106,7 @@ wherever the records may be kept.
 | Verdict | Meaning |
 |---|---|
 | same | Every run on both sides gave the same value. |
-| noise | The sides differ, and a side varies across its own repeats. |
+| noise | A side varies across its own repeats, even when both sides gave the same set of values. |
 | changed | Each side gave one value in all of its runs (two or more), and the two values differ. |
 | unconfirmed | The sides differ, and one side has a single run. |
 | text | Substitute or Rewrite output text differs in a way that would otherwise be "changed". |
