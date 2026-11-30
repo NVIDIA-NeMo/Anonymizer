@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 import anonymizer.graph as graph
 
 NAME = "Alice"
@@ -52,6 +54,65 @@ def test_reused_verdict_does_not_release_a_changed_candidate() -> None:
     assert outcome.reasons == (graph.Reason("stale_assessment", "no_name", "check"),)
     assert reused.protected == {}
     assert reused.consistent
+
+
+def test_fresh_verdict_on_a_forwarded_target_counts() -> None:
+    """A step that forwards ``target`` on its own output does not make a fresh verdict built from it stale."""
+    scope = graph.GraphScope()
+    target = scope.datum("quiet text")
+    shout = graph.Operation(
+        "shout", lambda text, target: {"text": text.upper(), "target": target},
+        {"text": "text", "target": "datum"}, {"text": "text", "target": "datum"},
+    )  # fmt: skip
+    check = graph.Operation.verifier(
+        "check", lambda text, target: graph.Assessment(text.isupper(), target, "lowercase"),
+        {"text": "text", "target": "datum"}, checks=("upper",), subject=("text",),
+    )  # fmt: skip
+    workflow = graph.Workflow("w", (shout, check), requires=("upper",))
+    result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), workflow))
+    outcome = result.outcome(target)
+    assert (outcome.qualification, outcome.reasons) == ("met", ())
+    assert result.protected == {target: "QUIET TEXT"}
+
+
+def test_forwarded_foreign_target_still_breaks_attribution() -> None:
+    scope = graph.GraphScope()
+    targets = (scope.datum("one"), scope.datum("two"))
+    swap = {targets[0]: targets[1], targets[1]: targets[0]}
+    blame = graph.Operation(
+        "blame", lambda text, target: {"text": text, "target": swap[target]},
+        {"text": "text", "target": "datum"}, {"text": "text", "target": "datum"},
+    )  # fmt: skip
+    check = graph.Operation.verifier(
+        "check", lambda text, target: graph.Assessment(True, target),
+        {"text": "text", "target": "datum"}, checks=("c",), subject=("text",),
+    )  # fmt: skip
+    workflow = graph.Workflow("w", (blame, check), requires=("c",))
+    result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, targets), workflow))
+    assert not result.consistent
+    assert result.protected == {}
+    assert all(result.outcome(t).reason == "inconsistent_invocation" for t in targets)
+
+
+def test_reconstruct_accepts_the_target_a_verifier_received() -> None:
+    """The target a step received equals the graph's datum, so naming both is one part, not a position conflict."""
+    scope = graph.GraphScope()
+    first, second = scope.datum("one"), scope.datum("two")
+    seen: dict[graph.Datum, graph.Datum] = {}
+
+    def check(text: str, target: graph.Datum) -> graph.Assessment:
+        seen[target] = target
+        return graph.Assessment(True, target)
+
+    verifier = graph.Operation.verifier(
+        "check", check, {"text": "text", "target": "datum"}, checks=("c",), subject=("text",)
+    )
+    workflow = graph.Workflow("w", (graph.Operation("keep", lambda text: text), verifier), requires=("c",))
+    result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (first, second)), workflow))
+    assert result.reconstruct([first, seen[first]], {first: 0}) == "one"
+    with pytest.raises(graph.GraphRejection) as rejected:
+        result.reconstruct([first, second], {first: 0, second: 0})
+    assert rejected.value.code == "conflicting_position"
 
 
 def test_prepare_once_run_three_times() -> None:

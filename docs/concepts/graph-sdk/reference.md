@@ -135,10 +135,14 @@ passed in and stay blocked. Declared requests count once per run. The older name
 `invalid_request_count`.
 
 **`Assessment(satisfied, target=None, reason="")`**: `satisfied` is `True`, `False` or `None` (could not decide).
-`target` must be the `target` value passed to the call that returns the assessment. That value is issued for one
-run and one candidate, so it records which candidate the verdict was computed for. A verdict kept from an earlier
-call, or one naming a datum captured from the graph, does not count for the current candidate: a required check
-reports `stale_assessment` and an advisory check `could_not_assess`. Compute a fresh assessment in every call.
+`target` must be the `target` value passed to the call that returns the assessment. That value is issued for one run
+and one candidate, so it records which candidate the verdict was computed for. A `datum` input that an earlier step
+forwarded is issued the same way. A verdict kept from an earlier call, or one naming a datum captured from the
+graph, does not count for the current candidate: a required check reports `stale_assessment` and an advisory check
+`could_not_assess`. Compute a fresh assessment in every call. The guarantee is freshness per candidate only. Every
+verifier that reads the same candidate receives the same `target` value, so an assessment computed for one check and
+returned again for a different check on that candidate still counts for the second check. The SDK does not detect
+that reuse; each verifier must assess its own check.
 
 **`register_kind(name, check, measure=None, copy=None) -> str`**: registers a kind for the whole process and returns
 its name. Registering a name again returns it unchanged and keeps the first definition. `check(value) -> bool`;

@@ -438,7 +438,7 @@ class ProtectionResult:
         for d in parts:
             if d not in source:
                 raise k.GraphRejection("not_in_source")
-            if taken.setdefault(source[d], d) is not d:
+            if taken.setdefault(source[d], d) != d:  # equal datums are one part, whatever the object
                 raise k.GraphRejection("conflicting_position", str(source[d]))
         if missing := set(source.values()) - set(taken):
             raise k.GraphRejection("missing_source_part", str(min(missing)))
@@ -669,12 +669,14 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
 
 
 def _issuing(plan: k.Plan) -> tuple[k.Plan, dict[tuple[Datum, int], Datum]]:
-    """The plan with each ``target`` seed read replaced by a copy issued for this invocation and candidate version.
+    """The plan with every ``datum`` input replaced by a copy issued for this invocation and candidate version.
 
-    A copy equals the graph's datum, so lookups and attribution are unchanged, but it is a new object per invocation
-    and per version (the index of the last text operation before the reader, -1 for the source text). A verdict
-    counts only if its ``target`` is the copy issued for the candidate it covers, so a verdict kept from an earlier
-    call cannot cover a later candidate. Returns the plan to execute and the issued copies.
+    A copy equals the datum it stands for, so lookups and attribution are unchanged, but it is a new object per
+    invocation and per version (the index of the last text operation before the reader, -1 for the source text).
+    Every ``datum`` input is reissued, whether it is the ``target`` seed or a datum an earlier step forwarded, so a
+    step always holds the copy for the candidate it reads. A verdict counts only if its ``target`` is the copy issued
+    for the candidate it covers, so a verdict kept from an earlier call cannot cover a later candidate. Returns the
+    plan to execute and the issued copies.
     """
     issued: dict[tuple[Datum, int], Datum] = {}
 
@@ -683,20 +685,21 @@ def _issuing(plan: k.Plan) -> tuple[k.Plan, dict[tuple[Datum, int], Datum]]:
             issued[d, version] = copy.copy(d)
         return issued[d, version]
 
-    def handing(node: k.Node, version: int) -> k.Node:
+    def handing(node: k.Node, ports: list[str], version: int) -> k.Node:
         def call(**inputs: Any) -> Any:
-            d = inputs["target"]
-            phase = node.scope == "phase_scoped"
-            inputs["target"] = tuple(issue(t, version) for t in d) if phase else issue(d, version)
+            for port in ports:
+                d = inputs[port]
+                phase = node.scope == "phase_scoped"
+                inputs[port] = tuple(issue(t, version) for t in d) if phase else issue(d, version)
             return node.impl(**inputs)
 
         return replace(node, impl=call)
 
     nodes, version = [], -1
-    for i, node in enumerate(plan.nodes):
-        source = plan.sources[i].get("target")
-        nodes.append(handing(node, version) if source is not None and source.node is None else node)
-        version = i if "text" in node.outputs else version
+    for node in plan.nodes:
+        ports = [port for port, kind in node.inputs.items() if kind == DATUM]
+        nodes.append(handing(node, ports, version) if ports else node)
+        version = len(nodes) - 1 if "text" in node.outputs else version
     return replace(plan, nodes=tuple(nodes)), issued
 
 
