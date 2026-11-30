@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import pytest
 
+from anonymizer.config.entity_labels import label_keys, normalize_entity_label
+from anonymizer.engine.detection import postprocess
 from anonymizer.engine.detection.postprocess import (
     EntitySpan,
     build_conflict_aware_tagged_text,
@@ -13,8 +15,6 @@ from anonymizer.engine.detection.postprocess import (
     get_tag_notation,
     group_entities_by_value,
     group_overlapping_spans,
-    normalize_label,
-    normalize_labels,
 )
 from anonymizer.engine.spans import Span
 
@@ -37,16 +37,16 @@ def test_group_overlapping_spans_uses_only_source_bounds(
     assert group_overlapping_spans(spans, span=lambda bounds: Span(*bounds)) == expected
 
 
-def test_normalize_label_strips_and_casefolds() -> None:
-    assert normalize_label(" Health_Condition ") == "health_condition"
+def test_normalize_entity_label_strips_and_casefolds() -> None:
+    assert normalize_entity_label(" Health_Condition ") == "health_condition"
 
 
-def test_normalize_labels_dedupes_and_drops_empty_entries() -> None:
-    assert normalize_labels([" Email ", "email", "  ", "City"]) == {"email", "city"}
+def test_label_keys_dedupes_and_drops_empty_entries() -> None:
+    assert label_keys([" Email ", "email", "  ", "City"]) == {"email", "city"}
 
 
-def test_normalize_labels_none_returns_empty_set() -> None:
-    assert normalize_labels(None) == set()
+def test_label_keys_of_none_is_empty() -> None:
+    assert label_keys(None) == set()
 
 
 def test_build_tagged_text_renders_xml_style_tags() -> None:
@@ -218,3 +218,9 @@ def test_a_tag_keeps_braces_in_its_value_and_label_verbatim() -> None:
 
 def test_tied_notations_resolve_in_member_order() -> None:
     assert get_tag_notation("< [[ ((SENSITIVE: <<SENSITIVE:") == "bracket"
+
+
+def test_postprocess_keeps_no_second_name_for_the_label_fold() -> None:
+    """Callers import ``normalize_entity_label`` and ``label_keys`` from ``anonymizer.config.entity_labels``."""
+    assert not hasattr(postprocess, "normalize_label")
+    assert not hasattr(postprocess, "normalize_labels")

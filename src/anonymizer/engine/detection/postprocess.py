@@ -9,8 +9,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from itertools import count
 
-from anonymizer.config.entity_labels import label_keys
-from anonymizer.config.entity_labels import normalize_entity_label as normalize_label
+from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.engine.edits import Edit, Edits, Prefer
 from anonymizer.engine.schemas import DetectionResult
 from anonymizer.engine.spans import BY_START_END, Positioned, Span, group_overlapping_spans, within
@@ -44,13 +43,9 @@ class EntitySpan(Positioned):
         }
 
 
-normalize_labels = label_keys
-"""The keys of a collection of labels, dropping empty and whitespace-only ones (``label_keys``)."""
-
-
 def is_reserved_entity_label(label: str) -> bool:
     """Return whether a label is reserved for internal prompt markup."""
-    return re.fullmatch(r"nagroup_g[1-9][0-9]*", normalize_label(label)) is not None
+    return re.fullmatch(r"nagroup_g[1-9][0-9]*", normalize_entity_label(label)) is not None
 
 
 class TagNotation(StrEnum):
@@ -179,7 +174,7 @@ def build_conflict_aware_tagged_text(text: str, entities: list[EntitySpan]) -> s
         key=lambda entity: (
             entity.start_position,
             entity.end_position,
-            normalize_label(entity.label),
+            normalize_entity_label(entity.label),
             entity.entity_id,
         ),
     )

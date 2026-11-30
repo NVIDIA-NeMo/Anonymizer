@@ -13,7 +13,7 @@ from data_designer.config.column_configs import LLMStructuredColumnConfig
 from data_designer.config.models import ModelConfig
 from pydantic import BaseModel, Field
 
-from anonymizer.config.entity_labels import in_label_scope
+from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import EvaluateModelSelection
 from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
@@ -26,7 +26,6 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
     _jinja,
 )
-from anonymizer.engine.detection.postprocess import normalize_labels
 from anonymizer.engine.evaluation.judge_base import JudgeResult, _BaseJudgeWorkflow
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, exception_class_label
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
@@ -90,7 +89,7 @@ def _effective_entity_labels(
         return None
     if not excluded_entity_labels:
         return entity_labels
-    excluded = normalize_labels(excluded_entity_labels)
+    excluded = label_keys(excluded_entity_labels)
     effective = [label for label in entity_labels if in_label_scope(label, excluded=excluded)]
     return effective
 
@@ -100,7 +99,7 @@ def _entity_type_scope_block(
     excluded_entity_labels: list[str] | None = None,
 ) -> str:
     if entity_labels is None:
-        excluded = sorted(normalize_labels(excluded_entity_labels))
+        excluded = sorted(label_keys(excluded_entity_labels))
         exclusion = (
             f"\nDo NOT report candidates with these explicitly excluded entity labels: {', '.join(excluded)}."
             if excluded
@@ -419,8 +418,8 @@ def _filter_out_of_scope_entities(
     descriptions. The filter therefore drops genuine hallucinated labels without
     meaningfully risking false negatives on well-formed responses.
     """
-    allowed = normalize_labels(entity_labels) if entity_labels is not None else None
-    excluded = normalize_labels(excluded_entity_labels)
+    allowed = label_keys(entity_labels) if entity_labels is not None else None
+    excluded = label_keys(excluded_entity_labels)
     result = []
     for entity in entities:
         label = str(entity.get("label", "")).strip()

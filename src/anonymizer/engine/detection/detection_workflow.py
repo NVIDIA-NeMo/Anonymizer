@@ -19,7 +19,7 @@ from data_designer.config.models import ModelConfig
 
 from anonymizer.config.anonymizer_config import Detect as AnonymizerDetectConfig
 from anonymizer.config.anonymizer_config import resolve_effective_detection_labels
-from anonymizer.config.entity_labels import in_label_scope
+from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 from anonymizer.config.rewrite import PrivacyGoal
@@ -51,7 +51,6 @@ from anonymizer.engine.detection.entity_label_examples import ResolvedEntityLabe
 from anonymizer.engine.detection.postprocess import (
     EntitySpan,
     group_entities_by_value,
-    normalize_labels,
 )
 from anonymizer.engine.detection.regex_detection import (
     resolve_regex_constrained_labels,
@@ -217,7 +216,7 @@ class EntityDetectionWorkflow:
             builtin_regexes=builtin_regexes,
             rules=custom_rules,
         )
-        normalized_regex_constrained_labels = normalize_labels(regex_constrained_labels)
+        normalized_regex_constrained_labels = label_keys(regex_constrained_labels)
         model_labels = [
             label for label in labels if in_label_scope(label, excluded=normalized_regex_constrained_labels)
         ]
@@ -699,15 +698,15 @@ def _materialize_final_entities(
 ) -> dict:
     """Build COL_FINAL_ENTITIES, applying the configured label scope."""
     parsed = EntitiesSchema.from_raw(raw)
-    allowed = normalize_labels(allowed_labels) if allowed_labels is not None else None
-    excluded = normalize_labels(excluded_entity_labels)
+    allowed = label_keys(allowed_labels) if allowed_labels is not None else None
+    excluded = label_keys(excluded_entity_labels)
     kept = [e for e in parsed.entities if in_label_scope(e.label, excluded=excluded, allowed=allowed)]
     return EntitiesSchema(entities=kept).model_dump()
 
 
 def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[str] | None) -> object:
     """Remove excluded latent labels while preserving the structured payload shape."""
-    excluded = normalize_labels(excluded_entity_labels)
+    excluded = label_keys(excluded_entity_labels)
     if not excluded:
         return raw
 
@@ -935,7 +934,7 @@ Template: <<VALIDATION_SKELETON>>
         if data_summary
         else ""
     )
-    excluded = sorted(normalize_labels(excluded_entity_labels))
+    excluded = sorted(label_keys(excluded_entity_labels))
     excluded_drop = (
         "- Excluded entity types: drop these and close synonyms of them; do not return keep or reclass for: "
         + ", ".join(_prompt_safe_configured_value(label) for label in excluded)
@@ -1082,7 +1081,7 @@ def _get_augment_prompt(
             "<<VALID_CLASSES>>\n\n"
             "If no known label fits, create a concise snake_case label (e.g., clinic_name, server_name, transaction_id)."
         )
-    excluded = sorted(normalize_labels(excluded_entity_labels))
+    excluded = sorted(label_keys(excluded_entity_labels))
     if excluded:
         label_block += (
             "\n\nDo not return entities of these excluded types or close synonyms of them: "
@@ -1211,7 +1210,7 @@ def _get_latent_prompt(
 ) -> str:
     summary_line = data_summary.strip() if data_summary else "Not provided"
     privacy_goal_text = _format_privacy_goal(privacy_goal)
-    excluded_labels = sorted(normalize_labels(excluded_entity_labels))
+    excluded_labels = sorted(label_keys(excluded_entity_labels))
     exclusion_block = (
         "\n<excluded_entity_labels>\n"
         f"Do NOT return latent entities with these labels: {', '.join(excluded_labels)}.\n"
