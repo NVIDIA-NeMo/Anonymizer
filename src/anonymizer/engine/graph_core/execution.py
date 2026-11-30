@@ -189,51 +189,6 @@ def _prepare(
     return replace(prepared, seal=_seal(prepared))
 
 
-def _release_units(g: ProtectionGraph, partial: bool) -> tuple[tuple[Datum, ...], ...]:
-    """The all-or-none release units: the output groups, merged with every declared Record of two or more members.
-
-    Under partial release the output groups alone. Otherwise groups and Records that share a target merge into one
-    unit (a flat partition). A group that touches no multi-member Record keeps its members and its position; a
-    merged unit lists its members in target order. The graph's own declarations are not changed.
-    """
-    groups = [grp.members for grp in g.groups]
-    records = [r.members for r in g.records if len(r.members) > 1]
-    if partial or not records:
-        return tuple(groups)
-    sets = [set(m) for m in groups + records]
-    parent = list(range(len(sets)))
-
-    def root(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    owner: dict[Datum, int] = {}
-    for i, members in enumerate(sets):
-        for m in members:
-            if m in owner:
-                parent[root(i)] = root(owner[m])
-            else:
-                owner[m] = i
-    merged: dict[int, set[Datum]] = {}
-    for i, members in enumerate(sets):
-        merged.setdefault(root(i), set()).update(members)
-    order = {d: n for n, d in enumerate(g.targets)}
-    with_record = {root(j) for j in range(len(groups), len(sets))}
-    units: list[tuple[Datum, ...]] = []
-    for i, members in enumerate(sets):
-        r = root(i)
-        if r not in merged:
-            continue
-        unit = merged.pop(r)
-        if i < len(groups) and unit == members and r not in with_record:
-            units.append(groups[i])  # an untouched group keeps its declared member order
-        else:
-            units.append(tuple(sorted(unit, key=order.__getitem__)))
-    return tuple(units)
-
-
 def _covering(ops: tuple[tuple[str, Operation], ...], plan: k.Plan, final: int) -> frozenset[int]:
     """The verifiers whose every declared subject derives from the final candidate, from declared ports only.
 
@@ -877,7 +832,7 @@ def _reconcile(p: PreparedProtection, state: k.State, retrievals: tuple[Retrieva
     dependents: dict[Datum, list[Datum]] = {}
     for dep in g.dependencies:
         dependents.setdefault(dep.on, []).append(dep.dependent)
-    units = _release_units(g, p.partial_release)
+    units = g.release_units(p.partial_release)
     group_of = {m: i for i, members in enumerate(units) for m in members}
     withheld = [d for d in g.targets if d not in released]
     releasable = set(released)
