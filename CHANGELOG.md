@@ -539,7 +539,9 @@ did not keep the id column, and `result.id_column` was `None`.
 
 **CLI errors are one line, name the flag, and exit 2 for usage errors.** An error prints as `Error: <flag>: <message>`,
 naming the flag the user typed (`--protect`, not `privacy_goal.protect`), or `ANONYMIZER_HASH_KEY` for the key, and
-never echoes the input value. A missing key prints one line naming the variable. Exit codes:
+never echoes the input value. A missing key prints one line naming the variable. Words left over after a flag, most
+often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
+quote values that contain spaces`. An unknown command is not printed either. Exit codes:
 - 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, or an unsupported
   `--output` format. It used to be 1.
 - 1: an input or I/O error, such as an unreadable source, a missing text or id column, or blank or duplicate ids.

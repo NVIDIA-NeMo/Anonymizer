@@ -238,3 +238,36 @@ def test_a_refused_regex_rule_is_one_line_without_its_pattern_or_label(
     lines = _error_lines(out.err)
     assert len(lines) == 1 and lines[0].startswith(where), out.err
     assert "SECRET" not in out.err + out.out and "patient_mrn" not in out.err + out.out
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (
+            ["validate", "substitute", "--instructions", "Keep", "names", "like", "Alice", "Smith"],
+            "Error: 4 unexpected arguments after --instructions; quote values that contain spaces",
+        ),
+        (
+            ["validate", "redact", "--data-summary=Notes", "about", "Alice", "Smith"],
+            "Error: 3 unexpected arguments after --data-summary; quote values that contain spaces",
+        ),
+        (["validate", "redact", "--emit-telemetry=Alice"], "Error: --emit-telemetry: invalid value; expected bool"),
+        (["validate", "redact", "--Alice=Smith"], "Error: Unknown option: --Alice."),
+        (["validate", "redact", "-xAlice"], "Error: Unknown option: -x."),
+        (
+            ["validate", "Alice", "Smith"],
+            "Error: Unknown command after validate. Available commands: annotate, redact, hash, substitute, rewrite.",
+        ),
+    ],
+    ids=["unused-after-flag", "unused-after-equals", "coercion", "unknown-option", "short-option", "unknown-command"],
+)
+def test_parse_errors_do_not_echo_the_tokens_given(
+    csv_file: Path, capsys: pytest.CaptureFixture[str], argv: list[str], expected: str
+) -> None:
+    """Forgetting to quote a value is the likely way to hit these, and the leftover words can be record text."""
+    with patch("anonymizer.interface.cli.commands.Anonymizer"), pytest.raises(SystemExit) as exc_info:
+        app([*argv, "--source", str(csv_file)])
+    assert exc_info.value.code == 2
+    out = capsys.readouterr()
+    assert _error_lines(out.err) == [expected]
+    assert "Smith" not in out.err + out.out

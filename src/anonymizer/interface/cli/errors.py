@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import difflib
 import functools
 import sys
 from collections.abc import Callable
@@ -13,6 +14,14 @@ from pathlib import Path
 from typing import Any
 
 import cyclopts
+from cyclopts.exceptions import (
+    ArgumentOrderError,
+    CoercionError,
+    CombinedShortOptionError,
+    UnknownCommandError,
+    UnknownOptionError,
+    UnusedCliTokensError,
+)
 from pydantic import ValidationError
 from rich.text import Text
 
@@ -88,16 +97,66 @@ def _describe(error: ValidationError, name_for: Callable[[tuple[Any, ...]], str 
     return "; ".join(parts)
 
 
+def _unused_tokens(exc: UnusedCliTokensError) -> str:
+    """Leftover tokens, by count and the flag before them: they are most often the rest of an unquoted value."""
+    unused = list(exc.unused_tokens or ())
+    tokens = list(exc.root_input_tokens or ())
+    count = f"{len(unused)} unexpected argument{'s' if len(unused) != 1 else ''}"
+    starts = [i for i in range(len(tokens) - len(unused) + 1) if tokens[i : i + len(unused)] == unused]
+    flags = [token for token in tokens[: starts[-1]] if token.startswith("--")] if unused and starts else []
+    if not flags:
+        return count
+    return f"{count} after {flags[-1].split('=', 1)[0]}; quote values that contain spaces"
+
+
+def _unknown_command(exc: UnknownCommandError) -> str:
+    """An unknown command, with the commands there are and the closest one, but not the token given."""
+    commands = [name for name in (exc.app or ()) if not str(name).startswith("-")]
+    after = f" after {' '.join(exc.command_chain)}" if exc.command_chain else ""
+    close = difflib.get_close_matches((exc.unused_tokens or [""])[0], commands, n=1, cutoff=0.6)
+    suggestion = f' Did you mean "{close[0]}"?' if close else ""
+    return f"Unknown command{after}.{suggestion} Available commands: {', '.join(commands)}."
+
+
+def _option_name(token: str) -> str:
+    """The option a token names: ``--name`` before any ``=value``, or a short option's first letter."""
+    return token.split("=", 1)[0] if token.startswith("--") else token[:2]
+
+
+def _parse_message(exc: cyclopts.CycloptsError) -> str:
+    """cyclopts' own message for ``exc``, without the tokens it quotes. The other cyclopts errors that reach here
+    name parameters and counts only: MissingArgumentError, ConsumeMultipleError, RepeatArgumentError,
+    RequiresEqualsError and MixedArgumentError. TokenizationError comes only from a command line given as one string
+    and quotes nothing."""
+    if isinstance(exc, UnusedCliTokensError):
+        return _unused_tokens(exc)
+    if isinstance(exc, UnknownCommandError):
+        return _unknown_command(exc)
+    if isinstance(exc, UnknownOptionError):
+        return f"Unknown option: {_option_name(exc.token.keyword or exc.token.value)}."
+    if isinstance(exc, (CoercionError, cyclopts.ValidationError)):
+        argument = exc.argument
+        token = getattr(exc, "token", None)
+        name = (token.keyword if token is not None else None) or (argument.name if argument is not None else "value")
+        target = getattr(exc, "target_type", None)
+        expected = f"; expected {target.__name__}" if isinstance(target, type) else ""
+        return f"{name}: invalid value{expected}"
+    if isinstance(exc, (ArgumentOrderError, CombinedShortOptionError)):
+        return "the arguments cannot be combined this way; see --help"  # each quotes a token; none applies today
+    return str(exc)
+
+
 def _format_error(exc: cyclopts.CycloptsError) -> Text:
-    """cyclopts' parse errors, one line each. cyclopts validates the models through a ``TypeAdapter``, whose errors
-    print each input value and ignore ``hide_input_in_errors``, so validation errors are described here without
-    them. ``Text`` keeps rich from reading ``[REDACTED_{label}]`` as markup."""
+    """cyclopts' parse errors, one line each, without input values. cyclopts validates the models through a
+    ``TypeAdapter``, whose errors print each input value and ignore ``hide_input_in_errors``, so validation errors
+    are described here without them; cyclopts' own errors that quote tokens are reworded in ``_parse_message``.
+    ``Text`` keeps rich from reading ``[REDACTED_{label}]`` as markup."""
     cause = exc.__cause__
     if isinstance(cause, ValidationError):
         argument = exc.argument
         message = _describe(cause, lambda loc: _flag_for(argument, loc) if argument is not None else None)
     else:
-        message = str(exc)
+        message = _parse_message(exc)
     return Text(f"Error: {message}")
 
 
