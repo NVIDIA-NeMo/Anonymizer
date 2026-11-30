@@ -40,6 +40,9 @@ Rules for the `Assessment`:
 - `target` must be the target the verifier was called for. That is why the function reads the `target` seed. An
   assessment without a target, or for another target, makes the whole run inconsistent: `result.consistent` is
   `False` and no target qualifies.
+- Build a new `Assessment` in every call, from the `text` and `target` that call received. The `target` value is
+  issued for one run and one candidate, so a verdict kept from an earlier call cannot pass a changed candidate: a
+  required check reports `stale_assessment` and the target is `not_met`.
 - `reason` is a short code you choose. It is reported for `None` verdicts and on advisories.
 
 ## Require the check, and add an advisory one

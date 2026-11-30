@@ -9,6 +9,7 @@ Anonymizer owns identity, accounting and qualification here; the kernel owns top
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import secrets
 import sys
@@ -659,11 +660,44 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
     state = k.initial_state(p.plan, seeds)
     for u in closed:
         k.apply(state, k.Closed(u, "binding_failed"))
-    k.execute(p.plan, state, cancelled, _mention_review(p))
+    plan, issued = _issuing(p.plan)
+    k.execute(plan, state, cancelled, _mention_review(p))
     with _measure("graph_reconcile", **_counts(p)) as m:
-        result = _reconcile(p, state, tuple(retrievals))
+        result = _reconcile(p, state, tuple(retrievals), issued)
         m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
     return replace(result, session_changes=_accept_decisions(p, state, result.consistent, session))
+
+
+def _issuing(plan: k.Plan) -> tuple[k.Plan, dict[tuple[Datum, int], Datum]]:
+    """The plan with each ``target`` seed read replaced by a copy issued for this invocation and candidate version.
+
+    A copy equals the graph's datum, so lookups and attribution are unchanged, but it is a new object per invocation
+    and per version (the index of the last text operation before the reader, -1 for the source text). A verdict
+    counts only if its ``target`` is the copy issued for the candidate it covers, so a verdict kept from an earlier
+    call cannot cover a later candidate. Returns the plan to execute and the issued copies.
+    """
+    issued: dict[tuple[Datum, int], Datum] = {}
+
+    def issue(d: Datum, version: int) -> Datum:
+        if (d, version) not in issued:
+            issued[d, version] = copy.copy(d)
+        return issued[d, version]
+
+    def handing(node: k.Node, version: int) -> k.Node:
+        def call(**inputs: Any) -> Any:
+            d = inputs["target"]
+            phase = node.scope == "phase_scoped"
+            inputs["target"] = tuple(issue(t, version) for t in d) if phase else issue(d, version)
+            return node.impl(**inputs)
+
+        return replace(node, impl=call)
+
+    nodes, version = [], -1
+    for i, node in enumerate(plan.nodes):
+        source = plan.sources[i].get("target")
+        nodes.append(handing(node, version) if source is not None and source.node is None else node)
+        version = i if "text" in node.outputs else version
+    return replace(plan, nodes=tuple(nodes)), issued
 
 
 def _acceptance_order(graph: ProtectionGraph) -> range:
@@ -754,9 +788,20 @@ def _bind(g: ProtectionGraph, limits: Limits, cancelled: Any) -> tuple[list[Retr
     return retrievals, bound
 
 
-def _reconcile(p: PreparedProtection, state: k.State, retrievals: tuple[Retrieval, ...]) -> ProtectionResult:
-    """Derive outcomes from the final state: terminal, qualification, then fixed-point release."""
+def _reconcile(
+    p: PreparedProtection,
+    state: k.State,
+    retrievals: tuple[Retrieval, ...],
+    issued: Mapping[tuple[Datum, int], Datum],
+) -> ProtectionResult:
+    """Derive outcomes from the final state: terminal, qualification, then fixed-point release.
+
+    A covering verdict attributed to its target but not carrying the ``target`` issued for the final candidate
+    (see ``_issuing``) is stale: it counts as ``stale_assessment`` for a required check and as ``could_not_assess``
+    for an advisory one.
+    """
     g = p.graph
+    final = -1 if p.final_text is None else p.final_text
     requires = p.workflow.requires
     checks_of = [[c for c in op.checks if c in requires] for _, op in p.workflow.flatten()]
     advisory_of = [[c for c in op.checks if c not in requires] for _, op in p.workflow.flatten()]
@@ -778,6 +823,8 @@ def _reconcile(p: PreparedProtection, state: k.State, retrievals: tuple[Retrieva
         # Unattributed, foreign or swapped evidence from any verifier destroys attribution.
         assessments = [v for out in row.outputs.values() for v in out.values() if isinstance(v, Assessment)]
         consistent = consistent and all(a.target == d for a in assessments)
+        expected = issued.get((d, final))
+        stale = lambda a: a.target == d and a.target is not expected
         found: list[Advisory] = []
         for i in sorted(p.covering_verifiers):
             a = row.outputs.get(i, {}).get("assessment")
@@ -785,6 +832,8 @@ def _reconcile(p: PreparedProtection, state: k.State, retrievals: tuple[Retrieva
                 continue
             status = "passed" if a.satisfied is True else "could_not_assess" if a.satisfied is None else "failed"
             cause = "" if status == "passed" else a.reason
+            if stale(a):
+                status, cause = "could_not_assess", "stale_assessment"
             found += [Advisory(c, p.names[i], status, cause) for c in advisory_of[i]]
         advice.append(tuple(found))
         qual: Qualification
@@ -800,7 +849,9 @@ def _reconcile(p: PreparedProtection, state: k.State, retrievals: tuple[Retrieva
                     continue
                 name, checks = p.names[i], checks_of[i]
                 covered.update(checks)
-                if a.satisfied is None:
+                if stale(a):
+                    reasons += [Reason("stale_assessment", c, name) for c in checks]
+                elif a.satisfied is None:
                     reasons += [Reason("could_not_assess", c, name, a.reason) for c in checks]
                 elif a.satisfied is not True:
                     reasons += [Reason("failed", c, name, a.reason) for c in checks]

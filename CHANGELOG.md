@@ -508,3 +508,15 @@ not when the run starts.
 
 **#419: detector facts are checked privately.** No user-visible change. The detector declaration fields removed from
 `Detect` in #418 were never released.
+
+### #NNN: a verdict counts only for the candidate it was computed for
+
+**A reused assessment no longer qualifies a changed candidate.** The `target` value a graph SDK step receives is
+now issued for one run and one candidate. It still equals the graph's datum. A required check whose `Assessment`
+does not carry the `target` passed to the call that returned it reports `stale_assessment`, and the target is
+`not_met` and withheld. An advisory check in the same state reports `could_not_assess` with cause
+`stale_assessment`. Before, a verifier that returned an assessment it had computed for an earlier candidate, in
+an earlier run or earlier in the same workflow, could mark a changed candidate `met` and release it unchecked. A
+verdict that names a datum captured from the graph, instead of the `target` its call received, is also stale.
+Verifiers that build a new assessment from their own inputs, including every built-in one, are unaffected.
+- What to do: build a new `Assessment` in every verifier call, and pass it the `target` that call received.

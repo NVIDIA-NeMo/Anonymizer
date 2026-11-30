@@ -135,8 +135,10 @@ passed in and stay blocked. Declared requests count once per run. The older name
 `invalid_request_count`.
 
 **`Assessment(satisfied, target=None, reason="")`**: `satisfied` is `True`, `False` or `None` (could not decide).
-`target` must be the target the verifier was called for. A verifier must assess the candidate it is given in that
-call: a verdict computed for an earlier candidate is not checked again.
+`target` must be the `target` value passed to the call that returns the assessment. That value is issued for one
+run and one candidate, so it records which candidate the verdict was computed for. A verdict kept from an earlier
+call, or one naming a datum captured from the graph, does not count for the current candidate: a required check
+reports `stale_assessment` and an advisory check `could_not_assess`. Compute a fresh assessment in every call.
 
 **`register_kind(name, check, measure=None, copy=None) -> str`**: registers a kind for the whole process and returns
 its name. Registering a name again returns it unchanged and keeps the first definition. `check(value) -> bool`;
@@ -154,7 +156,7 @@ The built-in kinds are `text`, `mentions`, `context`, `datum`, `assessment`, `se
 | `source` | `text` | The original text |
 | `mentions` | `mentions` | Mentions declared on the graph for the target, by start offset |
 | `context` | `context`, or the structured kind of the graph's context sources | Tuple of context items |
-| `target` | `datum` | The target |
+| `target` | `datum` | The target, issued for this run and the current candidate; it equals the graph's datum |
 | `session` | `session-view` | A read-only view of the run's Session (see [Session](#session-provisional)) |
 | `identities` | `identities` | The target's identity declarations |
 | `record` | `record` | The target's record |
@@ -291,6 +293,7 @@ is the verifier's stated reason for `failed` and `could_not_assess`, and empty o
 | `failed` | A required check returned `False`. |
 | `could_not_assess` | A required check returned `None`. |
 | `missing` | A required check has no assessment from a verifier of the final candidate for this target. |
+| `stale_assessment` | A required check's assessment does not carry the `target` passed to the call that returned it, so it was computed for another candidate. |
 | `raised` | A step raised, or a phase-scoped step returned an exception for this target. |
 | `missing_output` | A phase-scoped step returned `None` for this target. |
 | `invalid_output` | A step returned a value of the wrong kind or port names, or a detector returned an entry that is not a `Mention`. |
@@ -309,8 +312,8 @@ is the verifier's stated reason for `failed` and `could_not_assess`, and empty o
 [Find out why a target was withheld](guide-read-outcomes.md#the-fields-of-a-targetoutcome) shows them in a program.
 
 **`Advisory(check, verifier, status, cause="")`**: `status` is `passed`, `failed` or `could_not_assess`; `cause`
-is the assessment's `reason` for `failed` and `could_not_assess`. Results of `Anonymizer.evaluate()` also use the
-statuses `scored` and `not_applicable` for their judges; see [Evaluation](../evaluation.md#outcomes-after-evaluate).
+is the assessment's `reason` for `failed` and `could_not_assess`, or `stale_assessment` for a stale assessment.
+Results of `Anonymizer.evaluate()` also use the statuses `scored` and `not_applicable` for their judges; see [Evaluation](../evaluation.md#outcomes-after-evaluate).
 
 **`InspectionSummary`**: `operations`, `targets`, `planned_requests`, `terminals`, `qualifications`, `reasons`,
 `observed`, `protected`, `consistent`, `budget`; `render() -> str`. Before a run only the first three are set.
