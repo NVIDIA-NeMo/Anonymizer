@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Hashable
 from dataclasses import replace
 
 import pandas as pd
@@ -231,14 +232,12 @@ def _load_dataframe(input_data: AnonymizerInput, *, nrows: int | None = None) ->
         logger.debug("nrows=%d; returning empty DataFrame", nrows)
     try:
         if suffix == ".csv":
-            # Ids keep their exact text: "001" and "1" stay two ids.
+            # Ids keep their exact text: "001" and "1" stay two ids, and "NA" or "null" is an id, not a missing
+            # value. A converter skips pandas' missing-value reading for that column only; an empty cell reads as
+            # "", which _read_record_ids refuses.
             id_column = input_data.id_column
-            if id_column is None:
-                df = pd.read_csv(source_str, nrows=nrows)
-            else:
-                df = pd.read_csv(source_str, nrows=nrows, dtype={id_column: "string"})
-                if id_column in df.columns:
-                    df[id_column] = df[id_column].astype(object)
+            converters: dict[Hashable, Callable[[str], str]] | None = None if id_column is None else {id_column: str}
+            df = pd.read_csv(source_str, nrows=nrows, converters=converters)
         else:
             df = _read_parquet_partial(source_str, nrows=nrows)
     except (OSError, pd.errors.ParserError, ValueError) as error:

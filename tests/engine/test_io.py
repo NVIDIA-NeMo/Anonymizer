@@ -603,3 +603,34 @@ def test_read_input_refuses_a_whitespace_csv_id(tmp_path: Path) -> None:
     path.write_text('doc,text\n"  ",a\nx,b\n', encoding="utf-8")
     with pytest.raises(InvalidInputError, match="empty values"):
         read_input(AnonymizerInput(source=str(path), id_column="doc"))
+
+
+def test_read_input_keeps_csv_ids_that_pandas_reads_as_missing(tmp_path: Path) -> None:
+    """Only the id column is read as written; other columns keep pandas' missing-value reading."""
+    path = tmp_path / "data.csv"
+    path.write_text('doc,text,note\nNA,a,NA\nnull,b,null\nN/A,c,x\nNaN,d,x\n"None",e,x\n', encoding="utf-8")
+    resolved = read_input(AnonymizerInput(source=str(path), id_column="doc"))
+    assert resolved.dataframe[RECORD_ID_COLUMN].tolist() == ["NA", "null", "N/A", "NaN", "None"]
+    assert resolved.dataframe["doc"].tolist() == ["NA", "null", "N/A", "NaN", "None"]
+    assert resolved.dataframe["note"].isna().tolist() == [True, True, False, False, False]
+
+
+@pytest.mark.parametrize("cell", ["", '""'])
+def test_read_input_refuses_an_empty_csv_id(tmp_path: Path, cell: str) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(f"doc,text\n{cell},a\nx,b\n", encoding="utf-8")
+    with pytest.raises(InvalidInputError, match="empty values"):
+        read_input(AnonymizerInput(source=str(path), id_column="doc"))
+
+
+def test_read_input_keeps_parquet_ids_that_csv_would_read_as_missing(tmp_path: Path) -> None:
+    inp = _write_input(pd.DataFrame({"doc": ["NA", "null"], "text": ["a", "b"]}), tmp_path, ".parquet", id_column="doc")
+    assert read_input(inp).dataframe[RECORD_ID_COLUMN].tolist() == ["NA", "null"]
+
+
+def test_read_input_without_an_id_column_keeps_pandas_missing_values(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("doc,text\nNA,a\n001,b\n", encoding="utf-8")
+    resolved = read_input(AnonymizerInput(source=str(path)))
+    assert RECORD_ID_COLUMN not in resolved.dataframe.columns
+    assert resolved.dataframe["doc"].isna().tolist() == [True, False]
