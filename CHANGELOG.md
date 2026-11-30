@@ -583,30 +583,25 @@ every other config field reachable as a flag.
 and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,
 the disposition and domain steps and the judges do not see it. `run rewrite --instructions ...` sets it.
 - What to do: nothing, unless you set it before; then expect it to change the rewritten text. A caller's runner
-  or `build_graph` override with the 0.4.0 signature keeps working while `instructions` is unset; to use
+  or `build_graph` override with the v0.6.0 signature keeps working while `instructions` is unset; to use
   `instructions`, the override must accept it, or it raises `TypeError` for the unexpected keyword.
-- Changed in: #454.
 
 **`Substitute.instructions` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be
 rendered by the prompt template, so it was dropped, changed, or failed the run. It now reaches the model verbatim.
 - What to do: nothing.
-- Changed in: #454.
 
 **`data_summary` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be rendered by
 the detection, rewrite and evaluation prompt templates, so it was dropped, changed, or failed the run. It now reaches
 every model verbatim.
 - What to do: nothing.
-- Changed in: #454.
 
 **The privacy goal is sent as written.** Template syntax in `PrivacyGoal.protect` or `.preserve`, such as `{{ x }}`
 or `{% ... %}`, used to be rendered by the rewrite, disposition, latent-detection and final-judge prompt templates, so
 it was dropped, changed, or failed the run. It now reaches each model verbatim. Prompts built from a goal with no `{`
 are unchanged.
 - What to do: nothing.
-- Changed in: #454.
 
 **Custom label names are sent as written.** Template syntax in a custom entity label, such as `{{ x }}`, used to be
 rendered by the augmentation, validation, latent-detection and entity-coverage prompt templates. It now reaches each
 model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
 - What to do: nothing.
-- Changed in: #454.
