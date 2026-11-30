@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.engine.graph_core.kernel import GraphRejection, components, register_kind
 from anonymizer.engine.graph_core.session import SubjectKey
 
 TEXT = register_kind("text", lambda v: isinstance(v, str), lambda v: len(v.encode("utf-8")))
@@ -389,37 +389,15 @@ class ProtectionGraph:
         records = [r.members for r in self.records if len(r.members) > 1]
         if partial or not records:
             return tuple(groups)
-        sets = [set(m) for m in groups + records]
-        parent = list(range(len(sets)))
-
-        def root(i: int) -> int:
-            while parent[i] != i:
-                parent[i] = parent[parent[i]]
-                i = parent[i]
-            return i
-
-        owner: dict[Datum, int] = {}
-        for i, members in enumerate(sets):
-            for m in members:
-                if m in owner:
-                    parent[root(i)] = root(owner[m])
-                else:
-                    owner[m] = i
-        merged: dict[int, set[Datum]] = {}
-        for i, members in enumerate(sets):
-            merged.setdefault(root(i), set()).update(members)
+        # Groups are disjoint among themselves and so are Records, so a unit is a connected component of the two.
+        sets = groups + records
         order = {d: n for n, d in enumerate(self.targets)}
-        with_record = {root(j) for j in range(len(groups), len(sets))}
         units: list[tuple[Datum, ...]] = []
-        for i, members in enumerate(sets):
-            r = root(i)
-            if r not in merged:
-                continue
-            unit = merged.pop(r)
-            if i < len(groups) and unit == members and r not in with_record:
-                units.append(groups[i])  # an untouched group keeps its declared member order
+        for component in components(sets):
+            if len(component) == 1 and component[0] < len(groups):
+                units.append(groups[component[0]])  # an untouched group keeps its declared member order
             else:
-                units.append(tuple(sorted(unit, key=order.__getitem__)))
+                units.append(tuple(sorted({m for i in component for m in sets[i]}, key=order.__getitem__)))
         return tuple(units)
 
 

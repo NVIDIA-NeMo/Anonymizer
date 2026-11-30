@@ -1,13 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``ProtectionGraph.release_units``: output groups merged with the multi-member Records they share a target with."""
+"""``ProtectionGraph.release_units`` and the kernel's ``components``: output groups merged with the multi-member
+Records they share a target with."""
 
 from __future__ import annotations
 
 import pytest
 
 from anonymizer.engine.graph_core.authoring import GraphScope, OutputGroup, ProtectionGraph
+from anonymizer.engine.graph_core.kernel import components
 
 
 def _units(
@@ -84,3 +86,22 @@ def test_the_graph_declarations_are_not_changed() -> None:
     g = ProtectionGraph(scope, ts, groups=groups, records=records)
     g.release_units(False)
     assert g.groups == groups and g.records == records and g.groups[0].members == (ts[2], ts[0])
+
+
+# --- components
+
+
+def test_components_of_disjoint_sets_are_singletons() -> None:
+    assert components([{1}, {2, 3}, set()]) == [[0], [1], [2]]
+
+
+def test_components_join_sets_through_shared_members_transitively() -> None:
+    assert components([{1, 2}, {9}, {2, 3}, {4}, {3, 4}]) == [[0, 2, 3, 4], [1]]
+
+
+def test_components_are_ordered_by_lowest_index() -> None:
+    assert components([{5}, {1}, {6}, {1, 5}]) == [[0, 1, 3], [2]]
+
+
+def test_components_of_nothing() -> None:
+    assert components([]) == []
