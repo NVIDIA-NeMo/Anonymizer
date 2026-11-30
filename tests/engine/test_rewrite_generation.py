@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import Mock
 
 import pandas as pd
@@ -587,28 +588,63 @@ def test_columns_includes_custom_configs_for_disposition_and_text_extraction(
     assert COL_REWRITTEN_TEXT in custom_names
 
 
-def test_prepare_rewrite_tagged_text_is_not_ready_when_entities_overlap() -> None:
-    """A runner override can hand Rewrite overlapping entities; the baseline cannot place both, so the row is not
-    ready instead of silently losing a tag."""
-    row = {
-        COL_TEXT: "Alice Lee met Bob",
+def _overlap_row(text: str, entities: list[tuple[str, str, int]], replaced: tuple[str, str, str]) -> dict[str, Any]:
+    """A row whose entities (value, label, start) include ``replaced`` (value, label, synthetic), the only entity the
+    disposition replaces."""
+    value, label, synthetic = replaced
+    return {
+        COL_TEXT: text,
         COL_FINAL_ENTITIES: {
             "entities": [
-                {"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5},
-                {"value": "Alice Lee", "label": "person", "start_position": 0, "end_position": 9},
+                {"value": v, "label": lab, "start_position": start, "end_position": start + len(v)}
+                for v, lab, start in entities
             ]
         },
-        COL_REPLACEMENT_MAP: {"replacements": [{"original": "Alice", "label": "first_name", "synthetic": "Maria"}]},
+        COL_REPLACEMENT_MAP: {"replacements": [{"original": value, "label": label, "synthetic": synthetic}]},
         COL_REWRITE_DISPOSITION_BLOCK: [
-            {"entity_value": "Alice", "entity_label": "first_name", "protection_method_suggestion": "replace"},
+            {"entity_value": value, "entity_label": label, "protection_method_suggestion": "replace"},
         ],
         COL_TAG_NOTATION: "bracket",
-        COL_TAGGED_TEXT: "[[Alice Lee|person]] met Bob",
+        COL_TAGGED_TEXT: "unused",
     }
-    result = _prepare_rewrite_tagged_text(row)
-    assert result[COL_REWRITE_REPLACEMENT_READY] is False
-    assert result[COL_REWRITE_TAGGED_TEXT] == "[[Alice Lee|person]] met Bob"
-    assert result[COL_REWRITE_BASELINE_TEXT] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "entities", "replaced", "tagged"),
+    [
+        pytest.param(
+            "Alice Lee met Bob",
+            [("Alice", "first_name", 0), ("Alice Lee", "person", 0)],
+            ("Alice", "first_name", "Maria"),
+            "[[Maria|first_name]] Lee met Bob",
+            id="nested-at-one-start",
+        ),
+        pytest.param(
+            "Dr Alice Lee met Bob",
+            [("Lee", "last_name", 9), ("Dr Alice Lee", "person", 0)],
+            ("Lee", "last_name", "Wong"),
+            "[[Dr Alice Wong|person]] met Bob",
+            id="outer-starts-first",
+        ),
+        pytest.param(
+            "Alice Lee met Bob",
+            [("Alice Lee", "person", 0), ("Lee met", "event", 6)],
+            ("Alice Lee", "person", "Maria Wong"),
+            "[[Maria Wong|person]] met Bob",
+            id="crossing",
+        ),
+    ],
+)
+def test_prepare_rewrite_tagged_text_keeps_the_substitution_when_entities_overlap(
+    text: str, entities: list[tuple[str, str, int]], replaced: tuple[str, str, str], tagged: str
+) -> None:
+    """A runner override can hand Rewrite overlapping entities. The replaced entity's substitute stands in the
+    baseline; another entity is tagged around the substitute when it holds it whole and gets no tag when an end of it
+    falls inside the substitute."""
+    result = _prepare_rewrite_tagged_text(_overlap_row(text, entities, replaced))
+    assert result[COL_REWRITE_REPLACEMENT_READY] is True
+    assert result[COL_REWRITE_BASELINE_TEXT] == text.replace(replaced[0], replaced[2], 1)
+    assert result[COL_REWRITE_TAGGED_TEXT] == tagged
 
 
 def test_prepare_rewrite_tagged_text_keeps_an_empty_range_as_an_insertion() -> None:

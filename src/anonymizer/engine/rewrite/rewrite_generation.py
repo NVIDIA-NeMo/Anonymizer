@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import logging
+from bisect import bisect_right
+from itertools import accumulate
 from typing import Any
 
 from data_designer.config import custom_column_generator
@@ -42,9 +44,10 @@ from anonymizer.engine.replace.strategies import (
 from anonymizer.engine.rewrite.parsers import parse_sensitivity_disposition
 from anonymizer.engine.schemas import (
     EntitiesSchema,
+    EntitySchema,
     RewriteOutputSchema,
 )
-from anonymizer.engine.spans import within
+from anonymizer.engine.spans import Span, within
 from anonymizer.engine.workflow_columns.response.config import ResponseColumnConfig
 
 logger = logging.getLogger("anonymizer.rewrite.generation")
@@ -253,20 +256,44 @@ def _placed_entities(
 ) -> list[EntitySpan] | None:
     """Each entity's span in the baseline text: a replaced entity at its substitute, the others at their own text.
 
-    An entity whose range is not in ``text`` gets no tag; an empty range stays an insertion, as in tagged text. ``None`` when two entities conflict, since the baseline
-    cannot place both: the row is then not ready.
+    The replaced entities are the edits the baseline applied, so their substitutes always stand. Another entity is
+    placed by moving its ends past the substitutes before it: one that holds a substitute whole spans it, and one with
+    an end inside a substitute (it crosses a replaced entity or lies inside one) gets no tag, since the baseline no
+    longer holds its text. Where tags still overlap, ``build_tagged_text`` keeps one. An entity whose range is not in
+    ``text`` gets no tag; an empty range stays an insertion, as in tagged text. ``None`` when two replaced entities
+    conflict, which a baseline that applied every replacement rules out: the row is then not ready.
     """
     replacement_by_pair = _unique_replacements(replacements)
-    edits: list[Edit] = []
+    replaced: list[Edit] = []
+    others: list[tuple[EntitySchema, Span]] = []
     for entity, span in within(len(text), entities.entities):
         pair = (entity.value, entity.label)
         synthetic = replacement_by_pair.get(pair) if pair in replace_pairs else None
-        edits.append(Edit(span, text[span.slice] if synthetic is None else synthetic, entity.label))
+        if synthetic is None:
+            others.append((entity, span))
+        else:
+            replaced.append(Edit(span, synthetic, entity.label))
     try:
-        placed = Edits(text, edits).applied()
+        substitutes = Edits(text, replaced)
     except Conflicting:
         return None
-    return [EntitySpan("", edit.replacement, edit.label, edit.span.start, edit.span.end, 0.0, "") for edit in placed]
+    baseline = substitutes.apply()
+    ends = [edit.span.end for edit in substitutes]
+    shifts = list(accumulate((len(edit.replacement) - edit.span.length for edit in substitutes), initial=0))
+
+    def moved(position: int) -> int | None:
+        """``position`` in the baseline; ``None`` inside a substitute."""
+        before = bisect_right(ends, position)  # the substitutes that end at or before it
+        if before < len(ends) and substitutes[before].span.start < position:
+            return None
+        return position + shifts[before]
+
+    placed = [EntitySpan("", e.replacement, e.label, e.span.start, e.span.end, 0.0, "") for e in substitutes.applied()]
+    for entity, span in others:
+        start, end = moved(span.start), moved(span.end)
+        if start is not None and end is not None:
+            placed.append(EntitySpan("", baseline[start:end], entity.label, start, end, 0.0, ""))
+    return placed
 
 
 def _unique_replacements(replacements: list[ReplacementEntry]) -> dict[tuple[str, str], str]:

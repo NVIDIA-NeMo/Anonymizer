@@ -470,9 +470,10 @@ result:
 - A tag whose range is not in the text is dropped from the tagged text a prompt sees. Before, a tag past the end was
   appended empty, a tag reaching past the end swallowed the tail, and an inverted range repeated text. Built-in
   detection never produces such a range; a custom detector's or runner override's entity can.
-- On the Rewrite runner-override path, a row whose entities overlap is "not ready" (the rewrite gets the original
-  tagged text and no baseline). Before, the row stayed ready and one tag was dropped silently. Stock detection never
-  hands Rewrite overlapping entities.
+- On the Rewrite runner-override path, where entities can overlap, a replaced entity's substitute always stands in
+  the text the rewrite sees, and another entity is tagged around the substitute when it holds it whole. An entity
+  with an end inside a substitute gets no tag. Before, the other entities' tags were placed by a running offset and
+  could land on the wrong characters. Stock detection never hands Rewrite overlapping entities.
 - `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
   Before, `True` was sliced as 1 and a float raised `TypeError`.
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
