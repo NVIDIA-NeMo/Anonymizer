@@ -387,72 +387,75 @@ async def _dispatch_chunk_async(
     max_correction_steps: int,
     assigned_aliases: tuple[str, ...],
 ) -> RawValidationDecisionsSchema:
-    """Dispatch a chunk with sequential failover through the validator pool."""
-    recipe = PydanticResponseRecipe(data_type=RawValidationDecisionsSchema)
-    final_prompt = recipe.apply_recipe_to_user_prompt(prompt)
-    final_system = recipe.apply_recipe_to_system_prompt(system_prompt)
+    """Dispatch a chunk with sequential failover through the validator pool.
 
-    last_exc: BaseException | None = None
-    attempt_index = 0
-    for facade_index, (alias, facade) in enumerate(facades):
-        semantic_attempts = 2 if len(facades) == 1 else 1
-        for semantic_attempt in range(semantic_attempts):
-            try:
-                output, _messages = await facade.agenerate(
-                    prompt=final_prompt,
-                    parser=recipe.parse,
-                    system_prompt=final_system,
-                    purpose=f"entity-validation-chunk-{chunk_index}-attempt-{attempt_index}",
-                    max_conversation_restarts=max_conversation_restarts,
-                    max_correction_steps=max_correction_steps,
-                )
-            except Exception as exc:
-                last_exc = exc
-                break
-            duplicate_aliases = find_duplicate_assigned_aliases(
-                decisions=output.decisions,
-                assigned_aliases=assigned_aliases,
-            )
-            if duplicate_aliases:
-                last_exc = _SemanticValidationResponseError(
-                    f"validator response contains duplicate assigned aliases {duplicate_aliases}"
-                )
-                has_same_alias_retry = semantic_attempt + 1 < semantic_attempts
-                if has_same_alias_retry:
-                    logger.warning(
-                        "validator chunk %d: response repeated assigned aliases; retrying same request",
-                        chunk_index,
-                    )
-                    attempt_index += 1
-                    continue
-                break
-            if attempt_index > 0:
-                logger.info(
-                    "validator chunk %d: recovered after %d prior attempt(s)",
-                    chunk_index,
-                    attempt_index,
-                )
-            return output
-        remaining = len(facades) - facade_index - 1
-        if remaining > 0:
-            logger.warning(
-                "validator chunk %d: request failed; failing over to next pool member (%d remaining)",
-                chunk_index,
-                remaining,
-            )
-        else:
-            logger.error(
-                "validator chunk %d: request failed; pool exhausted — row will be dropped",
-                chunk_index,
-            )
-        attempt_index += 1
-
-    if last_exc is None:
+    A one-member pool gets two attempts on its member; the second runs only when the
+    first response repeats assigned aliases. A larger pool gets one attempt per member,
+    in pool order. Any other failure moves to the next member, and the last failure
+    is raised.
+    """
+    if not facades:
         raise RuntimeError(
             "_dispatch_chunk_async was called with an empty facades list; "
             "this violates the caller contract (a non-empty validator pool)."
         )
-    raise last_exc
+    recipe = PydanticResponseRecipe(data_type=RawValidationDecisionsSchema)
+    final_prompt = recipe.apply_recipe_to_user_prompt(prompt)
+    final_system = recipe.apply_recipe_to_system_prompt(system_prompt)
+
+    # Each attempt: (facade, retry the same member on duplicate aliases, pool members left after it).
+    if len(facades) == 1:
+        only = facades[0][1]
+        attempts = [(only, True, 0), (only, False, 0)]
+    else:
+        attempts = [(facade, False, len(facades) - index - 1) for index, (_, facade) in enumerate(facades)]
+
+    for attempt_index, (facade, retry_on_duplicates, remaining) in enumerate(attempts):
+        try:
+            output, _ = await facade.agenerate(
+                prompt=final_prompt,
+                parser=recipe.parse,
+                system_prompt=final_system,
+                purpose=f"entity-validation-chunk-{chunk_index}-attempt-{attempt_index}",
+                max_conversation_restarts=max_conversation_restarts,
+                max_correction_steps=max_correction_steps,
+            )
+        except Exception as exc:
+            failure = exc
+        else:
+            duplicate_aliases = find_duplicate_assigned_aliases(
+                decisions=output.decisions,
+                assigned_aliases=assigned_aliases,
+            )
+            if not duplicate_aliases:
+                if attempt_index > 0:
+                    logger.info(
+                        "validator chunk %d: recovered after %d prior attempt(s)",
+                        chunk_index,
+                        attempt_index,
+                    )
+                return output
+            failure = _SemanticValidationResponseError(
+                f"validator response contains duplicate assigned aliases {duplicate_aliases}"
+            )
+            if retry_on_duplicates:
+                logger.warning(
+                    "validator chunk %d: response repeated assigned aliases; retrying same request",
+                    chunk_index,
+                )
+                continue
+        if remaining == 0:
+            break
+        logger.warning(
+            "validator chunk %d: request failed; failing over to next pool member (%d remaining)",
+            chunk_index,
+            remaining,
+        )
+    logger.error(
+        "validator chunk %d: request failed; pool exhausted — row will be dropped",
+        chunk_index,
+    )
+    raise failure
 
 
 def _build_lifecycle_dispatch_kwargs(
