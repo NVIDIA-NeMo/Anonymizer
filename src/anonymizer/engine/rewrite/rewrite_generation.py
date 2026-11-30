@@ -225,9 +225,8 @@ def _prepare_rewrite_tagged_text(row: dict[str, Any]) -> dict[str, Any]:
     placed = None
     # Ready when every entity to replace has a substitute. One that overlaps another, replaced first, is skipped as
     # Replace skips it: the substitute that stands covers it.
-    if replace_pairs <= admitted_pairs and all(
-        _has_substitute(text, e, replacements) for e in target_entities.entities
-    ):
+    unique = _unique_replacements(replacements)
+    if replace_pairs <= admitted_pairs and all(_has_substitute(text, e, unique) for e in target_entities.entities):
         substitutes, _ = replacement_edits(
             text,
             tuple((e.start_position, e.end_position, e.value, e.label) for e in target_entities.entities),
@@ -259,15 +258,11 @@ def _replace_pairs(disposition_block: object) -> set[tuple[str, str]]:
     }
 
 
-def _has_substitute(text: str, entity: EntitySchema, replacements: list[ReplacementEntry]) -> bool:
+def _has_substitute(text: str, entity: EntitySchema, unique: dict[tuple[str, str], str]) -> bool:
     """Whether replacement can apply to ``entity``: its range is a non-empty range of ``text`` holding its value, and
-    its value and label have exactly one substitute."""
+    its value and label have exactly one substitute in ``unique`` (from ``_unique_replacements``)."""
     span = entity.span_in(text)
-    return (
-        span is not None
-        and text[span.slice] == entity.value
-        and (entity.value, entity.label) in _unique_replacements(replacements)
-    )
+    return span is not None and text[span.slice] == entity.value and (entity.value, entity.label) in unique
 
 
 def _placed_entities(
