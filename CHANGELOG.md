@@ -509,7 +509,7 @@ not when the run starts.
 **#419: detector facts are checked privately.** No user-visible change. The detector declaration fields removed from
 `Detect` in #418 were never released.
 
-### #NNN: a verdict counts only for the candidate it was computed for
+### #462: a verdict counts only for the candidate it was computed for
 
 **A reused assessment no longer qualifies a changed candidate.** The `target` value a graph SDK step receives is
 now issued for one run and one candidate. It still equals the graph's datum. A required check whose `Assessment`
