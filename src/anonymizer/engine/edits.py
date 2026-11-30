@@ -167,20 +167,25 @@ class Edits(Sequence[Edit]):
         reasons: dict[int, Literal["out_of_bounds", "conflict"]] = {
             i: "out_of_bounds" for i, edit in enumerate(items) if edit.span.end > len(source)
         }
-        live = BY_START_END.sorted((i for i in range(len(items)) if i not in reasons), span=lambda i: items[i].span)
-        for group in group_overlapping_spans(live, span=lambda i: items[i].span):
+
+        def span_of(i: int) -> Span:
+            return items[i].span
+
+        live = BY_START_END.sorted((i for i in range(len(items)) if i not in reasons), span=span_of)
+        # Each group keeps the ``BY_START_END`` order of ``live``.
+        for group in group_overlapping_spans(live, span=span_of):
             if len(group) == 1:
                 continue
-            members = sorted(group)  # input order, which every Order ends with
             if isinstance(policy, Strict):
-                first, second = BY_START_END.sorted(members, span=lambda i: items[i].span)[:2]
-                raise Conflicting(items[first].span, items[second].span)
+                first, second = group[:2]
+                raise Conflicting(span_of(first), span_of(second))
+            members = sorted(group)  # input order, which every Order ends with
             kept: list[Span] = []
-            for i in policy.order.sorted(members, span=lambda i: items[i].span, label=lambda i: items[i].label):
-                if any(conflicts(items[i].span, k) for k in kept):
+            for i in policy.order.sorted(members, span=span_of, label=lambda i: items[i].label):
+                if any(conflicts(span_of(i), k) for k in kept):
                     reasons[i] = "conflict"
                 else:
-                    kept.append(items[i].span)
+                    kept.append(span_of(i))
         standing = cls(source, (items[i] for i in range(len(items)) if i not in reasons))
         return standing, tuple(Rejected(items[i], reasons[i]) for i in sorted(reasons))
 

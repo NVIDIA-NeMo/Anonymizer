@@ -80,6 +80,9 @@ def test_strict_raises_on_a_conflict() -> None:
         Edits.admit("abcdef", [_e(0, 3, "X"), _e(2, 4, "Y")], Strict())
     edits, rejected = Edits.admit("abcdef", [_e(0, 3, "X"), _e(3, 4, "Y")], Strict())
     assert (edits.apply(), rejected) == ("XYef", ())
+    with pytest.raises(Conflicting) as caught:
+        Edits.admit("abcdef", [_e(4, 6, "W"), _e(2, 5, "Z"), _e(2, 3, "Y"), _e(0, 3, "X")], Strict())
+    assert (caught.value.earlier, caught.value.later) == (Span(0, 3), Span(2, 3))
 
 
 def test_pieces_partition_the_source_and_applied_places_each_replacement() -> None:
