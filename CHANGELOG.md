@@ -478,6 +478,11 @@ result:
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
   entities, and graph code should pass integer ranges.
 
+**`str()` of `RiskTolerance` and `Finding` members gives the value.** Both are now `StrEnum`s, so
+`str(RiskTolerance.low)` and `f"{RiskTolerance.low}"` give `"low"` instead of `"RiskTolerance.low"`. Values,
+comparisons, `repr()` and serialized output are unchanged.
+- What to do: nothing, unless your code parses the `ClassName.member` form; use the value or `.name` instead.
+
 ### #NNN: privacy coverage reason
 
 **A Rewrite row whose final privacy evaluation left a question unanswered is withheld.** An omitted question or a

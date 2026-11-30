@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from itertools import count
 
 from anonymizer.config.entity_labels import label_keys
@@ -53,7 +53,7 @@ def is_reserved_entity_label(label: str) -> bool:
     return re.fullmatch(r"nagroup_g[1-9][0-9]*", normalize_label(label)) is not None
 
 
-class TagNotation(str, Enum):
+class TagNotation(StrEnum):
     """How prompt text marks an entity: the ``markers`` whose count in a text decides the notation, and the tag
     ``template``. A text gets the first notation, in member order, whose markers occur least often in it."""
 

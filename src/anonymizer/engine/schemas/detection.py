@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from enum import Enum
+from enum import StrEnum, auto
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -41,9 +41,9 @@ class SourceView(Positioned, FrozenStrictModel):
         return self
 
 
-class AdmissionRoute(str, Enum):
-    llm_validation = "llm_validation"
-    direct_acceptance = "direct_acceptance"
+class AdmissionRoute(StrEnum):
+    llm_validation = auto()
+    direct_acceptance = auto()
 
 
 class ObservationRef(FrozenStrictModel):
@@ -200,7 +200,7 @@ class ValidationRequestInventory(FrozenStrictModel):
         return self
 
 
-class AdmissionStatus(str, Enum):
+class AdmissionStatus(StrEnum):
     """Terminal admission outcome for one observation.
 
     ``accepted`` means the observation was explicitly admitted, either by a
@@ -212,21 +212,21 @@ class AdmissionStatus(str, Enum):
     for privacy. Fallback is not acceptance and grants no accepted provenance.
     """
 
-    accepted = "accepted"
-    rejected = "rejected"
-    fallback_protected = "fallback_protected"
+    accepted = auto()
+    rejected = auto()
+    fallback_protected = auto()
 
 
-class AdmissionReason(str, Enum):
-    validator_keep = "validator_keep"
-    validator_reclass = "validator_reclass"
-    validator_drop = "validator_drop"
-    missing_decision_fallback = "missing_decision_fallback"
-    unusable_reclass_fallback = "unusable_reclass_fallback"
-    direct_acceptance = "direct_acceptance"
-    augmenter_output = "augmenter_output"
-    ineligible_label = "ineligible_label"
-    missing_regex_evidence = "missing_regex_evidence"
+class AdmissionReason(StrEnum):
+    validator_keep = auto()
+    validator_reclass = auto()
+    validator_drop = auto()
+    missing_decision_fallback = auto()
+    unusable_reclass_fallback = auto()
+    direct_acceptance = auto()
+    augmenter_output = auto()
+    ineligible_label = auto()
+    missing_regex_evidence = auto()
 
 
 class AdmissionResult(FrozenStrictModel):
@@ -356,10 +356,10 @@ class AdmittedCandidates(FrozenStrictModel):
     candidates: tuple[AdmittedCandidate, ...] = ()
 
 
-class ValidationChoice(str, Enum):
-    keep = "keep"
-    reclass = "reclass"
-    drop = "drop"
+class ValidationChoice(StrEnum):
+    keep = auto()
+    reclass = auto()
+    drop = auto()
 
 
 class EntitySchema(BaseModel):
@@ -490,17 +490,17 @@ class AugmentedEntitiesSchema(BaseModel):
     entities: list[AugmentedEntitySchema] = Field(default_factory=list)
 
 
-class AugmentationAttemptOutcome(str, Enum):
-    success = "success"
-    partial_grounding = "partial_grounding"
-    grounding_failure = "grounding_failure"
+class AugmentationAttemptOutcome(StrEnum):
+    success = auto()
+    partial_grounding = auto()
+    grounding_failure = auto()
 
 
-class AugmentationGroundingFailureCategory(str, Enum):
-    non_verbatim_value = "non_verbatim_value"
-    missing_context = "missing_context"
-    non_verbatim_context = "non_verbatim_context"
-    zero_contextual_matches = "zero_contextual_matches"
+class AugmentationGroundingFailureCategory(StrEnum):
+    non_verbatim_value = auto()
+    missing_context = auto()
+    non_verbatim_context = auto()
+    zero_contextual_matches = auto()
 
 
 class AugmentationGroundingFailure(FrozenStrictModel):
@@ -528,13 +528,13 @@ class AugmentationAttempts(FrozenStrictModel):
     attempts: tuple[AugmentationAttemptTrace, ...] = ()
 
 
-class LatentCategory(str, Enum):
-    latent_identifier = "latent_identifier"
+class LatentCategory(StrEnum):
+    latent_identifier = auto()
 
 
-class LatentConfidence(str, Enum):
-    high = "high"
-    medium = "medium"
+class LatentConfidence(StrEnum):
+    high = auto()
+    medium = auto()
 
 
 class LatentEntitySchema(BaseModel):
