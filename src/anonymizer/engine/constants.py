@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 SOURCE_KIND_AUGMENTER = "augmenter"
+REGEX_SOURCE_KINDS = frozenset({"regex_user", "regex_builtin"})
 SEED_DETECTION_RESULT_ID = "r1"
 AUGMENTATION_DETECTION_RESULT_ID = "r2"
 

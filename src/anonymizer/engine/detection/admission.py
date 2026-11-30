@@ -9,7 +9,7 @@ from collections.abc import Callable, Collection, Sequence
 from typing import TypeVar
 
 from anonymizer.config.entity_labels import in_label_scope, label_keys, normalize_entity_label
-from anonymizer.engine.constants import SOURCE_KIND_AUGMENTER
+from anonymizer.engine.constants import REGEX_SOURCE_KINDS, SOURCE_KIND_AUGMENTER
 from anonymizer.engine.detection.postprocess import is_reserved_entity_label
 from anonymizer.engine.schemas import (
     AdmissionReason,
@@ -127,6 +127,11 @@ def apply_validation_admission(
     )
 
 
+def _effective_label_key(result: AdmissionResult) -> str:
+    """The normalized effective label of ``result``; empty when it has none."""
+    return normalize_entity_label(result.effective_label or "")
+
+
 def _apply_regex_label_eligibility(
     *,
     results: tuple[AdmissionResult, ...],
@@ -140,28 +145,27 @@ def _apply_regex_label_eligibility(
     if not constrained:
         return results
     evidence: set[tuple[Span, str]] = {
-        (observations_by_ref[result.observation_ref].span, normalize_entity_label(result.effective_label or ""))
+        (observations_by_ref[result.observation_ref].span, _effective_label_key(result))
         for result in results
         if result.status is AdmissionStatus.accepted
-        and observations_by_ref[result.observation_ref].source_kind in {"regex_user", "regex_builtin"}
-        and normalize_entity_label(observations_by_ref[result.observation_ref].label)
-        == normalize_entity_label(result.effective_label or "")
+        and observations_by_ref[result.observation_ref].source_kind in REGEX_SOURCE_KINDS
+        and normalize_entity_label(observations_by_ref[result.observation_ref].label) == _effective_label_key(result)
     }
     evidence.update(
         (candidate.span, normalize_entity_label(candidate.label))
         for candidate in evidence_candidates
         if candidate.source_text_ref == source_text_ref
-        and any(origin.source_kind in {"regex_user", "regex_builtin"} for origin in candidate.accepted_origins)
+        and any(origin.source_kind in REGEX_SOURCE_KINDS for origin in candidate.accepted_origins)
     )
 
     def unsupported(result: AdmissionResult) -> bool:
         """A retained result of a regex-only label with no regex evidence at its span (and not a regex's own
         fallback)."""
         observation = observations_by_ref[result.observation_ref]
-        label = normalize_entity_label(result.effective_label or "")
+        label = _effective_label_key(result)
         original_regex_fallback = (
             result.status is AdmissionStatus.fallback_protected
-            and observation.source_kind in {"regex_user", "regex_builtin"}
+            and observation.source_kind in REGEX_SOURCE_KINDS
             and label == normalize_entity_label(observation.label)
         )
         return (
@@ -190,7 +194,7 @@ def _apply_label_eligibility(
 ) -> AdmissionResult:
     if result.status is AdmissionStatus.rejected:
         return result
-    normalized_label = normalize_entity_label(result.effective_label or "")
+    normalized_label = _effective_label_key(result)
     allowed = None if policy.allowed_labels is None else label_keys(policy.allowed_labels)
     if (
         not normalized_label
