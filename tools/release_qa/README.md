@@ -108,7 +108,7 @@ wherever the records may be kept.
 | same | Every run on both sides gave the same value. |
 | noise | A side varies across its own repeats, even when both sides gave the same set of values. |
 | changed | Each side gave one value in all of its runs (two or more), and the two values differ. |
-| unconfirmed | The sides differ, and one side has a single run. |
+| unconfirmed | The sides do not agree, and one side has fewer than two runs: a single run, or none because that build did not run the mode. |
 | text | Substitute or Rewrite output text differs in a way that would otherwise be "changed". |
 
 The fields are the error type, the failed steps, a missing row, the entities, the leaked values, the placeholder

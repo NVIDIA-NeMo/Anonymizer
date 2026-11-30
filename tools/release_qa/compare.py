@@ -10,7 +10,8 @@ Each field of each record is read from every repeat on both sides:
 - same: every run on both sides gave the same value.
 - noise: at least one side gave more than one value across its own repeats, even when both sides gave the same set.
 - changed: each side gave one value in all of its runs (at least two), and the two values differ.
-- unconfirmed: the values differ and one side has a single run, so noise cannot be ruled out.
+- unconfirmed: the sides do not agree and one side has fewer than two runs (one, or none when that build did not run
+  the mode), so noise cannot be ruled out.
 
 The output text of Substitute and Rewrite is sampled by a model, so a difference there is reported as text and is
 never "changed"; the checks derived from it (leaked values, placeholders) are compared instead. Exit 1 when any
@@ -76,7 +77,7 @@ def view(cell: dict[str, Any], record_id: str) -> dict[str, Any]:
 
 def classify(a: list[str], b: list[str]) -> str:
     """One field's verdict from its serialized value in each run of side a and side b."""
-    if len(set(a) | set(b)) == 1:
+    if a and b and len(set(a) | set(b)) == 1:
         return "same"
     if len(a) < 2 or len(b) < 2:
         return "unconfirmed"

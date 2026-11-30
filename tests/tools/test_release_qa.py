@@ -175,6 +175,19 @@ def test_compare_needs_two_runs_a_side_to_call_a_change(
     assert _table(capsys.readouterr().out)[("a", "redact")] == "unconfirmed (entities,output)"
 
 
+def test_compare_calls_a_mode_only_one_side_ran_unconfirmed(
+    compare_tool: ModuleType, builds: tuple[Path, Path], capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    a, _ = builds
+    redact_only = tmp_path / "a-redact-only"
+    shutil.copytree(a / "redact", redact_only / "redact")
+    assert compare_tool.main([str(a), str(redact_only)]) == 0
+    table = _table(capsys.readouterr().out)
+    assert table[("a", "redact")] == "same"
+    assert table[("a", "hash")].startswith("unconfirmed")
+    assert not any(verdict == "same" for (_, mode), verdict in table.items() if mode != "redact")
+
+
 def test_compare_of_a_directory_with_itself_changes_nothing(
     compare_tool: ModuleType, builds: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -196,6 +209,8 @@ def test_compare_of_a_directory_with_itself_changes_nothing(
         (["x", "x"], ["y", "y"], "changed"),
         (["x"], ["y", "y"], "unconfirmed"),
         (["x"], ["x"], "same"),
+        ([], ["x", "x"], "unconfirmed"),
+        (["x", "x"], [], "unconfirmed"),
     ],
 )
 def test_classify_calls_same_only_when_every_run_agrees(
