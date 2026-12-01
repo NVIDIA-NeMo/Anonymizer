@@ -46,7 +46,8 @@ Rules for the `Assessment`:
 - Return the `Assessment` holding the very `target` object the call received. Freshness is judged by identity, so
   an assessment that was copied, passed through `pickle`, or built in another process (for example a
   `ProcessPoolExecutor` worker) is reported `stale_assessment`, by design. The work itself may run elsewhere, but
-  build the `Assessment` in the verifier call from the `target` it received.
+  build the `Assessment` in the verifier call from the `target` it received, not from a datum taken from
+  `mentions`, `identities` or the graph.
 - `reason` is a short code you choose. It is reported for `None` verdicts and on advisories.
 
 ## Require the check, and add an advisory one

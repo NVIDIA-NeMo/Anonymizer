@@ -627,5 +627,6 @@ an earlier run or earlier in the same workflow, could mark a changed candidate `
 verdict that names a datum captured from the graph, instead of the `target` its call received, is also stale.
 Verifiers that build a new assessment from their own inputs, including every built-in one, are unaffected. Freshness is
 judged by identity: an `Assessment` that holds a copy of the `target`, including one passed through `pickle` or built
-in another process, is reported `stale_assessment`, by design.
+in another process, is reported stale by design: `stale_assessment` on a required check, `could_not_assess` with
+cause `stale_assessment` on an advisory one.
 - What to do: build a new `Assessment` in every verifier call, and pass it the `target` that call received.

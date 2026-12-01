@@ -200,8 +200,8 @@ def test_phase_scoped_verifier_carries_each_issued_target() -> None:
 
 
 # Freshness is judged by identity, and that limit is documented (reference.md, ``Assessment``): a fresh verdict counts
-# only while its ``Assessment`` holds the very ``target`` object the call received. The cases below are the review
-# table on #462; the ones that come back stale are the documented limit, not a defect.
+# only while its ``Assessment`` holds the very ``target`` object the call received. The cases below cover returning,
+# pickling, copying and building the verdict in a worker process; the ones that come back stale are the documented limit, not a defect.
 
 
 def _assess(text: str, target: graph.Datum) -> graph.Assessment:
@@ -237,7 +237,7 @@ def _protect_with(check: Callable[..., Any], *, phase: bool = False) -> tuple[gr
         ),
     ],
 )  # fmt: skip
-def test_fresh_verdict_is_stale_once_copied_documented_limit(
+def test_fresh_verdict_counts_only_as_the_same_object_documented_limit(
     through: Callable[[graph.Assessment], graph.Assessment], qualification: str, reasons: tuple[graph.Reason, ...]
 ) -> None:
     """Documented limit: a fresh verdict passed through pickle or deepcopy holds an equal copy of ``target``, not the

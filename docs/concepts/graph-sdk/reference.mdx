@@ -304,7 +304,7 @@ is the verifier's stated reason for `failed` and `could_not_assess`, and empty o
 | `failed` | A required check returned `False`. |
 | `could_not_assess` | A required check returned `None`. |
 | `missing` | A required check has no assessment from a verifier of the final candidate for this target. |
-| `stale_assessment` | A required check's assessment does not carry the `target` object passed to the call that returned it (reused or copied). |
+| `stale_assessment` | A required check's assessment does not carry the `target` object passed to the call that returned it (reused, copied, or taken from the graph). |
 | `raised` | A step raised, or a phase-scoped step returned an exception for this target. |
 | `missing_output` | A phase-scoped step returned `None` for this target. |
 | `invalid_output` | A step returned a value of the wrong kind or port names, or a detector returned an entry that is not a `Mention`. |
