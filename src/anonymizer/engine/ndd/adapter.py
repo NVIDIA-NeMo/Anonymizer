@@ -802,11 +802,18 @@ def _missing_records(
     missing = [position for position in range(len(record_ids)) if position not in surviving_positions]
     untraced = [position for position in missing if position not in reasons and position not in refused]
     if untraced and reasons:
+        # Log lines omit model aliases, so the cause is summarized again without the aliases the reasons name.
+        log_reasons = _failure_reasons_by_position(
+            record_count=len(record_ids),
+            task_traces=task_traces,
+            buffer_size=buffer_size or len(record_ids),
+            column_models={},
+        )
         logger.warning(
             "%d record(s) in '%s' failed with no recorded error; the run's most common failure was: %s",
             len(untraced),
             workflow_name,
-            _most_common_cause(list(reasons.values())),
+            _most_common_cause(list(log_reasons.values())),
         )
     untraced_reason = _UNTRACED_REASON if reasons else _MISSING_RECORD_REASON
     failed = [

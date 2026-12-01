@@ -514,6 +514,7 @@ not when the run starts.
 **A reply that cannot be parsed names its alias.** The failed record's reason names the column and its model alias,
 for example `_augmented_entities (alias gemma-4-26b)`. When the reply stopped at max_tokens, the reason says it was cut
 off and gives the alias's limit: `reply could not be parsed into the requested format because it was cut off at
-max_tokens 8192; raise its max_tokens`. A reply that did not stop at max_tokens is not called cut off.
+max_tokens 8192; raise its max_tokens`. A reply that did not stop at max_tokens is not called cut off. Log lines still
+omit the alias.
 - What to do: code that matches the old text `The model output could not be parsed into the requested format` should
   match `could not be parsed into the requested format`.
