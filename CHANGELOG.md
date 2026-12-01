@@ -366,10 +366,10 @@ its input only through unique record IDs. Equal row counts or equal text are no 
 **`session=` on `run` and `preview`.** A `Session` from `anonymizer.graph` keeps substitutes stable across calls.
 Under a stable session, `run` and `preview` reject Rewrite and a custom replace runner that overrides `run()`. The
 session and its snapshots are provisional.
-- In run mode (`consistency="run"`), a value detected under two labels can keep one substitute, where run mode used
-  to give the second label a placeholder; for such a value, record-mode (default) output is unchanged from v0.6.0.
-- What to do: in run mode, if you relied on a placeholder for the second label, read `result.replacement_map(row)`,
-  whose entries carry each label and its substitute.
+- Under a stable Session, including the fresh one that `consistency="session"` starts, a value detected under two
+  labels can keep one substitute; for such a value, record-mode (default) output is unchanged from v0.6.0.
+- What to do: under a stable Session, to see each label's substitute, read `result.replacement_map(row)`, whose
+  entries carry each label and its substitute.
 - Without a stable session, including `Session()`, a custom replace runner's `run()` and its map workflow's
   `generate_validated_maps()` are called as before `session` existed, so overrides with the older signatures keep
   working. A `run_with_detection()` override must also accept `detector` (or `**kwargs`); one that does not raises
@@ -453,8 +453,9 @@ These are additions and break nothing.
 
 - `result.outcome(row)`, `result.detection_scope` and `result.effective_entity_labels` on `run()` and `preview()`
   results (#319, #385).
-- `Substitute(consistency="record" | "run")`. `"record"` is the default and matches v0.6.0. `"run"` keeps one
-  substitute per value across the run, and two values never share one (#319, #394, #403).
+- `Substitute(consistency="record" | "session")`. `"record"` is the default and matches v0.6.0. `"session"` keeps one
+  substitute per value across the call through a fresh stable Session, and two values never share one (#319, #394,
+  #403, #NNN).
 - `DetectedSpan`, `DetectorRow`, `DetectorResult`, `FailedRecord`, `InvalidDetectorResultError` and `TEXT_COLUMN`,
   exported from `anonymizer` for custom detectors (#445).
 - `session=` on `run()` and `preview()`, with `Session` from `anonymizer.graph` (#408).
@@ -525,18 +526,6 @@ same holds for `preview` and `validate`.
 `--strict-entity-protection`. `--protect` and `--preserve` keep their names and their defaults now come from
 `PrivacyGoal`. Help text is each field's description. Help panels read Input and output (with `--source` and
 `--output`), then the mode, Detect and Run; `run hash --help` says the key is read from `ANONYMIZER_HASH_KEY`.
-
-**`Substitute.consistency` takes `"record"` or `"session"`; `"run"` is refused.** `"record"` stays the default.
-`"session"` gives each value, by label and value, one substitute across the call: each `run` or `preview` call starts a
-fresh `Session(stable_replacements=True)`, and each CLI invocation starts its own. A stable Session passed with
-`session=` is kept, whatever `consistency` says, and `"session"` with a Session whose `stable_replacements` is off is
-refused before detection. Because a `"session"` call runs under that Session, it returns `result.session_changes` and
-logs the session-changes line at INFO, as a call with a caller's stable Session does; a `"record"` call without a
-stable Session still has `None` there. `--consistency` and `replace.consistency` in a `--config` file take the same values, and a
-flag replaces the file's value in either direction. `"run"` in Python, in a config file or as a flag is refused with a
-message that points to `"session"`.
-- What to do: replace `consistency="run"` with `consistency="session"` for one substitute per value within a call. To
-  share substitutes across calls, pass your own `Session(stable_replacements=True)` to each call with `session=`.
 
 **`--algorithm` takes only `sha256`, as before; the hash key still comes from `ANONYMIZER_HASH_KEY` only.** There is
 no `--key` flag, so the key stays out of argv and shell history.
@@ -627,3 +616,17 @@ are unchanged.
 rendered by the augmentation, validation, latent-detection and entity-coverage prompt templates. It now reaches each
 model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
 - What to do: nothing.
+
+### #NNN: Substitute session consistency
+
+**`Substitute.consistency` takes `"record"` or `"session"`; `"run"` is refused.** `"record"` stays the default.
+`"session"` gives each value, by label and value, one substitute across the call: each `run` or `preview` call starts a
+fresh `Session(stable_replacements=True)`, and each CLI invocation starts its own. A stable Session passed with
+`session=` is kept, whatever `consistency` says, and `"session"` with a Session whose `stable_replacements` is off is
+refused before detection. Because a `"session"` call runs under that Session, it returns `result.session_changes` and
+logs the session-changes line at INFO, as a call with a caller's stable Session does; a `"record"` call without a
+stable Session still has `None` there. `--consistency` and `replace.consistency` in a `--config` file take the same
+values, and a flag replaces the file's value in either direction. `"run"` in Python, in a config file or as a flag is
+refused with a message that points to `"session"`.
+- What to do: replace `consistency="run"` with `consistency="session"` for one substitute per value within a call. To
+  share substitutes across calls, pass your own `Session(stable_replacements=True)` to each call with `session=`.
