@@ -670,14 +670,11 @@ text are unchanged.
 
 ### #462: a verdict counts only for the candidate it was computed for
 
-**A reused assessment no longer qualifies a changed candidate.** The `target` value a graph SDK step receives is
-now issued for one run and one candidate. It still equals the graph's datum. A required check whose `Assessment`
-does not carry the `target` passed to the call that returned it reports `stale_assessment`, and the target is
-`not_met` and withheld. An advisory check in the same state reports `could_not_assess` with cause
-`stale_assessment`. Before, a verifier that returned an assessment it had computed for an earlier candidate, in
-an earlier run or earlier in the same workflow, could mark a changed candidate `met` and release it unchecked. A
-verdict that names a datum captured from the graph, instead of the `target` its call received, is also stale.
-Verifiers that build a new assessment from their own inputs, including every built-in one, are unaffected.
+**A reused assessment no longer qualifies a changed candidate.** Before, a verifier that returned an assessment it
+had computed for an earlier candidate, in an earlier run or earlier in the same workflow, could mark a changed
+candidate `met` and release it unchecked. A required check answered by such a verdict now reports
+`stale_assessment`, and the target is `not_met` and withheld; an advisory check reports `could_not_assess` with
+cause `stale_assessment`. The next entry states which verdicts count.
 - What to do: see the next entry; verifiers now make their verdicts with `assess`.
 
 ### Verifiers make their verdicts with `assess`
