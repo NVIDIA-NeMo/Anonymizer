@@ -7,7 +7,16 @@ from __future__ import annotations
 
 import dataclasses
 
-from anonymizer.engine.graph_core.authoring import DATUM, TEXT, Assessment, Limits, Operation, Requests, Workflow
+from anonymizer.engine.graph_core.authoring import (
+    ASSESSOR,
+    DATUM,
+    TEXT,
+    Assessment,
+    Limits,
+    Operation,
+    Requests,
+    Workflow,
+)
 from anonymizer.engine.graph_core.execution import prepare, protect
 from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
 from tests.spec_programs._builder import Checks, graph, rejected
@@ -41,8 +50,10 @@ def program() -> list[dict[str, str]]:
 
     # E19.4 a non-covering verifier blaming the other target makes the invocation inconsistent; evidence stays readable.
     swap = {a: b, b: a}
-    blame = Operation.verifier("blame", lambda target: Assessment(True, swap[target]), {"target": DATUM})
-    check = Operation.verifier("check", lambda text, target: Assessment(True, target), {"text": TEXT, "target": DATUM})
+    blame = Operation.verifier(
+        "blame", lambda target, assess: Assessment(True, swap[target]), {"target": DATUM, "assess": ASSESSOR}
+    )
+    check = Operation.verifier("check", lambda text, assess: assess(True))
     r4 = protect(prepare(g, Workflow("w", (Operation("op", lambda text: text.upper()), check, blame))))
     quals = [r4.outcome(t).qualification for t in (a, b)]
     readable = r4.state.rows[0].outputs[2]["assessment"].target == b

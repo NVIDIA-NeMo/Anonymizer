@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_LEAKAGE_MASS, COL_TEXT
-from anonymizer.engine.graph_core.authoring import DATUM, TEXT, Assessment, Operation, Workflow
+from anonymizer.engine.graph_core.authoring import TEXT, Assessment, Assessor, Operation, Workflow
 from anonymizer.engine.graph_core.execution import Advisory, Reason, prepare, protect
 from anonymizer.engine.replace.route import _lower, _protect_rows
 from anonymizer.engine.rewrite.rewrite_workflow import _protect_rewrite
@@ -23,10 +23,10 @@ CANARY = "canary-7f3e"
 
 
 def _check(name: str, satisfied: Any, *, attributed: bool = True, cause: str = "") -> Operation:
-    def assess(text: str, target: Any) -> Assessment:
-        return Assessment(satisfied, target if attributed else None, cause)
+    def check(text: str, assess: Assessor) -> Assessment:
+        return assess(satisfied, cause) if attributed else Assessment(satisfied, None, cause)
 
-    return Operation.verifier(name, assess, {"text": TEXT, "target": DATUM}, checks=(name,), subject=("text",))
+    return Operation.verifier(name, check, checks=(name,), subject=("text",))
 
 
 def program() -> list[dict[str, str]]:

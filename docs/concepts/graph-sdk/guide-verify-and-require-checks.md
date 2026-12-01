@@ -12,20 +12,21 @@ and avoid the one mistake `prepare` refuses most often: checking text that a lat
 
 ## A verifier
 
-A verifier is a function that returns an `Assessment` for the target it was given. Build it with
-`Operation.verifier`, naming the checks it answers and its subject, the input ports its verdict is about:
+A verifier is a function that returns an `Assessment` for the target it was given, made by calling the `assess`
+input it receives. Build it with `Operation.verifier`, naming the checks it answers and its subject, the input ports
+its verdict is about:
 
 ```python
 from anonymizer import graph as g
 
 
-def no_names(text: str, target: g.Datum) -> g.Assessment:
+def no_names(text: str, assess: g.Assessor) -> g.Assessment:
     found = [n for n in ("Alice", "Bob") if n in text]
-    return g.Assessment(not found, target, "name_present" if found else "")
+    return assess(not found, "name_present" if found else "")
 
 
 check_names = g.Operation.verifier(
-    "check-names", no_names, {"text": "text", "target": "datum"}, checks=("names_removed",), subject=("text",)
+    "check-names", no_names, {"text": "text", "assess": "assessor"}, checks=("names_removed",), subject=("text",)
 )
 print(check_names.is_verifier, check_names.checks, check_names.subject)
 ```
@@ -37,17 +38,12 @@ True ('names_removed',) ('text',)
 Rules for the `Assessment`:
 
 - `satisfied` is `True` (passed), `False` (failed) or `None` (could not decide, for example the checker was down).
-- `target` must be the target the verifier was called for. That is why the function reads the `target` seed. An
-  assessment without a target, or for another target, makes the whole run inconsistent: `result.consistent` is
-  `False` and no target qualifies.
-- Build a new `Assessment` in every call, from the `text` and `target` that call received. The `target` value is
-  issued for one run and one candidate, so a verdict kept from an earlier call cannot pass a changed candidate: a
-  required check reports `stale_assessment` and the target is `not_met`.
-- Return the `Assessment` holding the very `target` object the call received. Freshness is judged by identity, so
-  an assessment that was copied, passed through `pickle`, or built in another process (for example a
-  `ProcessPoolExecutor` worker) is reported `stale_assessment`, by design. The work itself may run elsewhere, but
-  build the `Assessment` in the verifier call from the `target` it received, not from a datum taken from
-  `mentions`, `identities` or the graph.
+- Make the verdict with `assess(satisfied, reason)`, using the `assess` of the same call. Every verifier declares
+  the input `"assess": "assessor"`; `Operation.verifier` refuses one that does not (`verifier_ports`).
+- A verdict counts only in the call whose `assess` made it. One kept from an earlier run, made by another verifier
+  or for another check, or built directly with `g.Assessment(...)`, reports `stale_assessment` on a required check,
+  and the target is `not_met`. A verdict that names another target makes the whole run inconsistent:
+  `result.consistent` is `False` and no target qualifies.
 - `reason` is a short code you choose. It is reported for `None` verdicts and on advisories.
 
 ## Require the check, and add an advisory one
@@ -67,16 +63,16 @@ def redact(text: str) -> str:
     return text
 
 
-def no_names(text: str, target: g.Datum) -> g.Assessment:
+def no_names(text: str, assess: g.Assessor) -> g.Assessment:
     found = [n for n in NAMES if n in text]
-    return g.Assessment(not found, target, "name_present" if found else "")
+    return assess(not found, "name_present" if found else "")
 
 
-def no_emails(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment("@" not in text, target, "email_present" if "@" in text else "")
+def no_emails(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess("@" not in text, "email_present" if "@" in text else "")
 
 
-inputs = {"text": "text", "target": "datum"}
+inputs = {"text": "text", "assess": "assessor"}
 check_names = g.Operation.verifier("check-names", no_names, inputs, checks=("names_removed",), subject=("text",))
 check_emails = g.Operation.verifier("check-emails", no_emails, inputs, checks=("emails_removed",), subject=("text",))
 
@@ -111,12 +107,12 @@ later step changes it again, the check no longer describes the output, so `prepa
 from anonymizer import graph as g
 
 
-def no_names(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment("Alice" not in text, target)
+def no_names(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess("Alice" not in text)
 
 
 check_names = g.Operation.verifier(
-    "check-names", no_names, {"text": "text", "target": "datum"}, checks=("names_removed",), subject=("text",)
+    "check-names", no_names, {"text": "text", "assess": "assessor"}, checks=("names_removed",), subject=("text",)
 )
 redact = g.Operation("redact", lambda text: text.replace("Alice", "[NAME]"))
 
@@ -137,7 +133,7 @@ declares a required check, for example after a typo in `requires`.
 
 `prepare` decides what a verifier looked at from its declared `subject` alone. It traces each port back to the
 text it came from: the seeds `text`, `source`, `mentions` and `target` come from the original text, and `context`,
-`session`, `identities` and `record` from no text; each step with
+`session`, `identities`, `record` and `assess` from no text; each step with
 a `text` output makes a new candidate; and every output of that step counts as being about that new candidate.
 `prepare` does not read your function, so it cannot tell if a verifier that declares `text` actually judges
 something else. Keep the declaration honest.
@@ -151,11 +147,11 @@ stays readable by the verifier's name with `result.value(target, "assessment", p
 from anonymizer import graph as g
 
 
-def no_names(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment("Alice" not in text and "Bob" not in text, target)
+def no_names(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess("Alice" not in text and "Bob" not in text)
 
 
-inputs = {"text": "text", "target": "datum"}
+inputs = {"text": "text", "assess": "assessor"}
 workflow = g.Workflow(
     "draft-then-final",
     (
@@ -181,14 +177,14 @@ The draft still named Bob, so its check failed, yet the target is `met`: only th
 
 ## When a verifier cannot decide
 
-Return `Assessment(None, target, reason)`. The target is `not_met`, and the reason carries your code as its `cause`:
+Return `assess(None, reason)`. The target is `not_met`, and the reason carries your code as its `cause`:
 
 ```python
 from anonymizer import graph as g
 
 
-def unsure(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment(None, target, "checker_unavailable")
+def unsure(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess(None, "checker_unavailable")
 
 
 scope = g.GraphScope()
@@ -197,7 +193,7 @@ workflow = g.Workflow(
     "w",
     (
         g.Operation.verifier(
-            "unsure", unsure, {"text": "text", "target": "datum"}, checks=("names_removed",), subject=("text",)
+            "unsure", unsure, {"text": "text", "assess": "assessor"}, checks=("names_removed",), subject=("text",)
         ),
     ),
     requires=("names_removed",),
@@ -212,6 +208,41 @@ print(g.protect(g.prepare(g.ProtectionGraph(scope, (msg,)), workflow)).outcome(m
 For a verdict of `False`, the `Reason` has code `failed` and an empty `cause`; the assessment's `reason` string
 appears only on advisories and on `could_not_assess`.
 
+## Verify in a process pool
+
+A verdict made by the call's `assess` counts wherever it travels, so the work can run in another process. The
+simplest pattern sends only the inputs to the worker and makes the verdict in the verifier call:
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+from operator import contains
+
+from anonymizer import graph as g
+
+pool = ProcessPoolExecutor(max_workers=1)
+
+
+def no_names(text: str, assess: g.Assessor) -> g.Assessment:
+    found = pool.submit(contains, text, "Alice").result()
+    return assess(not found, "name_present" if found else "")
+
+
+scope = g.GraphScope()
+msgs = (scope.datum("Alice wrote this."), scope.datum("Someone wrote this."))
+check = g.Operation.verifier("check-names", no_names, checks=("names_removed",), subject=("text",))
+result = g.protect(g.prepare(g.ProtectionGraph(scope, msgs), g.Workflow("w", (check,), requires=("names_removed",))))
+pool.shutdown()
+print([result.outcome(m).qualification for m in msgs])
+```
+
+```text
+['not_met', 'met']
+```
+
+`assess` can also be sent to the worker and called there: it carries a reference to its target and a receipt for
+the call, never the target's text. A worker function must be importable by the worker process; one defined in the
+script you run may not be, depending on how the pool starts its processes.
+
 ## Nested workflows
 
 A workflow may contain workflows. A nested workflow's `requires` apply to the whole run, and its steps are named
@@ -222,8 +253,8 @@ from anonymizer import graph as g
 
 check = g.Operation.verifier(
     "check-names",
-    lambda text, target: g.Assessment("Alice" not in text, target),
-    {"text": "text", "target": "datum"},
+    lambda text, assess: assess("Alice" not in text),
+    {"text": "text", "assess": "assessor"},
     checks=("names_removed",),
     subject=("text",),
 )
@@ -253,5 +284,5 @@ releases output may not contain an annotation workflow at any depth (`annotation
 |---|---|---|
 | `required_check_not_final` | A required check is answered only by a verifier of earlier text, or by none. | Move the verifier after the last step that outputs `text`, or fix the check name. |
 | `verifier_subject_invalid` | A verifier declares `checks` without `subject`; a subject is not one of its inputs or traces to no text (for example `context`); or a non-verifier declares `subject`. | Declare `subject=("text",)` and include `text` in the inputs. |
-| `verifier_ports` | An operation declares an `assessment` output alongside others or under another name, or an output port named `assessment` of another kind. | Use `Operation.verifier`; a verifier's only output is `{"assessment": "assessment"}`. |
+| `verifier_ports` | An operation declares an `assessment` output alongside others or under another name, or an output port named `assessment` of another kind; a verifier lacks the input `{"assess": "assessor"}`; or another operation reads `assess`. | Use `Operation.verifier`; a verifier's only output is `{"assessment": "assessment"}`, and its inputs include `{"assess": "assessor"}`. |
 | `names_not_tuple` | `checks`, `subject` or `requires` given as a string. | Write `("names_removed",)`. |

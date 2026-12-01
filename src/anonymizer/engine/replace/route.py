@@ -42,10 +42,12 @@ from anonymizer.engine.detection.detect_step import DetectState, accepted_mentio
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.authoring import (
+    ASSESSOR,
     DATUM,
     MENTIONS,
     TEXT,
     Assessment,
+    Assessor,
     Datum,
     GraphScope,
     Limits,
@@ -398,7 +400,7 @@ def _protect_rows(
                 "mentions": MENTIONS,
                 "replacement_map": REPLACEMENT_MAP,
                 "application": REPLACEMENT_APPLICATION,
-                "target": DATUM,
+                "assess": ASSESSOR,
             },
             checks=("replacements_applied",),
             subject=("text",),
@@ -408,14 +410,14 @@ def _protect_rows(
         no_original = Operation.verifier(
             "verify-no-original",
             _verify_no_original,
-            {"text": TEXT, "source": TEXT, "mentions": MENTIONS, "target": DATUM},
+            {"text": TEXT, "source": TEXT, "mentions": MENTIONS, "assess": ASSESSOR},
             checks=("no_detected_value_added",),
             subject=("text",),
         )
         kept = Operation.verifier(
             "verify-undetected-kept",
             _verify_undetected_kept,
-            {"text": TEXT, "source": TEXT, "mentions": MENTIONS, "target": DATUM},
+            {"text": TEXT, "source": TEXT, "mentions": MENTIONS, "assess": ASSESSOR},
             checks=(ReviewFlag.UNDETECTED_VALUE_KEPT.value,),
             subject=("text",),
         )
@@ -439,16 +441,16 @@ def _verify_patches(
     mentions: tuple[Mention, ...],
     replacement_map: dict,
     application: dict,
-    target: Datum,
+    assess: Assessor,
 ) -> Assessment:
     """Reconstruct source-plus-patches, one patch per accepted mention, and compare with the candidate."""
     patches = _patches(source, mentions, replacement_map)
     if any(synthetic is None for synthetic in patches):
-        return Assessment(False, target, "unpatched_mention")
+        return assess(False, "unpatched_mention")
     # The kernel admits only in-range mentions that do not overlap, so these edits always stand together.
     edits = Edits(source, (Edit(Span(m.start, m.end), p, m.label) for m, p in zip(mentions, patches) if p is not None))
     satisfied = edits.apply() == text and application.get("skipped_span_count") == 0
-    return Assessment(satisfied, target, "" if satisfied else "reconstruction_mismatch")
+    return assess(satisfied, "" if satisfied else "reconstruction_mismatch")
 
 
 def _patches(source: str, mentions: tuple[Mention, ...], replacement_map: dict) -> list[str | None]:
@@ -458,7 +460,7 @@ def _patches(source: str, mentions: tuple[Mention, ...], replacement_map: dict) 
     return [patches.get((source[m.start : m.end], m.label)) for m in mentions]
 
 
-def _verify_no_original(text: str, source: str, mentions: tuple[Mention, ...], target: Datum) -> Assessment:
+def _verify_no_original(text: str, source: str, mentions: tuple[Mention, ...], assess: Assessor) -> Assessment:
     """Whether the replaced text, substitutes included, holds no accepted mention's value more often than the source
     holds it outside every mention (``count_values``, the rule Rewrite's ``replacements_applied`` uses); the reason
     names each value over that bound. Never raises: an error could not be assessed."""
@@ -468,12 +470,12 @@ def _verify_no_original(text: str, source: str, mentions: tuple[Mention, ...], t
             source, [(Span(m.start, m.end), m.label) for m in ordered], text, mode=MatchMode.FOLDED
         )
         over = [x for x in leftovers if x.over_bound]
-        return Assessment(not over, target, format_cause(over))
+        return assess(not over, format_cause(over))
     except Exception:
-        return Assessment(None, target, "check_error")
+        return assess(None, "check_error")
 
 
-def _verify_undetected_kept(text: str, source: str, mentions: tuple[Mention, ...], target: Datum) -> Assessment:
+def _verify_undetected_kept(text: str, source: str, mentions: tuple[Mention, ...], assess: Assessor) -> Assessment:
     """Whether the replaced text keeps no detected value that the source also holds outside every mention, counted
     folded (``count_values``, ``MatchMode.FOLDED``): a case or accent variant ("may" after a detected ``May``) that
     no span replaced fails this advisory, as Rewrite's ``undetected_value_kept`` flags it. Edits nothing. Never
@@ -484,9 +486,9 @@ def _verify_undetected_kept(text: str, source: str, mentions: tuple[Mention, ...
             source, [(Span(m.start, m.end), m.label) for m in ordered], text, mode=MatchMode.FOLDED
         )
         kept = [x for x in leftovers if x.undetected_kept]
-        return Assessment(not kept, target, format_cause(kept))
+        return assess(not kept, format_cause(kept))
     except Exception:
-        return Assessment(None, target, "check_error")
+        return assess(None, "check_error")
 
 
 def _log_stats(maps: pd.Series) -> None:

@@ -30,8 +30,8 @@ def redact_alice(text: str) -> str:
     return text.replace("Alice", "[NAME]")
 
 
-def check_names(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment(not any(n in text for n in NAMES), target)
+def check_names(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess(not any(n in text for n in NAMES))
 
 
 scope = g.GraphScope()
@@ -42,7 +42,7 @@ workflow = g.Workflow(
     (
         g.Operation("redact", redact_alice),
         g.Operation.verifier(
-            "check", check_names, {"text": "text", "target": "datum"}, checks=("names_removed",), subject=("text",)
+            "check", check_names, {"text": "text", "assess": "assessor"}, checks=("names_removed",), subject=("text",)
         ),
     ),
     requires=("names_removed",),
@@ -111,8 +111,8 @@ def redact(text: str) -> str:
 
 check = g.Operation.verifier(
     "check",
-    lambda text, target: g.Assessment(True, target),
-    {"text": "text", "target": "datum"},
+    lambda text, assess: assess(True),
+    {"text": "text", "assess": "assessor"},
     checks=("ok",),
     subject=("text",),
 )

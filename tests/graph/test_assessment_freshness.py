@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A verdict counts only for the candidate it was issued for: it must carry the ``target`` its call was handed."""
+"""A verdict counts only if it was made by the ``assess`` its verifier call received."""
 
 from __future__ import annotations
 
@@ -19,24 +19,24 @@ NAME = "Alice"
 
 
 class Rig:
-    """One prepared workflow, run repeatedly: ``rewrite`` emits ``candidate`` and ``check`` returns ``verdict``'s
-    result, or a fresh assessment when ``verdict`` is None."""
+    """One prepared workflow, run repeatedly: ``rewrite`` emits ``candidate`` and ``check`` returns
+    ``verdict(assess)``, or a fresh assessment when ``verdict`` is None."""
 
     def __init__(self, requires: tuple[str, ...] = ("no_name",)) -> None:
         self.candidate = ""
         self.verdict: Any = None
         self.issued: list[graph.Assessment] = []
+        self.assessors: list[graph.Assessor] = []
         scope = graph.GraphScope()
         self.target = scope.datum(f"{NAME} wrote this.")
         rewrite = graph.Operation("rewrite", lambda text: self.candidate)
-        check = graph.Operation.verifier(
-            "check", self.check, {"text": "text", "target": "datum"}, checks=("no_name",), subject=("text",)
-        )
+        check = graph.Operation.verifier("check", self.check, checks=("no_name",), subject=("text",))
         workflow = graph.Workflow("w", (rewrite, check), requires=requires)
         self.prepared = graph.prepare(graph.ProtectionGraph(scope, (self.target,)), workflow)
 
-    def check(self, text: str, target: graph.Datum) -> graph.Assessment:
-        assessment = self.verdict() if self.verdict else graph.Assessment(NAME not in text, target, "name_present")
+    def check(self, text: str, assess: graph.Assessor) -> graph.Assessment:
+        self.assessors.append(assess)
+        assessment = self.verdict(assess) if self.verdict else assess(NAME not in text, "name_present")
         self.issued.append(assessment)
         return assessment
 
@@ -45,23 +45,35 @@ class Rig:
         return graph.protect(self.prepared)
 
 
+STALE = (graph.Reason("stale_assessment", "no_name", "check"),)
+
+
 def test_reused_verdict_does_not_release_a_changed_candidate() -> None:
     rig = Rig()
     first = rig.run("[NAME] wrote this.")
     assert first.outcome(rig.target).qualification == "met"
     passed = rig.issued[-1]
 
-    rig.verdict = lambda: passed
+    rig.verdict = lambda assess: passed
     reused = rig.run(f"{NAME} wrote this, again.")
     outcome = reused.outcome(rig.target)
     assert (outcome.terminal, outcome.qualification, outcome.protected) == ("success", "not_met", False)
-    assert outcome.reasons == (graph.Reason("stale_assessment", "no_name", "check"),)
+    assert outcome.reasons == STALE
     assert reused.protected == {}
     assert reused.consistent
 
 
+def test_assessor_from_an_earlier_run_is_stale() -> None:
+    rig = Rig()
+    rig.run("[NAME] wrote this.")
+    kept = pickle.dumps(rig.assessors[-1])
+    rig.verdict = lambda assess: pickle.loads(kept)(True)
+    outcome = rig.run(f"{NAME} wrote this.").outcome(rig.target)
+    assert (outcome.qualification, outcome.reasons) == ("not_met", STALE)
+
+
 def test_fresh_verdict_on_a_forwarded_target_counts() -> None:
-    """A step that forwards ``target`` on its own output does not make a fresh verdict built from it stale."""
+    """A step that forwards ``target`` on its own output does not affect a verdict made by ``assess``."""
     scope = graph.GraphScope()
     target = scope.datum("quiet text")
     shout = graph.Operation(
@@ -69,9 +81,8 @@ def test_fresh_verdict_on_a_forwarded_target_counts() -> None:
         {"text": "text", "target": "datum"}, {"text": "text", "target": "datum"},
     )  # fmt: skip
     check = graph.Operation.verifier(
-        "check", lambda text, target: graph.Assessment(text.isupper(), target, "lowercase"),
-        {"text": "text", "target": "datum"}, checks=("upper",), subject=("text",),
-    )  # fmt: skip
+        "check", lambda text, assess: assess(text.isupper(), "lowercase"), checks=("upper",), subject=("text",)
+    )
     workflow = graph.Workflow("w", (shout, check), requires=("upper",))
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), workflow))
     outcome = result.outcome(target)
@@ -79,7 +90,10 @@ def test_fresh_verdict_on_a_forwarded_target_counts() -> None:
     assert result.protected == {target: "QUIET TEXT"}
 
 
-def test_forwarded_foreign_target_still_breaks_attribution() -> None:
+@pytest.mark.parametrize("direct", [False, True], ids=["assess", "direct-assessment"])
+def test_forwarded_foreign_target_cannot_misattribute_an_assess_verdict(direct: bool) -> None:
+    """A verdict from ``assess`` names the target its call was issued for, whatever ``target`` a step forwarded; a
+    directly built one naming the forwarded foreign target still breaks attribution."""
     scope = graph.GraphScope()
     targets = (scope.datum("one"), scope.datum("two"))
     swap = {targets[0]: targets[1], targets[1]: targets[0]}
@@ -87,33 +101,33 @@ def test_forwarded_foreign_target_still_breaks_attribution() -> None:
         "blame", lambda text, target: {"text": text, "target": swap[target]},
         {"text": "text", "target": "datum"}, {"text": "text", "target": "datum"},
     )  # fmt: skip
-    check = graph.Operation.verifier(
-        "check", lambda text, target: graph.Assessment(True, target),
-        {"text": "text", "target": "datum"}, checks=("c",), subject=("text",),
-    )  # fmt: skip
-    workflow = graph.Workflow("w", (blame, check), requires=("c",))
-    result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, targets), workflow))
-    assert not result.consistent
-    assert result.protected == {}
-    assert all(result.outcome(t).reason == "inconsistent_invocation" for t in targets)
 
-
-def test_reconstruct_accepts_the_target_a_verifier_received() -> None:
-    """The target a step received equals the graph's datum, so naming both is one part, not a position conflict."""
-    scope = graph.GraphScope()
-    first, second = scope.datum("one"), scope.datum("two")
-    seen: dict[graph.Datum, graph.Datum] = {}
-
-    def check(text: str, target: graph.Datum) -> graph.Assessment:
-        seen[target] = target
-        return graph.Assessment(True, target)
+    def check(text: str, target: graph.Datum, assess: graph.Assessor) -> graph.Assessment:
+        return graph.Assessment(True, target) if direct else assess(True)
 
     verifier = graph.Operation.verifier(
-        "check", check, {"text": "text", "target": "datum"}, checks=("c",), subject=("text",)
+        "check", check, {"text": "text", "target": "datum", "assess": "assessor"}, checks=("c",), subject=("text",)
     )
+    workflow = graph.Workflow("w", (blame, verifier), requires=("c",))
+    result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, targets), workflow))
+    if direct:
+        assert not result.consistent
+        assert result.protected == {}
+        assert all(result.outcome(t).reason == "inconsistent_invocation" for t in targets)
+    else:
+        assert result.consistent
+        assert result.protected == {targets[0]: "one", targets[1]: "two"}
+        assert [result.value(t, "assessment").target for t in targets] == list(targets)
+
+
+def test_reconstruct_accepts_an_unpickled_copy_of_a_part() -> None:
+    """An unpickled datum equals the graph's, so naming both is one part, not a position conflict."""
+    scope = graph.GraphScope()
+    first, second = scope.datum("one"), scope.datum("two")
+    verifier = graph.Operation.verifier("check", lambda text, assess: assess(True), checks=("c",), subject=("text",))
     workflow = graph.Workflow("w", (graph.Operation("keep", lambda text: text), verifier), requires=("c",))
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (first, second)), workflow))
-    assert result.reconstruct([first, seen[first]], {first: 0}) == "one"
+    assert result.reconstruct([first, pickle.loads(pickle.dumps(first))], {first: 0}) == "one"
     with pytest.raises(graph.GraphRejection) as rejected:
         result.reconstruct([first, second], {first: 0, second: 0})
     assert rejected.value.code == "conflicting_position"
@@ -126,7 +140,7 @@ def test_prepare_once_run_three_times() -> None:
     assert a.protected == {rig.target: "[NAME] wrote this."}
 
     passed = rig.issued[-1]
-    rig.verdict = lambda: passed
+    rig.verdict = lambda assess: passed
     b_reused = rig.run(f"{NAME} wrote this.")
     assert b_reused.protected == {}
     assert b_reused.outcome(rig.target).reason == "stale_assessment"
@@ -145,27 +159,25 @@ def test_fresh_verdict_per_candidate_still_passes() -> None:
         assert result.outcome(rig.target).reasons == ()
 
 
-def test_verdict_naming_a_captured_datum_is_not_counted() -> None:
-    """The graph's own datum is not the value a call was handed, so it cannot show which candidate was assessed."""
+def test_directly_built_assessment_is_not_counted() -> None:
+    """An ``Assessment`` built directly, even naming the right target, was not made by the call's ``assess``."""
     rig = Rig()
-    rig.verdict = lambda: graph.Assessment(True, rig.target)
+    rig.verdict = lambda assess: graph.Assessment(True, rig.target)
     outcome = rig.run("[NAME] wrote this.").outcome(rig.target)
-    assert (outcome.qualification, outcome.reason) == ("not_met", "stale_assessment")
+    assert (outcome.qualification, outcome.reasons) == ("not_met", STALE)
 
 
 def test_verdict_from_an_earlier_candidate_in_the_same_run_is_not_counted() -> None:
-    """A verifier that caches by target and runs before and after a rewrite cannot carry its first verdict over."""
+    """A verifier that caches its verdict and runs before and after a rewrite cannot carry its first verdict over."""
     scope = graph.GraphScope()
     target = scope.datum(f"{NAME} wrote this.")
-    cache: dict[graph.Datum, graph.Assessment] = {}
+    cache: dict[str, graph.Assessment] = {}
 
-    def check(text: str, target: graph.Datum) -> graph.Assessment:
-        return cache.setdefault(target, graph.Assessment(True, target))
+    def check(text: str, assess: graph.Assessor) -> graph.Assessment:
+        return cache.setdefault("verdict", assess(True))
 
     def verifier(name: str) -> graph.Operation:
-        return graph.Operation.verifier(
-            name, check, {"text": "text", "target": "datum"}, checks=("no_name",), subject=("text",)
-        )
+        return graph.Operation.verifier(name, check, checks=("no_name",), subject=("text",))
 
     leak = graph.Operation("leak", lambda text: text + " " + NAME)
     workflow = graph.Workflow("w", (verifier("early"), leak, verifier("late")), requires=("no_name",))
@@ -174,101 +186,160 @@ def test_verdict_from_an_earlier_candidate_in_the_same_run_is_not_counted() -> N
     assert outcome.reasons == (graph.Reason("stale_assessment", "no_name", "late"),)
 
 
+def test_one_assessment_returned_for_two_checks_is_stale() -> None:
+    """A verdict made for one check's verifier does not answer another check on the same candidate."""
+    scope = graph.GraphScope()
+    target = scope.datum("[NAME] wrote this.")
+    made: list[graph.Assessment] = []
+    first = graph.Operation.verifier(
+        "check-a", lambda text, assess: made.append(assess(True)) or made[-1], checks=("a",), subject=("text",)
+    )
+    second = graph.Operation.verifier("check-b", lambda text, assess: made[-1], checks=("b",), subject=("text",))
+    workflow = graph.Workflow("w", (first, second), requires=("a", "b"))
+    outcome = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), workflow)).outcome(target)
+    assert (outcome.qualification, outcome.protected) == ("not_met", False)
+    assert outcome.reasons == (graph.Reason("stale_assessment", "b", "check-b"),)
+
+
 def test_stale_advisory_could_not_assess() -> None:
     rig = Rig(requires=())
     rig.run("[NAME] wrote this.")
     passed = rig.issued[-1]
-    rig.verdict = lambda: passed
+    rig.verdict = lambda assess: passed
     outcome = rig.run(f"{NAME} wrote this.").outcome(rig.target)
     assert outcome.advisories == (graph.Advisory("no_name", "check", "could_not_assess", "stale_assessment"),)
 
 
-def test_phase_scoped_verifier_carries_each_issued_target() -> None:
+@pytest.mark.parametrize("swapped", [False, True], ids=["in-order", "swapped"])
+def test_phase_scoped_verifier_assesses_by_position(swapped: bool) -> None:
+    """``assess[i]`` is target ``i``'s; returning another position's verdict breaks attribution."""
     scope = graph.GraphScope()
     targets = tuple(scope.datum(t) for t in ("one", "two"))
 
-    def check(text: tuple[str, ...], target: tuple[graph.Datum, ...]) -> list[graph.Assessment]:
-        return [graph.Assessment(True, d) for d in target]
+    def check(text: tuple[str, ...], assess: tuple[graph.Assessor, ...]) -> list[graph.Assessment]:
+        return [a(True) for a in (assess[::-1] if swapped else assess)]
 
     op = graph.Operation(
-        "check", check, {"text": "text", "target": "datum"}, {"assessment": "assessment"},
+        "check", check, {"text": "text", "assess": "assessor"}, {"assessment": "assessment"},
         scope="phase_scoped", checks=("c",), subject=("text",),
     )  # fmt: skip
     workflow = graph.Workflow("w", (op,), requires=("c",))
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, targets), workflow))
-    assert result.protected == {targets[0]: "one", targets[1]: "two"}
+    assert result.consistent is not swapped
+    assert result.protected == ({} if swapped else {targets[0]: "one", targets[1]: "two"})
 
 
-# Freshness is judged by identity, and that limit is documented (reference.md, ``Assessment``): a fresh verdict counts
-# only while its ``Assessment`` holds the very ``target`` object the call received. The cases below cover returning,
-# pickling, copying and building the verdict in a worker process; the ones that come back stale are the documented limit, not a defect.
+def test_assessor_carries_no_text() -> None:
+    """The ``assess`` a verifier receives pickles without its target's text, so a worker never receives it."""
+    scope = graph.GraphScope()
+    target = scope.datum("Alice Example, 12 Main Street. " * 4_000)
+    payloads: list[bytes] = []
+    verifier = graph.Operation.verifier(
+        "check", lambda text, assess: payloads.append(pickle.dumps(assess)) or assess(True), checks=("c",),
+        subject=("text",),
+    )  # fmt: skip
+    result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), graph.Workflow("w", (verifier,))))
+    assert result.outcome(target).advisories == (graph.Advisory("c", "check", "passed"),)
+    (payload,) = payloads
+    assert b"Alice Example" not in payload and len(payload) < 1_000
 
 
-def _assess(text: str, target: graph.Datum) -> graph.Assessment:
+# A verdict made by ``assess`` counts wherever it was made: returned directly, copied, pickled, or built in a worker
+# process from a pickled ``assess``.
+
+
+def _assess(text: str, assess: graph.Assessor) -> graph.Assessment:
     """Module level so a process-pool worker can run it."""
-    return graph.Assessment(NAME not in text, target, "name_present")
+    return assess(NAME not in text, "name_present")
 
 
 def _protect_with(check: Callable[..., Any], *, phase: bool = False) -> tuple[graph.Datum, graph.ProtectionResult]:
     scope = graph.GraphScope()
     target = scope.datum("[NAME] wrote this.")
-    inputs = {"text": "text", "target": "datum"}
     if phase:
         op = graph.Operation(
-            "check", check, inputs, {"assessment": "assessment"},
+            "check", check, {"text": "text", "assess": "assessor"}, {"assessment": "assessment"},
             scope="phase_scoped", checks=("no_name",), subject=("text",),
         )  # fmt: skip
     else:
-        op = graph.Operation.verifier("check", check, inputs, checks=("no_name",), subject=("text",))
+        op = graph.Operation.verifier("check", check, checks=("no_name",), subject=("text",))
     workflow = graph.Workflow("w", (op,), requires=("no_name",))
     return target, graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), workflow))
 
 
 @pytest.mark.parametrize(
-    ("through", "qualification", "reasons"),
+    "through",
     [
-        pytest.param(lambda a: a, "met", (), id="returned-directly"),
-        pytest.param(
-            lambda a: pickle.loads(pickle.dumps(a)), "not_met",
-            (graph.Reason("stale_assessment", "no_name", "check"),), id="pickle-round-trip",
-        ),
-        pytest.param(
-            copy.deepcopy, "not_met", (graph.Reason("stale_assessment", "no_name", "check"),), id="deepcopy",
-        ),
+        pytest.param(lambda a: a, id="returned-directly"),
+        pytest.param(lambda a: pickle.loads(pickle.dumps(a)), id="pickle-round-trip"),
+        pytest.param(copy.deepcopy, id="deepcopy"),
     ],
-)  # fmt: skip
-def test_fresh_verdict_counts_only_as_the_same_object_documented_limit(
-    through: Callable[[graph.Assessment], graph.Assessment], qualification: str, reasons: tuple[graph.Reason, ...]
-) -> None:
-    """Documented limit: a fresh verdict passed through pickle or deepcopy holds an equal copy of ``target``, not the
-    object the call received, so it is reported ``stale_assessment``. Returned directly, it counts."""
-    target, result = _protect_with(lambda text, target: through(_assess(text, target)))
+)
+def test_fresh_verdict_survives_copy_and_pickle(through: Callable[[graph.Assessment], graph.Assessment]) -> None:
+    target, result = _protect_with(lambda text, assess: through(_assess(text, assess)))
     outcome = result.outcome(target)
-    assert (outcome.qualification, outcome.reasons) == (qualification, reasons)
+    assert (outcome.qualification, outcome.reasons, outcome.protected) == ("met", (), True)
+    assert result.value(target, "assessment").target == target
     assert result.consistent
 
 
-def test_verdict_built_in_a_process_pool_worker_is_stale_documented_limit() -> None:
-    """Documented limit: an ``Assessment`` built in another process holds an unpickled copy of ``target``, so a
-    row-scoped verifier that builds it in a ``ProcessPoolExecutor`` worker reports ``stale_assessment``."""
+def test_verdict_built_in_a_process_pool_worker_counts() -> None:
     with ProcessPoolExecutor(max_workers=1) as pool:
-        target, result = _protect_with(lambda text, target: pool.submit(_assess, text, target).result())
+        target, result = _protect_with(lambda text, assess: pool.submit(_assess, text, assess).result())
     outcome = result.outcome(target)
-    assert (outcome.qualification, outcome.protected) == ("not_met", False)
-    assert outcome.reasons == (graph.Reason("stale_assessment", "no_name", "check"),)
+    assert (outcome.qualification, outcome.reasons, outcome.protected) == ("met", (), True)
     assert result.consistent
 
 
-def test_phase_scoped_verdicts_built_in_a_process_pool_are_stale_documented_limit() -> None:
-    """Documented limit: a phase-scoped verifier that builds its assessments in ``ProcessPoolExecutor`` workers gets
-    copies of every ``target`` back, so each target reports ``stale_assessment``."""
-
-    def check(text: tuple[str, ...], target: tuple[graph.Datum, ...]) -> list[graph.Assessment]:
-        return list(pool.map(_assess, text, target))
+@pytest.mark.parametrize("in_worker", [False, True], ids=["parent-calls-assess", "worker-calls-assess"])
+def test_phase_scoped_verdicts_built_in_a_process_pool_count(in_worker: bool) -> None:
+    def check(text: tuple[str, ...], assess: tuple[graph.Assessor, ...]) -> list[graph.Assessment]:
+        if in_worker:
+            return list(pool.map(_assess, text, assess))
+        found = pool.map(str.__contains__, text, [NAME] * len(text))  # raw results; the parent makes the verdicts
+        return [a(not leaked, "name_present") for a, leaked in zip(assess, found)]
 
     with ProcessPoolExecutor(max_workers=1) as pool:
         target, result = _protect_with(check, phase=True)
     outcome = result.outcome(target)
-    assert (outcome.qualification, outcome.protected) == ("not_met", False)
-    assert outcome.reasons == (graph.Reason("stale_assessment", "no_name", "check"),)
+    assert (outcome.qualification, outcome.reasons, outcome.protected) == ("met", (), True)
+    assert result.consistent
+
+
+def _upper(text: str, assess: graph.Assessor) -> graph.Assessment:
+    return assess(text.isupper(), "lowercase")
+
+
+def test_reused_failed_and_worker_verdicts_by_row() -> None:
+    """Three rows of one required uppercase check: the verdict another verifier made is stale, the verifier's own
+    ``False`` fails, and its own verdict made in a worker process meets the check."""
+    scope = graph.GraphScope()
+    targets = tuple(scope.datum(t) for t in ("hello", "hello", "HELLO"))
+    nonempty_verdicts: list[graph.Assessment] = []
+    upper_calls: list[int] = []
+
+    def nonempty(text: str, assess: graph.Assessor) -> graph.Assessment:
+        nonempty_verdicts.append(assess(bool(text), "empty"))
+        return nonempty_verdicts[-1]
+
+    def upper(text: str, assess: graph.Assessor) -> graph.Assessment:
+        row = len(upper_calls)
+        upper_calls.append(row)
+        if row == 0:
+            return nonempty_verdicts[0]
+        return _upper(text, assess) if row == 1 else pool.submit(_upper, text, assess).result()
+
+    steps = (
+        graph.Operation.verifier("nonempty", nonempty, checks=("nonempty",), subject=("text",)),
+        graph.Operation.verifier("upper", upper, checks=("upper",), subject=("text",)),
+    )
+    workflow = graph.Workflow("w", steps, requires=("nonempty", "upper"))
+    with ProcessPoolExecutor(max_workers=1) as pool:
+        result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, targets), workflow))
+    assert [(o.qualification, o.reasons) for o in result.outcomes] == [
+        ("not_met", (graph.Reason("stale_assessment", "upper", "upper"),)),
+        ("not_met", (graph.Reason("failed", "upper", "upper", "lowercase"),)),
+        ("met", ()),
+    ]
+    assert result.protected == {targets[2]: "HELLO"}
     assert result.consistent

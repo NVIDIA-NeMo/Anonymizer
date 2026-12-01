@@ -71,9 +71,11 @@ from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import Attrib
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
+    ASSESSOR,
     DATUM,
     TEXT,
     Assessment,
+    Assessor,
     Limits,
     Operation,
     Requests,
@@ -81,7 +83,6 @@ from anonymizer.engine.graph_core.authoring import (
 )
 from anonymizer.engine.graph_core.execution import (
     Advisory,
-    AdvisoryStatus,
     ProtectionResult,
     TargetOutcome,
 )
@@ -172,14 +173,14 @@ def _verdict(
     An unavailable verdict on a row ``applies`` rejects is ``not_applicable``: the judge skips such rows by design.
     """
 
-    def verify(target: Any, **ports: Any) -> Assessment:
+    def verify(assess: Assessor, **ports: Any) -> Assessment:
         value = ports[port].get(column)
         if value is None or value is pd.NA or (isinstance(value, float) and value != value):
             if applies is not None and not applies(ports[port]):
-                return Assessment(None, target, "not_applicable")
-            return Assessment(None, target, "judge_unavailable")
+                return assess(None, "not_applicable")
+            return assess(None, "judge_unavailable")
         satisfied = not graded or bool(value == 1.0)
-        return Assessment(satisfied, target, "" if satisfied else reason)
+        return assess(satisfied, "" if satisfied else reason)
 
     return verify
 
@@ -191,9 +192,9 @@ def _evaluate_on_graph(
 
     A row is a target whose datum is its candidate text; nothing reads it. Each body places its returned rows on
     their targets by record id (``source_positions``), so a row a judge dropped, could not score or returned
-    without a unique id carries ``None`` verdicts, never a failed target. The
-    workflow requires no checks, so the verifiers report and qualify nothing. The output frame is the last body's, unfiltered; a body's own error is
-    raised as 0.4.0 raised it.
+    without a unique id carries ``None`` verdicts, never a failed target. Each verifier answers an advisory check of
+    its own name about its judge's port; the workflow requires none, so the verifiers report and qualify nothing.
+    The output frame is the last body's, unfiltered; a body's own error is raised as 0.4.0 raised it.
     """
     texts = frame[candidate_column] if candidate_column in frame.columns else [None] * len(frame)
     graph = rows_as_graph(texts, none_as_empty=True)
@@ -222,10 +223,14 @@ def _evaluate_on_graph(
     verifiers: list[Operation] = []
     for judge in judges:
         for column in judge.columns:
-            inputs = {judge.port: judge.kind, "target": DATUM}
+            inputs = {judge.port: judge.kind, "assess": ASSESSOR}
+            subject = (judge.port,)
             if column == COL_ENTITY_COVERAGE:
                 verify = _verdict(judge.port, column, "entities_leaked")
-                verifiers.insert(0, Operation.verifier("coverage", verify, {"text": TEXT, **inputs}))
+                coverage = Operation.verifier(
+                    "coverage", verify, {"text": TEXT, **inputs}, checks=("coverage",), subject=subject
+                )
+                verifiers.insert(0, coverage)
             else:
                 name, reason = _ASSESSMENTS[column]
                 verify = (
@@ -233,7 +238,7 @@ def _evaluate_on_graph(
                     if column == COL_JUDGE_EVALUATION
                     else _verdict(judge.port, column, reason)
                 )
-                verifiers.append(Operation.verifier(name, verify, inputs))
+                verifiers.append(Operation.verifier(name, verify, inputs, checks=(name,), subject=subject))
     operations = (*bodies, *verifiers)
     workflow = Workflow("evaluate", operations)
     limits = Limits(max_operations=len(operations), max_targets=len(graph.targets), max_mentions=0, max_context_items=0)
@@ -256,11 +261,11 @@ def _reported_outcomes(
     id, with each verifier appended as an advisory naming it, in verifier order, in place of any advisory an earlier
     evaluation of the result gave the same verifier; a row whose text was edited under a kept id keeps the run's
     verdict on the run's own text. A row that cannot be placed (no id, a null, an unknown or a repeated one) is unassessed
-    and unprotected, and each verifier reads ``could_not_assess`` with cause ``unplaced``. A verifier that gave no
-    assessment is ``could_not_assess`` with its execution code (``raised``, or ``blocked`` when an earlier verifier
-    of the row failed) as the cause. The ungraded rewrite judge reports ``scored`` when it returned scores and
-    ``not_applicable`` on a row it skips by design."""
-    codes: dict[bool | None, AdvisoryStatus] = {True: "passed", False: "failed", None: "could_not_assess"}
+    and unprotected, and each verifier reads ``could_not_assess`` with cause ``unplaced``. A placed row's advisory
+    is the one the evaluated result reports for that verifier, which already judged whether the verdict counts. A
+    verifier that gave no assessment is ``could_not_assess`` with its execution code (``raised``, or ``blocked``
+    when an earlier verifier of the row failed) as the cause. The ungraded rewrite judge reports ``scored`` when it
+    returned scores and ``not_applicable`` on a row it skips by design."""
     ungraded = _ASSESSMENTS[COL_JUDGE_EVALUATION][0]
     names = result.prepared.names
     positions = source_positions(source, output)
@@ -275,15 +280,15 @@ def _reported_outcomes(
     source_ids = record_ids(source) or ()
 
     def advisory(p: int, i: int) -> Advisory:
-        row = result.state.rows[p]
-        a = row.outputs.get(i, {}).get("assessment")
-        if not isinstance(a, Assessment):
+        found = next((a for a in result.outcomes[p].advisories if a.verifier == names[i]), None)
+        if found is None:
             cause = errors.get((p, i), ledger[p * len(names) + i][2])
             return Advisory(names[i], names[i], "could_not_assess", cause)
-        if a.satisfied is None and a.reason == "not_applicable":
+        if (found.status, found.cause) == ("could_not_assess", "not_applicable"):
             return Advisory(names[i], names[i], "not_applicable")
-        status = "scored" if a.satisfied and names[i] == ungraded else codes[a.satisfied]
-        return Advisory(names[i], names[i], status, a.reason)
+        if found.status == "passed" and names[i] == ungraded:
+            return replace(found, status="scored")
+        return found
 
     judges = {names[i] for i in verifiers}
 

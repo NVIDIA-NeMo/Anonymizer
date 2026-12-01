@@ -186,8 +186,8 @@ def test_identities_seed_is_about_no_candidate() -> None:
     scope, (t,) = build(TEXT)
     verifier = graph.Operation.verifier(
         "v",
-        lambda identities: graph.Assessment(True),
-        {"identities": "identities"},
+        lambda identities, assess: assess(True),
+        {"identities": "identities", "assess": "assessor"},
         checks=("c",),
         subject=("identities",),
     )
@@ -212,7 +212,9 @@ def _forging_builds(port: str, kind: str) -> list[Callable[[], Any]]:
     ]
 
 
-@pytest.mark.parametrize(("port", "kind"), [("identities", "identities"), ("session", "session-view")])
+@pytest.mark.parametrize(
+    ("port", "kind"), [("identities", "identities"), ("session", "session-view"), ("assess", "assessor")]
+)
 def test_seed_named_outputs_are_rejected_at_construction(port: str, kind: str) -> None:
     for build in _forging_builds(port, kind):
         with pytest.raises(graph.GraphRejection) as info:

@@ -14,9 +14,9 @@ def redact_alice(text: str) -> str:
     return text.replace("Alice", "[NAME]")
 
 
-def check_names(text: str, target: g.Datum) -> g.Assessment:
+def check_names(text: str, assess: g.Assessor) -> g.Assessment:
     """A verifier that is separate from the transform and checks the candidate it produced."""
-    return g.Assessment(not any(name in text for name in NAMES), target)
+    return assess(not any(name in text for name in NAMES))
 
 
 def main() -> None:
@@ -27,7 +27,7 @@ def main() -> None:
     graph = g.ProtectionGraph(scope, (alice, bob))
 
     # Compose: one transform, then one verifier over the transform's output answering the required check.
-    inputs = {"text": "text", "target": "datum"}
+    inputs = {"text": "text", "assess": "assessor"}
     verifier = g.Operation.verifier("check-names", check_names, inputs, checks=("names_removed",), subject=("text",))
     steps = (g.Operation("redact-alice", redact_alice), verifier)
     workflow = g.Workflow("redact-names", steps, requires=("names_removed",))
