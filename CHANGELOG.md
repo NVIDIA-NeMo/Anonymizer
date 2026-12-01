@@ -616,7 +616,7 @@ rendered by the augmentation, validation, latent-detection and entity-coverage p
 model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
 - What to do: nothing.
 
-### #NNN: a batch whose every reply is cut off fails its records
+### #465: a batch whose every reply is cut off fails its records
 
 **Every record failing on an unparsed reply is no longer a workflow error, in a small batch.** When every record of
 a workflow batch fails because its model reply could not be parsed into the requested format, for example a reply cut
