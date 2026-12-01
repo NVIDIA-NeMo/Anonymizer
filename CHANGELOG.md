@@ -647,6 +647,10 @@ result:
   `leftovers(row)` raises `ValueError` for the row. On the stock runners the outcome is `not_met` with
   `available=False`; a runner override's result carries no outcome. Before, the text was released with the flag. A
   check that could not be assessed still flags the record without withholding the text.
+- Availability cost: the check matches whole words and ignores case, so a single-word value to replace that is also a
+  common word (May, Will, Mark, Hope, Rose, Jordan) now withholds the record whenever the rewrite uses the word, even
+  harmlessly ("she may come"). Before, such a record was released with the flag. Values of more than one word are
+  unaffected, and `trace_dataframe` keeps the candidate.
 - `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
   Before, `True` was sliced as 1 and a float raised `TypeError`.
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
