@@ -221,3 +221,20 @@ def test_a_rewrite_override_gets_the_folded_spans_and_a_crossing_pair_fails_its_
     assert {type(f.reason) for f in result.failed_records} == {str}
     assert list(result.dataframe["text"]) == ["Bob left.", "Ann Lee left."]
     assert seen == {"Bob left.": ["first_name"], "Ann Lee left.": ["full_name"]}
+
+
+def test_a_crossing_pair_on_a_replace_override_fails_its_record_not_the_batch() -> None:
+    """A Replace runner whose ``run()`` forwards to ``super().run()`` lowers every row into one graph; a crossing pair
+    fails its own record at ``replace`` with the detect step's reason, and the other rows are replaced."""
+
+    class Forwarding(ReplacementWorkflow):
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
+            return super().run(dataframe, **kwargs)
+
+    anonymizer = Anonymizer(detection_workflow=builtin_stub(_spans), replace_runner=Forwarding())
+    result = anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=_SPAN_DATA)
+
+    assert result.failed_records == [FailedRecord("a", "replace", "overlapping_output_ownership")]
+    assert {type(f.reason) for f in result.failed_records} == {str}
+    assert list(result.dataframe["text"]) == ["Bob left.", "Ann Lee left."]
+    assert list(result.dataframe["text_replaced"]) == ["[REDACTED_FIRST_NAME] left.", "[REDACTED_FULL_NAME] left."]

@@ -478,6 +478,9 @@ result:
   (`Prefer(OUTER_FIRST)`), and a replaced entity's substitute always stands in the text the rewrite sees. Before, the
   first in input order stood, and another entity's tag was placed by a running offset and could land on the wrong
   characters.
+- A Replace runner whose `run()` forwards to `super().run()` fails a record whose spans cross, or otherwise break the
+  span contract, at `replace` with the detect step's reason (`overlapping_output_ownership` for a crossing pair). The
+  other records are replaced. Before, one such record failed the whole batch with `GraphRejection`.
 - `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
   Before, `True` was sliced as 1 and a float raised `TypeError`.
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
