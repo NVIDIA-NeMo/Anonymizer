@@ -66,7 +66,7 @@ from anonymizer.engine.ndd.backend import (
 )
 from anonymizer.engine.ndd.model_response import no_response
 from anonymizer.engine.ndd.workflow_utils import run_columns
-from anonymizer.engine.protection_policy import ReviewFlag, missed_repeat
+from anonymizer.engine.protection_policy import FailureReason, FailureStep, ReviewFlag, missed_repeat
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow, placeholder_in_text
 from anonymizer.engine.rewrite.domain_classification import DomainClassificationWorkflow
 from anonymizer.engine.rewrite.entity_classification import EntityClassificationWorkflow
@@ -490,13 +490,16 @@ def _withhold_unassessed(frame: pd.DataFrame) -> None:
         frame.loc[unassessed, COL_REWRITTEN_TEXT] = None
 
 
-_PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold"})
+# A failed ``replacements_applied`` check is withheld like a privacy check: the output keeps a value the row was told
+# to replace beyond the bound. A check that could not assess (no usable disposition) is not withheld here.
+_PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replacements_applied"})
 # Rewrite's runners take no detector kind: Rewrite releases a missed repeat for both kinds.
 _REWRITE_REPEATS = missed_repeat("rewrite", "builtin")
 
 
 def _withhold_failed_repairs(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:
-    """Null the rewritten text of rows whose final candidate fails a privacy check, repaired or not.
+    """Null the rewritten text of rows whose final candidate fails a privacy check or ``replacements_applied``,
+    repaired or not.
 
     Their outcome is already ``not_met`` and flagged; the failing candidate is not released, whether the repair loop
     ran out of rounds, the preset does not send the row to repair, or ``max_repair_iterations`` is 0. Call it after
@@ -732,9 +735,9 @@ class RewriteWorkflow:
         entity_rows, passthrough_rows = split(set())  # empty only if ``rewrite`` never ran
         rejected = {a.target: a.reason for a in result.attempts if a.operation == "detect" and a.status == "failed"}
         rows.failed.extend(
-            FailedRecord(state.rows[datum].record_id, "detect", rejected[datum])
+            FailedRecord(state.rows[datum].record_id, FailureStep.DETECT, rejected[datum])
             for datum in state.owners
-            if datum in rejected and rejected[datum] != "missing_output"
+            if datum in rejected and rejected[datum] != FailureReason.MISSING_OUTPUT
         )
         _apply_passthrough_defaults(passthrough_rows)
         frame = rows.frame

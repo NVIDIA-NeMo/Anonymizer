@@ -21,6 +21,7 @@ from anonymizer.engine.constants import (
     COL_REPLACED_TEXT,
     COL_REPLACEMENT_MAP,
     COL_REWRITTEN_TEXT,
+    COL_TEXT,
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detection_workflow import (
@@ -172,3 +173,68 @@ def test_a_forwarding_run_override_flags_a_kept_placeholder_like_the_built_in_ru
         )
     assert result.failed_records == []
     assert list(result.dataframe["placeholder_in_text"]) == [True]
+
+
+# --- spans on the runner-override paths ---------------------------------------------------------------------------------
+
+_SPANS: dict[str, list[tuple[str, str, int]]] = {
+    "Alice Smith met Bob.": [("Alice Smith", "full_name", 0), ("Smith met", "event", 6)],  # a crossing pair
+    "Bob left.": [("Bob", "first_name", 0)],
+    "Ann Lee left.": [("Ann", "first_name", 0), ("Ann Lee", "full_name", 0)],  # nested: the outer span stays
+}
+_SPAN_DATA = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in zip("abc", _SPANS)])
+
+
+def _spans(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+    out = frame.copy()
+    entities = [
+        {
+            "entities": [
+                {"value": v, "label": label, "start_position": start, "end_position": start + len(v)}
+                for v, label, start in _SPANS[text]
+            ]
+        }
+        for text in out[COL_TEXT]
+    ]
+    out[COL_FINAL_ENTITIES] = entities
+    out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
+    return EntityDetectionResult(out, [], tuple(range(len(out))))
+
+
+def test_a_rewrite_override_gets_the_folded_spans_and_a_crossing_pair_fails_its_record() -> None:
+    """A Rewrite runner that overrides ``run()`` gets the spans the detect step keeps: the outer of nested spans, and
+    no record whose spans cross; that record fails at ``detect`` and the others are released."""
+    seen: dict[str, list[str]] = {}
+
+    class Rewriter(RewriteWorkflow):
+        def run(self, dataframe: pd.DataFrame, **_: object) -> RewriteResult:
+            out = dataframe.copy().reset_index(drop=True)
+            for text, cell in zip(out[COL_TEXT], out[COL_FINAL_ENTITIES]):
+                seen[text] = [e["label"] for e in cell["entities"]]
+            out[COL_REWRITTEN_TEXT] = "x"
+            return RewriteResult(out, [])
+
+    anonymizer = Anonymizer(detection_workflow=builtin_stub(_spans), rewrite_runner=Rewriter(Mock()))
+    result = anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=_SPAN_DATA)
+
+    assert result.failed_records == [FailedRecord("a", "detect", "overlapping_output_ownership")]
+    assert {type(f.reason) for f in result.failed_records} == {str}
+    assert list(result.dataframe["text"]) == ["Bob left.", "Ann Lee left."]
+    assert seen == {"Bob left.": ["first_name"], "Ann Lee left.": ["full_name"]}
+
+
+def test_a_crossing_pair_on_a_replace_override_fails_its_record_not_the_batch() -> None:
+    """A Replace runner whose ``run()`` forwards to ``super().run()`` lowers every row into one graph; a crossing pair
+    fails its own record at ``replace`` with the detect step's reason, and the other rows are replaced."""
+
+    class Forwarding(ReplacementWorkflow):
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
+            return super().run(dataframe, **kwargs)
+
+    anonymizer = Anonymizer(detection_workflow=builtin_stub(_spans), replace_runner=Forwarding())
+    result = anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=_SPAN_DATA)
+
+    assert result.failed_records == [FailedRecord("a", "replace", "overlapping_output_ownership")]
+    assert {type(f.reason) for f in result.failed_records} == {str}
+    assert list(result.dataframe["text"]) == ["Bob left.", "Ann Lee left."]
+    assert list(result.dataframe["text_replaced"]) == ["[REDACTED_FIRST_NAME] left.", "[REDACTED_FULL_NAME] left."]

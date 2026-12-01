@@ -67,6 +67,7 @@ from anonymizer.engine.rewrite.rewrite_workflow import (
     _detection_valid_fraction,
     _join_new_columns,
     _leftover_metrics,
+    rewrite_leftovers,
 )
 from anonymizer.engine.spans import Span
 from anonymizer.engine.value_matching import format_cause
@@ -2209,12 +2210,14 @@ def test_substitute_shaped_like_a_placeholder_for_another_label_is_not_flagged()
 def test_replacements_applied_assesses_the_final_text(
     adapter: _ScriptedAdapter, reasons: list[tuple[str, str, str]], tmp_path: Path
 ) -> None:
-    """The readiness flag is True and the map omits the value, yet the final text decides the check."""
+    """The readiness flag is True and the map omits the value, yet the final text decides the check. A failed check
+    withholds the text; one that could not assess (no disposition) does not on its own."""
     outcome = _run_outcome(adapter, tmp_path)
 
     assert outcome.qualification == ("not_met" if reasons else "met")
     assert [(r.code, r.check, r.cause) for r in outcome.reasons] == reasons
     assert outcome.advisories == ()
+    assert outcome.available == all(code != "failed" for code, _, _ in reasons)
 
 
 def test_a_value_the_source_also_holds_outside_the_detected_spans_is_met_and_flagged(tmp_path: Path) -> None:
@@ -2246,6 +2249,20 @@ def test_an_undetected_occurrence_the_rewrite_drops_is_met_and_not_flagged(tmp_p
     ]
 
 
+def _withheld_leftovers(result: Any, candidate: str) -> tuple[Any, ...]:
+    """The leftovers of row 0's withheld ``candidate``: a failed ``replacements_applied`` check withholds the text, so
+    ``result.leftovers`` has no output to count; count the candidate the run assessed instead."""
+    assert pd.isna(result.dataframe["text_rewritten"].iloc[0])
+    with pytest.raises(ValueError, match="withheld"):
+        result.leftovers(0)
+    record = result.trace_dataframe.iloc[0]
+    leftovers = rewrite_leftovers(
+        record["text"], record[COL_FINAL_ENTITIES], candidate, record[COL_SENSITIVITY_DISPOSITION]
+    )
+    assert leftovers is not None
+    return leftovers
+
+
 def test_a_value_copied_beyond_its_source_count_is_not_met(tmp_path: Path) -> None:
     text = "Alice met Bob."
     policy = _disposition(("Alice", "replace", "tagged"), ("Bob", "replace", "tagged"))
@@ -2254,7 +2271,9 @@ def test_a_value_copied_beyond_its_source_count_is_not_met(tmp_path: Path) -> No
     outcome = result.outcome(0)
 
     assert outcome.qualification == "not_met"
-    assert format_cause(x for x in result.leftovers(0) if x.over_bound) == outcome.reasons[0].cause
+    assert not outcome.available
+    leftovers = _withheld_leftovers(result, adapter.initial)
+    assert format_cause(x for x in leftovers if x.over_bound) == outcome.reasons[0].cause
     assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [("failed", "replacements_applied", "e1:N1,D1,O1")]
 
 
@@ -2448,7 +2467,7 @@ def test_a_name_with_marks_out_of_canonical_order_copied_verbatim_is_not_met(tmp
     assert outcome.qualification == "not_met"
     assert result.dataframe["needs_human_review"].tolist() == [True]
     assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [("failed", "replacements_applied", "e0:N1,D1,O1")]
-    assert format_cause(x for x in result.leftovers(0) if x.over_bound) == outcome.reasons[0].cause
+    assert format_cause(x for x in _withheld_leftovers(result, text) if x.over_bound) == outcome.reasons[0].cause
 
 
 def test_a_name_whose_marks_reorder_after_a_dropped_mark_is_counted(tmp_path: Path) -> None:
@@ -2461,7 +2480,7 @@ def test_a_name_whose_marks_reorder_after_a_dropped_mark_is_counted(tmp_path: Pa
     assert [(r.code, r.check, r.cause) for r in result.outcome(0).reasons] == [
         ("failed", "replacements_applied", "e0:N1,D1,O1")
     ]
-    assert format_cause(result.leftovers(0)) == "e0:N1,D1,O1"
+    assert format_cause(_withheld_leftovers(result, text)) == "e0:N1,D1,O1"
 
 
 class _NoPrivacyResponseAdapter(_ScriptedAdapter):
