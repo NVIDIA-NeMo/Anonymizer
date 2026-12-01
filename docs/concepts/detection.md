@@ -87,20 +87,26 @@ counts as out of range), `mention_slice_mismatch` or `mention_unlabelled`. The r
 `result.failed_records` and left out of the output, and the rest of the run continues.
 
 Every value the detector reports for a row, from a span or an extra value, that occurs in the row's text is either in
-Rewrite's replacement view or protected. "Occurs" follows the leftover check's rule: whole words, with case and
-accents folded, so "Ann" does not occur in "Annual" and "Jose" occurs in "José". A one-character value in an unspaced
-script, such as 王, which that rule does not match, counts wherever it appears. The Replace modes (Redact, Hash,
-Annotate, Substitute) replace spans only, so with a custom detector a row with a reported value that occurs in its
-text outside every kept span fails at the `detect` step with the reason `unspanned_value`. That includes a span's
-value repeated without a span, and a value that crosses two spans (`Paris/Rome` over spans on `Paris` and `Rome`).
-With built-in detection, the Replace modes instead add a span at each such occurrence (a missed repeat), with the
-label of the first detected span of the same value, so `final_entities` can hold spans the detector did not return
-(marked `"source": "repeat"`). An occurrence that partly overlaps a kept span (it crosses a span's edge, as the first
-"New York" does in "New York University is in New York." with spans on "York University" and the second "New York")
-gets no span: the row fails at the `detect` step with `unspanned_value`, as with a custom detector. The added span
-replaces the whole matched word, so text around a detected value, such as
-`#` in `order #W3916020`, is replaced with it. Rewrite passes a missed repeat to the rewriter in its replacement view,
-as before.
+Rewrite's replacement view or protected. Two rules say where a value occurs, both whole words. Rewrite's replacement
+view follows the leftover check's rule, with case and accents folded, so "Ann" does not occur in "Annual" and "Jose"
+occurs in "José". What edits the text or fails a row matches the reported spelling exactly, so "May" does not occur in
+"may" and "Hàn" does not occur in "hạn". The spelling includes whitespace and compatibility forms, with no Unicode
+normalization: "Mary Jane" does not occur in "Mary Jane" split across two lines, "Alice" does not occur in fullwidth
+"Ａlice", and "Le" does not occur in a decomposed "Lê". A one-character value in an unspaced script, such as 王, which
+neither rule matches, counts wherever it appears as spelled. The Replace modes (Redact, Hash, Annotate, Substitute)
+replace spans only, so with a custom detector a row with a reported value that occurs, as spelled, in its text outside
+every kept span fails at the `detect` step with the reason `unspanned_value`. That includes a span's value repeated
+without a span, and a value that crosses two spans (`Paris/Rome` over spans on `Paris` and `Rome`). A case or accent
+variant outside every span does not fail the row. With built-in detection, the Replace modes instead add a span at each
+such occurrence (a missed repeat), with the label of the first detected span of the same value, so `final_entities` can
+hold spans the detector did not return (marked `"source": "repeat"`). A variant spelling gets no span and keeps its
+text: with `May` detected, "May said she may come back in May." keeps "may". The row is not failed and stays met, but
+the advisory `undetected_value_kept` fails for it, counted with case and accents folded, and `result.leftovers(row)`
+shows the count. An occurrence that partly overlaps a kept span (it crosses a span's edge, as the first "New York" does
+in "New York University is in New York." with spans on "York University" and the second "New York") gets no span: the
+row fails at the `detect` step with `unspanned_value`, as with a custom detector. The added span replaces the whole
+matched word, so text around a detected value, such as `#` in `order #W3916020`, is replaced with it. Rewrite passes a
+missed repeat to the rewriter in its replacement view, as before.
 
 Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing seam. A runner that overrides `run()`
 must keep `_anonymizer_record_id` on every row it returns. A row with no id, an id that is not an input id, or an id
@@ -240,6 +246,18 @@ Detect(
 )
 ```
 
+From the CLI, pass one JSON rule per `--regex-rules` flag and repeat the flag:
+
+```bash
+anonymizer run redact --source data.csv \
+  --regex-rules '{"label": "email", "validate_matches_with_llm": false}' \
+  --regex-rules '{"label": "url", "enabled": false}' \
+  --regex-rules '{"label": "support_case", "pattern": "CASE-[0-9]{8}"}'
+```
+
+A rule's `validator` on the CLI is a registered validator name; a Python callable can only be passed through the
+Python API.
+
 `Detect(builtin_regexes=False)` disables all built-ins without disabling custom
 rules. With `entity_labels=None`, enabled custom rules extend the default label
 set. With an explicit `entity_labels` list, every enabled custom rule's label
@@ -339,11 +357,6 @@ custom patterns or validators before increasing limits. One shared search budget
 is consumed across bounded matching batches; Python validation callbacks and time
 between batches do not consume it. This is not a sandbox or execution timeout for
 validator code.
-
-!!! note
-    The `main` branch measures this budget in wall-clock time until the graph SDK
-    (#319) merges: the same settings there also charge time spent waiting for other
-    threads, so more records time out under parallel load.
 
 ## Chunked validation
 
@@ -479,7 +492,7 @@ Configured examples affect detection only; they do not guide substitution or eva
 
 The validator receives the full resolved examples: built-in plus configured examples for default labels, and configured examples for non-default labels. The augmenter receives all active label names but only configured examples, which show it the intended value shape beyond the label name alone. Built-in examples are omitted from the augmenter to limit prompt growth. Keep configured lists short because the validator's full example set is repeated for each validation chunk.
 
-`entity_label_examples` is currently configured through the Python `Detect` API; the CLI does not provide a mapping syntax for this field.
+From the CLI, pass the mapping as a JSON object: `--entity-label-examples '{"vendor_api_key": ["acme_live_abc123"]}'`, together with `--entity-labels` for a non-default label.
 
 When injecting a custom `detection_workflow` into `Anonymizer`, older methods without
 an `entity_label_examples` keyword continue to work when no examples are configured.

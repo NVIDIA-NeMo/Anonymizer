@@ -18,7 +18,7 @@ from anonymizer.engine.replace.llm_replace_workflow import is_placeholder
 from anonymizer.engine.rewrite.rewrite_workflow import rewrite_leftovers
 from anonymizer.engine.row_partitioning import cell_text
 from anonymizer.engine.schemas import EntitiesSchema
-from anonymizer.engine.value_matching import Leftover, count_values, entity_spans
+from anonymizer.engine.value_matching import Leftover, MatchMode, count_values, entity_spans
 from anonymizer.interface.display import _normalize_replacement_map, render_record_html
 
 
@@ -84,11 +84,11 @@ class _DisplayMixin:
         ``scored`` or ``not_applicable``; ``cause`` says why: ``"judge_unavailable"`` when the judge gave no score,
         ``"raised"`` when its check raised, ``"blocked"`` when an earlier judge check of the row raised so it never ran.
         ``scored`` means the rewrite judge, which has no pass threshold, returned scores; read them in the judge
-        evaluation column. ``not_applicable`` means the rewrite judge skipped a row with no detected entities, by
-        design. A row without such an id (a custom runner dropped, nulled or repeated it) is ``not_assessed`` and
-        unprotected, and each judge reads ``could_not_assess`` with cause ``"unplaced"``. A row a custom runner gave
-        another record's id, including by retyping ids so that they compare equal as text, is reported as that record,
-        with its run outcome and its judges' verdicts. Judges never change qualification or
+        evaluation column. ``not_applicable`` means the rewrite judge skipped a row with neither explicit nor latent
+        entities, by design. A row without such an id (a custom runner dropped, nulled or repeated it) is
+        ``not_assessed`` and unprotected, and each judge reads ``could_not_assess`` with cause ``"unplaced"``. A row a
+        custom runner gave another record's id, including by retyping ids so that they compare equal as text, is
+        reported as that record, with its run outcome and its judges' verdicts. Judges never change qualification or
         release: those still say whether the run released the row. The evaluated result is not changed.
 
         Raises:
@@ -161,7 +161,7 @@ class _DisplayMixin:
         # these entities, so converting final_entities here gives the same spans.
         source = cell_text(record[text])
         entities = EntitiesSchema.from_raw(record[COL_FINAL_ENTITIES]).entities
-        return count_values(source, entity_spans(source, entities), str(record[output]))
+        return count_values(source, entity_spans(source, entities), str(record[output]), mode=MatchMode.FOLDED)
 
     def display_record(self, index: int | None = None) -> None:
         """Render a record with entity highlights and replacement map in a notebook.
@@ -220,9 +220,9 @@ class AnonymizerResult(_DisplayMixin):
         excluded_entity_labels: Labels that were explicitly excluded from
             detection. Preserved for ``evaluate()`` so the coverage judge does
             not penalise the output for not anonymizing excluded labels.
-        id_column: Record identifier column retained in ``dataframe`` for
-            in-memory record input. File-backed input currently leaves this as
-            ``None``.
+        id_column: Record identifier column retained in ``dataframe``: ``"id"`` for
+            in-memory record input, ``AnonymizerInput.id_column`` for file input
+            (its values are the record ids), or ``None`` when file input sets none.
         effective_entity_labels: Resolved detection labels used as coverage-prompt
             guidance, without restricting permissive evaluation.
         detection_scope: The resolved detection scope the run used: effective
@@ -294,9 +294,9 @@ class PreviewResult(_DisplayMixin):
         excluded_entity_labels: Labels that were explicitly excluded from
             detection. Preserved for ``evaluate()`` so the coverage judge does
             not penalise the output for not anonymizing excluded labels.
-        id_column: Record identifier column retained in ``dataframe`` for
-            in-memory record input. File-backed input currently leaves this as
-            ``None``.
+        id_column: Record identifier column retained in ``dataframe``: ``"id"`` for
+            in-memory record input, ``AnonymizerInput.id_column`` for file input
+            (its values are the record ids), or ``None`` when file input sets none.
         effective_entity_labels: Resolved detection labels used as coverage-prompt
             guidance, without restricting permissive evaluation.
         detection_scope: The resolved detection scope the run used: effective

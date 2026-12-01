@@ -10,6 +10,8 @@ indent-width = 4
 target-version = "py311"
 
 [lint]
+# Only bare underscores are dummy names, so private names are checked for redefinition and unused variables.
+dummy-variable-rgx = "^_+$"
 select = [
     "W",     # pycodestyle warnings
     "F",     # pyflakes

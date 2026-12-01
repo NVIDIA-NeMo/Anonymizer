@@ -89,7 +89,7 @@ AnonymizerConfig(replace=Substitute(
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `instructions` | `None` | Additional instructions for the LLM replacement generator. |
+| `instructions` | `None` | Additional instructions for the LLM replacement generator, passed as literal text (template syntax such as `{{ }}` is not interpreted). |
 | `consistency` | `"record"` | `"record"` gives each value (with its case and whitespace variants) one substitute within its record; two different values of a record can get the same substitute. `"run"` gives each value one substitute across the whole run, and two different values never share one. A substitute equal to a real value of the record is replaced by `[SUBSTITUTE_<LABEL>_<n>]`; in `"run"`, so is a substitute another value already uses. A mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; in `"record"` this happens only to case or whitespace variants. |
 
 Values match on label plus text, ignoring case and whitespace differences. The default `"record"` keeps each record's substitutes independent of other records. `"run"` makes records linkable across the output and preserves how often each value occurs. In `"run"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
@@ -165,7 +165,7 @@ import os
 
 from anonymizer import AnonymizerConfig, Hash
 
-# Key from the environment; the CLI reads the same variable for --replace hash
+# Key from the environment; the CLI reads the same variable for anonymizer run hash
 AnonymizerConfig(replace=Hash(key=os.environ["ANONYMIZER_HASH_KEY"]))
 
 # Short digest, label left out of the token
@@ -299,7 +299,14 @@ every detected value, in the order `cause` uses (`cause` lists only those over t
 [(x.position, x.value, x.output_spans) for x in result.leftovers(0)]
 ```
 
-The check matches words, not meanings: an ordinary word spelled like a detected value, such as "will" when the name
-"Will" was detected, passes when the source already held it outside the detected spans, and a replacement that
-equals or contains another detected value is reported. Like every advisory, it never changes the row's
+Redact, Hash and Substitute rows also carry the advisory `undetected_value_kept`, counted the same way (case and accents
+folded): `failed` when the replaced text keeps a detected value that the source also holds outside the detected spans,
+such as "may" left in "May said she may come back in May." with `May` detected, and `passed` when it does not. Its
+`cause` uses the same `e<i>:N<n>,D<d>,O<o>` form. The row stays met; nothing is edited. It counts span values only: a
+value a custom detector reports only in its pair list, with no span, is not counted, so its case or accent variant is
+not flagged.
+
+`no_detected_value_added` matches words, not meanings: an ordinary word spelled like a detected value, such as "will"
+when the name "Will" was detected, passes it when the source already held it outside the detected spans, and a
+replacement that equals or contains another detected value is reported. Like every advisory, it never changes the row's
 qualification or release.
