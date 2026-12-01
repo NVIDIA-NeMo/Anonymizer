@@ -638,8 +638,15 @@ result:
   other records are replaced. Before, one such record failed the whole batch with `GraphRejection`.
 - Rewrite keeps the values of the spans the collapse drops in its replacement view, on every path. The disposition
   can then ask to replace an inner value, and the `replacements_applied` check counts it: a record whose rewrite
-  keeps such a value is flagged and `not_met`. Before, the value left the view with its span, and a rewrite that kept
-  it was released as clean. The row stays ready when the outer span's substitute covers every occurrence of the value.
+  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). Before, the value
+  left the view with its span, and a rewrite that kept it was released as clean. The row stays ready when the outer
+  span's substitute covers every occurrence of the value.
+- A Rewrite record whose final `replacements_applied` check fails has its rewritten text withheld (null), as a failed
+  privacy check (`high_leak`, `leakage_within_threshold`) does, on the stock runners and on a runner whose `run()`
+  forwards to the built-in one. `needs_human_review` is `True`, `trace_dataframe` keeps the candidate, and
+  `leftovers(row)` raises `ValueError` for the row. On the stock runners the outcome is `not_met` with
+  `available=False`; a runner override's result carries no outcome. Before, the text was released with the flag. A
+  check that could not be assessed still flags the record without withholding the text.
 - `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
   Before, `True` was sliced as 1 and a float raised `TypeError`.
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping

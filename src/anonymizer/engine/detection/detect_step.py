@@ -53,8 +53,9 @@ class RowDetections:
     record_id: RecordId
     entities: EntitiesSchema
     added: tuple[EntitySchema, ...] = ()  # spans the engine added at a built-in detector's missed repeats
-    # Reported values the kept spans do not protect, as ``(value, labels)``: the detector's own pairs and the values of
-    # spans the collapse dropped, where they occur outside every kept span. Rewrite's view lists them.
+    # Reported values the view lists beside the kept spans, as ``(value, labels)``: the detector's own pairs and the
+    # values of spans the collapse dropped, where they occur outside every kept span; for Rewrite, also the value of
+    # every span the collapse dropped, even when it occurs only inside a kept span.
     extras: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 

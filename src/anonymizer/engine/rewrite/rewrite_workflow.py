@@ -490,13 +490,16 @@ def _withhold_unassessed(frame: pd.DataFrame) -> None:
         frame.loc[unassessed, COL_REWRITTEN_TEXT] = None
 
 
-_PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold"})
+# A failed ``replacements_applied`` check is withheld like a privacy check: the output keeps a value the row was told
+# to replace beyond the bound. A check that could not assess (no usable disposition) is not withheld here.
+_PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replacements_applied"})
 # Rewrite's runners take no detector kind: Rewrite releases a missed repeat for both kinds.
 _REWRITE_REPEATS = missed_repeat("rewrite", "builtin")
 
 
 def _withhold_failed_repairs(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:
-    """Null the rewritten text of rows whose final candidate fails a privacy check, repaired or not.
+    """Null the rewritten text of rows whose final candidate fails a privacy check or ``replacements_applied``,
+    repaired or not.
 
     Their outcome is already ``not_met`` and flagged; the failing candidate is not released, whether the repair loop
     ran out of rounds, the preset does not send the row to repair, or ``max_repair_iterations`` is 0. Call it after

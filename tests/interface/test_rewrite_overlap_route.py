@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A Rewrite record whose entities overlap, through ``Anonymizer.run()`` with a runner override.
+"""A Rewrite record whose entities overlap, through ``Anonymizer.run()`` with a runner override or the stock runner.
 
 A runner whose ``run()`` forwards to ``super().run()`` takes the detection frame as it is, so it can hand Rewrite a
-replaced entity nested in another one. DataDesigner runs for real; only the HTTP model client is scripted, answering
+replaced entity nested in another one; the stock runner folds the spans at its detect step. DataDesigner runs for real; only the HTTP model client is scripted, answering
 by the step its prompt belongs to. The rewriter copies its tagged input with the tags stripped.
 """
 
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -28,6 +29,7 @@ from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
+    COL_FULL_REWRITE,
     COL_LATENT_ENTITIES,
     COL_REWRITE_REPLACEMENT_READY,
     COL_TAG_NOTATION,
@@ -209,16 +211,18 @@ _PROVIDERS = [
 ]
 
 
-def _run(tmp_path: Path, mode: str) -> Any:
+def _run(tmp_path: Path, mode: str, override: bool = True) -> Any:
+    """Run ``_TEXT`` in ``mode``, through a forwarding ``run()`` override or, with ``override`` False, the stock
+    runner (``run_with_detection``)."""
     detector = EntityDetectionWorkflow(adapter=Mock())
     detector.run = Mock(side_effect=_detect)
     anonymizer = Anonymizer(
         model_providers=_PROVIDERS, artifact_path=tmp_path / "artifacts", detection_workflow=detector
     )
     adapter = anonymizer._adapter
-    if mode == "combined":
+    if override and mode == "combined":
         anonymizer._combined_rewrite_runner = _Combined(adapter=adapter)
-    else:
+    elif override:
         anonymizer._rewrite_runner = _Staged(adapter=adapter)
     path = tmp_path / "input.csv"
     pd.DataFrame({"text": [_TEXT]}).to_csv(path, index=False)
@@ -245,20 +249,68 @@ def test_a_replaced_entity_nested_in_another_gives_way_to_the_outer_one(
     assert not row["needs_human_review"]
 
 
+@pytest.mark.parametrize("override", [True, False], ids=["override", "stock"])
 @pytest.mark.parametrize("mode", ["staged", "combined"])
-def test_a_folded_value_to_replace_that_the_rewrite_keeps_is_flagged(
-    tmp_path: Path, prompts: dict[str, list[str]], mode: str
+def test_a_folded_value_to_replace_that_the_rewrite_keeps_is_withheld(
+    tmp_path: Path, prompts: dict[str, list[str]], mode: str, override: bool
 ) -> None:
     """The fold drops the first name's span, but its value stays in the view the disposition and the replacement
     check read. The disposition replaces it, but the city around it is only generalized, so no substitute covers it
     and the row is not ready. The rewriter copies the original and the judge sees no leak: the replacement check finds
-    "Alice Smith" in the output, so the record is flagged, not released as clean."""
-    result = _run(tmp_path, mode)
+    "Alice Smith" in the output, so the rewritten text is withheld and the record flagged; the trace keeps the
+    candidate."""
+    result = _run(tmp_path, mode, override)
 
     assert result.failed_records == []
     (disposition,) = prompts["disposition"]
     assert sorted(label for _, label in _supplied(disposition)) == ["city", "first_name"]
     row = result.dataframe.iloc[0]
-    assert row["text_rewritten"] == "Alice Smith met a colleague."
+    assert row["text_rewritten"] is None
     assert row["needs_human_review"]
-    assert not result.trace_dataframe.iloc[0][COL_REWRITE_REPLACEMENT_READY]
+    trace = result.trace_dataframe.iloc[0]
+    assert not trace[COL_REWRITE_REPLACEMENT_READY]
+    assert trace[COL_FULL_REWRITE]["rewritten_text"] == "Alice Smith met a colleague."
+
+
+@pytest.mark.parametrize("mode", ["staged", "combined"])
+def test_the_stock_runner_withholds_a_folded_value_the_rewrite_keeps_as_not_met(
+    tmp_path: Path, prompts: dict[str, list[str]], mode: str
+) -> None:
+    """Through ``run_with_detection`` the nested spans fold at the detect step; the kept inner value fails
+    ``replacements_applied``, so the outcome is ``not_met`` and unavailable, and ``leftovers`` has no output to
+    count."""
+    result = _run(tmp_path, mode, override=False)
+
+    outcome = result.outcome(0)
+    assert outcome.qualification == "not_met"
+    assert not outcome.available
+    assert [(r.code, r.check) for r in outcome.reasons] == [("failed", "replacements_applied")]
+    assert result.dataframe.iloc[0]["text_rewritten"] is None
+    assert result.dataframe.iloc[0]["needs_human_review"]
+    with pytest.raises(ValueError, match="no rewritten text"):
+        result.leftovers(0)
+
+
+@pytest.mark.parametrize("mode", ["staged", "combined"])
+def test_a_value_kept_only_within_the_bound_stays_released_and_met(
+    tmp_path: Path, prompts: dict[str, list[str]], monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """The source holds "Alice" twice and detection finds only the first. The rewrite replaces the detected one and
+    keeps the other: within the bound, so ``replacements_applied`` holds, the text is released and the outcome is
+    ``met``; only ``undetected_value_kept`` flags it."""
+    entities = [("Alice", "first_name", 0, 5)]
+    monkeypatch.setattr(sys.modules[__name__], "_TEXT", "Alice met a colleague. Alice left.")
+    monkeypatch.setattr(sys.modules[__name__], "_ENTITIES", entities)
+    replacements = [{"original": "Alice", "label": "first_name", "synthetic": _SYNTHETIC["first_name"]}]
+    monkeypatch.setitem(_REPLIES, "replacement", json.dumps({"replacements": replacements}))
+
+    result = _run(tmp_path, mode, override=False)
+
+    assert result.failed_records == []
+    outcome = result.outcome(0)
+    assert outcome.qualification == "met"
+    assert outcome.available
+    row = result.dataframe.iloc[0]
+    assert row["text_rewritten"] == "Syn8ae10d met a colleague. Alice left."
+    assert row["needs_human_review"]
+    assert [(x.value, x.undetected_kept, x.over_bound) for x in result.leftovers(0)] == [("Alice", True, False)]
