@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -74,6 +75,11 @@ _MAX_GROUNDING_ATTEMPTS = 2
 # made of long repeated tokens such as whitespace runs, which DataDesigner's Markdown parse handles in quadratic time.
 _MAX_REPLY_CHARS_PER_TOKEN = 8
 _DEFAULT_MAX_REPLY_CHARS = _MAX_REPLY_CHARS_PER_TOKEN * 16_384  # when the model config sets no max_tokens
+# DataDesigner strips the reply, but a run of spaces inside it stays, and only spaces make that parse quadratic
+# (32k take about 4.5s, 131k about 70s). None of 11,972 saved augmenter replies had a run of 1,000 spaces after
+# stripping; a run of 4,096 parses in well under a second.
+_MAX_SPACE_RUN = 4_096
+_SPACES = re.compile(" +")
 # Conversations in a row that may end unparseable at max_tokens before restarts stop. A second restart after a
 # runaway reply rarely recovers, and each one spends the whole token budget again.
 _MAX_CUT_OFF_CONVERSATIONS = 2
@@ -163,13 +169,19 @@ def reply_char_limit(max_tokens: int | None) -> int:
 
 
 def _bounded_parser(parse: Any, max_chars: int) -> Any:
-    """``parse``, except that a reply longer than ``max_chars`` fails as unparseable without being parsed."""
+    """``parse``, except that a reply longer than ``max_chars``, or holding a run of more than ``_MAX_SPACE_RUN``
+    spaces, fails as unparseable without being parsed."""
 
     def parse_bounded(response: str) -> AugmentedEntitiesSchema:
         if len(response) > max_chars:
             raise ParserException(
                 f"The reply has {len(response)} characters, more than the {max_chars} an augmenter reply can "
                 "plausibly need, so it was not parsed."
+            )
+        if any(run.end() - run.start() > _MAX_SPACE_RUN for run in _SPACES.finditer(response)):
+            raise ParserException(
+                f"The reply has a run of more than {_MAX_SPACE_RUN} spaces, which no augmenter reply needs, so it was "
+                "not parsed."
             )
         return parse(response)
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import signal
 from collections.abc import Generator
@@ -21,7 +22,7 @@ from data_designer.engine.models.parsers.errors import ParserException
 from data_designer.interface.data_designer import DataDesigner
 
 from anonymizer.engine.constants import COL_ADMITTED_CANDIDATES, COL_AUGMENTED_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
-from anonymizer.engine.detection.augmentation import augment_row
+from anonymizer.engine.detection.augmentation import augment_row, augment_row_async
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.workflow_columns.detection.config import AugmentationConfig
 from tests.engine.ndd.stub_provider import Reply, stub_provider
@@ -50,6 +51,9 @@ class _ScriptedFacade:
     def generate(self, **kwargs: Any) -> tuple[Any, list[Any]]:
         return kwargs["parser"](self.replies.pop(0)), []
 
+    async def agenerate(self, **kwargs: Any) -> tuple[Any, list[Any]]:
+        return self.generate(**kwargs)
+
 
 @contextmanager
 def _time_limit(seconds: float) -> Generator[list[float]]:
@@ -73,38 +77,58 @@ def _time_limit(seconds: float) -> Generator[list[float]]:
         signal.signal(signal.SIGALRM, previous)
 
 
-def _augment(facade: _ScriptedFacade, *, text: str = _TEXT, **kwargs: Any) -> dict[str, Any]:
-    return augment_row(
-        row={RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
-        prompt_template="Source: {{ " + COL_TEXT + " }}",
-        model_alias=_ALIAS,
-        facade=facade,
-        allowed_entity_labels=["first_name"],
-        excluded_entity_labels=[],
+def _augment(facade: _ScriptedFacade, *, text: str = _TEXT, use_async: bool = False, **kwargs: Any) -> dict[str, Any]:
+    request: dict[str, Any] = {
+        "row": {RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
+        "prompt_template": "Source: {{ " + COL_TEXT + " }}",
+        "model_alias": _ALIAS,
+        "facade": facade,
+        "allowed_entity_labels": ["first_name"],
+        "excluded_entity_labels": [],
         **kwargs,
-    )
+    }
+    return asyncio.run(augment_row_async(**request)) if use_async else augment_row(**request)
 
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs SIGALRM")
-def test_runaway_whitespace_reply_fails_as_unparseable_without_being_parsed() -> None:
-    # DataDesigner strips the reply, so the run of spaces must sit inside it; the Markdown parse of such a run is
-    # quadratic (64k spaces take about 17s), and this 140k-character reply took minutes before the bound.
-    facade = _ScriptedFacade([_RUNAWAY_PREFIX + " " * 140_000 + "}"])
-
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # Over the length limit: 140k characters, after DataDesigner's strip left the spaces inside the reply.
+        _RUNAWAY_PREFIX + " " * 140_000 + "}",
+        # Under the length limit, but its run of spaces makes the Markdown parse quadratic (64k take about 17s).
+        _RUNAWAY_PREFIX + " " * 100_000 + "}",
+        # Short enough to parse in a fraction of a second, but still a run no augmenter reply needs.
+        _RUNAWAY_PREFIX + " " * 8_000 + "}",
+    ],
+    ids=["over-length", "space-run-slow", "space-run-short"],
+)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_runaway_whitespace_reply_fails_as_unparseable_without_being_parsed(reply: str, use_async: bool) -> None:
     with _time_limit(5) as expired, pytest.raises(ParserException) as raised:
-        _augment(facade)  # the default limit is the one for max_tokens 16,384
+        _augment(_ScriptedFacade([reply]), use_async=use_async)  # the default limit, for max_tokens 16,384
 
     assert expired == [], "the reply was still being parsed after 5s"
     assert "not parsed" in str(raised.value)
 
 
-def test_long_legitimate_reply_is_parsed() -> None:
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_a_reply_with_a_run_of_4096_spaces_is_parsed(use_async: bool) -> None:
+    reply = json.dumps({"entities": [{**_ALICE, "reason": "a" + " " * 4_096 + "b"}]})
+
+    row = _augment(_ScriptedFacade([reply]), use_async=use_async)
+
+    assert row[COL_AUGMENTED_ENTITIES]["entities"][0]["value"] == "Alice"
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_long_legitimate_reply_is_parsed(use_async: bool) -> None:
     # About the size of the 221-item reply (30k characters) at max_tokens 8,192.
     item = {**_ALICE, "reason": "a first name in the request " * 3}
     reply = json.dumps({"entities": [item] * 221})
     assert 30_000 < len(reply) < 8 * 8_192
 
-    row = _augment(_ScriptedFacade([reply]), max_reply_chars=8 * 8_192)
+    row = _augment(_ScriptedFacade([reply]), use_async=use_async, max_reply_chars=8 * 8_192)
 
     assert len(row[COL_AUGMENTED_ENTITIES]["entities"]) == 221
 
@@ -114,14 +138,23 @@ def _degenerate(_body: dict[str, Any]) -> Reply:
     return 200, _RUNAWAY_PREFIX + "]}" * 2_000, "length"
 
 
-def _run(tmp_path: Path, repair_replies: Any, bodies: list[dict[str, Any]], restarts: int = 5) -> WorkflowRunResult:
-    """Alice's first reply needs a repair, and ``repair_replies`` answers each repair request; Bob's row succeeds."""
+def _run(
+    tmp_path: Path,
+    repair_replies: Any,
+    bodies: list[dict[str, Any]],
+    restarts: int = 5,
+    *,
+    max_tokens: int = 16_384,
+    alice_reply: str = _UNGROUNDED,
+) -> WorkflowRunResult:
+    """Alice's first reply (``alice_reply``, by default one that needs a repair), then ``repair_replies`` for each
+    repair request; Bob's row succeeds."""
 
     def body_script(body: dict[str, Any]) -> Reply:
         prompt = str(body["messages"][-1]["content"])
         if "Correction required" in prompt:
             return repair_replies(body)
-        return 200, _BOB if _BOB_TEXT in prompt else _UNGROUNDED, "stop"
+        return 200, _BOB if _BOB_TEXT in prompt else alice_reply, "stop"
 
     df = pd.DataFrame({COL_TEXT: [_TEXT, _BOB_TEXT], COL_ADMITTED_CANDIDATES: [{"candidates": []}] * 2})
     with stub_provider(lambda *_: (200, _GOOD, "stop"), bodies=bodies, body_script=body_script) as provider:
@@ -137,7 +170,7 @@ def _run(tmp_path: Path, repair_replies: Any, bodies: list[dict[str, Any]], rest
                     model="stub-model",
                     provider="stub",
                     skip_health_check=True,
-                    inference_parameters=ChatCompletionInferenceParams(max_tokens=16_384),
+                    inference_parameters=ChatCompletionInferenceParams(max_tokens=max_tokens),
                 )
             ],
             columns=[
@@ -189,3 +222,18 @@ def test_unparseable_replies_that_were_not_cut_off_use_every_restart(tmp_path: P
 
     assert _repairs(bodies) == 4
     assert len(result.failed_records) == 1
+
+
+@pytest.mark.parametrize(("max_tokens", "parsed"), [(1_000, False), (2_000, True)])
+def test_the_reply_limit_follows_the_model_max_tokens(tmp_path: Path, max_tokens: int, parsed: bool) -> None:
+    # A grounded 9,000-character reply: over 8 x 1,000 and under 8 x 2,000; the 131,072 default would parse both.
+    reply = json.dumps({"entities": [{**_ALICE, "reason": "x" * 8_900}]})
+    assert 8_000 < len(reply) < 16_000
+    bodies: list[dict[str, Any]] = []
+
+    result = _run(tmp_path, _degenerate, bodies, restarts=0, max_tokens=max_tokens, alice_reply=reply)
+
+    assert len(bodies) == 2
+    assert len(result.failed_records) == (0 if parsed else 1)
+    if not parsed:
+        assert "could not be parsed" in result.failed_records[0].reason
