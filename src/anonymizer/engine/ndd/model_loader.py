@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum, auto
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -25,11 +25,11 @@ DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[2] / "config" / "default_m
 _ModelSelectionT = TypeVar("_ModelSelectionT", bound=BaseModel)
 
 
-class WorkflowName(str, Enum):
-    detection = "detection"
-    replace = "replace"
-    rewrite = "rewrite"
-    evaluate = "evaluate"
+class WorkflowName(StrEnum):
+    detection = auto()
+    replace = auto()
+    rewrite = auto()
+    evaluate = auto()
 
 
 @dataclass(frozen=True)
