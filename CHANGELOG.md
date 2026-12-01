@@ -480,10 +480,8 @@ without echoing its value. `TextRecord` still ignores extra keys. Dumps written 
 that holds `Hash`, which needs its key (see "`Hash` requires a secret key").
 - What to do: remove or correct the key the error names.
 
-**`Rewrite.instructions` is removed.** It never reached the rewrite model. Passing a value raises an error that points
-to `privacy_goal`. A dump with `instructions: null` still loads. `Rewrite.privacy_goal` is typed `PrivacyGoal`, and
-`None` gives the default goal.
-- What to do: move the text into `privacy_goal.protect` and `privacy_goal.preserve`.
+**`Rewrite.privacy_goal` is typed `PrivacyGoal`.** `None` gives the default goal.
+- What to do: nothing.
 
 **Custom detection workflows take an options object.** An object passed as `Anonymizer(detection_workflow=...)` is
 called as `run(dataframe, *, options, context, latent_goal=None)`. Import `DetectionWorkflow`, `DetectionOptions` and
@@ -494,8 +492,8 @@ keywords. A detector that still takes the old keywords fails with `TypeError` at
 
 **Custom rewrite runners take options and context.** A `rewrite_runner` or `combined_rewrite_runner` that overrides
 `run()` is called as `run(dataframe, *, options, context)`, where `options` is the `Rewrite` config. It used to be
-called with eight keywords: `model_configs`, `selected_models`, `replace_model_selection`, `privacy_goal`,
-`evaluation`, `data_summary`, `preview_num_records` and `strict_entity_protection`.
+called with eight keywords (`model_configs`, `selected_models`, `replace_model_selection`, `privacy_goal`,
+`evaluation`, `data_summary`, `preview_num_records` and `strict_entity_protection`), and `instructions` when set.
 - What to do: change the override's signature.
 
 **Detection export needs the builders.** `export_detection_config` and `export_detection_builder_for_seed` raise
@@ -508,6 +506,115 @@ not when the run starts.
 
 **#419: detector facts are checked privately.** No user-visible change. The detector declaration fields removed from
 `Detect` in #418 were never released.
+
+### #453: CLI and config surface
+
+The CLI is generated from the config models (#453), so a config field is a flag under the field's own name.
+
+**The mode is a subcommand.** `anonymizer run --replace <strategy>` becomes `anonymizer run <strategy>`
+(`redact`, `hash`, `annotate`, `substitute`), and `anonymizer run --rewrite` becomes `anonymizer run rewrite`. The
+same holds for `preview` and `validate`.
+- What to do: move the strategy name, or `rewrite`, right after the command, and drop `--replace` and `--rewrite`.
+
+**A flag of another mode or strategy is an unknown option.** For example `run redact --digest-length 8` and
+`run rewrite --format-template ...` exit with `Unknown option`. They used to be dropped, most without a warning.
+`--instructions` belongs to `substitute` and `rewrite`.
+- What to do: remove the flag, or use the subcommand it belongs to (`run substitute --help` lists its flags).
+
+**New flags from the models.** `substitute` gains `--consistency`; `rewrite` gains `--use-combined-graph` and
+`--strict-entity-protection`. `--protect` and `--preserve` keep their names and their defaults now come from
+`PrivacyGoal`. Help text is each field's description. Help panels read Input and output (with `--source` and
+`--output`), then the mode, Detect and Run; `run hash --help` says the key is read from `ANONYMIZER_HASH_KEY`.
+
+**`--algorithm` takes only `sha256`, as before; the hash key still comes from `ANONYMIZER_HASH_KEY` only.** There is
+no `--key` flag, so the key stays out of argv and shell history.
+
+**`id_column` sets the record ids.** `AnonymizerInput(id_column=...)` and `--id-column` now name the records: the
+column's values, as written (`001` and `1` are two ids, and a CSV id such as `NA` or `null` is an id, not a missing
+value), name them in failures, outcomes and a custom detector's input. A missing column, an empty or whitespace-only id,
+or a duplicate id raises `InvalidInputError`. The id column is kept in `result.dataframe` and in the written output, and
+`result.id_column` names it. The option used to be accepted and never read: file records got generated ids, the output
+did not keep the id column, and `result.id_column` was `None`.
+- What to do: make the id column's values present and unique, or leave `id_column` unset.
+
+**CLI errors are one line, name the flag, and exit 2 for usage errors.** An error prints as `Error: <flag>: <message>`,
+naming the flag the user typed (`--protect`, not `privacy_goal.protect`), or `ANONYMIZER_HASH_KEY` for the key, and
+never echoes the input value. A missing key prints one line naming the variable. Words left over after a flag, most
+often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
+quote values that contain spaces`. An unknown command is not printed either. Exit codes:
+- 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, or an unsupported
+  `--output` format. It used to be 1.
+- 1: an input or I/O error, such as an unreadable source, a missing text or id column, or blank or duplicate ids.
+- Any other error is a runtime fault: it prints a traceback and exits 1.
+- What to do: scripts that test for exit code 1 on a usage error should accept 2.
+
+`--entity-labels` and `--regex-rules` take one value per flag; repeat the flag for more. `--regex-rules` also takes a
+JSON list of rules.
+
+**`--config FILE`.** Every `run`, `preview` and `validate` subcommand reads an optional YAML or JSON file in the
+`AnonymizerConfig` shape (`detect`, `replace` or `rewrite`, `emit_telemetry`) plus an optional `input` section
+(`source`, `text_column`, `id_column`, `data_summary`). Flags given on the command line replace the file's values:
+nested settings merge field by field, while a list or mapping given by a flag replaces the file's whole value; a flag
+left out keeps the file's value. A relative `input.source` is read from the working directory, and an error for a
+missing or non-file source names the path it resolved (`Input path does not exist: data.csv (resolved from the working
+directory: /abs/data.csv)`). Telemetry is off if either the file or `--no-emit-telemetry` turns it off. A file whose
+mode differs from the subcommand, a hash key in the file (the key is read from `ANONYMIZER_HASH_KEY` only; a dump's
+`null` or masked key is ignored), an unknown key at any level, a value that is not a mapping where the config takes one
+(a `privacy_goal` written as a string), or a bad value is refused with one line naming the file and the field, exit 2. A
+dump of an SDK config works as a file; its `null` sections are ignored. `--source` is no longer marked required in help:
+it may come from the file, and is required when neither gives it.
+
+**SDK-only.** A `RegexRule.validator` given as a Python callable, the `Anonymizer` arguments that take live objects
+(`data_designer`, `detection_workflow`, the runners) and in-memory `TextRecordsInput` have no CLI form. A test keeps
+every other config field reachable as a flag.
+
+- `RegexLimits.max_matches_per_rule` accepts a string of digits, such as `"5"`. Floats and bools are still refused.
+  `--regex-limits.max-matches-per-rule` used to reject every value.
+- `Detect.entity_label_examples` also accepts a JSON object as text, and `Detect.regex_rules` a JSON list or one JSON
+  rule per item. On the CLI, `--entity-label-examples '{"first_name": ["Alice"]}'` and a repeatable
+  `--regex-rules '{"label": "ticket_id", "pattern": "TKT-[0-9]+"}'`; both flags used to fail for every value. A rule's
+  `validator` from the CLI is a registered validator name; a Python callable is SDK-only.
+- `PrivacyGoal` gives `protect` and `preserve` the default texts, so `PrivacyGoal(protect=...)` alone is valid. Both
+  used to be required.
+- `RegexRule` and `BuiltinRegex` errors no longer print the pattern or the label, in the message or as `input_value`:
+  `Invalid regex pattern: missing ) at position 19.` A pattern can hold the text the rule is meant to find, and errors
+  are printed and logged.
+  - What to do: code that matched the pattern text in these messages should read `ValidationError.errors()`, whose
+    `input` still holds it.
+- `Hash.algorithm` is typed `Literal["sha256"]`. It used to list `sha1` and `md5`, which validation refused.
+  - What to do: nothing at run time; code that passed `sha1` or `md5` already failed. Type checkers now flag it.
+
+**Updated dependency.** `cyclopts` moves from `>=3` to `>=5.1,<6`.
+- What to do: nothing, unless you pin this package yourself.
+
+### #454: Rewrite.instructions and user text in prompts
+
+**`Rewrite.instructions` reaches the rewrite.** It used to be accepted and never read. It is now given to the rewrite
+and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,
+the disposition and domain steps and the judges do not see it. `run rewrite --instructions ...` sets it.
+- What to do: nothing, unless you set it before; then expect it to change the rewritten text. A caller's runner
+  or `build_graph` override with the v0.6.0 signature keeps working while `instructions` is unset; to use
+  `instructions`, the override must accept it, or it raises `TypeError` for the unexpected keyword.
+
+**`Substitute.instructions` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be
+rendered by the prompt template, so it was dropped, changed, or failed the run. It now reaches the model verbatim.
+- What to do: nothing.
+
+**`data_summary` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be rendered by
+the detection, rewrite and evaluation prompt templates, so it was dropped, changed, or failed the run. It now reaches
+every model verbatim.
+- What to do: nothing.
+
+**The privacy goal is sent as written.** Template syntax in `PrivacyGoal.protect` or `.preserve`, such as `{{ x }}`
+or `{% ... %}`, used to be rendered by the rewrite, disposition, latent-detection and final-judge prompt templates, so
+it was dropped, changed, or failed the run. It now reaches each model verbatim. Prompts built from a goal with no `{`
+are unchanged.
+- What to do: nothing.
+
+**Custom label names are sent as written.** Template syntax in a custom entity label, such as `{{ x }}`, used to be
+rendered by the augmentation, validation, latent-detection and entity-coverage prompt templates. It now reaches each
+model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
+- What to do: nothing.
 
 ### #463: parse failures name the column's alias
 
