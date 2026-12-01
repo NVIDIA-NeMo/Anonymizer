@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum, auto
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 
-class RiskTolerance(str, Enum):
+class RiskTolerance(StrEnum):
     """Risk tolerance presets for leakage mass thresholds.
 
     Each preset bundles a coherent set of repair and review thresholds:
@@ -24,10 +24,10 @@ class RiskTolerance(str, Enum):
       individual high-sensitivity leaks.
     """
 
-    minimal = "minimal"
-    low = "low"
-    moderate = "moderate"
-    high = "high"
+    minimal = auto()
+    low = auto()
+    moderate = auto()
+    high = auto()
 
 
 SENSITIVITY_WEIGHTS: dict[str, float] = {
@@ -42,7 +42,7 @@ DEFAULT_PROTECT_TEXT = (
 DEFAULT_PRESERVE_TEXT = "General utility, content quality, and semantic meaning of the original text"
 
 
-class Finding(str, Enum):
+class Finding(StrEnum):
     """Named conditions on an evaluated rewrite row.
 
     Only a ``RepairFinding`` can send a row to repair. No finding decides ``needs_human_review``: the
@@ -51,13 +51,13 @@ class Finding(str, Enum):
     (``anonymizer.engine.rewrite.findings``).
     """
 
-    rewrite_missing = "rewrite_missing"
-    replacement_unavailable = "replacement_unavailable"
-    high_leak = "high_leak"
-    leakage_above_repair = "leakage_above_repair"
-    leakage_above_flag = "leakage_above_flag"
-    utility_below_flag = "utility_below_flag"
-    unavailable_evidence = "unavailable_evidence"
+    rewrite_missing = auto()
+    replacement_unavailable = auto()
+    high_leak = auto()
+    leakage_above_repair = auto()
+    leakage_above_flag = auto()
+    utility_below_flag = auto()
+    unavailable_evidence = auto()
 
 
 # The findings repair can act on: a preset's ``repair_on`` accepts only these, and ty rejects any other.
