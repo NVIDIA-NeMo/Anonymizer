@@ -616,7 +616,7 @@ rendered by the augmentation, validation, latent-detection and entity-coverage p
 model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
 - What to do: nothing.
 
-### Augmenter runaway replies
+### #NNN: augmenter runaway replies
 
 **A runaway augmenter reply fails its record sooner.** An augmenter reply longer than 8 characters per token of the
 model's `max_tokens` (131,072 characters when `max_tokens` is unset), or one holding a run of more than 4,096 spaces,
