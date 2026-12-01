@@ -623,7 +623,9 @@ a workflow batch fails because its model reply could not be parsed into the requ
 off at max_tokens, each record is listed in `failed_records` with the same reason a partly failed batch gives, and one
 warning says that all of them failed this way. This applies to a batch small enough that DataDesigner does not shut it
 down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. DataDesigner's default early shutdown
-stops a run after about ten failed tasks, so the size depends on the workflow: for entity detection at default
-settings it is up to four records. With `disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any other failure of every record, such as an invalid API
-key, an unknown model, an unreachable endpoint or a mix of causes, still raises.
+stops a run once ten tasks have finished and at least half of the last ten failed. It counts tasks, not records, so
+the size depends on the workflow: for entity detection at default settings it is up to four records. With
+`disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any
+other failure of every record, such as an invalid API key, an unknown model, an unreachable endpoint or a mix of
+causes, still raises.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
