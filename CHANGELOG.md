@@ -615,3 +615,12 @@ are unchanged.
 rendered by the augmentation, validation, latent-detection and entity-coverage prompt templates. It now reaches each
 model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
 - What to do: nothing.
+
+### Augmenter runaway replies
+
+**A runaway augmenter reply fails its record sooner.** An augmenter reply longer than 8 characters per token of the
+model's `max_tokens` (131,072 characters when `max_tokens` is unset) counts as unparseable and is not parsed. When two
+conversations in a row end unparseable at `max_tokens`, the augmenter stops restarting and fails the record with the
+max_tokens reason, instead of spending every restart in `RunConfig.max_conversation_restarts` on the same request.
+- What to do: nothing. A record that failed this way may also fail with a higher `max_tokens`; the reply that hit the
+  limit was degenerate output, such as repeated closing brackets or whitespace.
