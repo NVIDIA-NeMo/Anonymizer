@@ -615,3 +615,15 @@ are unchanged.
 rendered by the augmentation, validation, latent-detection and entity-coverage prompt templates. It now reaches each
 model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
 - What to do: nothing.
+
+### #NNN: a batch whose every reply is cut off fails its records
+
+**Every record failing on an unparsed reply is no longer a workflow error, in a small batch.** When every record of
+a workflow batch fails because its model reply could not be parsed into the requested format, for example a reply cut
+off at max_tokens, each record is listed in `failed_records` with the same reason a partly failed batch gives, and one
+warning says that all of them failed this way. This applies to a batch small enough that DataDesigner does not shut it
+down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. DataDesigner's default early shutdown
+stops a run after about ten failed tasks, so the size depends on the workflow: for entity detection at default
+settings it is up to four records. With `disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any other failure of every record, such as an invalid API
+key, an unknown model, an unreachable endpoint or a mix of causes, still raises.
+- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
