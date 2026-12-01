@@ -625,5 +625,7 @@ does not carry the `target` passed to the call that returned it reports `stale_a
 `stale_assessment`. Before, a verifier that returned an assessment it had computed for an earlier candidate, in
 an earlier run or earlier in the same workflow, could mark a changed candidate `met` and release it unchecked. A
 verdict that names a datum captured from the graph, instead of the `target` its call received, is also stale.
-Verifiers that build a new assessment from their own inputs, including every built-in one, are unaffected.
+Verifiers that build a new assessment from their own inputs, including every built-in one, are unaffected. Freshness is
+judged by identity: an `Assessment` that holds a copy of the `target`, including one passed through `pickle` or built
+in another process, is reported `stale_assessment`, by design.
 - What to do: build a new `Assessment` in every verifier call, and pass it the `target` that call received.

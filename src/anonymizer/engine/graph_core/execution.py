@@ -801,7 +801,8 @@ def _reconcile(
 
     A covering verdict attributed to its target but not carrying the ``target`` issued for the final candidate
     (see ``_issuing``) is stale: it counts as ``stale_assessment`` for a required check and as ``could_not_assess``
-    for an advisory one.
+    for an advisory one. Freshness is judged by identity: the assessment must hold the very issued object, so a
+    fresh verdict that was copied, pickled or built in another process is also reported stale, by design.
     """
     g = p.graph
     final = -1 if p.final_text is None else p.final_text

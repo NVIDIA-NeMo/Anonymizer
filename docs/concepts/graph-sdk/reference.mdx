@@ -143,10 +143,13 @@ passed in and stay blocked. Declared requests count once per run. The older name
 and one candidate, so it records which candidate the verdict was computed for. A `datum` input that an earlier step
 forwarded is issued the same way. A verdict kept from an earlier call, or one naming a datum captured from the
 graph, does not count for the current candidate: a required check reports `stale_assessment` and an advisory check
-`could_not_assess`. Compute a fresh assessment in every call. The guarantee is freshness per candidate only. Every
-verifier that reads the same candidate receives the same `target` value, so an assessment computed for one check and
-returned again for a different check on that candidate still counts for the second check. The SDK does not detect
-that reuse; each verifier must assess its own check.
+`could_not_assess`. Compute a fresh assessment in every call. Freshness is judged by identity: a verdict counts
+only if its `Assessment` holds the very `target` object its call received. A copy, a pickle round trip, or an
+`Assessment` built in another process holds an equal but different object, so it is reported stale, by design;
+build the `Assessment` in the calling process from the `target` object itself. The guarantee is freshness per
+candidate only. Every verifier that reads the same candidate receives the same `target` value, so an assessment
+computed for one check and returned again for a different check on that candidate still counts for the second
+check. The SDK does not detect that reuse; each verifier must assess its own check.
 
 **`register_kind(name, check, measure=None, copy=None) -> str`**: registers a kind for the whole process and returns
 its name. Registering a name again returns it unchanged and keeps the first definition. `check(value) -> bool`;
@@ -301,7 +304,7 @@ is the verifier's stated reason for `failed` and `could_not_assess`, and empty o
 | `failed` | A required check returned `False`. |
 | `could_not_assess` | A required check returned `None`. |
 | `missing` | A required check has no assessment from a verifier of the final candidate for this target. |
-| `stale_assessment` | A required check's assessment does not carry the `target` passed to the call that returned it, so it was computed for another candidate. |
+| `stale_assessment` | A required check's assessment does not carry the `target` object passed to the call that returned it (reused or copied). |
 | `raised` | A step raised, or a phase-scoped step returned an exception for this target. |
 | `missing_output` | A phase-scoped step returned `None` for this target. |
 | `invalid_output` | A step returned a value of the wrong kind or port names, or a detector returned an entry that is not a `Mention`. |

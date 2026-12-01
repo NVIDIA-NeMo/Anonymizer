@@ -43,6 +43,10 @@ Rules for the `Assessment`:
 - Build a new `Assessment` in every call, from the `text` and `target` that call received. The `target` value is
   issued for one run and one candidate, so a verdict kept from an earlier call cannot pass a changed candidate: a
   required check reports `stale_assessment` and the target is `not_met`.
+- Return the `Assessment` holding the very `target` object the call received. Freshness is judged by identity, so
+  an assessment that was copied, passed through `pickle`, or built in another process (for example a
+  `ProcessPoolExecutor` worker) is reported `stale_assessment`, by design. The work itself may run elsewhere, but
+  build the `Assessment` in the verifier call from the `target` it received.
 - `reason` is a short code you choose. It is reported for `None` verdicts and on advisories.
 
 ## Require the check, and add an advisory one

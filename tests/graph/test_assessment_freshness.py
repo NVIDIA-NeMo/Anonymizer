@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
 import pytest
@@ -193,3 +197,78 @@ def test_phase_scoped_verifier_carries_each_issued_target() -> None:
     workflow = graph.Workflow("w", (op,), requires=("c",))
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, targets), workflow))
     assert result.protected == {targets[0]: "one", targets[1]: "two"}
+
+
+# Freshness is judged by identity, and that limit is documented (reference.md, ``Assessment``): a fresh verdict counts
+# only while its ``Assessment`` holds the very ``target`` object the call received. The cases below are the review
+# table on #462; the ones that come back stale are the documented limit, not a defect.
+
+
+def _assess(text: str, target: graph.Datum) -> graph.Assessment:
+    """Module level so a process-pool worker can run it."""
+    return graph.Assessment(NAME not in text, target, "name_present")
+
+
+def _protect_with(check: Callable[..., Any], *, phase: bool = False) -> tuple[graph.Datum, graph.ProtectionResult]:
+    scope = graph.GraphScope()
+    target = scope.datum("[NAME] wrote this.")
+    inputs = {"text": "text", "target": "datum"}
+    if phase:
+        op = graph.Operation(
+            "check", check, inputs, {"assessment": "assessment"},
+            scope="phase_scoped", checks=("no_name",), subject=("text",),
+        )  # fmt: skip
+    else:
+        op = graph.Operation.verifier("check", check, inputs, checks=("no_name",), subject=("text",))
+    workflow = graph.Workflow("w", (op,), requires=("no_name",))
+    return target, graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), workflow))
+
+
+@pytest.mark.parametrize(
+    ("through", "qualification", "reasons"),
+    [
+        pytest.param(lambda a: a, "met", (), id="returned-directly"),
+        pytest.param(
+            lambda a: pickle.loads(pickle.dumps(a)), "not_met",
+            (graph.Reason("stale_assessment", "no_name", "check"),), id="pickle-round-trip",
+        ),
+        pytest.param(
+            copy.deepcopy, "not_met", (graph.Reason("stale_assessment", "no_name", "check"),), id="deepcopy",
+        ),
+    ],
+)  # fmt: skip
+def test_fresh_verdict_is_stale_once_copied_documented_limit(
+    through: Callable[[graph.Assessment], graph.Assessment], qualification: str, reasons: tuple[graph.Reason, ...]
+) -> None:
+    """Documented limit: a fresh verdict passed through pickle or deepcopy holds an equal copy of ``target``, not the
+    object the call received, so it is reported ``stale_assessment``. Returned directly, it counts."""
+    target, result = _protect_with(lambda text, target: through(_assess(text, target)))
+    outcome = result.outcome(target)
+    assert (outcome.qualification, outcome.reasons) == (qualification, reasons)
+    assert result.consistent
+
+
+def test_verdict_built_in_a_process_pool_worker_is_stale_documented_limit() -> None:
+    """Documented limit: an ``Assessment`` built in another process holds an unpickled copy of ``target``, so a
+    row-scoped verifier that builds it in a ``ProcessPoolExecutor`` worker reports ``stale_assessment``."""
+    with ProcessPoolExecutor(max_workers=1) as pool:
+        target, result = _protect_with(lambda text, target: pool.submit(_assess, text, target).result())
+    outcome = result.outcome(target)
+    assert (outcome.qualification, outcome.protected) == ("not_met", False)
+    assert outcome.reasons == (graph.Reason("stale_assessment", "no_name", "check"),)
+    assert result.consistent
+
+
+def test_phase_scoped_verdicts_built_in_a_process_pool_are_stale_documented_limit() -> None:
+    """Documented limit: a phase-scoped verifier that builds its assessments in ``ProcessPoolExecutor`` workers gets
+    copies of every ``target`` back, so each target reports ``stale_assessment``."""
+
+    def check(text: tuple[str, ...], target: tuple[graph.Datum, ...]) -> list[graph.Assessment]:
+        return list(pool.map(_assess, text, target))
+
+    with ProcessPoolExecutor(max_workers=1) as pool:
+        target, result = _protect_with(check, phase=True)
+    outcome = result.outcome(target)
+    assert (outcome.qualification, outcome.protected) == ("not_met", False)
+    assert outcome.reasons == (graph.Reason("stale_assessment", "no_name", "check"),)
+    assert result.consistent
