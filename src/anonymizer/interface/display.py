@@ -46,7 +46,7 @@ from anonymizer.engine.schemas import (
     EntityReplacementMapSchema,
     EntitySchema,
 )
-from anonymizer.engine.spans import BY_START, BY_START_END, Span
+from anonymizer.engine.spans import BY_START_END, OUTER_FIRST, Span
 
 logger = logging.getLogger(__name__)
 
@@ -231,7 +231,7 @@ def _build_replaced_entities(
         for entity in original_entities
         if (span := entity.span_in(original_text)) is not None and clear_of_substitutes(span)
     ]
-    standing, _ = Edits.admit(original_text, [*substitutes, *kept], Prefer(BY_START))
+    standing, _ = Edits.admit(original_text, [*substitutes, *kept], Prefer(OUTER_FIRST))
     placed = standing.applied()
     if placed.source != replaced_text:
         return []

@@ -18,7 +18,7 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.postprocess import EntitySpan
 from anonymizer.engine.edits import Edit, Edits, Prefer
 from anonymizer.engine.schemas import EntitiesSchema, EntityReplacementMapSchema
-from anonymizer.engine.spans import BY_START, Span
+from anonymizer.engine.spans import OUTER_FIRST, Span
 
 logger = logging.getLogger("anonymizer")
 
@@ -141,8 +141,10 @@ def replacement_edits(
     """The edits replacement applies to ``text``, and the spans it skips counted per label.
 
     Each ``(start, end, value, label)`` span that is a non-empty range of ``text`` holding its value, and has a
-    substitute, becomes an edit; among edits that overlap, the one that starts first stands (``Prefer(BY_START)``: at
-    one start, the first in input order). Every span that does not stand is counted as skipped under its label."""
+    substitute, becomes an edit; among edits that overlap, the one that starts first stands, and at one start the
+    longer (``Prefer(OUTER_FIRST)``; identical spans keep input order). So of nested spans the outer one stands, as
+    the detect step's ``covered_spans`` keeps it. Every span that does not stand is counted as skipped under its
+    label."""
     by_value_label, by_value = _index_replacements(replacements)
     skipped: Counter[str] = Counter()
     candidates: list[Edit] = []
@@ -163,7 +165,7 @@ def replacement_edits(
             skipped[label or "unknown"] += 1
         else:
             candidates.append(Edit(span, synthetic, label))
-    edits, rejected = Edits.admit(text, candidates, Prefer(BY_START))
+    edits, rejected = Edits.admit(text, candidates, Prefer(OUTER_FIRST))
     skipped.update(r.edit.label or "unknown" for r in rejected)
     return edits, skipped
 
