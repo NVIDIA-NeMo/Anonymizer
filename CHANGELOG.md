@@ -667,3 +667,13 @@ highlight an earlier occurrence of the same string: in `Kim said Bob left` with 
 `Kim`. It also matched the replacement map case-insensitively, which Replace does not. The highlights in the original
 text are unchanged.
 - What to do: nothing.
+
+### PR number pending: the validator's worked example
+
+**A validator response that copies the prompt's worked example no longer decides real candidates.** The worked
+example now uses ids `ex1`–`ex6`, which no request uses, and the prompt says after it that its ids and decisions are not
+part of the answer. Before, the example used `c1`–`c6`, the same ids as real candidates, so a model that copied the
+example answer had its decisions applied to real candidates. Ids outside the request are still ignored with a warning
+that counts them: a response that only copies the example leaves its candidates to the exact-span fallback protection,
+and a response that adds the example to a real answer has its real answer applied.
+- What to do: nothing.

@@ -81,8 +81,8 @@ def test_validator_example_never_keeps_or_reclasses_to_unpermitted_labels(
     decisions = _validation_example_decisions(labels, excluded)
 
     assert all(d["proposed_label"] in permitted for d in decisions.values() if d["decision"] == "reclass")
-    assert decisions["c3"]["decision"] == ("keep" if "age" in permitted else "drop")
-    assert decisions["c4"]["decision"] == ("reclass" if "city" in permitted else "drop")
+    assert decisions["ex3"]["decision"] == ("keep" if "age" in permitted else "drop")
+    assert decisions["ex4"]["decision"] == ("reclass" if "city" in permitted else "drop")
 
 
 @pytest.mark.parametrize("strict", [False, True])
