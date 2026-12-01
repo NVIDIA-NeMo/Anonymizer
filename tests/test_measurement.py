@@ -36,6 +36,7 @@ from anonymizer.config.anonymizer_config import (
     TextRecord,
     TextRecordsInput,
 )
+from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import (
@@ -79,6 +80,7 @@ from anonymizer.measurement import (
     record_run_metadata,
     stage_timer,
 )
+from anonymizer.measurement.metrics.entities import _entity_relaxed_ground_truth_metrics
 from anonymizer.measurement.metrics.rewrite import _output_contains_original_value
 from tests.conftest import stub_run_with_detection
 from tests.detector_results import returns_detector_result
@@ -2217,3 +2219,16 @@ def test_rewrite_llm_call_estimate_skips_rewrite_body_without_entities() -> None
         "rewrite_repair": 0,
         "rewrite_final_judge": 0,
     }
+
+
+def test_a_non_ascii_custom_label_matches_ground_truth_under_the_detection_fold() -> None:
+    """Detection keys a label with ``normalize_entity_label`` (casefold), so a custom ``Straße`` is ``strasse``;
+    measurement folds the ground-truth label the same way, so the two are label-compatible."""
+    detected = [
+        {"value": "Hauptstraße", "label": normalize_entity_label("Straße"), "start_position": 0, "end_position": 11}
+    ]
+    ground_truth = [{"value": "Hauptstraße", "label": "Straße", "start_position": 0, "end_position": 11}]
+
+    metrics = _entity_relaxed_ground_truth_metrics(detected, ground_truth)
+
+    assert metrics["entity_relaxed_label_compatible_gt_found_count"] == 1

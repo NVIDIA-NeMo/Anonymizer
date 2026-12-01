@@ -80,7 +80,8 @@ slice it covers equals its `value` exactly. Each span needs a non-empty `label`:
 another, and one that is not identical to or inside a labelled span fails its record. Spans with identical bounds
 collapse into one, keeping the first labelled span in the detector's order with its label, and a span contained in a
 labelled span gives way to the outer span. Replacement, the Substitute map, rewriting and the result's
-`final_entities` all see the collapsed spans. Any other overlap, and any span that breaks the contract, fails its
+`final_entities` all see the collapsed spans; Rewrite's replacement view also keeps the values of the spans the
+collapse dropped, so its replacement check still counts a dropped value the policy replaces. Any other overlap, and any span that breaks the contract, fails its
 record at the `detect` step with the reason `overlapping_output_ownership`, `mention_out_of_range` (a zero-width span
 counts as out of range), `mention_slice_mismatch` or `mention_unlabelled`. The record is listed in
 `result.failed_records` and left out of the output, and the rest of the run continues.
@@ -111,7 +112,10 @@ Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing 
 must keep `_anonymizer_record_id` on every row it returns. A row with no id, an id that is not an input id, or an id
 returned twice is not released, and each input record that no released row answers fails at the runner's step with
 `unplaced_output`. The rows a runner's `evaluate()` returns are matched by record id only; Anonymizer never matches
-rows by order or text.
+rows by order or text. A Rewrite runner that overrides `run()` receives the detection frame with its spans collapsed
+as above, and a record whose spans cross fails at the `detect` step with `overlapping_output_ownership`. A Replace
+runner whose `run()` forwards to `super().run()` fails a record whose spans break the contract at the `replace` step
+with the same reasons. In both, the other records proceed.
 
 ### Example: standard vs. latent entities
 

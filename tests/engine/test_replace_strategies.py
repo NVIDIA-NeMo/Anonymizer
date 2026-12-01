@@ -90,3 +90,23 @@ def test_typed_and_legacy_rendering_share_overlap_and_fallback_policy(fallback: 
     assert actual[1].targeted_span_count == 3
     assert actual[1].applied_span_count == (2 if fallback else 1)
     assert actual[1].skipped_span_count == (1 if fallback else 2)
+
+
+@pytest.mark.parametrize("inner_first", [True, False], ids=["inner-first", "outer-first"])
+def test_of_nested_replaced_spans_the_outer_one_stands_whatever_the_order(inner_first: bool) -> None:
+    """At one start the outer span stands (``Prefer(OUTER_FIRST)``), as the detect step's ``covered_spans`` keeps it,
+    so no tail of the outer value survives the inner substitute."""
+    inner = EntitySchema(value="Alice", label="first_name", start_position=0, end_position=5)
+    outer = EntitySchema(value="Alice Smith", label="full_name", start_position=0, end_position=11)
+    replacements = [
+        ReplacementEntry(original="Alice", label="first_name", synthetic="Maria"),
+        ReplacementEntry(original="Alice Smith", label="full_name", synthetic="Sam Lee"),
+    ]
+    entities = EntitiesSchema(entities=[inner, outer] if inner_first else [outer, inner])
+
+    replaced, application = apply_replacements_to_spans(
+        "Alice Smith met Bob.", entities, replacements, allow_value_fallback=True
+    )
+
+    assert replaced == "Sam Lee met Bob."
+    assert (application.applied_span_count, application.skipped_span_label_counts) == (1, {"first_name": 1})
