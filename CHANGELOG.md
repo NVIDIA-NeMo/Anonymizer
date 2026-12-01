@@ -455,7 +455,7 @@ These are additions and break nothing.
   results (#319, #385).
 - `Substitute(consistency="record" | "session")`. `"record"` is the default and matches v0.6.0. `"session"` keeps one
   substitute per value across the call through a fresh stable Session, and two values never share one (#319, #394,
-  #403, #NNN).
+  #403, #464).
 - `DetectedSpan`, `DetectorRow`, `DetectorResult`, `FailedRecord`, `InvalidDetectorResultError` and `TEXT_COLUMN`,
   exported from `anonymizer` for custom detectors (#445).
 - `session=` on `run()` and `preview()`, with `Session` from `anonymizer.graph` (#408).
@@ -617,7 +617,7 @@ rendered by the augmentation, validation, latent-detection and entity-coverage p
 model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
 - What to do: nothing.
 
-### #NNN: Substitute session consistency
+### #464: Substitute session consistency
 
 **`Substitute.consistency` takes `"record"` or `"session"`; `"run"` is refused.** `"record"` stays the default.
 `"session"` gives each value, by label and value, one substitute across the call: each `run` or `preview` call starts a
