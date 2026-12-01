@@ -105,7 +105,10 @@ Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing 
 must keep `_anonymizer_record_id` on every row it returns. A row with no id, an id that is not an input id, or an id
 returned twice is not released, and each input record that no released row answers fails at the runner's step with
 `unplaced_output`. The rows a runner's `evaluate()` returns are matched by record id only; Anonymizer never matches
-rows by order or text.
+rows by order or text. A Rewrite runner that overrides `run()` receives the detection frame with its spans collapsed
+as above, and a record whose spans cross fails at the `detect` step with `overlapping_output_ownership`. A Replace
+runner whose `run()` forwards to `super().run()` fails a record whose spans break the contract at the `replace` step
+with the same reasons. In both, the other records proceed.
 
 ### Example: standard vs. latent entities
 
