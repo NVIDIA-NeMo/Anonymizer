@@ -93,6 +93,8 @@ One `<out>/<mode>/run<n>/result.json` per run, plus the run's `artifacts/` direc
 - per row: the id, the output text, the entities as `[value, label, start, end]`, `needs_human_review`, and, on
   builds that have `result.outcome(row)`, the outcome's qualification, terminal and advisories. For Rewrite, the
   entities come from `trace_dataframe`, because the user frame has none;
+- per row, the release decision `protected`: the outcome's `protected`, true when the run released the row's text.
+  A build without it (v0.6.0 and older have no `result.outcome`) records `"unavailable"`, never `false`;
 - the failed records as `[id, step]`.
 
 When `run()` raises, the file keeps the exception type and stack frames. The message goes to stderr only, because
@@ -112,8 +114,11 @@ wherever the records may be kept.
 | text | Substitute or Rewrite output text differs in a way that would otherwise be "changed". |
 
 The fields are the error type, the failed steps, a missing row, the entities, the leaked values, the placeholder
-count, the output, `needs_human_review`, and the outcome's qualification, terminal and advisories. A cell shows the
-strongest verdict among its fields and the fields that have it. Substitute and Rewrite output text is sampled by a
+count, the output, `needs_human_review`, the outcome's qualification, terminal and advisories, and the release
+decision `protected`. A cell shows the strongest verdict among its fields and the fields that have it. A row released
+by one build and withheld by the other reads as a change of `protected` even when every other field matches. Against
+a build that records `protected` as `"unavailable"`, a build that exposes it reads as changed in every row, as the
+outcome fields do; read those fields as missing from the older build, not as a regression. Substitute and Rewrite output text is sampled by a
 model, so it is never "changed"; the checks derived from it (leaked values, placeholder count) are compared instead.
 
 **A per-mode table** of run counts and median wall time.

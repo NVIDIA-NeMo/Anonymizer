@@ -18,6 +18,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import pandas as pd
 import pytest
 
 import anonymizer
@@ -243,3 +244,60 @@ def test_run_rejects_bad_arguments_before_any_run(run_tool: ModuleType, records:
     with pytest.raises(SystemExit):
         run_tool.main([str(records), str(occupied), "--modes", "redact", *models])
     assert not (tmp_path / "out").exists()
+
+
+def _side(protected: Any, repeats: int = 2) -> dict[str, list[dict[str, Any]]]:
+    """One mode's repeats of a single row that differs from another side's only in its release decision."""
+    row = {"id": "a", "output": "[REDACTED] works", "entities": [["Alice", "first_name", 0, 5]],
+           "needs_human_review": None, "qualification": "met", "terminal": "success", "advisories": [],
+           "protected": protected}  # fmt: skip
+    return {"redact": [{"mode": "redact", "run": n, "rows": [dict(row)], "failed": []} for n in range(repeats)]}
+
+
+@pytest.mark.parametrize(("a", "b"), [(True, False), (False, True)])
+def test_compare_reports_a_release_decision_change_as_changed(compare_tool: ModuleType, a: bool, b: bool) -> None:
+    [cell] = compare_tool.compare(_side(a), _side(b))
+    assert cell["verdict"] == "changed (protected)"
+    assert cell["fields"]["protected"] == {"verdict": "changed", "a": [json.dumps(a)], "b": [json.dumps(b)]}
+
+
+def test_compare_calls_a_release_decision_that_varies_across_repeats_noise(compare_tool: ModuleType) -> None:
+    a = _side(True)
+    a["redact"][1]["rows"][0]["protected"] = False
+    [cell] = compare_tool.compare(a, _side(False))
+    assert cell["verdict"] == "noise (protected)"
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_compare_reports_an_unavailable_release_decision_against_an_explicit_one_as_changed(
+    compare_tool: ModuleType, explicit: bool
+) -> None:
+    # An older build exposes no release decision; each side is stable over two runs and the values differ.
+    [cell] = compare_tool.compare(_side("unavailable"), _side(explicit))
+    assert cell["verdict"] == "changed (protected)"
+    assert cell["fields"]["protected"]["a"] == ['"unavailable"']
+
+
+def test_run_records_the_release_decision_or_unavailable(
+    run_tool: ModuleType, builds: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, _ = builds
+    redact = json.loads((a / "redact/run1/result.json").read_text(encoding="utf-8"))
+    assert {type(row["protected"]) for row in redact["rows"]} == {bool}
+    assert any(row["protected"] for row in redact["rows"])
+
+    class OldResult:
+        """A result from a build without ``AnonymizerResult.outcome`` (v0.6.0 and older)."""
+
+        dataframe = pd.DataFrame({"text_replaced": ["[REDACTED]"]})
+        trace_dataframe = dataframe
+        resolved_text_column = "text"
+        failed_records: list[Any] = []
+
+    class OldBuild:
+        def run(self, **kwargs: Any) -> OldResult:
+            return OldResult()
+
+    data = run_tool.TextRecordsInput(records=[run_tool.TextRecord(id="a", text="Alice")])
+    cell = run_tool.run_cell(OldBuild(), run_tool.MODES["redact"](), data)
+    assert cell["rows"][0]["protected"] == "unavailable"

@@ -53,6 +53,8 @@ MODES: dict[str, Callable[[], AnonymizerConfig]] = {
 # User-facing result columns, read by name because the engine's constants are not public and differ by build.
 ENTITIES_COLUMN = "final_entities"
 REVIEW_COLUMN = "needs_human_review"
+# The release decision of a build that does not expose one; distinct from an explicit false.
+UNAVAILABLE = "unavailable"
 
 
 def _json(value: Any) -> Any:
@@ -78,14 +80,19 @@ def _entities(cell: Any) -> list[list[Any]]:
 
 
 def _outcome(result: Any, row: int) -> dict[str, Any]:
-    """The per-row outcome, on builds that have ``AnonymizerResult.outcome``; empty on older ones."""
+    """The per-row outcome, on builds that have ``AnonymizerResult.outcome``.
+
+    ``protected`` is the release decision: true when the run released the row's text. A build that does not expose
+    it (v0.6.0 and older have no ``outcome``) records ``"unavailable"``, which never reads as an explicit false.
+    """
     if not hasattr(result, "outcome"):
-        return {}
+        return {"protected": UNAVAILABLE}
     o = result.outcome(row)
     return {
         "qualification": str(o.qualification),
         "terminal": str(o.terminal),
         "advisories": sorted([a.check, str(a.status)] for a in o.advisories),
+        "protected": _json(getattr(o, "protected", UNAVAILABLE)),
     }
 
 

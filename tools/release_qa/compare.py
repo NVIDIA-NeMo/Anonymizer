@@ -30,7 +30,7 @@ from typing import Any
 
 SAMPLED_TEXT_MODES = {"substitute", "rewrite"}
 FIELDS = ("error", "failed", "missing", "entities", "leaks", "placeholders", "output",
-          "needs_human_review", "qualification", "terminal", "advisories")  # fmt: skip
+          "needs_human_review", "qualification", "terminal", "advisories", "protected")  # fmt: skip
 PLACEHOLDER = re.compile(r"\[SUBSTITUTE_[A-Z0-9_]+\]")
 
 
@@ -71,7 +71,7 @@ def view(cell: dict[str, Any], record_id: str) -> dict[str, Any]:
         "leaks": _leaks(cell["mode"], row),
         "placeholders": len(PLACEHOLDER.findall(output)) if isinstance(output, str) else 0,
         "output": output,
-        **{k: row.get(k) for k in ("needs_human_review", "qualification", "terminal", "advisories")},
+        **{k: row.get(k) for k in ("needs_human_review", "qualification", "terminal", "advisories", "protected")},
     }
 
 
