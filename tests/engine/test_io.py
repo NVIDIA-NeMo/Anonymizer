@@ -425,6 +425,30 @@ def test_anonymizer_input_missing_path_raises_validation_error(tmp_path: Path) -
         AnonymizerInput(source=str(missing_file))
 
 
+def test_anonymizer_input_names_where_a_relative_path_was_looked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "folder.csv").mkdir()
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source="data.csv")
+    assert exc_info.value.errors()[0]["msg"] == (
+        f"Value error, Input path does not exist: data.csv (resolved from the working directory: {tmp_path / 'data.csv'})"
+    )
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source="folder.csv")
+    assert exc_info.value.errors()[0]["msg"] == (
+        "Value error, Input path is not a file: folder.csv "
+        f"(resolved from the working directory: {tmp_path / 'folder.csv'})"
+    )
+
+
+def test_anonymizer_input_names_an_absolute_path_as_given(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source=str(tmp_path / "data.csv"))
+    assert exc_info.value.errors()[0]["msg"] == f"Value error, Input path does not exist: {tmp_path / 'data.csv'}"
+
+
 def test_write_output_creates_parent_directories(stub_dataframe: pd.DataFrame, tmp_path: Path) -> None:
     out_path = tmp_path / "nested" / "deep" / "out.csv"
     write_output(stub_dataframe, out_path)
@@ -560,3 +584,77 @@ def test_read_input_empty_parquet_returns_empty(tmp_path: Path) -> None:
     result = read_input(inp, nrows=5)
     assert len(result.dataframe) == 0
     assert COL_TEXT in result.dataframe.columns
+
+
+def test_read_input_uses_the_id_column_as_the_record_id(tmp_path: Path) -> None:
+    inp = _write_input(pd.DataFrame({"doc_id": [7, 3], "text": ["a", "b"]}), tmp_path, id_column="doc_id")
+    resolved = read_input(inp)
+    assert resolved.dataframe[RECORD_ID_COLUMN].tolist() == ["7", "3"]
+    assert resolved.resolved_id_column == "doc_id"
+
+
+@pytest.mark.parametrize(
+    ("frame", "message"),
+    [
+        (pd.DataFrame({"text": ["a"]}), "not found"),
+        (pd.DataFrame({"doc_id": ["x", None], "text": ["a", "b"]}), "empty values"),
+        (pd.DataFrame({"doc_id": ["x", "x"], "text": ["a", "b"]}), "duplicate ids"),
+    ],
+)
+def test_read_input_rejects_an_unusable_id_column(tmp_path: Path, frame: pd.DataFrame, message: str) -> None:
+    inp = _write_input(frame, tmp_path, id_column="doc_id")
+    with pytest.raises(InvalidInputError, match=message):
+        read_input(inp)
+
+
+def test_read_input_keeps_csv_ids_as_written(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("doc,text\n001,a\n1,b\n", encoding="utf-8")
+    resolved = read_input(AnonymizerInput(source=str(path), id_column="doc"))
+    assert resolved.dataframe[RECORD_ID_COLUMN].tolist() == ["001", "1"]
+    assert resolved.dataframe["doc"].tolist() == ["001", "1"]
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_read_input_refuses_blank_ids(tmp_path: Path, blank: str) -> None:
+    inp = _write_input(pd.DataFrame({"doc": [blank, "x"], "text": ["a", "b"]}), tmp_path, ".parquet", id_column="doc")
+    with pytest.raises(InvalidInputError, match="empty values"):
+        read_input(inp)
+
+
+def test_read_input_refuses_a_whitespace_csv_id(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text('doc,text\n"  ",a\nx,b\n', encoding="utf-8")
+    with pytest.raises(InvalidInputError, match="empty values"):
+        read_input(AnonymizerInput(source=str(path), id_column="doc"))
+
+
+def test_read_input_keeps_csv_ids_that_pandas_reads_as_missing(tmp_path: Path) -> None:
+    """Only the id column is read as written; other columns keep pandas' missing-value reading."""
+    path = tmp_path / "data.csv"
+    path.write_text('doc,text,note\nNA,a,NA\nnull,b,null\nN/A,c,x\nNaN,d,x\n"None",e,x\n', encoding="utf-8")
+    resolved = read_input(AnonymizerInput(source=str(path), id_column="doc"))
+    assert resolved.dataframe[RECORD_ID_COLUMN].tolist() == ["NA", "null", "N/A", "NaN", "None"]
+    assert resolved.dataframe["doc"].tolist() == ["NA", "null", "N/A", "NaN", "None"]
+    assert resolved.dataframe["note"].isna().tolist() == [True, True, False, False, False]
+
+
+@pytest.mark.parametrize("cell", ["", '""'])
+def test_read_input_refuses_an_empty_csv_id(tmp_path: Path, cell: str) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(f"doc,text\n{cell},a\nx,b\n", encoding="utf-8")
+    with pytest.raises(InvalidInputError, match="empty values"):
+        read_input(AnonymizerInput(source=str(path), id_column="doc"))
+
+
+def test_read_input_keeps_parquet_ids_that_csv_would_read_as_missing(tmp_path: Path) -> None:
+    inp = _write_input(pd.DataFrame({"doc": ["NA", "null"], "text": ["a", "b"]}), tmp_path, ".parquet", id_column="doc")
+    assert read_input(inp).dataframe[RECORD_ID_COLUMN].tolist() == ["NA", "null"]
+
+
+def test_read_input_without_an_id_column_keeps_pandas_missing_values(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("doc,text\nNA,a\n001,b\n", encoding="utf-8")
+    resolved = read_input(AnonymizerInput(source=str(path)))
+    assert RECORD_ID_COLUMN not in resolved.dataframe.columns
+    assert resolved.dataframe["doc"].isna().tolist() == [True, False]
