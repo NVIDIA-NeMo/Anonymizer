@@ -31,7 +31,13 @@ from typing import Any
 SAMPLED_TEXT_MODES = {"substitute", "rewrite"}
 FIELDS = ("error", "failed", "missing", "entities", "leaks", "placeholders", "output",
           "needs_human_review", "qualification", "terminal", "advisories", "protected")  # fmt: skip
-PLACEHOLDER = re.compile(r"\[SUBSTITUTE_[A-Z0-9_]+\]")
+# A bracketed [SUBSTITUTE_*] token, or the loose numbered forms the Rewrite placeholder check flags (any case, brackets
+# optional, ``_``, ``-`` or one space between words, separator before the number optional); see ``placeholder_in_text``
+# in src/anonymizer/engine/replace/llm_replace_workflow.py. That check matches only its map's own labels; this has no
+# map, so ordinary text such as "substitute teacher 1" also counts.
+PLACEHOLDER = re.compile(
+    r"\[SUBSTITUTE_[A-Z0-9_]+\]|(?<![^\W_])substitute(?:[_\- ][^\W\d_]+)+[_\- ]?\d+(?!\d)", re.IGNORECASE
+)
 
 
 def load(root: Path) -> dict[str, list[dict[str, Any]]]:
@@ -98,7 +104,8 @@ def compare(side_a: dict[str, list[dict[str, Any]]], side_b: dict[str, list[dict
                 a = [json.dumps(v.get(name), ensure_ascii=False, sort_keys=True) for v in views_a]
                 b = [json.dumps(v.get(name), ensure_ascii=False, sort_keys=True) for v in views_b]
                 verdict = classify(a, b)
-                if verdict == "changed" and name == "output" and mode in SAMPLED_TEXT_MODES:
+                sampled = all(isinstance(v.get(name), str) for v in views_a + views_b)
+                if verdict == "changed" and name == "output" and mode in SAMPLED_TEXT_MODES and sampled:
                     verdict = "text"
                 if verdict != "same":
                     fields[name] = {"verdict": verdict, "a": list(dict.fromkeys(a)), "b": list(dict.fromkeys(b))}
