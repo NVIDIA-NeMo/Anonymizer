@@ -509,7 +509,7 @@ not when the run starts.
 **#419: detector facts are checked privately.** No user-visible change. The detector declaration fields removed from
 `Detect` in #418 were never released.
 
-### #NNN: parse failures name the column's alias
+### #463: parse failures name the column's alias
 
 **A reply that cannot be parsed names its alias.** The failed record's reason names the column and its model alias,
 for example `_augmented_entities (alias gemma-4-26b)`. When the reply stopped at max_tokens, the reason says it was cut
