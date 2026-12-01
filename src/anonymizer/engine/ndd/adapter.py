@@ -82,6 +82,9 @@ _MAX_REASON_CHARS = 500
 # Like the summaries below, these only choose a fixed regex reason; the matched text is never returned.
 _REGEX_CPU_BUDGET_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' timed out after \S+ CPU seconds? ")
 _REGEX_STARVED_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' was starved: ")
+_PARSE_FAILURE_CAUSE = re.compile(r"The model output from .+ could not be parsed into the requested format while .+")
+_MAX_TOKENS_SOLUTION = "The response appears to have been cut off because it reached max_tokens"
+_CONTEXT_WINDOW_SOLUTION = "The response appears to have been cut off because the model context window"
 _CAUSE_LINE = re.compile(r"^\s*\|\s*Cause:\s*(.+)", re.MULTILINE)
 _SOLUTION_LINE = re.compile(r"^\s*\|\s*Solution:\s*(.+)", re.MULTILINE)
 # Task traces retain only strings. Exception text can impersonate even a complete classified error,
@@ -449,6 +452,7 @@ class NddAdapter:
         source_frame = WorkflowSourceFrame.capture(workflow_input_df)
         logger.debug("NDD workflow starting with %d records", len(workflow_input_df))
         col_names = [c.name for c in columns]
+        column_models = _column_models(columns, model_configs)
         logger.debug("NDD workflow column count: %d", len(col_names))
         available_model_aliases = [m.alias for m in model_configs]
         model_aliases = _extract_workflow_model_aliases(columns) or available_model_aliases
@@ -531,6 +535,7 @@ class NddAdapter:
             task_traces=task_traces,
             buffer_size=buffer_size,
             refused=refused,
+            column_models=column_models,
         )
         observed_requests = account.succeeded(output_row_count=len(output_df), failed_record_count=len(failed_records))
         return WorkflowRunResult(
@@ -780,6 +785,7 @@ def _missing_records(
     task_traces: list[_TaskTrace],
     buffer_size: int | None,
     refused: Mapping[int, str] | None = None,
+    column_models: Mapping[str, _ColumnModel] | None = None,
 ) -> list[FailedRecord]:
     """Fail each input row absent from the output, with the cause its own task traces recorded.
 
@@ -788,7 +794,10 @@ def _missing_records(
     """
     refused = refused or {}
     reasons = _failure_reasons_by_position(
-        record_count=len(record_ids), task_traces=task_traces, buffer_size=buffer_size or len(record_ids)
+        record_count=len(record_ids),
+        task_traces=task_traces,
+        buffer_size=buffer_size or len(record_ids),
+        column_models=column_models or {},
     )
     missing = [position for position in range(len(record_ids)) if position not in surviving_positions]
     untraced = [position for position in missing if position not in reasons and position not in refused]
@@ -831,10 +840,14 @@ def _failure_reasons_by_position(
     record_count: int,
     task_traces: list[_TaskTrace],
     buffer_size: int,
+    column_models: Mapping[str, _ColumnModel],
 ) -> dict[int, str]:
     """Map each row position to the reason of its earliest failed column, leaving out columns that later recovered."""
     errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
-    return {position: _failure_reason(next(iter(by_column.values()))) for position, by_column in errors.items()}
+    return {
+        position: _failure_reason(next(iter(by_column.values())), column_models=column_models)
+        for position, by_column in errors.items()
+    }
 
 
 def _unrecovered_errors(
@@ -863,8 +876,12 @@ def _unrecovered_errors(
     return {position: by_column for position, by_column in errors.items() if by_column and position < record_count}
 
 
-def _failure_reason(trace: _TaskTrace) -> str:
-    """Classify untrusted trace text into fixed diagnostics, never echoing the underlying exception message."""
+def _failure_reason(trace: _TaskTrace, *, column_models: Mapping[str, _ColumnModel] | None = None) -> str:
+    """Classify untrusted trace text into fixed diagnostics, never echoing the underlying exception message.
+
+    A parse failure names the column's aliases from ``column_models`` when the column is in it. The column is named as
+    the trace reports it, so a combined rewrite round keeps its ``__iteration_N`` suffix.
+    """
     prefix = f"{_MISSING_RECORD_REASON}: {_trace_attr(trace, 'column')}: "
     if _trace_attr(trace, "column") == COL_REGEX_ENTITIES:
         # Trace strings are untrusted, including custom-validator exceptions.
@@ -893,23 +910,80 @@ def _failure_reason(trace: _TaskTrace) -> str:
     if cause_match is None:
         known = _KNOWN_FAILURE.search(error)
         return f"{prefix}{known.group(0) if known else 'generation failed'}"
+    cause = cause_match.group(1)
     solution_match = _SOLUTION_LINE.search(error)
-    reason = prefix + _summarize_failure(cause_match.group(1), solution_match.group(1) if solution_match else "")
+    solution = solution_match.group(1) if solution_match else ""
+    column = _trace_attr(trace, "column")
+    model = (column_models or {}).get(str(column))
+    if model is not None and _PARSE_FAILURE_CAUSE.fullmatch(cause):
+        reason = f"{_MISSING_RECORD_REASON}: {column} ({model.describe()}): {_parse_failure_summary(solution, model)}"
+    else:
+        reason = prefix + _summarize_failure(cause, solution)
     return reason if len(reason) <= _MAX_REASON_CHARS else f"{reason[: _MAX_REASON_CHARS - 3]}..."
 
 
 def _summarize_failure(cause: str, solution: str) -> str:
-    if re.fullmatch(r"The model output from .+ could not be parsed into the requested format while .+", cause):
-        summary = "The model output could not be parsed into the requested format"
-        if solution.startswith("The response appears to have been cut off because the model context window"):
-            return f"{summary}; Reduce input or schema size, or use a model with a larger context window"
-        if solution.startswith("The response appears to have been cut off because it reached max_tokens"):
-            return f"{summary}; Increase inference_parameters.max_tokens in the model config"
-        return f"{summary}; Simplify or modify the output schema and try again"
+    if _PARSE_FAILURE_CAUSE.fullmatch(cause):
+        return _parse_failure_summary(solution, None)
     for pattern, summary in _SAFE_FAILURE_SUMMARIES.items():
         if re.fullmatch(pattern, cause):
             return summary
     return "generation failed"
+
+
+def _parse_failure_summary(solution: str, model: _ColumnModel | None) -> str:
+    """Summarize a reply that did not parse, with the alias's max_tokens when ``model`` is known.
+
+    DataDesigner gives the max_tokens solution only when the reply's finish_reason was ``length`` (or ``max_tokens``),
+    so only that reply is called cut off at max_tokens.
+    """
+    if solution.startswith(_CONTEXT_WINDOW_SOLUTION):
+        legacy = "Reduce input or schema size, or use a model with a larger context window"
+        detail = " because it was cut off by the model's context window"
+        remedy = "reduce input or schema size, or use a model with a larger context window"
+    elif solution.startswith(_MAX_TOKENS_SOLUTION):
+        legacy = "Increase inference_parameters.max_tokens in the model config"
+        limit = f" {model.max_tokens}" if model is not None and model.max_tokens is not None else ""
+        detail = f" because it was cut off at max_tokens{limit}"
+        remedy = "raise its max_tokens" if model is not None and len(model.aliases) == 1 else "raise their max_tokens"
+    else:
+        legacy = "Simplify or modify the output schema and try again"
+        detail = ""
+        remedy = "simplify or modify the output schema and try again"
+    if model is None:
+        return f"The model output could not be parsed into the requested format; {legacy}"
+    return f"reply could not be parsed into the requested format{detail}; {remedy}"
+
+
+@dataclass(frozen=True)
+class _ColumnModel:
+    """The aliases and shared max_tokens of one model-backed column, for its failure reason."""
+
+    aliases: tuple[str, ...]
+    max_tokens: int | None
+
+    def describe(self) -> str:
+        noun = "alias" if len(self.aliases) == 1 else "aliases"
+        return f"{noun} {', '.join(self.aliases)}"
+
+
+def _column_models(columns: list[ColumnConfigT], model_configs: list[ModelConfig]) -> dict[str, _ColumnModel]:
+    """Each model-backed column's aliases and max_tokens; max_tokens is kept only when every alias shares it."""
+    configs = {config.alias: config for config in model_configs}
+    models: dict[str, _ColumnModel] = {}
+    for column in columns:
+        aliases = tuple(_extract_workflow_model_aliases([column]))
+        if not aliases:
+            continue
+        limits = {
+            getattr(getattr(configs.get(alias), "inference_parameters", None), "max_tokens", None) for alias in aliases
+        }
+        shared = next(iter(limits)) if len(limits) == 1 else None
+        models[column.name] = _ColumnModel(
+            aliases=aliases,
+            max_tokens=shared if isinstance(shared, int) else None,
+        )
+    return models
 
 
 def _extract_workflow_model_aliases(columns: list[ColumnConfigT]) -> list[str]:
