@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from bisect import bisect_right
 from collections import Counter
 from itertools import accumulate
@@ -225,16 +226,19 @@ def _prepare_rewrite_tagged_text(row: dict[str, Any]) -> dict[str, Any]:
     placed = None
     # Ready when every entity to replace has a substitute. Of two overlapping ones the earlier, and at one start the
     # outer, stands (replacement_edits); the other is skipped as Replace skips it, and the substitute that stands
-    # covers it. On Anonymizer's paths a crossing pair never gets here: the detect step fails its record.
+    # covers it. On Anonymizer's paths a crossing pair never gets here: the detect step fails its record. A value to
+    # replace with no span of its own (one the fold put inside an outer span) is covered only when every occurrence
+    # of it lies inside a substitute; otherwise the row is not ready and the replacement check reads the output.
     unique = _unique_replacements(replacements)
-    if replace_pairs <= admitted_pairs and all(_has_substitute(text, e, unique) for e in target_entities.entities):
+    if all(_has_substitute(text, e, unique) for e in target_entities.entities):
         substitutes, _ = replacement_edits(
             text,
             tuple((e.start_position, e.end_position, e.value, e.label) for e in target_entities.entities),
             replacements,
             allow_value_fallback=False,
         )
-        placed = _placed_entities(text, entities, replace_pairs, substitutes)
+        if all(_within_substitutes(text, value, substitutes) for value, _ in replace_pairs - admitted_pairs):
+            placed = _placed_entities(text, entities, replace_pairs, substitutes)
     row[COL_REWRITE_REPLACEMENT_READY] = placed is not None
     if placed is None:
         # Use the original tagged text so the rewrite can protect unresolved entities;
@@ -264,6 +268,15 @@ def _has_substitute(text: str, entity: EntitySchema, unique: dict[tuple[str, str
     its value and label have exactly one substitute in ``unique`` (from ``_unique_replacements``)."""
     span = entity.span_in(text)
     return span is not None and text[span.slice] == entity.value and (entity.value, entity.label) in unique
+
+
+def _within_substitutes(text: str, value: str, substitutes: Edits) -> bool:
+    """Whether ``value`` occurs in ``text`` and every occurrence lies inside one of ``substitutes``."""
+    starts = [match.start() for match in re.finditer(re.escape(value), text)] if value else []
+    return bool(starts) and all(
+        any(edit.span.start <= start and start + len(value) <= edit.span.end for edit in substitutes)
+        for start in starts
+    )
 
 
 def _placed_entities(

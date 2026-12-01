@@ -481,6 +481,10 @@ result:
 - A Replace runner whose `run()` forwards to `super().run()` fails a record whose spans cross, or otherwise break the
   span contract, at `replace` with the detect step's reason (`overlapping_output_ownership` for a crossing pair). The
   other records are replaced. Before, one such record failed the whole batch with `GraphRejection`.
+- Rewrite keeps the values of the spans the collapse drops in its replacement view, on every path. The disposition
+  can then ask to replace an inner value, and the `replacements_applied` check counts it: a record whose rewrite
+  keeps such a value is flagged and `not_met`. Before, the value left the view with its span, and a rewrite that kept
+  it was released as clean. The row stays ready when the outer span's substitute covers every occurrence of the value.
 - `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
   Before, `True` was sliced as 1 and a float raised `TypeError`.
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping

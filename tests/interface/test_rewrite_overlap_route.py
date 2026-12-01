@@ -29,6 +29,7 @@ from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
+    COL_REWRITE_REPLACEMENT_READY,
     COL_TAG_NOTATION,
     COL_TAGGED_TEXT,
     COL_TEXT,
@@ -67,11 +68,15 @@ _KINDS = (
 )
 
 
-def _disposition(prompt: str) -> str:
-    """Each supplied entity's method from ``_METHOD``, by the id the prompt gives it."""
-    supplied = re.findall(
+def _supplied(prompt: str) -> list[tuple[str, str]]:
+    """The (id, label) of each entity the disposition prompt supplies."""
+    return re.findall(
         r"""\{["']id["']: (\d+), ["']label["']: ["']([a-z_]+)["']""", "\n".join(_strings(json.loads(prompt)))
     )
+
+
+def _disposition(prompt: str) -> str:
+    """Each supplied entity's method from ``_METHOD``, by the id the prompt gives it."""
     entries = [
         {
             "id": int(i),
@@ -79,7 +84,7 @@ def _disposition(prompt: str) -> str:
             "protection_method_suggestion": _METHOD[label],
             "low_sensitivity_reason": None,
         }
-        for i, label in supplied
+        for i, label in _supplied(prompt)
     ]
     return json.dumps({"sensitivity_disposition": entries})
 
@@ -241,13 +246,19 @@ def test_a_replaced_entity_nested_in_another_gives_way_to_the_outer_one(
 
 
 @pytest.mark.parametrize("mode", ["staged", "combined"])
-def test_the_rewriter_sees_the_outer_entity_of_a_nested_pair(
+def test_a_folded_value_to_replace_that_the_rewrite_keeps_is_flagged(
     tmp_path: Path, prompts: dict[str, list[str]], mode: str
 ) -> None:
-    """With the city to generalize, nothing is replaced and the rewriter gets the whole city span tagged."""
+    """The fold drops the first name's span, but its value stays in the view the disposition and the replacement
+    check read. The disposition replaces it, but the city around it is only generalized, so no substitute covers it
+    and the row is not ready. The rewriter copies the original and the judge sees no leak: the replacement check finds
+    "Alice Smith" in the output, so the record is flagged, not released as clean."""
     result = _run(tmp_path, mode)
 
     assert result.failed_records == []
-    (prompt,) = prompts["rewriter"]
-    assert "<city>Alice Smith met</city> a colleague." in prompt
-    assert "first_name" not in prompt
+    (disposition,) = prompts["disposition"]
+    assert sorted(label for _, label in _supplied(disposition)) == ["city", "first_name"]
+    row = result.dataframe.iloc[0]
+    assert row["text_rewritten"] == "Alice Smith met a colleague."
+    assert row["needs_human_review"]
+    assert not result.trace_dataframe.iloc[0][COL_REWRITE_REPLACEMENT_READY]

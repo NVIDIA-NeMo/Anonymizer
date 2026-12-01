@@ -663,6 +663,24 @@ def test_prepare_rewrite_tagged_text_keeps_the_outer_of_two_overlapping_replaced
     assert result[COL_REWRITE_TAGGED_TEXT] == "[[Sam|person]] met Bob"
 
 
+@pytest.mark.parametrize(("city", "ready"), [("replace", True), ("generalize", False)])
+def test_prepare_rewrite_tagged_text_covers_a_folded_value_only_inside_a_substitute(city: str, ready: bool) -> None:
+    """The fold keeps a dropped span's value in the view, so the disposition can ask to replace a value with no span of
+    its own. The row is ready only when the substitute of the span around it covers every occurrence."""
+    text = "Alice Smith met a colleague."
+    row = _overlap_row(text, [("Alice Smith met", "city", 0)], ("Alice Smith met", "city", "Syn1f4223"))
+    row[COL_REPLACEMENT_MAP]["replacements"].append(
+        {"original": "Alice Smith", "label": "first_name", "synthetic": "Syn8ae10d"}
+    )
+    row[COL_REWRITE_DISPOSITION_BLOCK] = [
+        {"entity_value": "Alice Smith met", "entity_label": "city", "protection_method_suggestion": city},
+        {"entity_value": "Alice Smith", "entity_label": "first_name", "protection_method_suggestion": "replace"},
+    ]
+    result = _prepare_rewrite_tagged_text(row)
+    assert result[COL_REWRITE_REPLACEMENT_READY] is ready
+    assert result[COL_REWRITE_BASELINE_TEXT] == ("Syn1f4223 a colleague." if ready else None)
+
+
 def test_prepare_rewrite_tagged_text_keeps_an_empty_range_as_an_insertion() -> None:
     row = {
         COL_TEXT: "Alice met Bob",

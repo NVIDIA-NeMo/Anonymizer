@@ -342,8 +342,9 @@ def test_collapsed_rows_keep_the_detectors_encoding_in_rewrite(tmp_path: Path) -
     # The rewrite stages' seed keeps every row's entities: no cell is encoded twice.
     seed = select_seed_cols(frame, [COL_FINAL_ENTITIES, COL_ENTITIES_BY_VALUE])
     assert [_spans(cell) for cell in seed[COL_FINAL_ENTITIES]] == [KEPT["nested_inner_first"], control]
+    # The collapsed "Alice" stays in the view, so the disposition and the replacement check still see it.
     assert [_requested_pairs(cell) for cell in seed[COL_ENTITIES_BY_VALUE]] == [
-        {("Alice Smith", "full_name"), ("Paris", "city")},
+        {("Alice", "first_name"), ("Alice Smith", "full_name"), ("Paris", "city")},
         {("Bob Jones", "full_name"), ("Rome", "city")},
     ]
 
@@ -748,8 +749,9 @@ def test_a_detector_without_a_by_value_column_completes_whatever_its_rows(
 @pytest.mark.parametrize("extra", ["occurs", "absent"])
 @pytest.mark.parametrize("shape", ["good", "nested"])
 def test_a_by_value_view_keeps_the_extra_pairs_that_occur_in_the_text(shape: str, extra: str, tmp_path: Path) -> None:
-    """A row with spans gets the view of its kept spans plus every detector pair whose value occurs in its text. A
-    pair whose value does not occur is dropped, so the rewrite's deterministic replacements stay ready."""
+    """A row with spans gets the view of its kept spans and of the spans the collapse dropped, plus every detector
+    pair whose value occurs in its text. A pair whose value does not occur is dropped, so the rewrite's deterministic
+    replacements stay ready; a dropped span's value lies inside the kept span's substitute, so it does not stop them."""
     entities = [NAME, CITY] if shape == "good" else SHAPES["nested_inner_first"][0]
     pair = ("lives", "other") if extra == "occurs" else ("Zurich", "city")
     view = _build_entities_by_value({"entities": [NAME, CITY]})
@@ -771,7 +773,10 @@ def test_a_by_value_view_keeps_the_extra_pairs_that_occur_in_the_text(shape: str
     anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=AnonymizerInput(source=str(source)))
 
     row = frames[0].to_dict("records")[0]
-    assert _requested_pairs(row[COL_ENTITIES_BY_VALUE]) == KEPT_PAIRS | ({pair} if extra == "occurs" else set())
+    folded = {("Alice", "first_name")} if shape == "nested" else set()
+    assert _requested_pairs(row[COL_ENTITIES_BY_VALUE]) == KEPT_PAIRS | folded | (
+        {pair} if extra == "occurs" else set()
+    )
     if extra == "absent":
         pairs = _requested_pairs(row[COL_ENTITIES_BY_VALUE])
         prepared = _prepare_rewrite_tagged_text(
@@ -1286,14 +1291,15 @@ def test_a_collapsed_spans_value_outside_the_kept_spans_is_reported(view: str, m
 
 @pytest.mark.parametrize("mode", ["redact", "rewrite"])
 def test_a_collapsed_spans_value_inside_a_kept_span_is_not_added(mode: str, tmp_path: Path) -> None:
-    """ "Smith" occurs only inside the kept "Alice Smith": it is protected by that span and adds nothing."""
+    """ "Smith" occurs only inside the kept "Alice Smith": it is protected by that span and adds no span. Rewrite keeps
+    its value in the view, so the disposition and the replacement check still see it."""
     text = "Alice Smith met Bob."
     spans = [_at(text, "Alice Smith", "full_name"), _at(text, "Smith", "last_name"), _at(text, "Bob", "first_name")]
     result, frames = _one_row_run(tmp_path, text, spans, None, mode)
 
     assert result.failed_records == []
     if mode == "rewrite":
-        assert _seed_values(frames) == {"Alice Smith", "Bob"}
+        assert _seed_values(frames) == {"Alice Smith", "Smith", "Bob"}
 
 
 def test_an_unspanned_value_is_named_in_the_failure_log(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

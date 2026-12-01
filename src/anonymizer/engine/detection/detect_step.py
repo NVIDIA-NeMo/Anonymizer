@@ -95,6 +95,14 @@ def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, r
         return _RowCheck(RowDetections(record_id, EntitiesSchema()), malformed=True)
     returned = list(entities.entities)  # before the collapse: a dropped span's value counts too
     covered = covered_spans(datum, entities)
+    # For Rewrite (``"release"``) a dropped span's value stays in the view, so the disposition and the replacement
+    # check still see it: a value to replace that the fold put inside an outer span is caught if the output keeps it.
+    # Replace replaces the outer span, which holds the value.
+    folded = tuple(
+        (e.value, (e.label,))
+        for i, e in enumerate(returned)
+        if i in covered and e.value and e.label and repeats is RepeatHandling.RELEASE
+    )
     if covered:
         entities = EntitiesSchema(entities=[e for i, e in enumerate(entities.entities) if i not in covered])
     sound = not mention_problem(accepted_mentions(datum, entities))
@@ -116,7 +124,7 @@ def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, r
     # added span absorbed keeps its value: the Substitute map is asked for every value the base asked for, so a model
     # that maps only an inner value (a card's last four digits) can still complete the map. Rewrite adds no spans, so
     # for it ``detected`` is the kept set.
-    extras = _extra_pairs(datum.text, detected, listed, raw) + tuple((e.value, (e.label,)) for e in absorbed)
+    extras = _extra_pairs(datum.text, detected, listed, raw) + tuple((e.value, (e.label,)) for e in absorbed) + folded
     unspanned = (
         repeats is not RepeatHandling.RELEASE and sound and bool(values_outside_spans(datum.text, entities, values))
     )
