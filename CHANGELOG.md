@@ -668,7 +668,7 @@ highlight an earlier occurrence of the same string: in `Kim said Bob left` with 
 text are unchanged.
 - What to do: nothing.
 
-### PR number pending: the validator's worked example
+### #467: the validator's worked example
 
 **A validator response that copies the prompt's worked example no longer decides real candidates.** The worked
 example now uses ids `ex1`–`ex6`, which no request uses, and the prompt says after it that its ids and decisions are not
