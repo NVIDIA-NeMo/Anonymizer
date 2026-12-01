@@ -61,6 +61,7 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
+from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
 from anonymizer.engine.detection.entity_label_examples import resolve_entity_label_config
 from anonymizer.engine.detection.result import place_detection_frame, render_detector_result, validate_detector_result
@@ -1245,10 +1246,12 @@ class Anonymizer:
                 strict_entity_protection=config.rewrite.strict_entity_protection,
             )
             if rewrite_runner.__class__.run not in (RewriteWorkflow.run, CombinedRewriteWorkflow.run):
-                # A caller's runner overrides run(): detect, then call that override with the detection frame.
+                # A caller's runner overrides run(): detect, fold the spans as the detect step does (a crossing pair
+                # fails its record), then call that override with the detection frame.
                 detection_result = detect(input_df)
                 detection_elapsed = time.perf_counter() - t0
-                detected_df, detection_failures = detection_result.dataframe, list(detection_result.failed_records)
+                detected_df, crossing = fold_detection_frame(detection_result.dataframe)
+                detection_failures = [*detection_result.failed_records, *crossing]
                 t0 = time.perf_counter()
                 logger.info("✏️ Running rewrite pipeline")
                 rewrite_result = rewrite_runner.run(detected_df, **rewrite_options)

@@ -223,8 +223,9 @@ def _prepare_rewrite_tagged_text(row: dict[str, Any]) -> dict[str, Any]:
     row[COL_REPLACEMENT_APPLICATION] = metrics
     admitted_pairs = {(entity.value, entity.label) for entity in target_entities.entities}
     placed = None
-    # Ready when every entity to replace has a substitute. One that overlaps another, replaced first, is skipped as
-    # Replace skips it: the substitute that stands covers it.
+    # Ready when every entity to replace has a substitute. Of two overlapping ones the earlier, and at one start the
+    # outer, stands (replacement_edits); the other is skipped as Replace skips it, and the substitute that stands
+    # covers it. On Anonymizer's paths a crossing pair never gets here: the detect step fails its record.
     unique = _unique_replacements(replacements)
     if replace_pairs <= admitted_pairs and all(_has_substitute(text, e, unique) for e in target_entities.entities):
         substitutes, _ = replacement_edits(

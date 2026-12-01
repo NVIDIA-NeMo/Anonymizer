@@ -68,13 +68,18 @@ _KINDS = (
 
 
 def _disposition(prompt: str) -> str:
-    """Each label's method from ``_METHOD``, by the order the prompt lists the labels."""
-    order = sorted(
-        _METHOD, key=lambda label: prompt.find(f'"{label}"') if f'"{label}"' in prompt else prompt.find(label)
+    """Each supplied entity's method from ``_METHOD``, by the id the prompt gives it."""
+    supplied = re.findall(
+        r"""\{["']id["']: (\d+), ["']label["']: ["']([a-z_]+)["']""", "\n".join(_strings(json.loads(prompt)))
     )
     entries = [
-        {"id": i, "sensitivity": "high", "protection_method_suggestion": _METHOD[label], "low_sensitivity_reason": None}
-        for i, label in enumerate(order, start=1)
+        {
+            "id": int(i),
+            "sensitivity": "high",
+            "protection_method_suggestion": _METHOD[label],
+            "low_sensitivity_reason": None,
+        }
+        for i, label in supplied
     ]
     return json.dumps({"sensitivity_disposition": entries})
 
@@ -89,7 +94,7 @@ def _strings(value: object) -> list[str]:
 
 def _copy_tagged_input(prompt: str) -> str:
     """The rewriter's reply: the line of its prompt that holds the record, with every tag stripped."""
-    line = next(line for line in _strings(json.loads(prompt)) if "met a colleague." in line)
+    line = next(line for line in _strings(json.loads(prompt)) if "a colleague." in line and "</" in line)
     return json.dumps({"rewritten_text": re.sub(r"</?[a-z_]+>", "", line).strip()})
 
 
@@ -219,18 +224,30 @@ def _run(tmp_path: Path, mode: str) -> Any:
     return anonymizer.run(config=config, data=AnonymizerInput(source=str(path), text_column="text"))
 
 
-@pytest.mark.parametrize("city", ["generalize", "replace"])
 @pytest.mark.parametrize("mode", ["staged", "combined"])
-def test_a_substitution_nested_in_another_entity_is_kept(
-    tmp_path: Path, prompts: dict[str, list[str]], monkeypatch: pytest.MonkeyPatch, mode: str, city: str
+def test_a_replaced_entity_nested_in_another_gives_way_to_the_outer_one(
+    tmp_path: Path, prompts: dict[str, list[str]], monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """The first name's substitute stands whether the city around it is generalized or replaced too: two overlapping
-    replaced entities at one start give the first in input order, as Replace does."""
-    monkeypatch.setitem(_METHOD, "city", city)
+    """The run folds the spans as the detect step does: of the first name inside the city, the city stays, and its
+    substitute replaces the whole span, with no tail of the inner one left."""
+    monkeypatch.setitem(_METHOD, "city", "replace")
 
     result = _run(tmp_path, mode)
 
     assert result.failed_records == []
     row = result.dataframe.iloc[0]
-    assert row["text_rewritten"] == "Syn8ae10d met a colleague."
+    assert row["text_rewritten"] == "Syn1f4223 a colleague."
     assert not row["needs_human_review"]
+
+
+@pytest.mark.parametrize("mode", ["staged", "combined"])
+def test_the_rewriter_sees_the_outer_entity_of_a_nested_pair(
+    tmp_path: Path, prompts: dict[str, list[str]], mode: str
+) -> None:
+    """With the city to generalize, nothing is replaced and the rewriter gets the whole city span tagged."""
+    result = _run(tmp_path, mode)
+
+    assert result.failed_records == []
+    (prompt,) = prompts["rewriter"]
+    assert "<city>Alice Smith met</city> a colleague." in prompt
+    assert "first_name" not in prompt

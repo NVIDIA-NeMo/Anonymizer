@@ -19,13 +19,14 @@ from typing import Any, NewType, cast
 
 import pandas as pd
 
-from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, RECORD_ID_COLUMN
+from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, _build_entities_by_value
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
     DATUM,
     MENTIONS,
     Datum,
+    GraphScope,
     Mention,
     Operation,
     Refusal,
@@ -34,8 +35,8 @@ from anonymizer.engine.graph_core.authoring import (
 )
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
-from anonymizer.engine.protection_policy import FailureReason, RepeatHandling
-from anonymizer.engine.row_partitioning import resolve_source_positions
+from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
+from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema
 from anonymizer.engine.schemas.detection import EntitySchema
 from anonymizer.engine.schemas.shared import to_python
@@ -247,6 +248,44 @@ def covered_spans(datum: Datum, entities: EntitiesSchema) -> set[int]:
         elif mentions[i].label:
             reach = mentions[i].end
     return covered
+
+
+def fold_detection_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
+    """The detect step's span rule over a detection frame that did not pass the step: a Rewrite runner that overrides
+    ``run()`` receives the frame as detected.
+
+    Each row loses the spans ``covered_spans`` drops, so of nested spans the outer labelled one stays, and its
+    by-value view is rebuilt as the step rebuilds it (``_with_entities``). A row whose sound spans still overlap (a
+    crossing pair) fails at ``detect`` with ``overlapping_output_ownership`` and is left out of the returned frame.
+    Other span problems are left as the frame holds them. A row whose entities payload does not parse is left as it
+    is."""
+    scope = GraphScope()
+    texts = frame[COL_TEXT] if COL_TEXT in frame.columns else repeat("", len(frame))
+    raw_entities = frame[COL_FINAL_ENTITIES] if COL_FINAL_ENTITIES in frame.columns else repeat({}, len(frame))
+    by_value = frame[COL_ENTITIES_BY_VALUE] if COL_ENTITIES_BY_VALUE in frame.columns else repeat(None, len(frame))
+    ids = [RecordId(str(i)) for i in frame[RECORD_ID_COLUMN]]
+    datums = [scope.datum(cell_text(text)) for text in texts]
+    found = [
+        _check_row(datum, record_id, raw, listed, RepeatHandling.RELEASE)
+        for datum, record_id, raw, listed in zip(datums, ids, raw_entities, by_value)
+    ]
+    crossing = {
+        row
+        for row, (datum, check) in enumerate(zip(datums, found))
+        if not check.malformed
+        and mention_problem(m for m in accepted_mentions(datum, check.detections.entities) if not mention_problem((m,)))
+    }
+    covered = {row: set(check.covered) for row, check in enumerate(found) if check.covered and row not in crossing}
+    if covered:
+        extras = {row: found[row].detections.extras for row in covered}
+        frame = _with_entities(frame, covered, extras=extras)
+    failed = [
+        FailedRecord(ids[row], FailureStep.DETECT.value, FailureReason.OVERLAPPING_OUTPUT_OWNERSHIP.value)
+        for row in sorted(crossing)
+    ]
+    if crossing:
+        frame = frame.iloc[[row for row in range(len(frame)) if row not in crossing]].reset_index(drop=True)
+    return frame, failed
 
 
 def _with_entities(

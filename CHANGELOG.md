@@ -465,11 +465,15 @@ These are not on the #319 branch yet. Each lands with its change.
 
 **Five places that rebuild a text from replacement spans now follow one rule**: local replacement, tagged text for
 prompts, the `verify-patches` check and Rewrite's baseline use `anonymizer.engine.edits`, and `assemble_regions` keeps
-its own copy of the rule, since the graph package imports nothing outside itself. Three inputs give a different
+its own copy of the rule, since the graph package imports nothing outside itself. These inputs give a different
 result:
 - A tag whose range is not in the text is dropped from the tagged text a prompt sees. Before, a tag past the end was
   appended empty, a tag reaching past the end swallowed the tail, and an inverted range repeated text. Built-in
   detection never produces such a range; a custom detector's or runner override's entity can.
+- A Rewrite runner that overrides `run()` now gets the spans the detect step keeps, as `run_with_detection` does: of
+  nested spans the outer labelled one stays, and a record whose spans cross fails at `detect` with
+  `overlapping_output_ownership` while the other records proceed. Before, it got every span as detected, and a
+  replaced entity inside another one could leave the outer value's tail, or send the original text to the rewriter.
 - Where replaced spans still overlap (a direct caller of the replace helpers), the outer one stands at a shared start
   (`Prefer(OUTER_FIRST)`), and a replaced entity's substitute always stands in the text the rewrite sees. Before, the
   first in input order stood, and another entity's tag was placed by a running offset and could land on the wrong
