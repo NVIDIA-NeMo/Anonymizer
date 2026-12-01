@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -30,6 +30,8 @@ from data_designer.config.seed import SamplingStrategy
 from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.utils.constants import TRACE_COLUMN_POSTFIX
 from data_designer.config.utils.trace_type import TraceType
+from data_designer.engine.models.errors import ModelGenerationValidationFailureError
+from data_designer.interface.errors import DataDesignerGenerationError
 
 from anonymizer.config.regex import REGEX_WALL_CEILING_FACTOR
 from anonymizer.engine.constants import COL_REGEX_ENTITIES, RECORD_ID_COLUMN
@@ -567,28 +569,50 @@ class NddAdapter:
         for column in columns:
             config_builder.add_column(_normalize_column_for_data_designer(column))
 
+        builders: list[Any] = []
         with (
             self._run_lock,
             usage_probe,
             _temporary_dd_task_trace(self._data_designer, collector=collector),
             source_frame.bind_generators(self._data_designer),
+            _captured_builders(self._data_designer, builders),
             run_stop(stop) as refusals,
         ):
-            if preview_num_records is None:
-                run_results = self._data_designer.create(
-                    config_builder,
-                    num_records=len(source_frame.dataframe),
-                    dataset_name=workflow_name,
-                )
-                task_traces = _task_traces_from_result(run_results)
-                output_df = run_results.load_dataset()
-            else:
-                preview_results = self._data_designer.preview(config_builder, num_records=record_count)
-                task_traces = _task_traces_from_result(preview_results)
-                if preview_results.dataset is None:
-                    output_df = _empty_output(source_frame.dataframe, columns)
+            try:
+                if preview_num_records is None:
+                    run_results = self._data_designer.create(
+                        config_builder,
+                        num_records=len(source_frame.dataframe),
+                        dataset_name=workflow_name,
+                    )
+                    task_traces = _task_traces_from_result(run_results)
+                    output_df = run_results.load_dataset()
                 else:
-                    output_df = preview_results.dataset
+                    preview_results = self._data_designer.preview(config_builder, num_records=record_count)
+                    task_traces = _task_traces_from_result(preview_results)
+                    if preview_results.dataset is None:
+                        output_df = _empty_output(source_frame.dataframe, columns)
+                    else:
+                        output_df = preview_results.dataset
+            except DataDesignerGenerationError as exc:
+                traces = _traces_if_every_row_unparsed(
+                    exc,
+                    builders[-1] if len(builders) == 1 else None,
+                    record_count=record_count,
+                    buffer_size=record_count
+                    if preview_num_records is not None
+                    else _run_buffer_size(self._data_designer) or record_count,
+                )
+                if traces is None:
+                    raise
+                # Every row was dropped because its model reply could not be parsed: each row fails on its own.
+                logger.warning(
+                    "All %d record(s) in '%s' failed because their model replies could not be parsed into the "
+                    "requested format; each is listed as a failed record.",
+                    record_count,
+                    workflow_name,
+                )
+                task_traces, output_df = traces, _empty_output(source_frame.dataframe, columns)
             # A refused row completed in DataDesigner with empty cells; it is listed, not returned.
             output_df, source_positions = source_frame.project(output_df, requested=record_count, excluded=refusals)
         return output_df, source_positions, task_traces, refusals
@@ -682,6 +706,66 @@ class NddAdapter:
         row_data = {**row.to_dict(), "__row_idx__": row.name}
         serialized = json.dumps(row_data, default=str, sort_keys=True, separators=(",", ":"))
         return uuid.uuid5(uuid.NAMESPACE_URL, serialized).hex
+
+
+# DataDesigner's cause line for a model reply that did not parse into the requested format.
+_UNPARSED_OUTPUT_CAUSE = re.compile(r"The model output from .+ could not be parsed into the requested format while .+")
+
+
+@contextmanager
+def _captured_builders(data_designer: Any, builders: list[Any]) -> Generator[None]:
+    """Append each dataset builder this run's ``create`` or ``preview`` makes to ``builders``."""
+    if not callable(getattr(data_designer, "_create_dataset_builder", None)):
+        yield
+        return
+
+    def capture(original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        builder = original(*args, **kwargs)
+        builders.append(builder)
+        return builder
+
+    with designer_hook(data_designer, "_create_dataset_builder", capture):
+        yield
+
+
+def _traces_if_every_row_unparsed(
+    exc: DataDesignerGenerationError, builder: Any | None, *, record_count: int, buffer_size: int
+) -> list[_TaskTrace] | None:
+    """The run's task traces when ``exc`` reports a run whose every row was dropped because a model reply could not be
+    parsed into the requested format (for example a reply cut off at max_tokens); otherwise None, and ``exc`` stands
+    as a failure of the whole workflow.
+
+    DataDesigner drops a row whose task fails with a non-retryable error and raises only when no row is left, naming
+    the first such error as the cause. That raise is a row-level outcome only when all of these hold:
+
+    - its cause is the builder's first non-retryable error and is a ``ModelGenerationValidationFailureError``: the
+      model answered and the answer was unusable, which is a property of that row's reply;
+    - the builder wrote no record and did not stop early (an early stop is DataDesigner judging the run unhealthy);
+    - the task traces record an unrecovered failure for every requested row, and every such failure is an unparsed
+      model reply.
+
+    Anything else raises as before: configuration and build errors, connection and auth errors, rate limits,
+    an early shutdown, a mix of causes, or a run without task traces.
+    """
+    cause = exc.__cause__
+    if builder is None or not isinstance(cause, ModelGenerationValidationFailureError):
+        return None
+    if (
+        getattr(builder, "first_non_retryable_error", None) is not cause
+        or getattr(builder, "actual_num_records", None) != 0
+        or getattr(builder, "early_shutdown", True)
+    ):
+        return None
+    task_traces = _task_traces_from_result(builder)
+    errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
+    if set(errors) != set(range(record_count)):
+        return None
+    for by_column in errors.values():
+        for trace in by_column.values():
+            cause_line = _CAUSE_LINE.search(str(_trace_attr(trace, "error") or ""))
+            if cause_line is None or not _UNPARSED_OUTPUT_CAUSE.fullmatch(cause_line.group(1)):
+                return None
+    return task_traces
 
 
 def _empty_output(frame: pd.DataFrame, columns: list[ColumnConfigT]) -> pd.DataFrame:

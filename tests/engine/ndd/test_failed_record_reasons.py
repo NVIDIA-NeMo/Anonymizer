@@ -19,7 +19,9 @@ from data_designer.config.column_configs import CustomColumnConfig, ExpressionCo
 from data_designer.config.column_types import ColumnConfigT
 from data_designer.config.models import ModelConfig
 from data_designer.config.run_config import RunConfig
+from data_designer.engine.models.errors import ModelAuthenticationError, ModelGenerationValidationFailureError
 from data_designer.interface.data_designer import DataDesigner
+from data_designer.interface.errors import DataDesignerGenerationError
 from pydantic import BaseModel
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
@@ -30,6 +32,7 @@ from anonymizer.engine.constants import COL_REGEX_ENTITIES, COL_TEXT
 from anonymizer.engine.detection import regex_detection
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
 from anonymizer.engine.detection.regex_detection import resolve_regex_rules
+from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.ndd import adapter
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, NddAdapter, WorkflowRunResult
 from anonymizer.engine.workflow_columns.detection.config import RegexDetectionConfig
@@ -86,6 +89,8 @@ def _run(
     columns: list[ColumnConfigT] | None = None,
     run_config: RunConfig | None = None,
     collector: bool = False,
+    preview_num_records: int | None = None,
+    health_check: bool = True,
 ) -> tuple[pd.DataFrame, WorkflowRunResult]:
     with stub_provider(script) as provider:
         data_designer = DataDesigner(
@@ -97,9 +102,12 @@ def _run(
         with _measurement(tmp_path, enabled=collector):
             result = adapter.run_workflow(
                 df,
-                model_configs=[ModelConfig(alias="m", model=_MODEL, provider="stub")],
+                model_configs=[
+                    ModelConfig(alias="m", model=_MODEL, provider="stub", skip_health_check=not health_check)
+                ],
                 columns=columns or _columns(_COLUMN),
                 workflow_name="probe",
+                preview_num_records=preview_num_records,
             )
     return adapter._attach_record_ids(df), result
 
@@ -616,3 +624,182 @@ def test_known_failure_allowlist_keeps_only_offsets_and_length() -> None:
 
     assert known is not None
     assert known.group(0) == "Detector entity span [56, 66) ends past the source text of length 64"
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["create", "preview"])
+@pytest.mark.parametrize("count", [1, 3])
+def test_cut_off_on_every_row_fails_each_row_instead_of_the_workflow(tmp_path: Path, count: int, preview: bool) -> None:
+    """A batch whose every reply is cut off, a single-record batch included, fails its rows as a partial batch does."""
+    df = _inputs(count, bad=set(range(count)))
+
+    tagged, result = _run(tmp_path, _fail_marked_rows, df, preview_num_records=count if preview else None)
+
+    reasons = _reasons_by_position(tagged, result)
+    assert sorted(reasons) == list(range(count))
+    for reason in reasons.values():
+        assert reason.startswith(f"{_PREFIX}: {_COLUMN}")
+        assert "could not be parsed into the requested format" in reason
+        assert "max_tokens" in reason
+    assert result.dataframe.empty
+    assert _COLUMN in result.dataframe.columns
+    assert result.source_positions == ()
+
+
+def test_cut_off_on_every_row_mixed_with_another_cause_still_fails_the_workflow(tmp_path: Path) -> None:
+    """One row is cut off and the other is refused by the provider: whichever fails first, the run raises."""
+    df = _inputs(2, bad={0})
+
+    def script(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
+        return _echo_when_failing(prompt) or (401, "invalid api key", "")
+
+    with pytest.raises(AnonymizerWorkflowError, match="could not be parsed|invalid or expired"):
+        _run(tmp_path, script, df, run_config=RunConfig(disable_early_shutdown=True), health_check=False)
+
+
+_UNPARSED_TRACE_ERROR = (
+    "  |----------\n  | Cause: The model output from 'stub-model' could not be parsed into the requested format "
+    "while running generation.\n  | Solution: The response appears to have been cut off because it reached "
+    "max_tokens.\n  |----------"
+)
+_AUTH_TRACE_ERROR = (
+    "  |----------\n  | Cause: The API key provided for model 'stub-model' was found to be invalid or expired "
+    "while running generation.\n  |----------"
+)
+
+
+def _all_rows_dropped(trace_errors: list[str]) -> tuple[DataDesignerGenerationError, Mock]:
+    """A zero-record raise whose cause is an unparsed reply, with one failed trace per row carrying ``trace_errors``."""
+    cause = ModelGenerationValidationFailureError(_UNPARSED_TRACE_ERROR)
+    builder = Mock(first_non_retryable_error=cause, actual_num_records=0, early_shutdown=False)
+    builder.task_traces = [
+        {"column": _COLUMN, "row_group": 0, "row_index": index, "status": "error", "error": error}
+        for index, error in enumerate(trace_errors)
+    ]
+    exc = DataDesignerGenerationError("zero records")
+    exc.__cause__ = cause
+    return exc, builder
+
+
+def test_all_rows_unparsed_is_row_level_only_when_every_row_failed_that_way() -> None:
+    """The classifier itself, without scheduling order: a second row refused by the provider keeps the raise."""
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) == builder.task_traces
+
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _AUTH_TRACE_ERROR])
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR])
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    builder.early_shutdown = True
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    builder.actual_num_records = 1
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    # The raise names an unparsed reply that is not the run's first non-retryable error.
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    builder.first_non_retryable_error = ModelGenerationValidationFailureError(_UNPARSED_TRACE_ERROR)
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    # A cause that is not a validation failure, even when every trace reads as one.
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    other = ModelAuthenticationError(_AUTH_TRACE_ERROR)
+    exc.__cause__ = other
+    builder.first_non_retryable_error = other
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+
+class _Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def test_cut_off_on_every_row_logs_one_warning_without_model_names(tmp_path: Path) -> None:
+    alias = "probe-alias-7f3"
+    columns: list[ColumnConfigT] = [
+        LLMStructuredColumnConfig(
+            name=_COLUMN, prompt="Classify: {{ " + COL_TEXT + " }}", model_alias=alias, output_format=_Disposition
+        )
+    ]
+    df = _inputs(3, bad={0, 1, 2})
+
+    handler = _Records()
+    library_logger = logging.getLogger("anonymizer")
+    library_logger.addHandler(handler)
+    try:
+        result = _run_with_alias(tmp_path, df, columns=columns, alias=alias)
+    finally:
+        library_logger.removeHandler(handler)
+
+    assert len(result.failed_records) == 3
+    warnings = handler.messages
+    unparsed = [message for message in warnings if "could not be parsed" in message]
+    assert unparsed == [
+        "All 3 record(s) in 'probe' failed because their model replies could not be parsed into the requested "
+        "format; each is listed as a failed record."
+    ]
+    for message in warnings:
+        assert alias not in message
+        assert _MODEL not in message
+        assert "stub" not in message
+
+
+def _run_with_alias(tmp_path: Path, df: pd.DataFrame, *, columns: list[ColumnConfigT], alias: str) -> WorkflowRunResult:
+    with stub_provider(_fail_marked_rows) as provider:
+        data_designer = DataDesigner(
+            artifact_path=tmp_path / "artifacts", model_providers=[provider], auto_configure_logging=False
+        )
+        return NddAdapter(data_designer).run_workflow(
+            df,
+            model_configs=[ModelConfig(alias=alias, model=_MODEL, provider="stub")],
+            columns=columns,
+            workflow_name="probe",
+        )
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "expected"),
+    [(401, "invalid api key", "invalid or expired"), (404, "model not found", "could not be found")],
+    ids=["auth", "not-found"],
+)
+@pytest.mark.parametrize("health_check", [True, False], ids=["health-check", "row"])
+def test_provider_failure_on_a_single_row_still_fails_the_workflow(
+    tmp_path: Path, status: int, message: str, expected: str, health_check: bool
+) -> None:
+    with pytest.raises(AnonymizerWorkflowError, match=expected):
+        _run(tmp_path, lambda *_: (status, message, ""), _inputs(1, bad=set()), health_check=health_check)
+
+
+def test_configuration_error_still_fails_the_workflow(tmp_path: Path) -> None:
+    columns: list[ColumnConfigT] = [
+        LLMStructuredColumnConfig(
+            name=_COLUMN, prompt="Classify: {{ missing_column }}", model_alias="m", output_format=_Disposition
+        )
+    ]
+
+    with pytest.raises(AnonymizerWorkflowError, match="Workflow failed"):
+        _run(tmp_path, lambda *_: COMPLETE, _inputs(1, bad=set()), columns=columns)
+
+
+def test_one_column_workflow_trips_the_early_shutdown_at_nine_all_failed_rows(tmp_path: Path) -> None:
+    """This test workflow's limit: with one model column, DataDesigner's default early shutdown, which counts failed
+    tasks rather than records, stops nine all-failed rows, so the run raises. The public detection path's limit is
+    pinned in test_augmentation_response_format."""
+    with pytest.raises(AnonymizerWorkflowError, match="early shutdown"):
+        _run(tmp_path, _fail_marked_rows, _inputs(9, bad=set(range(9))))
+
+
+def test_cut_off_on_every_row_of_a_large_batch_fails_each_row_without_early_shutdown(tmp_path: Path) -> None:
+    df = _inputs(25, bad=set(range(25)))
+
+    tagged, result = _run(tmp_path, _fail_marked_rows, df, run_config=RunConfig(disable_early_shutdown=True))
+
+    assert sorted(_reasons_by_position(tagged, result)) == list(range(25))
+    assert result.dataframe.empty
