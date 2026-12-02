@@ -1478,10 +1478,9 @@ def test_session_consistency_refuses_a_session_without_stable_replacements(tmp_p
     assert model.call_count == 0
 
 
-@pytest.mark.parametrize("given", [{"consistency": "run"}, {"kind": "substitute", "consistency": "run"}])
-def test_the_retired_run_consistency_is_refused_in_python(given: dict[str, Any]) -> None:
-    with pytest.raises(ValueError, match="'run' is no longer a consistency value; use 'session'"):
-        Substitute.model_validate(given) if "kind" not in given else AnonymizerConfig(replace=given)
+def test_a_consistency_outside_record_and_session_is_refused() -> None:
+    with pytest.raises(ValueError, match="'record' or 'session'"):
+        Substitute.model_validate({"consistency": "run"})
 
 
 @pytest.mark.parametrize("consistency", ["record", "session"])

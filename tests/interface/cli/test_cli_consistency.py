@@ -19,7 +19,7 @@ from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.cli.app import app
 from tests.engine.test_replace_session import _Detector, _entities
-from tests.interface.cli.test_cli_config_file import _error, _validated, _write
+from tests.interface.cli.test_cli_config_file import _validated, _write
 
 _TWO_RECORDS = ["Alice arrived.", "ALICE left."]
 
@@ -61,26 +61,6 @@ def test_the_consistency_comes_from_the_flag_over_the_file(
     code, config = _validated(args)
     assert code == 0 and config is not None
     assert config.replace.consistency == expected
-
-
-@pytest.mark.parametrize("where", ["flag", "file"])
-def test_the_retired_run_consistency_is_refused(
-    two_records: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str
-) -> None:
-    args = ["substitute", "--source", str(two_records)]
-    if where == "file":
-        config_path = _write(tmp_path, {"replace": {"kind": "substitute", "consistency": "run"}})
-        args += ["--config", str(config_path)]
-        prefix = f"Error: {config_path}: replace.consistency: "
-    else:
-        args += ["--consistency", "run"]
-        prefix = "Error: --consistency: "
-    code, config = _validated(args)
-    assert code != 0 and config is None
-    assert _error(capsys) == (
-        prefix + "'run' is no longer a consistency value; use 'session', which gives each call a fresh Session, or"
-        " pass your own Session(stable_replacements=True) to share substitutes across calls"
-    )
 
 
 class _Kept(Anonymizer):

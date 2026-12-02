@@ -80,16 +80,6 @@ class Substitute(ReplaceMethodBase):
         ),
     )
 
-    @field_validator("consistency", mode="before")
-    @classmethod
-    def _retired_run(cls, value: Any) -> Any:
-        if value == "run":
-            raise ValueError(
-                "'run' is no longer a consistency value; use 'session', which gives each call a fresh Session, or"
-                " pass your own Session(stable_replacements=True) to share substitutes across calls"
-            )
-        return value
-
 
 class Redact(ReplaceMethodBase):
     """Replace each entity with a configurable redaction template."""

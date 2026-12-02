@@ -99,7 +99,7 @@ AnonymizerConfig(replace=Substitute(
 
 Values match on label plus text, ignoring case and whitespace differences. The default `"record"` keeps each record's substitutes independent of other records. `"session"` makes records linkable across the output and preserves how often each value occurs. In `"session"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
 
-On the command line, pass `--consistency session`, or set `replace.consistency: session` in a `--config` file; a flag replaces the file's value in either direction. Each `anonymizer run` or `anonymizer preview` starts a fresh Session. The earlier value `"run"` is refused: use `"session"` for one call, or pass your own stable Session to share substitutes across calls, as described below.
+On the command line, pass `--consistency session`, or set `replace.consistency: session` in a `--config` file; a flag replaces the file's value in either direction. Each `anonymizer run` or `anonymizer preview` starts a fresh Session.
 
 <Note title="Model role">
 Substitute uses the `replacement_generator` role. Override it if required in your [model config](/concepts/models):
