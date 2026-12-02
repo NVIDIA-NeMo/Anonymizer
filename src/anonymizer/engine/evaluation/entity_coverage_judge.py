@@ -13,6 +13,7 @@ from data_designer.config.column_configs import LLMStructuredColumnConfig
 from data_designer.config.models import ModelConfig
 from pydantic import BaseModel, Field
 
+from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import EvaluateModelSelection
 from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
@@ -25,11 +26,10 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
     _jinja,
 )
-from anonymizer.engine.detection.postprocess import normalize_label, normalize_labels
 from anonymizer.engine.evaluation.judge_base import JudgeResult, _BaseJudgeWorkflow
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, exception_class_label
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
-from anonymizer.engine.prompt_utils import substitute_placeholders
+from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholders
 from anonymizer.engine.row_partitioning import (
     ROW_ORDER_COL,
     merge_and_reorder,
@@ -89,8 +89,8 @@ def _effective_entity_labels(
         return None
     if not excluded_entity_labels:
         return entity_labels
-    excluded = normalize_labels(excluded_entity_labels)
-    effective = [label for label in entity_labels if normalize_label(label) not in excluded]
+    excluded = label_keys(excluded_entity_labels)
+    effective = [label for label in entity_labels if in_label_scope(label, excluded=excluded)]
     return effective
 
 
@@ -99,14 +99,14 @@ def _entity_type_scope_block(
     excluded_entity_labels: list[str] | None = None,
 ) -> str:
     if entity_labels is None:
-        excluded = sorted(normalize_labels(excluded_entity_labels))
+        excluded = sorted(label_keys(excluded_entity_labels))
         exclusion = (
-            f"\nDo NOT report candidates with these explicitly excluded entity labels: {', '.join(excluded)}."
+            f"\nDo NOT report candidates with these explicitly excluded entity labels: {', '.join(map(jinja_literal, excluded))}."
             if excluded
             else ""
         )
         return f"<entity_type_scope>\nEvaluate for all PII and sensitive entity types.{exclusion}\n</entity_type_scope>"
-    labels_str = ", ".join(entity_labels)
+    labels_str = ", ".join(map(jinja_literal, entity_labels))
     return (
         "<entity_type_scope>\n"
         f"Detection was configured to target ONLY these entity types: {labels_str}.\n"
@@ -122,7 +122,7 @@ def _data_summary_block(data_summary: str | None) -> str:
         return ""
     return (
         "<data_summary_context>\n"
-        f"{data_summary.strip()}\n"
+        f"{jinja_literal(data_summary.strip())}\n"
         "Use this context only to interpret literal values and their semantic types. "
         "Do not infer or invent entities that are absent from the original text.\n"
         "</data_summary_context>"
@@ -142,7 +142,7 @@ def _coverage_prompt(
     active_labels = entity_labels if entity_labels is not None else DEFAULT_ENTITY_LABELS
     if entity_labels is None and effective_entity_labels is not None:
         active_labels = effective_entity_labels
-    labels_str = ", ".join(active_labels)
+    labels_str = ", ".join(map(jinja_literal, active_labels))
     if entity_labels is None:
         taxonomy_guidance = (
             f"Common entity types include: {labels_str}. This list is not exhaustive. "
@@ -418,15 +418,14 @@ def _filter_out_of_scope_entities(
     descriptions. The filter therefore drops genuine hallucinated labels without
     meaningfully risking false negatives on well-formed responses.
     """
-    allowed = normalize_labels(entity_labels) if entity_labels is not None else None
-    excluded = normalize_labels(excluded_entity_labels)
+    allowed = label_keys(entity_labels) if entity_labels is not None else None
+    excluded = label_keys(excluded_entity_labels)
     result = []
     for entity in entities:
         label = str(entity.get("label", "")).strip()
         if not label:
             continue
-        normalized_label = normalize_label(label)
-        if (allowed is not None and normalized_label not in allowed) or normalized_label in excluded:
+        if not in_label_scope(label, excluded=excluded, allowed=allowed):
             continue
         result.append(entity)
     return result

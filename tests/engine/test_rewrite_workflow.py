@@ -58,6 +58,7 @@ from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
+from anonymizer.engine.prompt_utils import jinja_literal
 from anonymizer.engine.replace.llm_replace_workflow import _fold_replacement_maps
 from anonymizer.engine.replace.llm_replace_workflow import placeholder_in_text as _placeholder_in_text
 from anonymizer.engine.rewrite.repair import RepairWorkflow
@@ -66,12 +67,14 @@ from anonymizer.engine.rewrite.rewrite_workflow import (
     _detection_valid_fraction,
     _join_new_columns,
     _leftover_metrics,
+    rewrite_leftovers,
 )
 from anonymizer.engine.spans import Span
 from anonymizer.engine.value_matching import format_cause
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from anonymizer.interface.results import AnonymizerResult
+from tests.conftest import positional_run_result
 from tests.detector_results import as_detector_result, returns_detector_result
 
 _REPLACE_PATCH = "anonymizer.engine.rewrite.rewrite_workflow.LlmReplaceWorkflow"
@@ -86,13 +89,6 @@ _PRIVACY_GOAL = PrivacyGoal(
 )
 
 _EVALUATION = EvaluationCriteria()
-
-
-def _positional(dataframe: pd.DataFrame, failed_records: list) -> WorkflowRunResult:
-    """An adapter result that reports one source position per returned row, in input order."""
-    return WorkflowRunResult(
-        dataframe=dataframe, failed_records=failed_records, source_positions=tuple(range(len(dataframe)))
-    )
 
 
 def test_join_new_columns_preserves_surviving_target_order() -> None:
@@ -246,8 +242,8 @@ def _standard_side_effect(
     The final-judge no longer runs inside run() — it only runs via evaluate().
     """
     return [
-        _positional(dataframe=pipeline_df, failed_records=[]),
-        _positional(dataframe=eval_df, failed_records=[]),
+        positional_run_result(dataframe=pipeline_df, failed_records=[]),
+        positional_run_result(dataframe=eval_df, failed_records=[]),
     ]
 
 
@@ -409,7 +405,7 @@ def test_calls_sub_workflows_in_order(
         for column in adapter.run_workflow.call_args_list[0].kwargs["columns"]
         if column.name == COL_RAW_SENSITIVITY_DISPOSITION
     )
-    assert "<data_summary>\nCustomer support conversations\n</data_summary>" in disposition.prompt
+    assert f"<data_summary>\n{jinja_literal('Customer support conversations')}\n</data_summary>" in disposition.prompt
 
     assert len(result.dataframe) == 1
 
@@ -433,8 +429,8 @@ def test_failed_records_accumulated_across_steps(
 
     adapter = Mock()
     adapter.run_workflow.side_effect = [
-        _positional(dataframe=stub_pipeline_df, failed_records=[failed_pipeline]),
-        _positional(dataframe=stub_eval_df, failed_records=[failed_eval]),
+        positional_run_result(dataframe=stub_pipeline_df, failed_records=[failed_pipeline]),
+        positional_run_result(dataframe=stub_eval_df, failed_records=[failed_eval]),
     ]
 
     with patch(_REPLACE_PATCH) as mock_replace_cls:
@@ -694,17 +690,17 @@ def test_repair_loop_runs_up_to_max_iterations(
 
     adapter.run_workflow.side_effect = [
         # pipeline (domain + disposition + QA + rewrite)
-        _positional(dataframe=rewrite_gen_df, failed_records=[]),
+        positional_run_result(dataframe=rewrite_gen_df, failed_records=[]),
         # evaluate-0 -> needs repair
-        _positional(dataframe=eval_needs_repair, failed_records=[]),
+        positional_run_result(dataframe=eval_needs_repair, failed_records=[]),
         # repair-0
-        _positional(dataframe=repaired_df, failed_records=[]),
+        positional_run_result(dataframe=repaired_df, failed_records=[]),
         # evaluate-1 -> still needs repair
-        _positional(dataframe=eval_needs_repair, failed_records=[]),
+        positional_run_result(dataframe=eval_needs_repair, failed_records=[]),
         # repair-1
-        _positional(dataframe=repaired_df, failed_records=[]),
+        positional_run_result(dataframe=repaired_df, failed_records=[]),
         # evaluate-final (after loop exhaustion)
-        _positional(dataframe=eval_needs_repair, failed_records=[]),
+        positional_run_result(dataframe=eval_needs_repair, failed_records=[]),
     ]
 
     with patch(_REPLACE_PATCH) as mock_replace_cls:
@@ -1047,10 +1043,10 @@ def test_replacement_unavailable_can_be_repaired(
     replace_df["_replacement_map"] = [{"replacements": []}]
     adapter = Mock()
     adapter.run_workflow.side_effect = [
-        _positional(dataframe=pipeline_df, failed_records=[]),
-        _positional(dataframe=initial_eval, failed_records=[]),
-        _positional(dataframe=repaired, failed_records=[]),
-        _positional(dataframe=passing_eval, failed_records=[]),
+        positional_run_result(dataframe=pipeline_df, failed_records=[]),
+        positional_run_result(dataframe=initial_eval, failed_records=[]),
+        positional_run_result(dataframe=repaired, failed_records=[]),
+        positional_run_result(dataframe=passing_eval, failed_records=[]),
     ]
 
     with patch(_REPLACE_PATCH) as mock_replace_cls:
@@ -1116,10 +1112,10 @@ def test_only_failing_rows_sent_to_repair(
     replace_df["_replacement_map"] = [{"replacements": []}, {"replacements": []}]
 
     adapter.run_workflow.side_effect = [
-        _positional(dataframe=rewrite_gen_df, failed_records=[]),
-        _positional(dataframe=eval_df, failed_records=[]),
-        _positional(dataframe=repaired_row, failed_records=[]),
-        _positional(dataframe=eval_after_repair, failed_records=[]),
+        positional_run_result(dataframe=rewrite_gen_df, failed_records=[]),
+        positional_run_result(dataframe=eval_df, failed_records=[]),
+        positional_run_result(dataframe=repaired_row, failed_records=[]),
+        positional_run_result(dataframe=eval_after_repair, failed_records=[]),
     ]
 
     with patch(_REPLACE_PATCH) as mock_replace_cls:
@@ -1179,10 +1175,10 @@ def test_repair_iterations_tracked_per_row(
     replace_df["_replacement_map"] = [{"replacements": []}]
 
     adapter.run_workflow.side_effect = [
-        _positional(dataframe=rewrite_gen_df, failed_records=[]),
-        _positional(dataframe=eval_needs_repair, failed_records=[]),
-        _positional(dataframe=repaired_df, failed_records=[]),
-        _positional(dataframe=eval_pass, failed_records=[]),
+        positional_run_result(dataframe=rewrite_gen_df, failed_records=[]),
+        positional_run_result(dataframe=eval_needs_repair, failed_records=[]),
+        positional_run_result(dataframe=repaired_df, failed_records=[]),
+        positional_run_result(dataframe=eval_pass, failed_records=[]),
     ]
 
     with patch(_REPLACE_PATCH) as mock_replace_cls:
@@ -1266,8 +1262,8 @@ def test_evaluate_dropping_rows_degrades_gracefully(
     eval_failed = FailedRecord(record_id="rec-1", step="rewrite-evaluate-0", reason="LLM timeout")
 
     adapter.run_workflow.side_effect = [
-        _positional(dataframe=rewrite_gen_df, failed_records=[]),
-        _positional(dataframe=eval_df, failed_records=[eval_failed]),
+        positional_run_result(dataframe=rewrite_gen_df, failed_records=[]),
+        positional_run_result(dataframe=eval_df, failed_records=[eval_failed]),
     ]
 
     with patch(_REPLACE_PATCH) as mock_replace_cls:
@@ -1331,13 +1327,13 @@ def test_repair_dropping_rows_degrades_gracefully(
     replace_df["_replacement_map"] = [{"replacements": []}, {"replacements": []}]
 
     adapter.run_workflow.side_effect = [
-        _positional(dataframe=rewrite_gen_df, failed_records=[]),
+        positional_run_result(dataframe=rewrite_gen_df, failed_records=[]),
         # initial evaluate
-        _positional(dataframe=eval_df, failed_records=[]),
+        positional_run_result(dataframe=eval_df, failed_records=[]),
         # repair (drops rec-1)
-        _positional(dataframe=repaired_df, failed_records=[repair_failed]),
+        positional_run_result(dataframe=repaired_df, failed_records=[repair_failed]),
         # re-evaluate
-        _positional(dataframe=eval_after, failed_records=[]),
+        positional_run_result(dataframe=eval_after, failed_records=[]),
     ]
 
     with patch(_REPLACE_PATCH) as mock_replace_cls:
@@ -1393,8 +1389,8 @@ def test_passthrough_rows_get_defaults(
     replace_df["_replacement_map"] = [{"replacements": []}]
 
     adapter.run_workflow.side_effect = [
-        _positional(dataframe=rewrite_gen_df, failed_records=[]),
-        _positional(dataframe=eval_df, failed_records=[]),
+        positional_run_result(dataframe=rewrite_gen_df, failed_records=[]),
+        positional_run_result(dataframe=eval_df, failed_records=[]),
     ]
 
     with patch(_REPLACE_PATCH) as mock_replace_cls:
@@ -1445,7 +1441,7 @@ def test_rewrite_pipeline_rows_join_by_declared_correspondence(
         out[COL_UTILITY_SCORE] = 0.9
         out[COL_LEAKAGE_MASS] = 0.0
         out[COL_ANY_HIGH_LEAKED] = False
-        return _positional(dataframe=out, failed_records=[])
+        return positional_run_result(dataframe=out, failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = run_workflow
@@ -1820,7 +1816,7 @@ def test_combined_runner_overriding_build_graph_with_release_signature_runs(
     calls = []
 
     class GraphOverride(CombinedRewriteWorkflow):
-        def build_graph(  # 0.4.0 public signature
+        def build_graph(  # 0.4.0 public signature  # ty: ignore[invalid-method-override]
             self,
             *,
             selected_models: RewriteModelSelection,
@@ -1844,7 +1840,7 @@ def test_combined_runner_overriding_build_graph_with_release_signature_runs(
 
     def run(kind: type[CombinedRewriteWorkflow]) -> tuple[pd.DataFrame, CustomColumnConfig]:
         adapter = Mock()
-        adapter.run_workflow.side_effect = [_positional(stub_eval_df, [])]
+        adapter.run_workflow.side_effect = [positional_run_result(stub_eval_df, [])]
         with patch(_REPLACE_PATCH) as replacement:
             _mock_replace(replacement, stub_df_with_entities)
             result = kind(adapter).run(
@@ -2214,12 +2210,14 @@ def test_substitute_shaped_like_a_placeholder_for_another_label_is_not_flagged()
 def test_replacements_applied_assesses_the_final_text(
     adapter: _ScriptedAdapter, reasons: list[tuple[str, str, str]], tmp_path: Path
 ) -> None:
-    """The readiness flag is True and the map omits the value, yet the final text decides the check."""
+    """The readiness flag is True and the map omits the value, yet the final text decides the check. A failed check
+    withholds the text; one that could not assess (no disposition) does not on its own."""
     outcome = _run_outcome(adapter, tmp_path)
 
     assert outcome.qualification == ("not_met" if reasons else "met")
     assert [(r.code, r.check, r.cause) for r in outcome.reasons] == reasons
     assert outcome.advisories == ()
+    assert outcome.available == all(code != "failed" for code, _, _ in reasons)
 
 
 def test_a_value_the_source_also_holds_outside_the_detected_spans_is_met_and_flagged(tmp_path: Path) -> None:
@@ -2251,6 +2249,20 @@ def test_an_undetected_occurrence_the_rewrite_drops_is_met_and_not_flagged(tmp_p
     ]
 
 
+def _withheld_leftovers(result: Any, candidate: str) -> tuple[Any, ...]:
+    """The leftovers of row 0's withheld ``candidate``: a failed ``replacements_applied`` check withholds the text, so
+    ``result.leftovers`` has no output to count; count the candidate the run assessed instead."""
+    assert pd.isna(result.dataframe["text_rewritten"].iloc[0])
+    with pytest.raises(ValueError, match="withheld"):
+        result.leftovers(0)
+    record = result.trace_dataframe.iloc[0]
+    leftovers = rewrite_leftovers(
+        record["text"], record[COL_FINAL_ENTITIES], candidate, record[COL_SENSITIVITY_DISPOSITION]
+    )
+    assert leftovers is not None
+    return leftovers
+
+
 def test_a_value_copied_beyond_its_source_count_is_not_met(tmp_path: Path) -> None:
     text = "Alice met Bob."
     policy = _disposition(("Alice", "replace", "tagged"), ("Bob", "replace", "tagged"))
@@ -2259,7 +2271,9 @@ def test_a_value_copied_beyond_its_source_count_is_not_met(tmp_path: Path) -> No
     outcome = result.outcome(0)
 
     assert outcome.qualification == "not_met"
-    assert format_cause(x for x in result.leftovers(0) if x.over_bound) == outcome.reasons[0].cause
+    assert not outcome.available
+    leftovers = _withheld_leftovers(result, adapter.initial)
+    assert format_cause(x for x in leftovers if x.over_bound) == outcome.reasons[0].cause
     assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [("failed", "replacements_applied", "e1:N1,D1,O1")]
 
 
@@ -2453,7 +2467,7 @@ def test_a_name_with_marks_out_of_canonical_order_copied_verbatim_is_not_met(tmp
     assert outcome.qualification == "not_met"
     assert result.dataframe["needs_human_review"].tolist() == [True]
     assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [("failed", "replacements_applied", "e0:N1,D1,O1")]
-    assert format_cause(x for x in result.leftovers(0) if x.over_bound) == outcome.reasons[0].cause
+    assert format_cause(x for x in _withheld_leftovers(result, text) if x.over_bound) == outcome.reasons[0].cause
 
 
 def test_a_name_whose_marks_reorder_after_a_dropped_mark_is_counted(tmp_path: Path) -> None:
@@ -2466,7 +2480,7 @@ def test_a_name_whose_marks_reorder_after_a_dropped_mark_is_counted(tmp_path: Pa
     assert [(r.code, r.check, r.cause) for r in result.outcome(0).reasons] == [
         ("failed", "replacements_applied", "e0:N1,D1,O1")
     ]
-    assert format_cause(result.leftovers(0)) == "e0:N1,D1,O1"
+    assert format_cause(_withheld_leftovers(result, text)) == "e0:N1,D1,O1"
 
 
 class _NoPrivacyResponseAdapter(_ScriptedAdapter):

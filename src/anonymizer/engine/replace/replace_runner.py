@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import repeat
 from typing import Literal, cast
 
 import pandas as pd
@@ -23,8 +24,10 @@ from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_REPLACEMENT_MAP,
+    COL_TEXT,
     RECORD_ID_COLUMN,
 )
+from anonymizer.engine.detection.detect_step import accepted_mentions
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
 from anonymizer.engine.errors import InvalidConfigError
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
@@ -33,13 +36,15 @@ from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
+from anonymizer.engine.graph_core.authoring import GraphScope, mention_problem
 from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.graph_core.session import Session, SessionChanges
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.workflow_utils import run_columns
+from anonymizer.engine.protection_policy import FailureStep
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.strategies import apply_local_replace_strategy
-from anonymizer.engine.row_partitioning import restore_diagnostic_columns
+from anonymizer.engine.row_partitioning import cell_text, restore_diagnostic_columns
 from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.engine.signatures import accepts_keyword
 from anonymizer.measurement import stage_timer
@@ -73,8 +78,32 @@ def _drop_malformed_entities(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, lis
         except ValueError as exc:
             keep.append(False)
             record_id = dataframe[RECORD_ID_COLUMN].iloc[position]
-            failed.append(FailedRecord(record_id=str(record_id), step="replace", reason=f"malformed entities: {exc}"))
+            failed.append(
+                FailedRecord(record_id=str(record_id), step=FailureStep.REPLACE, reason=f"malformed entities: {exc}")
+            )
     return (dataframe[keep] if failed else dataframe), failed
+
+
+def _drop_unsound_spans(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
+    """Split off rows whose spans break the mention contract once nested spans are collapsed (a crossing pair, a span
+    out of range): each fails its own record at ``replace`` with the reason the detect step gives, instead of failing
+    the whole batch when the rows are lowered into one graph."""
+    if COL_FINAL_ENTITIES not in dataframe.columns:
+        return dataframe, []
+    scope = GraphScope()
+    texts = dataframe[COL_TEXT] if COL_TEXT in dataframe.columns else repeat("", len(dataframe))
+    problems = [
+        mention_problem(accepted_mentions(scope.datum(cell_text(text)), EntitiesSchema.from_raw(raw, strict=True)))
+        for text, raw in zip(texts, dataframe[COL_FINAL_ENTITIES])
+    ]
+    failed = [
+        FailedRecord(
+            record_id=str(dataframe[RECORD_ID_COLUMN].iloc[position]), step=FailureStep.REPLACE.value, reason=problem
+        )
+        for position, problem in enumerate(problems)
+        if problem
+    ]
+    return (dataframe[[not problem for problem in problems]] if failed else dataframe), failed
 
 
 class ReplacementWorkflow:
@@ -115,6 +144,8 @@ class ReplacementWorkflow:
         with stage_timer("ReplacementWorkflow.run", strategy=strategy, input_row_count=len(dataframe)) as measurement:
             logger.debug("replacement starting on %d records", len(dataframe))
             dataframe, failed_records = _drop_malformed_entities(dataframe)
+            dataframe, unsound = _drop_unsound_spans(dataframe)
+            failed_records.extend(unsound)
             changes, placeholders = SessionChanges(), {}
             if isinstance(replace_method, (Annotate, Redact, Hash)):
                 local_df = apply_local_replace_strategy(dataframe, strategy=replace_method)

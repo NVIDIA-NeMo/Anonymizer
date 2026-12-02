@@ -26,7 +26,7 @@ Steps 1–2 govern the [detection](detection.md) stage that runs first in **both
 
 ## 1. (Detection) `data_summary`
 
-`AnonymizerInput.data_summary` is an optional one-line description that flows into LLM prompts. It is the single cheapest quality lever you have. It improves **detection** — which runs first in both Replace and Rewrite modes, so it's a precursor to any transformation. In Rewrite mode it additionally provides context on what the data contains, helping the rewriter preserve meaning.
+`AnonymizerInput.data_summary` is an optional one-line description that flows into LLM prompts. It is the single cheapest quality lever you have. It improves **detection** — which runs first in both Replace and Rewrite modes, so it's a precursor to any transformation. In Rewrite mode it additionally provides context on what the data contains, helping the rewriter preserve meaning. It is passed to the model as literal text; template syntax such as `{{ }}` in it is not interpreted.
 
 ```python
 from anonymizer import AnonymizerInput
@@ -243,7 +243,7 @@ Notes:
 
 - `minimal` and `low` differ mostly in how aggressively repair triggers. Both auto-repair on any high-sensitivity leak.
 - `high` does **not** auto-repair single high-sensitivity leaks. Use only when you have downstream review.
-- `max_repair_iterations` (default 3) caps cost. Set to 0 to skip repair entirely while still computing leakage / utility metrics — useful for audits. Records that fail a privacy check have their rewritten text withheld (null); `trace_dataframe` keeps it in `_full_rewrite`.
+- `max_repair_iterations` (default 3) caps cost. Set to 0 to skip repair entirely while still computing leakage / utility metrics — useful for audits. Records that fail a privacy check or the `replacements_applied` check have their rewritten text withheld (null); `trace_dataframe` keeps it in `_full_rewrite`.
 
 ---
 
@@ -262,4 +262,4 @@ A starting point for common scenarios. Always run `preview` and iterate from her
 | "Allow re-joining records by identifier without keeping the identifier" | Replace | `Hash(key=os.environ["ANONYMIZER_HASH_KEY"], digest_length=16)` |
 | "I just want to see what the detector finds" | Replace | `Annotate()` (preview only — never ship Annotate output as anonymized data) |
 
-Once you have a starting config, run `anonymizer validate <config>`, then `anonymizer preview --num-records 5 <config>`, then iterate. See [Troubleshooting](../troubleshooting.md) for what to change when preview shows a problem.
+Once you have a starting config, run `anonymizer validate <mode> <flags>`, then `anonymizer preview <mode> --num-records 5 <flags>`, then iterate. See [Troubleshooting](../troubleshooting.md) for what to change when preview shows a problem.

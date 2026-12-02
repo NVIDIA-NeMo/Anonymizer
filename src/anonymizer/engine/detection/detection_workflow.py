@@ -19,6 +19,7 @@ from data_designer.config.models import ModelConfig
 
 from anonymizer.config.anonymizer_config import Detect as AnonymizerDetectConfig
 from anonymizer.config.anonymizer_config import resolve_effective_detection_labels
+from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 from anonymizer.config.rewrite import PrivacyGoal
@@ -50,8 +51,6 @@ from anonymizer.engine.detection.entity_label_examples import ResolvedEntityLabe
 from anonymizer.engine.detection.postprocess import (
     EntitySpan,
     group_entities_by_value,
-    normalize_label,
-    normalize_labels,
 )
 from anonymizer.engine.detection.regex_detection import (
     resolve_regex_constrained_labels,
@@ -62,7 +61,7 @@ from anonymizer.engine.graph_core.stages import run_stages
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import raise_if_cancelled
 from anonymizer.engine.ndd.model_loader import resolve_model_alias, resolve_model_aliases
-from anonymizer.engine.prompt_utils import substitute_placeholders
+from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholders
 from anonymizer.engine.row_partitioning import resolve_source_positions, try_resolve_source_positions
 from anonymizer.engine.schemas import (
     EntitiesByValueSchema,
@@ -217,8 +216,10 @@ class EntityDetectionWorkflow:
             builtin_regexes=builtin_regexes,
             rules=custom_rules,
         )
-        normalized_regex_constrained_labels = normalize_labels(regex_constrained_labels)
-        model_labels = [label for label in labels if normalize_label(label) not in normalized_regex_constrained_labels]
+        normalized_regex_constrained_labels = label_keys(regex_constrained_labels)
+        model_labels = [
+            label for label in labels if in_label_scope(label, excluded=normalized_regex_constrained_labels)
+        ]
         resolved_regex_rules = resolve_regex_rules(
             labels=labels,
             builtin_regexes=builtin_regexes,
@@ -697,24 +698,20 @@ def _materialize_final_entities(
 ) -> dict:
     """Build COL_FINAL_ENTITIES, applying the configured label scope."""
     parsed = EntitiesSchema.from_raw(raw)
-    allowed = normalize_labels(allowed_labels) if allowed_labels is not None else None
-    excluded = normalize_labels(excluded_entity_labels)
-    kept = [
-        e
-        for e in parsed.entities
-        if (allowed is None or normalize_label(e.label) in allowed) and normalize_label(e.label) not in excluded
-    ]
+    allowed = label_keys(allowed_labels) if allowed_labels is not None else None
+    excluded = label_keys(excluded_entity_labels)
+    kept = [e for e in parsed.entities if in_label_scope(e.label, excluded=excluded, allowed=allowed)]
     return EntitiesSchema(entities=kept).model_dump()
 
 
 def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[str] | None) -> object:
     """Remove excluded latent labels while preserving the structured payload shape."""
-    excluded = normalize_labels(excluded_entity_labels)
+    excluded = label_keys(excluded_entity_labels)
     if not excluded:
         return raw
 
     if isinstance(raw, LatentEntitiesSchema):
-        kept = [entity for entity in raw.latent_entities if normalize_label(entity.label) not in excluded]
+        kept = [entity for entity in raw.latent_entities if in_label_scope(entity.label, excluded=excluded)]
         return LatentEntitiesSchema(latent_entities=kept).model_dump(mode="json")
 
     if isinstance(raw, str):
@@ -733,7 +730,7 @@ def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[s
             "latent_entities": [
                 entity
                 for entity in entities
-                if not isinstance(entity, dict) or normalize_label(str(entity.get("label", ""))) not in excluded
+                if not isinstance(entity, dict) or in_label_scope(str(entity.get("label", "")), excluded=excluded)
             ],
         }
 
@@ -742,7 +739,7 @@ def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[s
         return [
             entity
             for entity in raw
-            if not isinstance(entity, dict) or normalize_label(str(entity.get("label", ""))) not in excluded
+            if not isinstance(entity, dict) or in_label_scope(str(entity.get("label", "")), excluded=excluded)
         ]
 
     return raw
@@ -793,7 +790,7 @@ def _format_label_examples(
     lines: list[str] = []
     for label in labels:
         examples = examples_by_label.get(label)
-        rendered_label = _prompt_safe_configured_value(label) if label in configured_examples else label
+        rendered_label = _prompt_safe_configured_value(label) if label in configured_examples else jinja_literal(label)
         if examples:
             configured_for_label = set(configured_examples.get(label, []))
             rendered = [
@@ -933,11 +930,11 @@ Template: <<VALIDATION_SKELETON>>
         "and otherwise using the generic guidance below. "
         "Drop candidates that the data summary explicitly identifies as not sensitive, "
         "even when their entity label is correct.\n\n"
-        f"Data summary: {data_summary}\n"
+        f"Data summary: {jinja_literal(data_summary)}\n"
         if data_summary
         else ""
     )
-    excluded = sorted(normalize_labels(excluded_entity_labels))
+    excluded = sorted(label_keys(excluded_entity_labels))
     excluded_drop = (
         "- Excluded entity types: drop these and close synonyms of them; do not return keep or reclass for: "
         + ", ".join(_prompt_safe_configured_value(label) for label in excluded)
@@ -1084,7 +1081,7 @@ def _get_augment_prompt(
             "<<VALID_CLASSES>>\n\n"
             "If no known label fits, create a concise snake_case label (e.g., clinic_name, server_name, transaction_id)."
         )
-    excluded = sorted(normalize_labels(excluded_entity_labels))
+    excluded = sorted(label_keys(excluded_entity_labels))
     if excluded:
         label_block += (
             "\n\nDo not return entities of these excluded types or close synonyms of them: "
@@ -1157,7 +1154,8 @@ Input text: <<INPUT_TEXT>>
     # passing them into the single-pass substitution of the main prompt.
     configured_examples = configured_examples or {}
     rendered_labels = [
-        _prompt_safe_configured_value(label) if label in configured_examples else label for label in labels
+        _prompt_safe_configured_value(label) if label in configured_examples else jinja_literal(label)
+        for label in labels
     ]
     label_block = label_block.replace("<<VALID_CLASSES>>", ", ".join(rendered_labels))
     active_configured_examples = {
@@ -1191,7 +1189,7 @@ Input text: <<INPUT_TEXT>>
         if data_summary
         else "\n\nFocus on:"
     )
-    context_section = f"Data summary: {data_summary}\n\n" if data_summary else ""
+    context_section = f"Data summary: {jinja_literal(data_summary)}\n\n" if data_summary else ""
     return substitute_placeholders(
         prompt,
         {
@@ -1211,12 +1209,12 @@ def _get_latent_prompt(
     privacy_goal: PrivacyGoal | None,
     excluded_entity_labels: list[str] | None = None,
 ) -> str:
-    summary_line = data_summary.strip() if data_summary else "Not provided"
+    summary_line = jinja_literal(data_summary.strip()) if data_summary else "Not provided"
     privacy_goal_text = _format_privacy_goal(privacy_goal)
-    excluded_labels = sorted(normalize_labels(excluded_entity_labels))
+    excluded_labels = sorted(label_keys(excluded_entity_labels))
     exclusion_block = (
         "\n<excluded_entity_labels>\n"
-        f"Do NOT return latent entities with these labels: {', '.join(excluded_labels)}.\n"
+        f"Do NOT return latent entities with these labels: {', '.join(map(jinja_literal, excluded_labels))}.\n"
         "</excluded_entity_labels>\n"
         if excluded_labels
         else ""
@@ -1320,4 +1318,4 @@ Now produce the JSON for the input.
 def _format_privacy_goal(privacy_goal: PrivacyGoal | None) -> str:
     if privacy_goal is None:
         return "Not provided"
-    return privacy_goal.to_prompt_string()
+    return jinja_literal(privacy_goal.to_prompt_string())

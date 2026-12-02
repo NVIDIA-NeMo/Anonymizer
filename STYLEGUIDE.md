@@ -37,6 +37,16 @@ Use `Field()` only when you need constraints (`ge`, `le`), descriptions, or `def
 
 ---
 
+## Enums
+
+String enums subclass the standard library's `StrEnum`, so `str()` and f-strings give the member's value. Use
+`auto()` when the value is the member's name in lowercase, and write the value out otherwise.
+
+A member that carries extra fields defines `__new__` on its own class, as `FailureStep` and `TagNotation` do. There is
+no shared enum base class: the `__new__` is a few lines, and repeating it keeps each enum readable on its own.
+
+---
+
 ## Error Handling
 
 Wrap exceptions from NDD and other third-party calls at module boundaries into canonical types from `interface/errors.py`. Callers should never see raw NDD exceptions.
