@@ -20,13 +20,14 @@ from typing import Any, NewType, cast
 import pandas as pd
 
 from anonymizer.engine.cells import to_python
-from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, RECORD_ID_COLUMN
+from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, _build_entities_by_value
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
     DATUM,
     MENTIONS,
     Datum,
+    GraphScope,
     Mention,
     Operation,
     Refusal,
@@ -35,8 +36,8 @@ from anonymizer.engine.graph_core.authoring import (
 )
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
-from anonymizer.engine.protection_policy import FailureReason, RepeatHandling
-from anonymizer.engine.row_partitioning import resolve_source_positions
+from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
+from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema
 from anonymizer.engine.schemas.detection import EntitySchema
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, normalized, value_key
@@ -52,8 +53,9 @@ class RowDetections:
     record_id: RecordId
     entities: EntitiesSchema
     added: tuple[EntitySchema, ...] = ()  # spans the engine added at a built-in detector's missed repeats
-    # Reported values the kept spans do not protect, as ``(value, labels)``: the detector's own pairs and the values of
-    # spans the collapse dropped, where they occur outside every kept span. Rewrite's view lists them.
+    # Reported values the view lists beside the kept spans, as ``(value, labels)``: the detector's own pairs and the
+    # values of spans the collapse dropped, where they occur outside every kept span; for Rewrite, also the value of
+    # every span the collapse dropped, even when it occurs only inside a kept span.
     extras: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
@@ -94,6 +96,14 @@ def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, r
         return _RowCheck(RowDetections(record_id, EntitiesSchema()), malformed=True)
     returned = list(entities.entities)  # before the collapse: a dropped span's value counts too
     covered = covered_spans(datum, entities)
+    # For Rewrite (``"release"``) a dropped span's value stays in the view, so the disposition and the replacement
+    # check still see it: a value to replace that the fold put inside an outer span is caught if the output keeps it.
+    # Replace replaces the outer span, which holds the value.
+    folded = tuple(
+        (e.value, (e.label,))
+        for i, e in enumerate(returned)
+        if i in covered and e.value and e.label and repeats is RepeatHandling.RELEASE
+    )
     if covered:
         entities = EntitiesSchema(entities=[e for i, e in enumerate(entities.entities) if i not in covered])
     sound = not mention_problem(accepted_mentions(datum, entities))
@@ -115,7 +125,7 @@ def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, r
     # added span absorbed keeps its value: the Substitute map is asked for every value the base asked for, so a model
     # that maps only an inner value (a card's last four digits) can still complete the map. Rewrite adds no spans, so
     # for it ``detected`` is the kept set.
-    extras = _extra_pairs(datum.text, detected, listed, raw) + tuple((e.value, (e.label,)) for e in absorbed)
+    extras = _extra_pairs(datum.text, detected, listed, raw) + tuple((e.value, (e.label,)) for e in absorbed) + folded
     unspanned = (
         repeats is not RepeatHandling.RELEASE
         and sound
@@ -249,6 +259,44 @@ def covered_spans(datum: Datum, entities: EntitiesSchema) -> set[int]:
         elif mentions[i].label:
             reach = mentions[i].end
     return covered
+
+
+def fold_detection_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
+    """The detect step's span rule over a detection frame that did not pass the step: a Rewrite runner that overrides
+    ``run()`` receives the frame as detected.
+
+    Each row loses the spans ``covered_spans`` drops, so of nested spans the outer labelled one stays, and its
+    by-value view is rebuilt as the step rebuilds it (``_with_entities``). A row whose sound spans still overlap (a
+    crossing pair) fails at ``detect`` with ``overlapping_output_ownership`` and is left out of the returned frame.
+    Other span problems are left as the frame holds them. A row whose entities payload does not parse is left as it
+    is."""
+    scope = GraphScope()
+    texts = frame[COL_TEXT] if COL_TEXT in frame.columns else repeat("", len(frame))
+    raw_entities = frame[COL_FINAL_ENTITIES] if COL_FINAL_ENTITIES in frame.columns else repeat({}, len(frame))
+    by_value = frame[COL_ENTITIES_BY_VALUE] if COL_ENTITIES_BY_VALUE in frame.columns else repeat(None, len(frame))
+    ids = [RecordId(str(i)) for i in frame[RECORD_ID_COLUMN]]
+    datums = [scope.datum(cell_text(text)) for text in texts]
+    found = [
+        _check_row(datum, record_id, raw, listed, RepeatHandling.RELEASE)
+        for datum, record_id, raw, listed in zip(datums, ids, raw_entities, by_value)
+    ]
+    crossing = {
+        row
+        for row, (datum, check) in enumerate(zip(datums, found))
+        if not check.malformed
+        and mention_problem(m for m in accepted_mentions(datum, check.detections.entities) if not mention_problem((m,)))
+    }
+    covered = {row: set(check.covered) for row, check in enumerate(found) if check.covered and row not in crossing}
+    if covered:
+        extras = {row: found[row].detections.extras for row in covered}
+        frame = _with_entities(frame, covered, extras=extras)
+    failed = [
+        FailedRecord(ids[row], FailureStep.DETECT.value, FailureReason.OVERLAPPING_OUTPUT_OWNERSHIP.value)
+        for row in sorted(crossing)
+    ]
+    if crossing:
+        frame = frame.iloc[[row for row in range(len(frame)) if row not in crossing]].reset_index(drop=True)
+    return frame, failed
 
 
 def _with_entities(

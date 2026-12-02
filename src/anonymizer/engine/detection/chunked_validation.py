@@ -31,12 +31,14 @@ import functools
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import count
 from typing import Any
 
 from data_designer.engine.models.recipes.response_recipes import PydanticResponseRecipe
 from jinja2 import BaseLoader, Environment, StrictUndefined
 from pydantic import BaseModel, Field
 
+from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.engine.constants import (
     COL_TAG_NOTATION,
     COL_TEXT,
@@ -50,6 +52,8 @@ from anonymizer.engine.detection.postprocess import (
     EntitySpan,
     TagNotation,
     build_tagged_text,
+    conflict_group_ids,
+    group_marker,
     group_overlapping_spans,
 )
 from anonymizer.engine.schemas import (
@@ -189,7 +193,7 @@ def build_validation_conflict_groups(
         key=lambda item: (
             item.start_position,
             item.end_position,
-            item.label.strip().casefold(),
+            normalize_entity_label(item.label),
             item.detection_result_id,
             item.observation_id,
         ),
@@ -265,27 +269,11 @@ def prepare_validation_requests(
 
         entries: list[ValidationInventoryEntry] = []
         prompt_markers: list[EntitySpan] = []
-        next_alias = 1
-        next_group_alias = 1
+        aliases = (f"c{n}" for n in count(1))
+        group_ids = conflict_group_ids()
         for group in chunk:
-            conflict_group_id = None
-            if len(group) > 1:
-                conflict_group_id = f"g{next_group_alias}"
-                next_group_alias += 1
-                bounds = Span.cover(observation.span for observation in group)
-                marker = bounds.shifted(-context.start)
-                prompt_markers.append(
-                    EntitySpan(
-                        entity_id=conflict_group_id,
-                        value=canonical_text[bounds.slice],
-                        label=f"NAGROUP_{conflict_group_id}",
-                        start_position=marker.start,
-                        end_position=marker.end,
-                        score=0.0,
-                        source="validation_prompt",
-                    )
-                )
-            else:
+            conflict_group_id = next(group_ids) if len(group) > 1 else None
+            if conflict_group_id is None:
                 observation = group[0]
                 marker = observation.span.shifted(-context.start)
                 prompt_markers.append(
@@ -299,19 +287,25 @@ def prepare_validation_requests(
                         source="validation_prompt",
                     )
                 )
-            for observation in group:
-                entries.append(
-                    ValidationInventoryEntry(
-                        alias=f"c{next_alias}",
-                        conflict_group_id=conflict_group_id,
-                        observation_ref=observation.ref,
-                        value=observation.value,
-                        label=observation.label,
-                        start_position=observation.start_position,
-                        end_position=observation.end_position,
+            else:
+                spans = (observation.span for observation in group)
+                prompt_markers.append(
+                    group_marker(
+                        conflict_group_id, canonical_text, spans, source="validation_prompt", offset=context.start
                     )
                 )
-                next_alias += 1
+            entries.extend(
+                ValidationInventoryEntry(
+                    alias=next(aliases),
+                    conflict_group_id=conflict_group_id,
+                    observation_ref=observation.ref,
+                    value=observation.value,
+                    label=observation.label,
+                    start_position=observation.start_position,
+                    end_position=observation.end_position,
+                )
+                for observation in group
+            )
 
         context_view = SourceView(
             source_text_ref=detection_result.source_view.source_text_ref,
@@ -393,72 +387,75 @@ async def _dispatch_chunk_async(
     max_correction_steps: int,
     assigned_aliases: tuple[str, ...],
 ) -> RawValidationDecisionsSchema:
-    """Dispatch a chunk with sequential failover through the validator pool."""
-    recipe = PydanticResponseRecipe(data_type=RawValidationDecisionsSchema)
-    final_prompt = recipe.apply_recipe_to_user_prompt(prompt)
-    final_system = recipe.apply_recipe_to_system_prompt(system_prompt)
+    """Dispatch a chunk with sequential failover through the validator pool.
 
-    last_exc: BaseException | None = None
-    attempt_index = 0
-    for facade_index, (alias, facade) in enumerate(facades):
-        semantic_attempts = 2 if len(facades) == 1 else 1
-        for semantic_attempt in range(semantic_attempts):
-            try:
-                output, _messages = await facade.agenerate(
-                    prompt=final_prompt,
-                    parser=recipe.parse,
-                    system_prompt=final_system,
-                    purpose=f"entity-validation-chunk-{chunk_index}-attempt-{attempt_index}",
-                    max_conversation_restarts=max_conversation_restarts,
-                    max_correction_steps=max_correction_steps,
-                )
-            except Exception as exc:
-                last_exc = exc
-                break
-            duplicate_aliases = find_duplicate_assigned_aliases(
-                decisions=output.decisions,
-                assigned_aliases=assigned_aliases,
-            )
-            if duplicate_aliases:
-                last_exc = _SemanticValidationResponseError(
-                    f"validator response contains duplicate assigned aliases {duplicate_aliases}"
-                )
-                has_same_alias_retry = semantic_attempt + 1 < semantic_attempts
-                if has_same_alias_retry:
-                    logger.warning(
-                        "validator chunk %d: response repeated assigned aliases; retrying same request",
-                        chunk_index,
-                    )
-                    attempt_index += 1
-                    continue
-                break
-            if attempt_index > 0:
-                logger.info(
-                    "validator chunk %d: recovered after %d prior attempt(s)",
-                    chunk_index,
-                    attempt_index,
-                )
-            return output
-        remaining = len(facades) - facade_index - 1
-        if remaining > 0:
-            logger.warning(
-                "validator chunk %d: request failed; failing over to next pool member (%d remaining)",
-                chunk_index,
-                remaining,
-            )
-        else:
-            logger.error(
-                "validator chunk %d: request failed; pool exhausted — row will be dropped",
-                chunk_index,
-            )
-        attempt_index += 1
-
-    if last_exc is None:
+    A one-member pool gets two attempts on its member; the second runs only when the
+    first response repeats assigned aliases. A larger pool gets one attempt per member,
+    in pool order. Any other failure moves to the next member, and the last failure
+    is raised.
+    """
+    if not facades:
         raise RuntimeError(
             "_dispatch_chunk_async was called with an empty facades list; "
             "this violates the caller contract (a non-empty validator pool)."
         )
-    raise last_exc
+    recipe = PydanticResponseRecipe(data_type=RawValidationDecisionsSchema)
+    final_prompt = recipe.apply_recipe_to_user_prompt(prompt)
+    final_system = recipe.apply_recipe_to_system_prompt(system_prompt)
+
+    # Each attempt: (facade, retry the same member on duplicate aliases, pool members left after it).
+    if len(facades) == 1:
+        only = facades[0][1]
+        attempts = [(only, True, 0), (only, False, 0)]
+    else:
+        attempts = [(facade, False, len(facades) - index - 1) for index, (_, facade) in enumerate(facades)]
+
+    for attempt_index, (facade, retry_on_duplicates, remaining) in enumerate(attempts):
+        try:
+            output, _ = await facade.agenerate(
+                prompt=final_prompt,
+                parser=recipe.parse,
+                system_prompt=final_system,
+                purpose=f"entity-validation-chunk-{chunk_index}-attempt-{attempt_index}",
+                max_conversation_restarts=max_conversation_restarts,
+                max_correction_steps=max_correction_steps,
+            )
+        except Exception as exc:
+            failure = exc
+        else:
+            duplicate_aliases = find_duplicate_assigned_aliases(
+                decisions=output.decisions,
+                assigned_aliases=assigned_aliases,
+            )
+            if not duplicate_aliases:
+                if attempt_index > 0:
+                    logger.info(
+                        "validator chunk %d: recovered after %d prior attempt(s)",
+                        chunk_index,
+                        attempt_index,
+                    )
+                return output
+            failure = _SemanticValidationResponseError(
+                f"validator response contains duplicate assigned aliases {duplicate_aliases}"
+            )
+            if retry_on_duplicates:
+                logger.warning(
+                    "validator chunk %d: response repeated assigned aliases; retrying same request",
+                    chunk_index,
+                )
+                continue
+        if remaining == 0:
+            break
+        logger.warning(
+            "validator chunk %d: request failed; failing over to next pool member (%d remaining)",
+            chunk_index,
+            remaining,
+        )
+    logger.error(
+        "validator chunk %d: request failed; pool exhausted — row will be dropped",
+        chunk_index,
+    )
+    raise failure
 
 
 def _build_lifecycle_dispatch_kwargs(

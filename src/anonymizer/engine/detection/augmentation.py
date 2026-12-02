@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -12,12 +13,17 @@ from typing import Any, Literal
 from data_designer.engine.models.clients.errors import ProviderError
 from data_designer.engine.models.errors import (
     ModelBadRequestError,
+    ModelContextWindowExceededError,
+    ModelGenerationValidationFailureError,
     ModelUnprocessableEntityError,
     ModelUnsupportedParamsError,
 )
+from data_designer.engine.models.parsers.errors import ParserException
 from data_designer.engine.models.recipes.response_recipes import PydanticResponseRecipe
+from data_designer.engine.models.utils import GenerationTruncationReason
 from jinja2 import BaseLoader, Environment, StrictUndefined
 
+from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.engine.constants import (
     AUGMENTATION_DETECTION_RESULT_ID,
     COL_ADMITTED_CANDIDATES,
@@ -35,7 +41,6 @@ from anonymizer.engine.detection.admission import apply_validation_admission
 from anonymizer.engine.detection.candidates import (
     coalesce_exact_candidates,
     materialize_admitted_candidates,
-    normalize_candidate_label,
 )
 from anonymizer.engine.schemas import (
     AdmissionResults,
@@ -65,6 +70,19 @@ _PROMPT_ENV = Environment(
     keep_trailing_newline=True,
 )
 _MAX_GROUNDING_ATTEMPTS = 2
+# A reply cannot hold more tokens than max_tokens, and augmenter JSON runs at about 4 characters per token (a
+# 221-item reply is about 30k characters in under 8k tokens). A reply averaging more than 8 characters per token is
+# made of long repeated tokens such as whitespace runs, which DataDesigner's Markdown parse handles in quadratic time.
+_MAX_REPLY_CHARS_PER_TOKEN = 8
+_DEFAULT_MAX_REPLY_CHARS = _MAX_REPLY_CHARS_PER_TOKEN * 16_384  # when the model config sets no max_tokens
+# DataDesigner strips the reply, but a run of spaces inside it stays, and only spaces make that parse quadratic
+# (32k take about 4.5s, 131k about 70s). None of 11,972 saved augmenter replies had a run of 1,000 spaces after
+# stripping; a run of 4,096 parses in well under a second.
+_MAX_SPACE_RUN = 4_096
+_SPACES = re.compile(" +")
+# Conversations in a row that may end unparseable at max_tokens before restarts stop. A second restart after a
+# runaway reply rarely recovers, and each one spends the whole token budget again.
+_MAX_CUT_OFF_CONVERSATIONS = 2
 
 ResponseFormatMode = Literal["sent", "fallback", "ignored", "unconstrained"]
 # Higher wins when a row's grounding attempts were sent differently.
@@ -145,15 +163,111 @@ def _is_response_format_rejection(exc: BaseException) -> bool:
     )
 
 
+def reply_char_limit(max_tokens: int | None) -> int:
+    """The longest augmenter reply that is parsed, for a model whose replies stop at ``max_tokens``."""
+    return _MAX_REPLY_CHARS_PER_TOKEN * max_tokens if max_tokens else _DEFAULT_MAX_REPLY_CHARS
+
+
+def _bounded_parser(parse: Any, max_chars: int) -> Any:
+    """``parse``, except that a reply longer than ``max_chars``, or holding a run of more than ``_MAX_SPACE_RUN``
+    spaces, fails as unparseable without being parsed."""
+
+    def parse_bounded(response: str) -> AugmentedEntitiesSchema:
+        if len(response) > max_chars:
+            raise ParserException(
+                f"The reply has {len(response)} characters, more than the {max_chars} an augmenter reply can "
+                "plausibly need, so it was not parsed."
+            )
+        if any(run.end() - run.start() > _MAX_SPACE_RUN for run in _SPACES.finditer(response)):
+            raise ParserException(
+                f"The reply has a run of more than {_MAX_SPACE_RUN} spaces, which no augmenter reply needs, so it was "
+                "not parsed."
+            )
+        return parse(response)
+
+    return parse_bounded
+
+
 def _request(
-    *, recipe: PydanticResponseRecipe, prompt: str, system_prompt: str | None, **kwargs: Any
+    *,
+    recipe: PydanticResponseRecipe,
+    prompt: str,
+    system_prompt: str | None,
+    max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     return {
         "prompt": recipe.apply_recipe_to_user_prompt(prompt),
-        "parser": recipe.parse,
+        "parser": _bounded_parser(recipe.parse, max_reply_chars),
         "system_prompt": recipe.apply_recipe_to_system_prompt(system_prompt),
         **kwargs,
     }
+
+
+def _cut_off_at_max_tokens(exc: ModelGenerationValidationFailureError) -> bool:
+    """Whether the failed conversation had a reply cut off at max_tokens; read from the error DataDesigner chains."""
+    return getattr(exc.__context__, "truncation_reason", None) == GenerationTruncationReason.MAX_TOKENS
+
+
+def _restart_or_raise(
+    exc: ModelGenerationValidationFailureError | ModelContextWindowExceededError,
+    *,
+    conversation: int,
+    request: dict[str, Any],
+    cut_off_in_a_row: int,
+) -> int:
+    """Count the failed conversation and raise ``exc`` when no restart follows; returns the new cut-off count.
+
+    The augmenter runs DataDesigner's conversation restarts itself, one conversation per ``generate`` call, so that it
+    sees why each conversation failed. Restarts stop early once ``_MAX_CUT_OFF_CONVERSATIONS`` conversations in a row
+    ended unparseable at max_tokens. A context-window error restarts only when corrections can grow the conversation;
+    DataDesigner restarts then too, though it raises at once when the first prompt alone overflows.
+    """
+    if conversation >= request.get("max_conversation_restarts", 0):
+        raise exc
+    if isinstance(exc, ModelContextWindowExceededError):
+        if not request.get("max_correction_steps"):
+            raise exc
+        return 0
+    if not _cut_off_at_max_tokens(exc):
+        return 0
+    cut_off_in_a_row += 1
+    if cut_off_in_a_row >= _MAX_CUT_OFF_CONVERSATIONS:
+        logger.warning(
+            "augmenter stopped restarting %s: %d conversations in a row ended unparseable at max_tokens",
+            request.get("purpose"),
+            cut_off_in_a_row,
+        )
+        raise exc
+    return cut_off_in_a_row
+
+
+def _generate(facade: Any, request: dict[str, Any]) -> tuple[Any, Any]:
+    """``facade.generate`` with conversation restarts that stop after repeated cut-off replies."""
+    cut_off_in_a_row = 0
+    conversation = 0
+    while True:
+        try:
+            return facade.generate(**{**request, "max_conversation_restarts": 0})
+        except (ModelGenerationValidationFailureError, ModelContextWindowExceededError) as exc:
+            cut_off_in_a_row = _restart_or_raise(
+                exc, conversation=conversation, request=request, cut_off_in_a_row=cut_off_in_a_row
+            )
+        conversation += 1
+
+
+async def _agenerate(facade: Any, request: dict[str, Any]) -> tuple[Any, Any]:
+    """Async equivalent of :func:`_generate`."""
+    cut_off_in_a_row = 0
+    conversation = 0
+    while True:
+        try:
+            return await facade.agenerate(**{**request, "max_conversation_restarts": 0})
+        except (ModelGenerationValidationFailureError, ModelContextWindowExceededError) as exc:
+            cut_off_in_a_row = _restart_or_raise(
+                exc, conversation=conversation, request=request, cut_off_in_a_row=cut_off_in_a_row
+            )
+        conversation += 1
 
 
 def _call(
@@ -161,7 +275,7 @@ def _call(
 ) -> tuple[AugmentedEntitiesSchema, ResponseFormatMode]:
     plain = _request(recipe=_PLAIN_RECIPE, prompt=prompt, system_prompt=system_prompt, **kwargs)
     if switch is None or not switch.send:
-        output, _trace = facade.generate(**plain)
+        output, _trace = _generate(facade, plain)
         return output, "fallback" if switch is not None and switch.fell_back else "unconstrained"
     constrained = _request(
         recipe=_CONSTRAINED_RECIPE,
@@ -171,7 +285,7 @@ def _call(
         **kwargs,
     )
     try:
-        output, trace = facade.generate(**constrained)
+        output, trace = _generate(facade, constrained)
     except _REJECTION_ERRORS as exc:
         if not _is_response_format_rejection(exc):
             raise
@@ -179,7 +293,7 @@ def _call(
     else:
         return output, switch.mode_for_reply(trace)
     try:
-        output, _trace = facade.generate(**plain)
+        output, _trace = _generate(facade, plain)
     except Exception:
         output = None
     if output is None:  # Raised outside the handler so the original keeps its provider-error context.
@@ -193,7 +307,7 @@ async def _call_async(
 ) -> tuple[AugmentedEntitiesSchema, ResponseFormatMode]:
     plain = _request(recipe=_PLAIN_RECIPE, prompt=prompt, system_prompt=system_prompt, **kwargs)
     if switch is None or not switch.send:
-        output, _trace = await facade.agenerate(**plain)
+        output, _trace = await _agenerate(facade, plain)
         return output, "fallback" if switch is not None and switch.fell_back else "unconstrained"
     constrained = _request(
         recipe=_CONSTRAINED_RECIPE,
@@ -203,7 +317,7 @@ async def _call_async(
         **kwargs,
     )
     try:
-        output, trace = await facade.agenerate(**constrained)
+        output, trace = await _agenerate(facade, constrained)
     except _REJECTION_ERRORS as exc:
         if not _is_response_format_rejection(exc):
             raise
@@ -211,7 +325,7 @@ async def _call_async(
     else:
         return output, switch.mode_for_reply(trace)
     try:
-        output, _trace = await facade.agenerate(**plain)
+        output, _trace = await _agenerate(facade, plain)
     except Exception:
         output = None
     if output is None:  # Raised outside the handler so the original keeps its provider-error context.
@@ -302,7 +416,7 @@ def _to_detection_result(
     """Assign source-ordered observation IDs after grounding and retry finish."""
     ordered_occurrences = sorted(
         occurrences,
-        key=lambda occurrence: (occurrence.span, normalize_candidate_label(occurrence.label), occurrence.item_index),
+        key=lambda occurrence: (occurrence.span, normalize_entity_label(occurrence.label), occurrence.item_index),
     )
     observations = tuple(
         Observation(
@@ -366,6 +480,7 @@ def augment_row(
     enabled: bool = True,
     regex_constrained_entity_labels: list[str] | None = None,
     response_format: _ResponseFormatSwitch | None = None,
+    max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
 ) -> dict[str, Any]:
     """Generate, ground, and directly admit one row's augmentation output."""
     prepared = _prepare_augmentation(
@@ -386,6 +501,7 @@ def augment_row(
         model_alias=model_alias,
         max_conversation_restarts=max_conversation_restarts,
         max_correction_steps=max_correction_steps,
+        max_reply_chars=max_reply_chars,
     )
     return _store_augmentation_lifecycle(
         row=row,
@@ -413,6 +529,7 @@ async def augment_row_async(
     enabled: bool = True,
     regex_constrained_entity_labels: list[str] | None = None,
     response_format: _ResponseFormatSwitch | None = None,
+    max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
 ) -> dict[str, Any]:
     """Async equivalent of :func:`augment_row`."""
     prepared = _prepare_augmentation(
@@ -433,6 +550,7 @@ async def augment_row_async(
         model_alias=model_alias,
         max_conversation_restarts=max_conversation_restarts,
         max_correction_steps=max_correction_steps,
+        max_reply_chars=max_reply_chars,
     )
     return _store_augmentation_lifecycle(
         row=row,
@@ -524,6 +642,7 @@ def _generate_and_ground(
     model_alias: str,
     max_conversation_restarts: int,
     max_correction_steps: int,
+    max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
 ) -> tuple[AugmentedEntitiesSchema, DetectionResult, AugmentationAttempts, ResponseFormatMode]:
     repair_message = ""
     attempts: list[AugmentationAttemptTrace] = []
@@ -538,6 +657,7 @@ def _generate_and_ground(
             purpose=f"entity-augmentation-attempt-{attempt_index}",
             max_conversation_restarts=max_conversation_restarts,
             max_correction_steps=max_correction_steps,
+            max_reply_chars=max_reply_chars,
         )
         mode = max(mode, attempt_mode, key=_MODE_PRECEDENCE.__getitem__)
         grounded = _ground_augmentation_items(canonical_text=canonical_text, source_view=source_view, output=output)
@@ -572,6 +692,7 @@ async def _generate_and_ground_async(
     model_alias: str,
     max_conversation_restarts: int,
     max_correction_steps: int,
+    max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
 ) -> tuple[AugmentedEntitiesSchema, DetectionResult, AugmentationAttempts, ResponseFormatMode]:
     repair_message = ""
     attempts: list[AugmentationAttemptTrace] = []
@@ -586,6 +707,7 @@ async def _generate_and_ground_async(
             purpose=f"entity-augmentation-attempt-{attempt_index}",
             max_conversation_restarts=max_conversation_restarts,
             max_correction_steps=max_correction_steps,
+            max_reply_chars=max_reply_chars,
         )
         mode = max(mode, attempt_mode, key=_MODE_PRECEDENCE.__getitem__)
         grounded = _ground_augmentation_items(canonical_text=canonical_text, source_view=source_view, output=output)

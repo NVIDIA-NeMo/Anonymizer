@@ -6,7 +6,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -42,6 +42,7 @@ from anonymizer.engine.evaluation.replace.relational_consistency_judge import Re
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import ProtectionGraph, Workflow
 from anonymizer.engine.graph_core.execution import PreparedProtection, ProtectionResult
+from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd import backend
 from anonymizer.engine.ndd.adapter import FailedRecord, WorkflowRunResult
 from anonymizer.engine.replace import route
@@ -106,9 +107,9 @@ def test_local_replace_runner_with_custom_format_template(
     assert result.dataframe[COL_REPLACED_TEXT].iloc[0] == "*** works at ***"
 
 
-@pytest.mark.parametrize(("consistency", "expected"), [("record", ["Maya", "Nora"]), ("run", ["Maya", "Maya"])])
-def test_substitute_consistency_shares_values_across_records_only_for_run(
-    consistency: Literal["record", "run"],
+@pytest.mark.parametrize(("stable", "expected"), [(False, ["Maya", "Nora"]), (True, ["Maya", "Maya"])])
+def test_substitute_shares_values_across_records_only_under_a_stable_session(
+    stable: bool,
     expected: list[str],
     stub_model_configs: list[ModelConfig],
     stub_replace_model_selection: ReplaceModelSelection,
@@ -134,9 +135,10 @@ def test_substitute_consistency_shares_values_across_records_only_for_run(
     result = ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter=adapter)).run_with_detection(
         _ids(frame),
         detect=lambda df: EntityDetectionResult(df, [], tuple(range(len(df)))),
-        replace_method=Substitute(consistency=consistency),
+        replace_method=Substitute(),
         model_configs=stub_model_configs,
         selected_models=stub_replace_model_selection,
+        session=Session(stable_replacements=True) if stable else None,
     )
     assert adapter.run_workflow.call_count == 1
     assert result.dataframe[COL_REPLACED_TEXT].tolist() == [f"{expected[0]} called", f"{expected[1]} wrote"]

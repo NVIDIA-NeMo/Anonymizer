@@ -63,6 +63,7 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
+from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
 from anonymizer.engine.detection.entity_label_examples import resolve_entity_label_config
 from anonymizer.engine.detection.result import place_detection_frame, render_detector_result, validate_detector_result
@@ -101,7 +102,7 @@ from anonymizer.engine.ndd.model_loader import (
     validate_model_alias_references,
     validate_model_configs_reference_providers,
 )
-from anonymizer.engine.protection_policy import FailureReason
+from anonymizer.engine.protection_policy import FailureReason, FailureStep
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow, require_detector_keyword
 from anonymizer.engine.resolved_input import ResolvedInput
@@ -368,7 +369,8 @@ def _reject_runner_without_session(runner: ReplacementWorkflow, config: Anonymiz
                 f"A custom replace runner that overrides {name} cannot take part in a stable Session: Anonymizer "
                 "cannot verify that an override passes the Session on, and one that does not would give substitutes "
                 "the Session never records. This includes an override that forwards **kwargs. To change the replace "
-                "model, set it through model_configs; to keep a custom runner, run without a stable Session."
+                "model, set it through model_configs; to keep a custom runner, pass no stable Session and, for "
+                "Substitute, use consistency 'record'."
             )
 
 
@@ -574,11 +576,13 @@ class Anonymizer:
                 Annotate and Hash leave it unchanged. Rewrite, and a custom replace runner that
                 overrides ``run()``, ``run_with_detection()`` or its map workflow's
                 ``generate_validated_maps()``, even one that forwards ``**kwargs``, reject a stable
-                Session with ``InvalidConfigError`` before detection.
+                Session with ``InvalidConfigError`` before detection. Under
+                ``Substitute(consistency="session")`` without a ``session``, the call uses a fresh
+                stable Session of its own; a passed Session must then be stable.
                 Its snapshot holds original values in plain text. See the Replace concepts page.
         """
         self._validate_preflight_config(config)
-        self._check_session(config, session)
+        session = self._resolve_session(config, session)
         context = read_input(data)
         input_df = context.dataframe
         t_start = time.perf_counter()
@@ -707,7 +711,7 @@ class Anonymizer:
             session: A ``Session`` kept across calls, as in :meth:`run`.
         """
         self._validate_preflight_config(config)
-        self._check_session(config, session)
+        session = self._resolve_session(config, session)
         context = read_input(data, nrows=num_records)
         input_df = context.dataframe
         t_start = time.perf_counter()
@@ -1021,8 +1025,10 @@ class Anonymizer:
         return result
 
     def validate_config(self, config: AnonymizerConfig) -> None:
-        """Validate that the active workflow config is compatible with model selections."""
+        """Validate that the active workflow config is compatible with model selections, and that its replace runner
+        can take the Session that ``consistency="session"`` starts. No record is read or processed."""
         self._validate_preflight_config(config)
+        self._resolve_session(config, None)
 
     def _run_internal(
         self,
@@ -1249,11 +1255,16 @@ class Anonymizer:
                 preview_num_records=preview_num_records,
                 strict_entity_protection=config.rewrite.strict_entity_protection,
             )
+            if config.rewrite.instructions:
+                # Only when set, so a caller's runner whose run() predates the option keeps working.
+                rewrite_options["instructions"] = config.rewrite.instructions
             if rewrite_runner.__class__.run not in (RewriteWorkflow.run, CombinedRewriteWorkflow.run):
-                # A caller's runner overrides run(): detect, then call that override with the detection frame.
+                # A caller's runner overrides run(): detect, fold the spans as the detect step does (a crossing pair
+                # fails its record), then call that override with the detection frame.
                 detection_result = detect(input_df)
                 detection_elapsed = time.perf_counter() - t0
-                detected_df, detection_failures = detection_result.dataframe, list(detection_result.failed_records)
+                detected_df, crossing = fold_detection_frame(detection_result.dataframe)
+                detection_failures = [*detection_result.failed_records, *crossing]
                 t0 = time.perf_counter()
                 logger.info("✏️ Running rewrite pipeline")
                 rewrite_result = rewrite_runner.run(detected_df, **rewrite_options)
@@ -1350,17 +1361,25 @@ class Anonymizer:
             effective_entity_labels=effective_labels,
         )
 
-    def _check_session(self, config: AnonymizerConfig, session: object) -> None:
-        """Reject, before any detection or model call, a ``session`` this run cannot take."""
-        if session is None:
-            return
-        if not isinstance(session, Session):
+    def _resolve_session(self, config: AnonymizerConfig, session: object) -> Session | None:
+        """The Session this call uses, resolved once before any input is read: under Substitute's
+        ``consistency="session"``, the caller's stable Session or else a fresh one; otherwise the caller's Session,
+        if any. A Session this call cannot take is rejected here, before detection or any model call."""
+        if session is not None and not isinstance(session, Session):
             raise InvalidConfigError(f"session must be a Session from anonymizer.graph, not {type(session).__name__}.")
-        if not session.mode.stable_replacements:
-            return
+        if isinstance(config.replace, Substitute) and config.replace.consistency == "session":
+            if session is None:
+                session = Session(stable_replacements=True)
+            elif not session.mode.stable_replacements:
+                raise InvalidConfigError(
+                    "replace.consistency is 'session', but the session passed has stable_replacements off; pass "
+                    "Session(stable_replacements=True), or no session for a fresh one."
+                )
+        if session is None or not session.mode.stable_replacements:
+            return session
         if config.replace is not None:
             _reject_runner_without_session(self._replace_runner, config)
-            return
+            return session
         # Rewrite takes no Session yet, whatever its runner, so a custom rewrite runner needs no runner check.
         raise InvalidConfigError(
             "Rewrite cannot take a stable Session. Use a replace strategy, or run Rewrite without a stable Session."
@@ -1662,7 +1681,6 @@ def _build_user_dataframe(
 
 
 _REWRITE_REPAIR_RE = re.compile(r"^rewrite-repair-(\d+)$")
-_REWRITE_EVALUATE_RE = re.compile(r"^rewrite-evaluate-(\d+)$")
 
 
 def _transformation_type_string(config: AnonymizerConfig) -> str:
@@ -1722,45 +1740,8 @@ def _collect_step_models(
     }
 
 
-def _step_to_field(step: str) -> str:
-    """Map a FailedRecord.step (workflow_name) to a schema failure-count field key."""
-    match step:
-        case "entity-detection" | "detect":
-            return "entity_detection"
-        case "latent-entity-detection":
-            return "latent_detection"
-        case "replace-map-generation" | "substitute-map":
-            return "replace_map_generation"
-        case "rewrite-pipeline" | "rewrite-combined" | "rewrite-label-classification":
-            return "rewrite_pipeline"
-        case "rewrite-final-judge":
-            return "rewrite_final_judge"
-        case _ if _REWRITE_EVALUATE_RE.match(step):
-            return "rewrite_evaluate"
-        case _ if _REWRITE_REPAIR_RE.match(step):
-            return "rewrite_repair"
-        case _:
-            return "unknown"
-
-
-# The reasons a failed record can carry: the protection graph's own (an operation's failure or a rejected mention),
-# and every failure reason of the release policy (``FailureReason``).
-_GRAPH_FAILURE_REASONS = frozenset(
-    {
-        "invalid_output",
-        "mention_not_on_target",
-        "mention_out_of_range",
-        "mention_slice_mismatch",
-        "mention_unlabelled",
-        "missing_output",
-        "over_limit",
-        "overlapping_output_ownership",
-        "raised",
-    }
-)
-_KNOWN_FAILURE_REASONS = _GRAPH_FAILURE_REASONS | frozenset(FailureReason)
-# Graph operation names a failed record can carry besides the workflow names ``_step_to_field`` knows.
-_KNOWN_FAILURE_STEPS = frozenset({"replace", "rewrite", "verify-no-original", "verify-patches"})
+# Every reason Anonymizer gives a failed record.
+_KNOWN_FAILURE_REASONS = frozenset(FailureReason)
 
 
 def _failure_tally(failed: list[FailedRecord]) -> str:
@@ -1773,7 +1754,7 @@ def _failure_tally(failed: list[FailedRecord]) -> str:
 
     def kind(failure: FailedRecord) -> str:
         step, reason = failure.step, failure.reason
-        if step not in _KNOWN_FAILURE_STEPS and _step_to_field(step) == "unknown":
+        if step not in FailureStep.__members__.values() and FailureStep.count_of(step) == "unknown":
             return "other"
         return f"{step}/{reason}" if reason in _KNOWN_FAILURE_REASONS else step
 
@@ -1782,18 +1763,9 @@ def _failure_tally(failed: list[FailedRecord]) -> str:
 
 def _collect_failure_counts(failed: list[FailedRecord]) -> dict[str, int]:
     """Aggregate FailedRecord.step values into per-workflow failure counts."""
-    counts = {
-        "entity_detection": 0,
-        "latent_detection": 0,
-        "replace_map_generation": 0,
-        "rewrite_pipeline": 0,
-        "rewrite_evaluate": 0,
-        "rewrite_repair": 0,
-        "rewrite_final_judge": 0,
-        "unknown": 0,
-    }
+    counts = dict.fromkeys((*(step.count_field for step in FailureStep), "rewrite_evaluate", "rewrite_repair"), 0)
     for fr in failed:
-        counts[_step_to_field(fr.step)] += 1
+        counts[FailureStep.count_of(fr.step)] += 1
     return counts
 
 

@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Mapping
 from typing import Any, cast
 
+from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.engine.spans import Span
 from anonymizer.measurement._coerce import _coerce_float, _coerce_payload, _f1, _safe_ratio
 
@@ -211,7 +212,7 @@ def _entity_labels_compatible(left: object, right: object) -> bool:
 def _entity_label_key(label: object) -> str | None:
     if label is None:
         return None
-    normalized = str(label).strip().lower()
+    normalized = normalize_entity_label(str(label))
     if not normalized:
         return None
     return _ENTITY_LABEL_EQUIVALENCE.get(normalized, normalized)

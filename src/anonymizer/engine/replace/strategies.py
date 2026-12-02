@@ -16,8 +16,9 @@ from anonymizer.engine.constants import (
     COL_TEXT,
 )
 from anonymizer.engine.detection.postprocess import EntitySpan
+from anonymizer.engine.edits import Edit, Edits, Prefer
 from anonymizer.engine.schemas import EntitiesSchema, EntityReplacementMapSchema
-from anonymizer.engine.spans import Span
+from anonymizer.engine.spans import OUTER_FIRST, Span
 
 logger = logging.getLogger("anonymizer")
 
@@ -121,56 +122,52 @@ def _apply_span_entries(
 ) -> tuple[str, ReplacementApplication]:
     if not spans:
         return text, ReplacementApplication(0, 0, 0, {})
-    by_value_label, by_value = _index_replacements(replacements)
-    replaced, applied, skipped = _apply_indexed_replacements(
-        text,
-        sorted(spans, key=lambda item: item[0]),
-        by_value_label=by_value_label,
-        by_value=by_value,
-        allow_value_fallback=allow_value_fallback,
-    )
-    return replaced, ReplacementApplication(
+    edits, skipped = replacement_edits(text, spans, replacements, allow_value_fallback=allow_value_fallback)
+    return edits.apply(), ReplacementApplication(
         targeted_span_count=len(spans),
-        applied_span_count=applied,
+        applied_span_count=len(edits),
         skipped_span_count=sum(skipped.values()),
         skipped_span_label_counts=dict(sorted(skipped.items())),
     )
 
 
-def _apply_indexed_replacements(
+def replacement_edits(
     text: str,
-    spans: list[tuple[int, int, str, str]],
+    spans: tuple[tuple[int, int, str, str], ...],
+    replacements: list[ReplacementEntry],
     *,
-    by_value_label: dict[tuple[str, str], set[str]],
-    by_value: dict[str, set[str]],
     allow_value_fallback: bool,
-) -> tuple[str, int, Counter[str]]:
+) -> tuple[Edits, Counter[str]]:
+    """The edits replacement applies to ``text``, and the spans it skips counted per label.
 
-    parts: list[str] = []
-    cursor = 0
-    applied = 0
+    Each ``(start, end, value, label)`` span that is a non-empty range of ``text`` holding its value, and has a
+    substitute, becomes an edit; among edits that overlap, the one that starts first stands, and at one start the
+    longer (``Prefer(OUTER_FIRST)``; identical spans keep input order). So of nested spans the outer one stands, as
+    the detect step's ``covered_spans`` keeps it. Every span that does not stand is counted as skipped under its
+    label."""
+    by_value_label, by_value = _index_replacements(replacements)
     skipped: Counter[str] = Counter()
+    candidates: list[Edit] = []
     for start, end, value, label in spans:
         span = Span.in_text(start, end, text)
-        if span is None or span.start < cursor or text[span.slice] != value:
-            skipped[label or "unknown"] += 1
-            continue
-        synthetic = _resolve_synthetic(
-            value,
-            label,
-            by_value_label=by_value_label,
-            by_value=by_value,
-            allow_value_fallback=allow_value_fallback,
+        synthetic = (
+            None
+            if span is None or text[span.slice] != value
+            else _resolve_synthetic(
+                value,
+                label,
+                by_value_label=by_value_label,
+                by_value=by_value,
+                allow_value_fallback=allow_value_fallback,
+            )
         )
-        if synthetic is None:
+        if span is None or synthetic is None:
             skipped[label or "unknown"] += 1
-            continue
-        parts.append(text[cursor : span.start])
-        parts.append(synthetic)
-        cursor = span.end
-        applied += 1
-    parts.append(text[cursor:])
-    return "".join(parts), applied, skipped
+        else:
+            candidates.append(Edit(span, synthetic, label))
+    edits, rejected = Edits.admit(text, candidates, Prefer(OUTER_FIRST))
+    skipped.update(r.edit.label or "unknown" for r in rejected)
+    return edits, skipped
 
 
 def _index_replacements(
