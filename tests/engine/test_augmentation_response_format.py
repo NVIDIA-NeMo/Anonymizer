@@ -40,6 +40,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.augmentation import augment_row, augment_row_async, build_response_format_switch
+from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import load_models_config
 from anonymizer.engine.schemas import AugmentedEntitiesSchema
@@ -438,3 +439,68 @@ def test_side_column_is_kept_in_the_trace_and_left_out_of_user_output(tmp_path: 
 
     assert COL_AUGMENTATION_RESPONSE_FORMAT not in result.dataframe.columns
     assert result.trace_dataframe[COL_AUGMENTATION_RESPONSE_FORMAT].isna().tolist() == [True]
+
+
+def test_single_record_cut_off_reply_is_a_failed_record(tmp_path: Path) -> None:
+    """A one-record batch whose augmenter reply stops at max_tokens fails that record and does not raise."""
+    bodies: list[dict[str, Any]] = []
+
+    result = _run_column(
+        tmp_path, [_TEXT], body_script=lambda _body: (200, '{"entities": [{"value": "Al', "length"), bodies=bodies
+    )
+
+    assert result.dataframe.empty
+    assert [record.step for record in result.failed_records] == ["augmentation-probe"]
+    reason = result.failed_records[0].reason
+    assert reason.startswith(f"Record missing from workflow output: {COL_AUGMENTED_ENTITIES}")
+    assert "could not be parsed into the requested format" in reason
+    assert "max_tokens" in reason
+
+
+def _run_with_cut_off_augmenter(tmp_path: Path, count: int) -> Any:
+    """The public run with Redact at default settings: ``count`` records, every augmenter reply cut off at max_tokens,
+    every model on the stub."""
+
+    def reply(body: dict[str, Any]) -> Reply:
+        if body["model"].startswith("fastino/"):
+            return _complete(json.dumps({"entities": []}))
+        if "response_format" in body:
+            return 200, '{"entities": [{"value": "Al', "length"
+        return _complete(json.dumps({"decisions": []}))
+
+    with stub_provider(lambda *_: _complete("{}"), body_script=reply) as provider:
+        designer = DataDesigner(
+            artifact_path=tmp_path / "artifacts",
+            model_providers=[provider.model_copy(update={"name": name}) for name in ("openrouter", "local-gliner2")],
+            auto_configure_logging=False,
+        )
+        return Anonymizer(data_designer=designer).run(
+            config=AnonymizerConfig(replace=Redact(), emit_telemetry=False),
+            data=TextRecordsInput(
+                records=[
+                    TextRecord(id=f"r{index}", text=f"Ask Alice Smith about order {index} now")
+                    for index in range(count)
+                ]
+            ),
+        )
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_anonymizer_run_with_every_augmenter_reply_cut_off_returns_failed_records(tmp_path: Path, count: int) -> None:
+    """Up to four records, entity detection stays under DataDesigner's default early shutdown: each record fails."""
+    result = _run_with_cut_off_augmenter(tmp_path, count)
+
+    assert result.dataframe.empty
+    assert len(result.failed_records) == count
+    for record in result.failed_records:
+        assert record.step == "entity-detection"
+        assert record.reason.startswith(f"Record missing from workflow output: {COL_AUGMENTED_ENTITIES}")
+        assert "could not be parsed into the requested format" in record.reason
+        assert "max_tokens" in record.reason
+
+
+def test_anonymizer_run_with_five_cut_off_augmenter_replies_trips_the_early_shutdown(tmp_path: Path) -> None:
+    """Five records are enough failed detection tasks for DataDesigner's default early shutdown, so the run raises;
+    the CHANGELOG states this limit."""
+    with pytest.raises(AnonymizerWorkflowError, match="early shutdown"):
+        _run_with_cut_off_augmenter(tmp_path, 5)

@@ -25,6 +25,7 @@ from anonymizer.engine.detection.augmentation import (
     _ResponseFormatSwitch,
     augment_row_async,
     build_response_format_switch,
+    reply_char_limit,
 )
 from anonymizer.engine.detection.chunked_validation import (
     ChunkedValidationParams,
@@ -130,6 +131,11 @@ class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]
             extra_bodies=(self.get_model_config(alias).inference_parameters.extra_body, provider.extra_body),
         )
 
+    @cached_property
+    def _max_reply_chars(self) -> int:
+        inference_parameters = self.get_model_config(self.config.model_alias).inference_parameters
+        return reply_char_limit(getattr(inference_parameters, "max_tokens", None))
+
     async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
         return await augment_row_async(
             row=data,
@@ -144,6 +150,7 @@ class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]
             enabled=self.config.enabled,
             regex_constrained_entity_labels=self.config.regex_constrained_entity_labels,
             response_format=self._response_format if self.config.enabled else None,
+            max_reply_chars=self._max_reply_chars if self.config.enabled else reply_char_limit(None),
         )
 
 
