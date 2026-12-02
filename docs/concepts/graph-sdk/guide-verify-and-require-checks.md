@@ -219,20 +219,23 @@ from operator import contains
 
 from anonymizer import graph as g
 
-pool = ProcessPoolExecutor(max_workers=1)
+
+def main(pool: ProcessPoolExecutor) -> None:
+    def no_names(text: str, assess: g.Assessor) -> g.Assessment:
+        found = pool.submit(contains, text, "Alice").result()
+        return assess(not found, "name_present" if found else "")
+
+    scope = g.GraphScope()
+    msgs = (scope.datum("Alice wrote this."), scope.datum("Someone wrote this."))
+    check = g.Operation.verifier("check-names", no_names, checks=("names_removed",), subject=("text",))
+    workflow = g.Workflow("w", (check,), requires=("names_removed",))
+    result = g.protect(g.prepare(g.ProtectionGraph(scope, msgs), workflow))
+    print([result.outcome(m).qualification for m in msgs])
 
 
-def no_names(text: str, assess: g.Assessor) -> g.Assessment:
-    found = pool.submit(contains, text, "Alice").result()
-    return assess(not found, "name_present" if found else "")
-
-
-scope = g.GraphScope()
-msgs = (scope.datum("Alice wrote this."), scope.datum("Someone wrote this."))
-check = g.Operation.verifier("check-names", no_names, checks=("names_removed",), subject=("text",))
-result = g.protect(g.prepare(g.ProtectionGraph(scope, msgs), g.Workflow("w", (check,), requires=("names_removed",))))
-pool.shutdown()
-print([result.outcome(m).qualification for m in msgs])
+if __name__ == "__main__":
+    with ProcessPoolExecutor(max_workers=1) as pool:
+        main(pool)
 ```
 
 ```text
@@ -241,7 +244,9 @@ print([result.outcome(m).qualification for m in msgs])
 
 `assess` can also be sent to the worker and called there: it carries a reference to its target and a receipt for
 the call, never the target's text. A worker function must be importable by the worker process; one defined in the
-script you run may not be, depending on how the pool starts its processes.
+script you run may not be, depending on how the pool starts its processes. Where the pool starts processes by
+importing the script again (the default on Windows and macOS), keep the pool and the run under
+`if __name__ == "__main__":`, as above, so that each worker does not run the graph itself.
 
 ## Nested workflows
 
