@@ -40,17 +40,8 @@ def _mapped(text: str) -> tuple[tuple[str, list[int]], tuple[str, list[int]]]:
 
 def _source_decides(text: str) -> bool:
     """Whether ``FOLDED`` matching in ``text`` reads the source, which the folded-text reference ``_occurs`` cannot: a
-    dropped zero-width space or word joiner (still a word edge), or a joiner or variation selector after a different
-    kind of character in the source than in the folded text (a stripped virama, a decomposed symbol)."""
-    if any(c in value_matching._BREAKS for c in text):
-        return True
-    for j, c in enumerate(text):
-        if j and c in value_matching._JOINERS:
-            folded = _normalized(text[:j])
-            host = value_matching._JOIN_HOST
-            if bool(host.match(text, j - 1)) != bool(folded and host.match(folded, len(folded) - 1)):
-                return True
-    return False
+    dropped zero-width space or word joiner, which is still a word edge."""
+    return any(c in value_matching._BREAKS for c in text)
 
 
 def _reference_any_value_occurs(values: Iterable[str], text: str) -> bool:
@@ -479,7 +470,7 @@ def test_count_values_maps_each_text_once_for_every_value(monkeypatch: pytest.Mo
         pytest.param("Ông Lê đến.", "Le", 1, 0, id="nfd-le-in-le-circumflex"),
         pytest.param("สมชายบอกให้สมชายมา", "สมชาย", 2, 2, id="thai-repeat-after-tone-mark"),
         pytest.param("सीता आई। सीता गई।", "सीता", 2, 2, id="devanagari-whole"),
-        pytest.param("सीता आई।", "स", 0, 0, id="devanagari-prefix-before-vowel-sign"),
+        pytest.param("सीता आई।", "स", 1, 0, id="devanagari-prefix-before-vowel-sign"),
         pytest.param("Ａlice called.", "Alice", 1, 0, id="fullwidth"),
         pytest.param("Mary\nJane called.", "Mary Jane", 1, 0, id="newline-inside-value"),
         pytest.param("May said she may come.", "May", 2, 1, id="may"),
@@ -512,14 +503,17 @@ def test_each_step_agrees_with_its_aligned_form() -> None:
 @pytest.mark.parametrize(
     ("source", "value", "folded", "exact"),
     [
-        pytest.param("राम ने रामायण पढ़ी।", "राम", 1, 1, id="spacing-vowel-sign-after"),
-        pytest.param("सीता और राम आए।", "स", 0, 0, id="folded-prefix-inside-a-word"),
-        pytest.param("Bob⃝ met Bob.", "Bob", 1, 1, id="enclosing-mark-after"),
+        pytest.param("राम ने रामायण पढ़ी।", "राम", 2, 1, id="spacing-vowel-sign-after"),
+        pytest.param("सीता और राम आए।", "स", 1, 0, id="folded-prefix-inside-a-word"),
+        pytest.param("Bob⃝ met Bob.", "Bob", 2, 1, id="enclosing-mark-after"),
+        pytest.param("Alice\u200db met Alice.", "Alice", 2, 1, id="joiner-then-letter"),
+        pytest.param("\U0001f468\u200d\U0001f469\u200d\U0001f467 Ana", "\U0001f469", 1, 0, id="zwj-family-part"),
     ],
 )
-def test_a_mark_or_joiner_next_to_a_value_blocks_a_match(source: str, value: str, folded: int, exact: int) -> None:
-    """A spacing mark (Mc) or an enclosing mark (Me) right after a value continues its cluster, so that occurrence is not
-    the value, in either mode."""
+def test_a_mark_next_to_a_value_blocks_only_an_exact_match(source: str, value: str, folded: int, exact: int) -> None:
+    """A spacing mark (Mc) or an enclosing mark (Me) right after a value continues its cluster, so in ``EXACT`` that
+    occurrence is not the value. ``FOLDED`` keeps the earlier, looser word edges: only a letter or a number continues a
+    word, so a mark or a joiner after a value ends it and the occurrence counts."""
     for mode, expected in ((MatchMode.FOLDED, folded), (MatchMode.EXACT, exact)):
         [leftover] = count_values(source, [], "", [value], mode=mode)
         assert leftover.in_source == expected, mode
@@ -540,14 +534,15 @@ def test_a_mark_or_joiner_next_to_a_value_blocks_a_match(source: str, value: str
         ),
         pytest.param("\u0600123 and 123", "123", 2, 2, id="prepend-before"),
         pytest.param("\U0001f44d\U0001f3fd and \U0001f44d", "\U0001f44d", 2, 2, id="emoji-modifier-after"),
-        pytest.param("\u1019\u1031\u102c\u1004\u103a", "\u1019\u1031", 0, 0, id="myanmar-vowel-sign-other"),
-        pytest.param("\u1000\u1002\u102b", "\u1000\u1002", 0, 0, id="myanmar-tall-aa"),
+        pytest.param("\u1019\u1031\u102c\u1004\u103a", "\u1019\u1031", 1, 0, id="myanmar-vowel-sign-other"),
+        pytest.param("\u1000\u1002\u102b", "\u1000\u1002", 1, 0, id="myanmar-tall-aa"),
         pytest.param("\u0301Le met Le.", "\u0301Le", 2, 0, id="mark-at-text-start"),
     ],
 )
 def test_only_marks_spacing_marks_and_zwj_glue(source: str, value: str, folded: int, exact: int) -> None:
-    """A zero-width non-joiner, a Prepend character or an emoji modifier next to a value does not block it; a Myanmar
-    spacing mark (UAX #29 class Other) does, and no match starts on a mark, even at the start of the text."""
+    """A zero-width non-joiner, a Prepend character or an emoji modifier next to a value does not block it; in ``EXACT``
+    a Myanmar spacing mark (UAX #29 class Other) does, and no match starts on a mark, even at the start of the text.
+    ``FOLDED`` matches a value in an unspaced script as a substring, with no edges."""
     for mode, expected in ((MatchMode.FOLDED, folded), (MatchMode.EXACT, exact)):
         leftovers = count_values(source, [], "", [value], mode=mode)
         assert sum(x.in_source for x in leftovers) == expected, mode
@@ -562,28 +557,29 @@ def test_thai_sara_am_blocks_only_the_exact_match() -> None:
     assert count_values(source, [], "", [value], mode=MatchMode.FOLDED)[0].in_source == 1
 
 
-# The Unicode survey's cases (UNICODE-SURVEY.md) with the ruled result. A joiner or variation selector after a letter
-# does not block a name; after an emoji or a mark it keeps the sequence whole. FOLDED drops invisible format characters,
-# and a dropped zero-width space or word joiner still separates two words.
+# The Unicode survey's cases with the chosen result. In EXACT, a joiner or variation selector after a letter does not
+# block a name; after an emoji or a mark it keeps the sequence whole. FOLDED keeps the looser word edges (a joiner or a
+# mark ends a word), drops invisible format characters, and a dropped zero-width space or word joiner still separates
+# two words.
 @pytest.mark.parametrize(
     ("source", "value", "exact", "folded"),
     [
-        pytest.param("#\ufe0f\u20e3 and #", "#", 1, 1, id="keycap-hash"),
+        pytest.param("#\ufe0f\u20e3 and #", "#", 1, 2, id="keycap-hash"),
         pytest.param("Alice\ufe0fb met Alice", "Alice", 1, 1, id="vs16-then-letter"),
         pytest.param("Alice\ufe0f met Alice", "Alice", 2, 2, id="vs16-then-space"),
         pytest.param("\u2764\ufe0fAna met Ana", "Ana", 2, 2, id="vs16-before-name"),
         pytest.param("Ana\u200d\U0001f469 met Ana.", "Ana", 2, 2, id="zwj-name-emoji"),
-        pytest.param("\U0001f468\u200d\U0001f469\u200d\U0001f467 Ana", "\U0001f469", 0, 0, id="zwj-family-part"),
+        pytest.param("\U0001f468\u200d\U0001f469\u200d\U0001f467 Ana", "\U0001f469", 0, 1, id="zwj-family-part"),
         pytest.param("Ana\U0001f468\u200d\U0001f469\u200d\U0001f467", "Ana", 1, 1, id="zwj-name-before-family"),
-        pytest.param("Dr Ana \U0001f469\u200d\u2695\ufe0f", "\U0001f469", 0, 0, id="zwj-profession-part"),
-        pytest.param("Ana \U0001f3f3\ufe0f\u200d\U0001f308", "\U0001f3f3", 0, 0, id="zwj-flag-part"),
+        pytest.param("Dr Ana \U0001f469\u200d\u2695\ufe0f", "\U0001f469", 0, 1, id="zwj-profession-part"),
+        pytest.param("Ana \U0001f3f3\ufe0f\u200d\U0001f308", "\U0001f3f3", 0, 1, id="zwj-flag-part"),
         pytest.param("Ana\U0001f44b\U0001f3fd and Ana", "Ana", 2, 2, id="skin-name"),
         pytest.param("\U0001f44b\U0001f3fd hi", "\U0001f44b", 1, 1, id="skin-part"),
         pytest.param("Ana\u2764\ufe0f Ana", "Ana", 2, 2, id="vs16-name"),
         pytest.param("I \u2764\ufe0f it", "\u2764", 0, 1, id="vs16-part"),
         pytest.param("call \u260e\ufe0e now", "\u260e", 0, 1, id="vs15-part"),
         pytest.param("Ana\ufe0f met Ana", "Ana", 2, 2, id="vs16-after-name"),
-        pytest.param("Room 1\ufe0f\u20e3 and room 1", "1", 1, 1, id="keycap-digit"),
+        pytest.param("Room 1\ufe0f\u20e3 and room 1", "1", 1, 2, id="keycap-digit"),
         pytest.param("Ana1\ufe0f\u20e3", "Ana", 0, 0, id="keycap-name"),
         pytest.param("\U0001f1fa\U0001f1f8\U0001f1eb\U0001f1f7", "\U0001f1f8\U0001f1eb", 1, 1, id="ri-split"),
         pytest.param("Ana\U0001f1eb\U0001f1f7 and Ana", "Ana", 2, 2, id="ri-name"),
@@ -612,7 +608,7 @@ def test_thai_sara_am_blocks_only_the_exact_match() -> None:
             1,
             id="virama-after",
         ),
-        pytest.param("\u0915\u094d\u200d\u0937 \u0915\u094d", "\u0915\u094d", 1, 1, id="virama-zwj"),
+        pytest.param("\u0915\u094d\u200d\u0937 \u0915\u094d", "\u0915\u094d", 1, 2, id="virama-zwj"),
         pytest.param("\u0915\u094d\u0937\u093e", "\u0915", 0, 0, id="conjunct-prefix"),
         pytest.param(
             "\u0e2a\u0e21\u0e0a\u0e32\u0e22\u0e1a\u0e2d\u0e01\u0e43\u0e2b\u0e49\u0e2a\u0e21\u0e0a\u0e32\u0e22\u0e21\u0e32",
@@ -622,7 +618,7 @@ def test_thai_sara_am_blocks_only_the_exact_match() -> None:
             id="thai-tone",
         ),
         pytest.param("\u0e2a\u0e21\u0e0a\u0e32\u0e22\u0e33", "\u0e2a\u0e21\u0e0a\u0e32\u0e22", 0, 1, id="thai-sara-am"),
-        pytest.param("\u1019\u1031\u102c\u1004\u103a", "\u1019\u1031", 0, 0, id="myanmar-vowel"),
+        pytest.param("\u1019\u1031\u102c\u1004\u103a", "\u1019\u1031", 0, 1, id="myanmar-vowel"),
         pytest.param("Jose\u0301 and Jose", "Jose", 1, 2, id="latin-nfd"),
         pytest.param("Ana\u0301 met Ana", "Ana", 1, 2, id="latin-mark-after"),
         pytest.param("\uff21\uff4c\uff49\uff43\uff45 met Alice", "Alice", 1, 2, id="fullwidth"),
@@ -649,13 +645,13 @@ def test_unicode_survey_cases(source: str, value: str, exact: int, folded: int) 
 @pytest.mark.parametrize(
     ("source", "folded"),
     [
-        pytest.param("Alice\u200db", 0, id="joiner-then-letter"),
-        pytest.param("Alice\u200db x\u200b", 0, id="joiner-then-letter-with-a-break-elsewhere"),
+        pytest.param("Aliceb", 0, id="letter"),
+        pytest.param("Aliceb x\u200b", 0, id="letter-with-a-break-elsewhere"),
         pytest.param("Alice\u200bb", 1, id="break-at-the-edge"),
         pytest.param("Alice\u200d\u200bb", 1, id="joiner-then-break-at-the-edge"),
     ],
 )
 def test_a_break_relaxes_only_the_edge_it_stands_at(source: str, folded: int) -> None:
     """A dropped zero-width space separates words only where it stood: one elsewhere in the text does not make a
-    joiner followed by a letter a word edge."""
+    letter after the value a word edge."""
     assert count_values(source, [], "", ["Alice"], mode=MatchMode.FOLDED)[0].in_source == folded

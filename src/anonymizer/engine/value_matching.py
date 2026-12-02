@@ -27,13 +27,16 @@ class MatchMode(StrEnum):
     does not match fullwidth "Ａlice"), and never matches a word that continues with a combining mark ("Le" in NFD
     "Lê"). The folded audit still counts mixed normalization forms.
 
-    Both modes are configurations of one pipeline (``_PIPELINES``). In both, a match never starts on, or ends
-    before, a mark that survives the mode's normalization or a spacing mark (``_GLUE_CLASS``). A zero-width joiner or a
-    variation selector right after a value blocks it only when it joins an emoji or a mark in the source
-    (``_end_edge``): "Alice" matches before a joiner, an emoji value inside a joined sequence does not. A zero-width
-    non-joiner, an emoji modifier or a Prepend character next to a value never blocks it. ``FOLDED`` also drops
-    invisible format characters (``_DropIgnorables``), so "An\u00ada" matches "Ana"; a dropped zero-width space or word
-    joiner still separates two words."""
+    Both modes are configurations of one pipeline (``_PIPELINES``). They differ in their edges. In ``EXACT``, a match
+    never splits a character cluster: it never starts on, or ends before, a mark or a spacing mark (``_GLUE_CLASS``),
+    and a whole word goes on through marks. A zero-width joiner or a variation selector right after a value blocks it
+    only when it joins an emoji or a mark in the source (``_end_edge``): "Alice" matches before a joiner, an emoji value
+    inside a joined sequence does not. A zero-width non-joiner, an emoji modifier or a Prepend character next to a value
+    never blocks it. ``FOLDED`` keeps the looser word edges of its audits: only a letter or a number continues a word, so
+    a spacing mark or a joiner after a value ends it ("राम" matches in "रामायण", "स" in "सीता"), and a match may start
+    or end next to any mark; matching more is the safe side for an audit. ``FOLDED`` also drops invisible format
+    characters (``_DropIgnorables``), so "An\u00ada" matches "Ana"; a dropped zero-width space or word joiner still
+    separates two words."""
 
     EXACT = "exact"
     FOLDED = "folded"
@@ -313,23 +316,21 @@ def _end_edge(view: _View, k: int) -> bool:
 
 
 def _word_edges_at_breaks(view: _View, start: int, end: int) -> bool:
-    """Whether ``view.text[start:end]`` is a whole word once a dropped zero-width space or word joiner counts as a
-    word edge: ``_DropIgnorables`` removes them so a name split by one matches, but where one stood between two words
-    it still separates them ("Ana\u200bLee" holds "Ana"). The word joiner is a format character, not a break, in UAX
-    #29; ``_BREAKS`` treats it as a separator anyway, which keeps the base behaviour and only adds matches."""
+    """Whether ``view.text[start:end]`` is a whole word under ``FOLDED``'s edges once a dropped zero-width space or
+    word joiner counts as a word edge: ``_DropIgnorables`` removes them so a name split by one matches, but where one
+    stood between two words it still separates them ("Ana\u200bLee" holds "Ana"). The word joiner is a format
+    character, not a break, in UAX #29; ``_BREAKS`` treats it as a separator anyway, which keeps the base behaviour and
+    only adds matches."""
     text = view.text
 
     def edge(inside: int, neighbour: int) -> bool:
         """No word character at ``neighbour``, or a dropped break in the source between it and ``inside``."""
-        if not 0 <= neighbour < len(text) or not _WORD_CHAR.match(text, neighbour):
+        if not 0 <= neighbour < len(text) or not _LOOSE_WORD_CHAR.match(text, neighbour):
             return True
         a, b = sorted((view.origin[inside], view.origin[neighbour]))
         return any(c in _BREAKS for c in view.source[a + 1 : b])
 
-    after = end
-    while after < len(text) and text[after] in _JOINERS:  # as ``_JOINED_WORD``: a word goes on past a joiner
-        after += 1
-    return edge(start, start - 1) and edge(end - 1, after)
+    return edge(start, start - 1) and edge(end - 1, end)
 
 
 _BREAKS = frozenset("\u200b\u2060")
@@ -348,10 +349,13 @@ class _View:
 @dataclass(frozen=True)
 class _Pipeline:
     """``normalizers`` applied in order to the text and to each value; ``fold_case`` adds a casefolded view, which a
-    value matches in unless it is a ``_short_code``."""
+    value matches in unless it is a ``_short_code``. ``cluster_edges`` picks the edges: a match never splits a
+    character cluster (``_cluster_edge``, ``_end_edge``) and a word goes on through marks (``_WORD``), or else only a
+    letter or a number continues a word (``_LOOSE_WORD``)."""
 
     normalizers: tuple[_Step, ...]
     fold_case: bool
+    cluster_edges: bool
 
     def normalize(self, text: str) -> str:
         for step in self.normalizers:
@@ -383,8 +387,10 @@ class _Pipeline:
 
 
 _PIPELINES = {
-    MatchMode.EXACT: _Pipeline(normalizers=(), fold_case=False),
-    MatchMode.FOLDED: _Pipeline(normalizers=(_Nfkd, _DropIgnorables, _StripMarks, _CollapseWhitespace), fold_case=True),
+    MatchMode.EXACT: _Pipeline(normalizers=(), fold_case=False, cluster_edges=True),
+    MatchMode.FOLDED: _Pipeline(
+        normalizers=(_Nfkd, _DropIgnorables, _StripMarks, _CollapseWhitespace), fold_case=True, cluster_edges=False
+    ),
 }
 
 # A word character for the whole-word rule: a letter, a mark or a number (the underscore is a boundary, so "Emma"
@@ -395,32 +401,33 @@ _WORD_CHAR = regex.compile(_WORD)
 _JOINED_WORD = (
     r"[\u200d\ufe0e\ufe0f]*+[\p{L}\p{M}\p{N}]"  # a word that goes on past a joiner or selector ("Alice\ufe0fb")
 )
+# ``FOLDED``'s word character: a letter or a number. A mark, a joiner and the underscore are word edges.
+_LOOSE_WORD = r"[\p{L}\p{N}]"
+_LOOSE_WORD_CHAR = regex.compile(_LOOSE_WORD)
 
 
 @dataclass(frozen=True)
 class _Matcher:
     """One key as the pipeline matches it: in the cased view when ``cased``, else in the casefolded one; with a
-    ``pattern`` checking whole-word edges unless the key is in an unspaced script (a substring match)."""
+    ``pattern`` checking whole-word edges unless the key is in an unspaced script (a substring match); with the
+    cluster edges when ``cluster_edges``."""
 
     key: str
     cased: bool
     pattern: Callable[[str, int], object] | None  # a compiled pattern's ``match``
+    cluster_edges: bool
 
     def spans(self, view: _View) -> Iterator[Span]:
         """Every match in ``view``, overlapping ones included, as a span of the original text. ``occurrences``
-        proposes each start; the cluster edges and the pattern check it."""
+        proposes each start; the pattern and, when ``cluster_edges``, the cluster edges check it."""
         text, size = view.text, len(self.key)
         for pos in occurrences(text, self.key):
             end = pos + size
             if (
-                (
-                    self.pattern is None
-                    or self.pattern(text, pos)
-                    or (view.breaks and _word_edges_at_breaks(view, pos, end))
-                )
-                and _cluster_edge(text, pos)
-                and _end_edge(view, end)
-            ):
+                self.pattern is None
+                or self.pattern(text, pos)
+                or (view.breaks and _word_edges_at_breaks(view, pos, end))
+            ) and (not self.cluster_edges or (_cluster_edge(text, pos) and _end_edge(view, end))):
                 covered = view.origin[pos:end]  # canonical reordering can move marks across sources
                 yield Span(min(covered), max(covered) + 1)
 
@@ -430,14 +437,16 @@ def _compiled(keys: Iterable[str], pipeline: _Pipeline) -> dict[str, _Matcher]:
     leave marks out of canonical order, so a key is normalized once); a blank key and a one-character unspaced key get
     none. The short-code rule picks the cased view; the unspaced rule drops the word-edge pattern."""
     matchers: dict[str, _Matcher] = {}
+    edges = pipeline.cluster_edges
+    before, after = (_WORD, _JOINED_WORD) if edges else (_LOOSE_WORD, _LOOSE_WORD)
     for value in set(keys) - {""}:
         cased = not pipeline.fold_case or _short_code(value)
         key = value if cased else value.casefold()
         if not (_unspaced(key[0]) and _unspaced(key[-1])):
-            pattern = regex.compile(f"(?<!{_WORD})" + regex.escape(key) + f"(?!{_JOINED_WORD})")
-            matchers[value] = _Matcher(key, cased, pattern.match)
+            pattern = regex.compile(f"(?<!{before})" + regex.escape(key) + f"(?!{after})")
+            matchers[value] = _Matcher(key, cased, pattern.match, edges)
         elif len(key) >= 2:
-            matchers[value] = _Matcher(key, cased, None)
+            matchers[value] = _Matcher(key, cased, None, edges)
     return matchers
 
 
@@ -478,32 +487,17 @@ def _short_code(value: str) -> bool:
 
 
 def _occurs(value: str, text: str, folded: str) -> bool:
-    """Whether ``value`` occurs in ``text`` (both ``normalized``; ``folded`` is ``text`` casefolded): the reference
-    rule, written as one search rather than as the pipeline.
+    """Whether ``value`` occurs in ``text`` (both ``normalized``; ``folded`` is ``text`` casefolded) under ``FOLDED``'s
+    edges: the reference rule, written as one search rather than as the pipeline.
 
-    Case-insensitive unless ``_short_code``. No match starts on a ``_GLUE_CLASS`` character that does not follow a
-    control, or ends before one, except a ``_JOINERS`` character that does not follow a ``_JOIN_HOST`` character. A
-    value whose first and last characters are in ``_UNSPACED`` matches as a substring when it has two or more
-    characters, and never when it has one; any other value matches where no letter, mark or number directly precedes
-    or follows it.
+    Case-insensitive unless ``_short_code``. A value whose first and last characters are in ``_UNSPACED`` matches as a
+    substring when it has two or more characters, and never when it has one; any other value matches where no letter
+    or number directly precedes or follows it.
     """
     if not value:
         return False
     if not _short_code(value):
         value, text = value.casefold(), folded
-    glued = {
-        m.start()
-        for m in regex.finditer(_GLUE_CLASS, text)
-        if not (m.start() > 0 and _CONTROL.match(text, m.start() - 1))
-    }
-    loose = {k for k in glued if text[k] in _JOINERS and (k == 0 or _JOIN_HOST.match(text, k - 1) is None)}
     if _unspaced(value[0]) and _unspaced(value[-1]):
-        if len(value) < 2:
-            return False
-        pattern = regex.compile(regex.escape(value))
-    else:
-        pattern = regex.compile(f"(?<!{_WORD})" + regex.escape(value) + f"(?!{_JOINED_WORD})")
-    return any(
-        m.start() not in glued and (m.end() not in glued or m.end() in loose)
-        for m in pattern.finditer(text, overlapped=True)
-    )
+        return len(value) >= 2 and value in text
+    return regex.search(f"(?<!{_LOOSE_WORD})" + regex.escape(value) + f"(?!{_LOOSE_WORD})", text) is not None
