@@ -11,10 +11,12 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 from anonymizer import Anonymizer
 from anonymizer.config.anonymizer_config import TextRecord, TextRecordsInput
+from anonymizer.engine.io.output_shape import to_output_shape
 from tests.parity.harness import CASES, PREVIEW_ROWS, RECORDS, Case, _cell, scripted
 
 # One kind of cell does not come back as written: a missing number in a column of numbers. Parquet stores the column as
@@ -71,3 +73,44 @@ def test_frames_read_back_as_written(case: Case) -> None:
         for frame in ("dataframe", "trace_dataframe"):
             unexpected = _unexpected(getattr(result, frame))
             assert not unexpected, f"{call} {frame}:\n" + "\n".join(unexpected[:20])
+
+
+# Trace cells as DataDesigner returns them from a live run: Arrow structs and lists, and a row of nulls for a record that
+# skipped the LLM steps. Scripted runs return object columns, so the cases above never see these dtypes.
+_ARROW_ROWS = [
+    {
+        "_regex_entities": {"entities": []},
+        "_regex_validation_trace": [
+            {"rule_id": "r1", "label": "email", "start": 0, "end": 5, "valid": True, "reason": None}
+        ],
+        "_seed_detection_result": {
+            "detection_result_id": "d1",
+            "observations": [{"observation_id": "o1", "value": "Lee", "label": "first_name", "native_score": 0.9}],
+        },
+        "_replacement_map_for_prompt": {
+            "replacements": [{"original": "Lee", "label": "first_name", "synthetic": "Omar"}]
+        },
+        "_replacement_application": {"targeted_span_count": 1, "skipped_span_label_counts": "{}"},
+        "_domain": {"domain": "OTHER", "domain_confidence": 0.95},
+        "final_entities": {"entities": [{"value": "Lee", "label": "first_name", "start_position": 0}]},
+        "_domain_supplement": "notes",
+    },
+    {
+        "_regex_entities": {"entities": []},
+        "_regex_validation_trace": [],
+        "_seed_detection_result": None,
+        "_replacement_map_for_prompt": None,
+        "_replacement_application": None,
+        "_domain": None,
+        "final_entities": {"entities": []},
+        "_domain_supplement": None,
+    },
+]
+
+
+def test_arrow_typed_frames_read_back_as_written() -> None:
+    frame = pa.Table.from_pylist(_ARROW_ROWS).to_pandas(types_mapper=pd.ArrowDtype)
+    assert all(isinstance(dtype, pd.ArrowDtype) for dtype in frame.dtypes)
+    shaped = to_output_shape(frame)
+    unexpected = _unexpected(shaped)
+    assert not unexpected, "\n".join(unexpected)

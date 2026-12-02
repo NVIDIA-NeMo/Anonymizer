@@ -6,8 +6,10 @@
 At the output boundary every nested cell the library produces follows one rule: plain JSON types (dict, list, str,
 int, float, bool, None); keys that are names, never data; None for an empty object and for NaN. Two values were keyed
 by data and become lists of records: the entity classification (``{label: classification}``) and the skipped-span
-label counts inside the replacement application (``{label: count}``). Inside the engine, and in prompts, the values
-keep their working form; :func:`from_output_shape` restores it when a returned frame comes back.
+label counts inside the replacement application (``{label: count}``). The rule applies whatever the column's dtype:
+DataDesigner returns some nested columns as Arrow structs, lists or maps, which become plain Python first. Inside the
+engine, and in prompts, the values keep their working form; :func:`from_output_shape` restores it when a returned frame
+comes back.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 from anonymizer.engine import constants
 from anonymizer.engine.cells import plain
@@ -73,12 +76,28 @@ def _shaped(column: object) -> bool:
     return column in USER_NESTED_COLUMNS or (is_reserved_column(column) and column != constants.RECORD_ID_COLUMN)
 
 
+def _nested_cells(series: pd.Series) -> list[Any] | None:
+    """The cells of a column that can hold nested values, as Python values (an Arrow null is ``pd.NA``), or None for a
+    column of scalars, which keeps its dtype."""
+    dtype = series.dtype
+    if isinstance(dtype, pd.ArrowDtype):
+        if not pa.types.is_nested(dtype.pyarrow_dtype):
+            return None
+        if pa.types.is_map(dtype.pyarrow_dtype):  # a map cell arrives as a list of (key, value) pairs
+            return [dict(v) if isinstance(v, list) else v for v in series]
+        return series.tolist()
+    if dtype == object or any(isinstance(v, (dict, list, tuple)) for v in series):
+        return series.tolist()
+    return None
+
+
 def to_output_shape(frame: pd.DataFrame) -> pd.DataFrame:
-    """A copy of ``frame`` whose produced object columns follow the nested-value rule."""
+    """A copy of ``frame`` whose produced nested columns, object or Arrow, follow the nested-value rule."""
     out = frame.copy()
     for column in out.columns:
-        if _shaped(column) and out[column].dtype == object:
-            out[column] = pd.Series([_shape(column, v) for v in out[column]], index=out.index, dtype=object)
+        cells = _nested_cells(out[column]) if _shaped(column) else None
+        if cells is not None:
+            out[column] = pd.Series([_shape(column, v) for v in cells], index=out.index, dtype=object)
     return out
 
 

@@ -313,7 +313,9 @@ returned unchanged.
 
 **Nested values in result frames follow one rule.** In `dataframe` and `trace_dataframe`, every nested column the
 library produces holds plain JSON types (dict, list, str, int, float, bool, None), keyed by names, never by data.
-A missing value and an empty object are both `None`, never NaN or `{}`. The user columns this affects are
+A missing value and an empty object are both `None`, never NaN, `pd.NA` or `{}`. Nested columns that came back
+as pyarrow structs, lists or maps (dtype `struct<...>[pyarrow]` and similar) now hold these Python values, with dtype
+`object`; scalar pyarrow columns keep their dtype. The user columns this affects are
 `final_entities`, `judge_evaluation`, `missed_entities`, `detection_invalid_entities`,
 `type_fidelity_invalid_replacements`, `relational_consistency_invalid_relations` and
 `attribute_fidelity_invalid_entities`. In `trace_dataframe`, the internal columns follow the same rule, and two

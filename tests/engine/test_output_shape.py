@@ -9,9 +9,16 @@ import json
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 from anonymizer.engine.cells import is_missing, plain
-from anonymizer.engine.constants import COL_ENTITY_CLASSIFICATION, COL_FINAL_ENTITIES, COL_REPLACEMENT_APPLICATION
+from anonymizer.engine.constants import (
+    COL_DOMAIN,
+    COL_ENTITY_CLASSIFICATION,
+    COL_FINAL_ENTITIES,
+    COL_REPLACEMENT_APPLICATION,
+    COL_REPLACEMENT_MAP_FOR_PROMPT,
+)
 from anonymizer.engine.io.output_shape import from_output_shape, to_output_shape
 
 
@@ -64,3 +71,50 @@ def test_combined_rewrite_round_columns_are_shaped() -> None:
 def test_is_missing_names_null_markers_and_not_empty_containers() -> None:
     assert [is_missing(v) for v in (None, float("nan"), pd.NA)] == [True, True, True]
     assert [is_missing(v) for v in ({}, [], "", 0)] == [False, False, False, False]
+
+
+def _arrow_frame(rows: list[dict], schema: pa.Schema | None = None) -> pd.DataFrame:
+    """A frame as DataDesigner returns it: every column Arrow-typed, nested ones as structs, lists or maps."""
+    return pa.Table.from_pylist(rows, schema=schema).to_pandas(types_mapper=pd.ArrowDtype)
+
+
+def test_label_counts_in_an_arrow_struct_become_records_or_none() -> None:
+    frame = _arrow_frame(
+        [
+            {COL_REPLACEMENT_APPLICATION: {"applied_span_count": 4, "skipped_span_label_counts": "{}"}},
+            {COL_REPLACEMENT_APPLICATION: {"applied_span_count": 1, "skipped_span_label_counts": '{"city": 2}'}},
+        ]
+    )
+    assert isinstance(frame[COL_REPLACEMENT_APPLICATION].dtype, pd.ArrowDtype)
+    shaped = to_output_shape(frame)
+    assert shaped[COL_REPLACEMENT_APPLICATION].tolist() == [
+        {"applied_span_count": 4, "skipped_span_label_counts": None},
+        {"applied_span_count": 1, "skipped_span_label_counts": [{"label": "city", "count": 2}]},
+    ]
+
+
+def test_arrow_nulls_become_none_for_a_record_that_skipped_the_llm_steps() -> None:
+    ran = {
+        COL_REPLACEMENT_MAP_FOR_PROMPT: {
+            "replacements": [{"original": "Lee", "label": "first_name", "synthetic": "Omar"}]
+        },
+        COL_REPLACEMENT_APPLICATION: {"applied_span_count": 1, "skipped_span_label_counts": "{}"},
+        COL_DOMAIN: {"domain": "OTHER", "domain_confidence": 0.95},
+    }
+    frame = _arrow_frame([ran, dict.fromkeys(ran)])
+    assert frame.iloc[1].tolist() == [pd.NA] * 3
+    shaped = to_output_shape(frame)
+    assert all(shaped[column][1] is None for column in ran)
+    assert shaped[COL_DOMAIN][0] == {"domain": "OTHER", "domain_confidence": 0.95}
+
+
+def test_arrow_scalar_columns_keep_their_dtype_and_a_map_becomes_named_records() -> None:
+    schema = pa.schema(
+        [(COL_ENTITY_CLASSIFICATION, pa.map_(pa.string(), pa.string())), ("_domain_supplement", pa.string())]
+    )
+    frame = _arrow_frame(
+        [{COL_ENTITY_CLASSIFICATION: [("first_name", "direct_identifier")], "_domain_supplement": "x"}], schema
+    )
+    shaped = to_output_shape(frame)
+    assert shaped[COL_ENTITY_CLASSIFICATION][0] == [{"label": "first_name", "classification": "direct_identifier"}]
+    assert shaped["_domain_supplement"].dtype == frame["_domain_supplement"].dtype

@@ -1615,6 +1615,8 @@ def _build_user_dataframe(
 ) -> pd.DataFrame:
     """Filter trace dataframe to the public column set for the active mode.
 
+    The trace has been through ``to_output_shape``, so its nested columns already hold plain Python values.
+
     Replace:     {text_col}, {text_col}_replaced, {text_col}_with_spans, final_entities,
                  placeholder_in_text (Substitute only),
                  entity_coverage, missed_entities (always after evaluate()),
@@ -1668,13 +1670,7 @@ def _build_user_dataframe(
 
     if id_column is not None:
         allowed.add(id_column)
-    user_df = t[[col for col in t.columns if col in allowed]].copy()
-    for col in (COL_FINAL_ENTITIES, COL_JUDGE_EVALUATION):
-        if col in user_df.columns and user_df[col].dtype != object:
-            # run() can load final_entities, and Rewrite evaluate() judge_evaluation, as an Arrow struct, which
-            # pandas cannot read back from parquet; plain Python objects match preview() and round-trip.
-            user_df[col] = user_df[col].tolist()
-    return user_df
+    return t[[col for col in t.columns if col in allowed]].copy()
 
 
 # ----------------------------------------------------------------- telemetry helpers
