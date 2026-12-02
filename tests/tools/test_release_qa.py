@@ -301,3 +301,72 @@ def test_run_records_the_release_decision_or_unavailable(
     data = run_tool.TextRecordsInput(records=[run_tool.TextRecord(id="a", text="Alice")])
     cell = run_tool.run_cell(OldBuild(), run_tool.MODES["redact"](), data)
     assert cell["rows"][0]["protected"] == "unavailable"
+
+
+def _rewrite_side(output: Any, repeats: int = 2) -> dict[str, list[dict[str, Any]]]:
+    """A Rewrite row that is not_met, unprotected and flagged in every run; only ``output`` varies by side."""
+    row = {"id": "a", "output": output, "entities": [["Alice", "first_name", 0, 5]],
+           "needs_human_review": True, "qualification": "not_met", "terminal": "success", "advisories": [],
+           "protected": False}  # fmt: skip
+    return {"rewrite": [{"mode": "rewrite", "run": n, "rows": [dict(row)], "failed": []} for n in range(repeats)]}
+
+
+def _write_side(root: Path, side: dict[str, list[dict[str, Any]]]) -> Path:
+    for mode, cells in side.items():
+        for n, cell in enumerate(cells, 1):
+            path = root / mode / f"run{n}" / "result.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(cell), encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize(("a", "b"), [("Someone works at a firm.", None), (None, "Someone works at a firm.")])
+def test_compare_reports_rewrite_text_lost_on_one_build_as_changed(
+    compare_tool: ModuleType, tmp_path: Path, a: Any, b: Any
+) -> None:
+    [cell] = compare_tool.compare(_rewrite_side(a), _rewrite_side(b))
+    assert cell["verdict"] == "changed (output)"
+    side_a, side_b = _write_side(tmp_path / "a", _rewrite_side(a)), _write_side(tmp_path / "b", _rewrite_side(b))
+    assert compare_tool.main([str(side_a), str(side_b)]) == 1
+
+
+def test_compare_calls_differently_sampled_rewrite_text_text(compare_tool: ModuleType) -> None:
+    [cell] = compare_tool.compare(_rewrite_side("Someone works."), _rewrite_side("A person works."))
+    assert cell["verdict"] == "text (output)"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[SUBSTITUTE_FIRST_NAME_1] studied here.",
+        "SUBSTITUTE_FIRST_NAME_1 studied here.",
+        "[SUBSTITUTE FIRST NAME 1] studied here.",
+        "SUBSTITUTE FIRST NAME 1 studied here.",
+        "substitute_first_name_1 studied here.",
+        "[SUBSTITUTE-FIRST-NAME-1] studied here.",
+        "SUBSTITUTE_FIRST_NAME1 studied here.",
+        "(SUBSTITUTE_FIRST_NAME_1) studied here.",
+    ],
+)
+def test_compare_counts_the_placeholder_forms_the_rewrite_check_flags(compare_tool: ModuleType, text: str) -> None:
+    cells = _rewrite_side(text)["rewrite"]
+    assert compare_tool.view(cells[0], "a")["placeholders"] == 1
+    assert "placeholders=1" in compare_tool._persistent(cells, "a")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[FIRST_NAME_1] studied here.",
+        "Maria studied here.",
+        "Substitute teachers studied here.",
+        "RESUBSTITUTE_FIRST_NAME_1 studied here.",
+    ],
+)
+def test_compare_counts_no_placeholder_in_ordinary_text(compare_tool: ModuleType, text: str) -> None:
+    assert compare_tool.view(_rewrite_side(text)["rewrite"][0], "a")["placeholders"] == 0
+
+
+def test_compare_counts_each_placeholder(compare_tool: ModuleType) -> None:
+    text = "[SUBSTITUTE_FIRST_NAME_1] met substitute_city_2."
+    assert compare_tool.view(_rewrite_side(text)["rewrite"][0], "a")["placeholders"] == 2

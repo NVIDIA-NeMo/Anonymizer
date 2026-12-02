@@ -24,6 +24,7 @@ from anonymizer.engine.constants import (
     COL_TAGGED_TEXT,
     COL_TEXT,
 )
+from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, FailedRecord, WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
@@ -578,11 +579,11 @@ def _scripted_adapter(rounds: list[dict[str, list[tuple[str, str]]]]) -> Mock:
     ("consistency", "expected"),
     [
         pytest.param("record", ["Lyon and Lyon"], id="record-may-share"),
-        pytest.param("run", ["Lyon and [SUBSTITUTE_CITY_1]"], id="run-never-shares"),
+        pytest.param("session", ["Lyon and [SUBSTITUTE_CITY_1]"], id="session-never-shares"),
     ],
 )
 def test_retry_shares_a_substitute_only_in_record_mode(
-    consistency: Literal["record", "run"],
+    consistency: Literal["record", "session"],
     expected: list[str],
     stub_model_configs: list[ModelConfig],
     stub_replace_model_selection: ReplaceModelSelection,
@@ -593,13 +594,15 @@ def test_retry_shares_a_substitute_only_in_record_mode(
         replace_method=Substitute(consistency=consistency),
         model_configs=stub_model_configs,
         selected_models=stub_replace_model_selection,
+        # The Anonymizer resolves "session" to a stable Session in preflight; the runner takes it as given.
+        session=Session(stable_replacements=True) if consistency == "session" else None,
     )
     assert adapter.run_workflow.call_count == 2
     assert result.failed_records == []
     assert result.dataframe[COL_REPLACED_TEXT].tolist() == expected
 
 
-def test_run_mode_retry_keeps_run_wide_uniqueness_and_placeholder_numbers(
+def test_session_mode_retry_keeps_call_wide_uniqueness_and_placeholder_numbers(
     stub_model_configs: list[ModelConfig],
     stub_replace_model_selection: ReplaceModelSelection,
 ) -> None:
@@ -612,9 +615,10 @@ def test_run_mode_retry_keeps_run_wide_uniqueness_and_placeholder_numbers(
     )
     result = ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter=adapter)).run(
         _cities_frame(["Paris", "Rome"], ["Oslo", "Berlin"]),
-        replace_method=Substitute(consistency="run"),
+        replace_method=Substitute(consistency="session"),
         model_configs=stub_model_configs,
         selected_models=stub_replace_model_selection,
+        session=Session(stable_replacements=True),
     )
     assert adapter.run_workflow.call_count == 2
     assert result.failed_records == []

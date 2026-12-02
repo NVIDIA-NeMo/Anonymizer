@@ -17,7 +17,7 @@ import pytest
 from data_designer.config import custom_column_generator
 from data_designer.config.column_configs import CustomColumnConfig, ExpressionColumnConfig, LLMStructuredColumnConfig
 from data_designer.config.column_types import ColumnConfigT
-from data_designer.config.models import ModelConfig
+from data_designer.config.models import ChatCompletionInferenceParams, ModelConfig
 from data_designer.config.run_config import RunConfig
 from data_designer.engine.models.errors import ModelAuthenticationError, ModelGenerationValidationFailureError
 from data_designer.interface.data_designer import DataDesigner
@@ -65,10 +65,10 @@ def _inputs(count: int, *, bad: Collection[int], slow: Collection[int] = ()) -> 
     )
 
 
-def _columns(*names: str) -> list[ColumnConfigT]:
+def _columns(*names: str, alias: str = "m") -> list[ColumnConfigT]:
     return [
         LLMStructuredColumnConfig(
-            name=name, prompt="Classify: {{ " + COL_TEXT + " }}", model_alias="m", output_format=_Disposition
+            name=name, prompt="Classify: {{ " + COL_TEXT + " }}", model_alias=alias, output_format=_Disposition
         )
         for name in names
     ]
@@ -91,6 +91,7 @@ def _run(
     collector: bool = False,
     preview_num_records: int | None = None,
     health_check: bool = True,
+    alias: str = "m",
 ) -> tuple[pd.DataFrame, WorkflowRunResult]:
     with stub_provider(script) as provider:
         data_designer = DataDesigner(
@@ -103,7 +104,7 @@ def _run(
             result = adapter.run_workflow(
                 df,
                 model_configs=[
-                    ModelConfig(alias="m", model=_MODEL, provider="stub", skip_health_check=not health_check)
+                    ModelConfig(alias=alias, model=_MODEL, provider="stub", skip_health_check=not health_check)
                 ],
                 columns=columns or _columns(_COLUMN),
                 workflow_name="probe",
@@ -146,7 +147,7 @@ def test_truncated_output_reason_names_column_and_cause(tmp_path: Path, collecto
     reasons = _reasons_by_position(tagged, result)
     assert sorted(reasons) == [1, 3, 4]
     for reason in reasons.values():
-        assert reason.startswith(f"{_PREFIX}: {_COLUMN}: ")
+        assert reason.startswith(f"{_PREFIX}: {_COLUMN} (alias m): ")
         assert "could not be parsed" in reason
         assert "max_tokens" in reason
         assert "Validation detail" not in reason
@@ -171,7 +172,7 @@ def test_reasons_map_to_rows_across_row_groups(tmp_path: Path) -> None:
 
     reasons = _reasons_by_position(tagged, result)
     assert sorted(reasons) == [1, 4, 6]
-    assert all(reason.startswith(f"{_PREFIX}: {_COLUMN}: ") for reason in reasons.values())
+    assert all(reason.startswith(f"{_PREFIX}: {_COLUMN} (alias m): ") for reason in reasons.values())
 
 
 @pytest.mark.parametrize("collector", [False, True])
@@ -202,7 +203,10 @@ def test_early_shutdown_rows_without_a_trace_get_the_untraced_reason(tmp_path: P
     assert all(reasons[position] == _UNTRACED for position in range(8, 12))
     assert explained, "expected rows that failed before the shutdown to carry their cause"
     assert all(position in range(2, 8) for position in explained)
-    assert all(reason.startswith(f"{_PREFIX}: {_COLUMN}: ") and "max_tokens" in reason for reason in explained.values())
+    assert all(
+        reason.startswith(f"{_PREFIX}: {_COLUMN} (alias m): ") and "max_tokens" in reason
+        for reason in explained.values()
+    )
     _assert_quotes_no_input(list(reasons.values()), df)
 
 
@@ -236,7 +240,7 @@ def test_row_that_recovers_then_fails_names_the_later_column(tmp_path: Path) -> 
     reasons = _reasons_by_position(tagged, result)
     assert list(reasons) == [1]
     assert "first_step" not in reasons[1]
-    assert reasons[1].startswith(f"{_PREFIX}: second_step: ")
+    assert reasons[1].startswith(f"{_PREFIX}: second_step (alias m): ")
 
 
 @custom_column_generator(required_columns=[COL_TEXT])
@@ -497,6 +501,35 @@ def test_row_dropped_without_an_error_gets_the_untraced_reason(tmp_path: Path) -
     _assert_quotes_no_input(list(reasons.values()), df)
 
 
+def test_untraced_row_warning_omits_the_alias_the_failed_record_names(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    alias = "configured-alias-7f3a"
+    df = _inputs(3, bad={0})
+    df.loc[1, COL_TEXT] += " DROP"
+    columns: list[ColumnConfigT] = [
+        *_columns(_COLUMN, alias=alias),
+        ExpressionColumnConfig(name="screened", expr="{% if 'DROP' not in " + COL_TEXT + " %}kept{% endif %}"),
+    ]
+
+    with caplog.at_level(logging.DEBUG, logger="anonymizer"):
+        tagged, result = _run(
+            tmp_path,
+            _fail_marked_rows,
+            df,
+            columns=columns,
+            run_config=RunConfig(disable_early_shutdown=True),
+            alias=alias,
+        )
+
+    reasons = _reasons_by_position(tagged, result)
+    assert reasons[0].startswith(f"{_PREFIX}: {_COLUMN} (alias {alias}): ")
+    assert reasons[1] == _UNTRACED
+    warnings = [record.getMessage() for record in caplog.records if "no recorded error" in record.getMessage()]
+    assert warnings, "expected the untraced-row warning"
+    assert all(alias not in record.getMessage() for record in caplog.records if record.name.startswith("anonymizer"))
+
+
 def test_most_common_cause_breaks_ties_by_first_recorded_cause() -> None:
     reasons = [f"{_PREFIX}: b: x", f"{_PREFIX}: a: y", f"{_PREFIX}: a: y", f"{_PREFIX}: b: x"]
 
@@ -530,7 +563,7 @@ def test_concurrent_column_failures_keep_the_permanent_cause(tmp_path: Path) -> 
 
     reasons = _reasons_by_position(tagged, result)
     assert list(reasons) == [1]
-    assert reasons[1].startswith(f"{_PREFIX}: truncated: ") and "max_tokens" in reasons[1]
+    assert reasons[1].startswith(f"{_PREFIX}: truncated (alias m): ") and "max_tokens" in reasons[1]
 
 
 def test_detector_offset_mismatch_reason_is_reported(tmp_path: Path) -> None:
@@ -567,6 +600,48 @@ def test_detector_offset_mismatch_reason_is_reported(tmp_path: Path) -> None:
     assert reason.startswith(_PREFIX)
     assert "does not match the source span" in reason
     assert text not in reason
+
+
+def test_cut_off_augmenter_reply_names_the_column_alias_and_max_tokens(tmp_path: Path) -> None:
+    text = "Hollingsworth-Featherstonehaugh lives at 17 Marlborough Crescent"
+    healthy = "Quillfeather-Ashworth was born in Lancaster"
+
+    def script(model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
+        if model == "gliner":
+            return 200, json.dumps({"entities": []}), "stop"
+        if model == "augmenter-model" and "Marlborough" in prompt:
+            return cut_off("Hollingsworth")  # finish_reason "length", as a reply that ran out of max_tokens
+        return 200, json.dumps({"decisions": [], "entities": []}), "stop"
+
+    with stub_provider(script) as provider:
+        data_designer = DataDesigner(
+            artifact_path=tmp_path / "artifacts", model_providers=[provider], auto_configure_logging=False
+        )
+        result = EntityDetectionWorkflow(NddAdapter(data_designer)).detect_and_validate_entities(
+            pd.DataFrame({COL_TEXT: [text, healthy]}),
+            model_configs=[
+                ModelConfig(alias="gliner", model="gliner", provider="stub"),
+                ModelConfig(alias="validator", model="validator-model", provider="stub"),
+                ModelConfig(
+                    alias="augmenter",
+                    model="augmenter-model",
+                    provider="stub",
+                    inference_parameters=ChatCompletionInferenceParams(max_tokens=8192),
+                ),
+            ],
+            selected_models=DetectionModelSelection(
+                entity_detector="gliner",
+                entity_validator="validator",
+                entity_augmenter="augmenter",
+                latent_detector="validator",
+            ),
+            gliner_detection_threshold=0.3,
+        )
+
+    assert [record.reason for record in result.failed_records] == [
+        f"{_PREFIX}: _augmented_entities (alias augmenter): reply could not be parsed into the requested format "
+        "because it was cut off at max_tokens 8192; raise its max_tokens"
+    ]
 
 
 def test_detector_span_past_text_reason_is_reported(tmp_path: Path) -> None:
