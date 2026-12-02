@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -30,6 +30,8 @@ from data_designer.config.seed import SamplingStrategy
 from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.utils.constants import TRACE_COLUMN_POSTFIX
 from data_designer.config.utils.trace_type import TraceType
+from data_designer.engine.models.errors import ModelGenerationValidationFailureError
+from data_designer.interface.errors import DataDesignerGenerationError
 
 from anonymizer.config.regex import REGEX_WALL_CEILING_FACTOR
 from anonymizer.engine.constants import COL_REGEX_ENTITIES, RECORD_ID_COLUMN
@@ -82,6 +84,9 @@ _MAX_REASON_CHARS = 500
 # Like the summaries below, these only choose a fixed regex reason; the matched text is never returned.
 _REGEX_CPU_BUDGET_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' timed out after \S+ CPU seconds? ")
 _REGEX_STARVED_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' was starved: ")
+_PARSE_FAILURE_CAUSE = re.compile(r"The model output from .+ could not be parsed into the requested format while .+")
+_MAX_TOKENS_SOLUTION = "The response appears to have been cut off because it reached max_tokens"
+_CONTEXT_WINDOW_SOLUTION = "The response appears to have been cut off because the model context window"
 _CAUSE_LINE = re.compile(r"^\s*\|\s*Cause:\s*(.+)", re.MULTILINE)
 _SOLUTION_LINE = re.compile(r"^\s*\|\s*Solution:\s*(.+)", re.MULTILINE)
 # Task traces retain only strings. Exception text can impersonate even a complete classified error,
@@ -449,6 +454,7 @@ class NddAdapter:
         source_frame = WorkflowSourceFrame.capture(workflow_input_df)
         logger.debug("NDD workflow starting with %d records", len(workflow_input_df))
         col_names = [c.name for c in columns]
+        column_models = _column_models(columns, model_configs)
         logger.debug("NDD workflow column count: %d", len(col_names))
         available_model_aliases = [m.alias for m in model_configs]
         model_aliases = _extract_workflow_model_aliases(columns) or available_model_aliases
@@ -531,6 +537,7 @@ class NddAdapter:
             task_traces=task_traces,
             buffer_size=buffer_size,
             refused=refused,
+            column_models=column_models,
         )
         observed_requests = account.succeeded(output_row_count=len(output_df), failed_record_count=len(failed_records))
         return WorkflowRunResult(
@@ -567,28 +574,50 @@ class NddAdapter:
         for column in columns:
             config_builder.add_column(_normalize_column_for_data_designer(column))
 
+        builders: list[Any] = []
         with (
             self._run_lock,
             usage_probe,
             _temporary_dd_task_trace(self._data_designer, collector=collector),
             source_frame.bind_generators(self._data_designer),
+            _captured_builders(self._data_designer, builders),
             run_stop(stop) as refusals,
         ):
-            if preview_num_records is None:
-                run_results = self._data_designer.create(
-                    config_builder,
-                    num_records=len(source_frame.dataframe),
-                    dataset_name=workflow_name,
-                )
-                task_traces = _task_traces_from_result(run_results)
-                output_df = run_results.load_dataset()
-            else:
-                preview_results = self._data_designer.preview(config_builder, num_records=record_count)
-                task_traces = _task_traces_from_result(preview_results)
-                if preview_results.dataset is None:
-                    output_df = _empty_output(source_frame.dataframe, columns)
+            try:
+                if preview_num_records is None:
+                    run_results = self._data_designer.create(
+                        config_builder,
+                        num_records=len(source_frame.dataframe),
+                        dataset_name=workflow_name,
+                    )
+                    task_traces = _task_traces_from_result(run_results)
+                    output_df = run_results.load_dataset()
                 else:
-                    output_df = preview_results.dataset
+                    preview_results = self._data_designer.preview(config_builder, num_records=record_count)
+                    task_traces = _task_traces_from_result(preview_results)
+                    if preview_results.dataset is None:
+                        output_df = _empty_output(source_frame.dataframe, columns)
+                    else:
+                        output_df = preview_results.dataset
+            except DataDesignerGenerationError as exc:
+                traces = _traces_if_every_row_unparsed(
+                    exc,
+                    builders[-1] if len(builders) == 1 else None,
+                    record_count=record_count,
+                    buffer_size=record_count
+                    if preview_num_records is not None
+                    else _run_buffer_size(self._data_designer) or record_count,
+                )
+                if traces is None:
+                    raise
+                # Every row was dropped because its model reply could not be parsed: each row fails on its own.
+                logger.warning(
+                    "All %d record(s) in '%s' failed because their model replies could not be parsed into the "
+                    "requested format; each is listed as a failed record.",
+                    record_count,
+                    workflow_name,
+                )
+                task_traces, output_df = traces, _empty_output(source_frame.dataframe, columns)
             # A refused row completed in DataDesigner with empty cells; it is listed, not returned.
             output_df, source_positions = source_frame.project(output_df, requested=record_count, excluded=refusals)
         return output_df, source_positions, task_traces, refusals
@@ -682,6 +711,62 @@ class NddAdapter:
         row_data = {**row.to_dict(), "__row_idx__": row.name}
         serialized = json.dumps(row_data, default=str, sort_keys=True, separators=(",", ":"))
         return uuid.uuid5(uuid.NAMESPACE_URL, serialized).hex
+
+
+@contextmanager
+def _captured_builders(data_designer: Any, builders: list[Any]) -> Generator[None]:
+    """Append each dataset builder this run's ``create`` or ``preview`` makes to ``builders``."""
+    if not callable(getattr(data_designer, "_create_dataset_builder", None)):
+        yield
+        return
+
+    def capture(original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        builder = original(*args, **kwargs)
+        builders.append(builder)
+        return builder
+
+    with designer_hook(data_designer, "_create_dataset_builder", capture):
+        yield
+
+
+def _traces_if_every_row_unparsed(
+    exc: DataDesignerGenerationError, builder: Any | None, *, record_count: int, buffer_size: int
+) -> list[_TaskTrace] | None:
+    """The run's task traces when ``exc`` reports a run whose every row was dropped because a model reply could not be
+    parsed into the requested format (for example a reply cut off at max_tokens); otherwise None, and ``exc`` stands
+    as a failure of the whole workflow.
+
+    DataDesigner drops a row whose task fails with a non-retryable error and raises only when no row is left, naming
+    the first such error as the cause. That raise is a row-level outcome only when all of these hold:
+
+    - its cause is the builder's first non-retryable error and is a ``ModelGenerationValidationFailureError``: the
+      model answered and the answer was unusable, which is a property of that row's reply;
+    - the builder wrote no record and did not stop early (an early stop is DataDesigner judging the run unhealthy);
+    - the task traces record an unrecovered failure for every requested row, and every such failure is an unparsed
+      model reply.
+
+    Anything else raises as before: configuration and build errors, connection and auth errors, rate limits,
+    an early shutdown, a mix of causes, or a run without task traces.
+    """
+    cause = exc.__cause__
+    if builder is None or not isinstance(cause, ModelGenerationValidationFailureError):
+        return None
+    if (
+        getattr(builder, "first_non_retryable_error", None) is not cause
+        or getattr(builder, "actual_num_records", None) != 0
+        or getattr(builder, "early_shutdown", True)
+    ):
+        return None
+    task_traces = _task_traces_from_result(builder)
+    errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
+    if set(errors) != set(range(record_count)):
+        return None
+    for by_column in errors.values():
+        for trace in by_column.values():
+            cause_line = _CAUSE_LINE.search(str(_trace_attr(trace, "error") or ""))
+            if cause_line is None or not _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1)):
+                return None
+    return task_traces
 
 
 def _empty_output(frame: pd.DataFrame, columns: list[ColumnConfigT]) -> pd.DataFrame:
@@ -779,6 +864,7 @@ def _missing_records(
     task_traces: list[_TaskTrace],
     buffer_size: int | None,
     refused: Mapping[int, str] | None = None,
+    column_models: Mapping[str, _ColumnModel] | None = None,
 ) -> list[FailedRecord]:
     """Fail each input row absent from the output, with the cause its own task traces recorded.
 
@@ -787,16 +873,26 @@ def _missing_records(
     """
     refused = refused or {}
     reasons = _failure_reasons_by_position(
-        record_count=len(record_ids), task_traces=task_traces, buffer_size=buffer_size or len(record_ids)
+        record_count=len(record_ids),
+        task_traces=task_traces,
+        buffer_size=buffer_size or len(record_ids),
+        column_models=column_models or {},
     )
     missing = [position for position in range(len(record_ids)) if position not in surviving_positions]
     untraced = [position for position in missing if position not in reasons and position not in refused]
     if untraced and reasons:
+        # Log lines omit model aliases, so the cause is summarized again without the aliases the reasons name.
+        log_reasons = _failure_reasons_by_position(
+            record_count=len(record_ids),
+            task_traces=task_traces,
+            buffer_size=buffer_size or len(record_ids),
+            column_models={},
+        )
         logger.warning(
             "%d record(s) in '%s' failed with no recorded error; the run's most common failure was: %s",
             len(untraced),
             workflow_name,
-            _most_common_cause(list(reasons.values())),
+            _most_common_cause(list(log_reasons.values())),
         )
     untraced_reason = _UNTRACED_REASON if reasons else _MISSING_RECORD_REASON
     failed = [
@@ -830,10 +926,14 @@ def _failure_reasons_by_position(
     record_count: int,
     task_traces: list[_TaskTrace],
     buffer_size: int,
+    column_models: Mapping[str, _ColumnModel],
 ) -> dict[int, str]:
     """Map each row position to the reason of its earliest failed column, leaving out columns that later recovered."""
     errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
-    return {position: _failure_reason(next(iter(by_column.values()))) for position, by_column in errors.items()}
+    return {
+        position: _failure_reason(next(iter(by_column.values())), column_models=column_models)
+        for position, by_column in errors.items()
+    }
 
 
 def _unrecovered_errors(
@@ -862,8 +962,12 @@ def _unrecovered_errors(
     return {position: by_column for position, by_column in errors.items() if by_column and position < record_count}
 
 
-def _failure_reason(trace: _TaskTrace) -> str:
-    """Classify untrusted trace text into fixed diagnostics, never echoing the underlying exception message."""
+def _failure_reason(trace: _TaskTrace, *, column_models: Mapping[str, _ColumnModel] | None = None) -> str:
+    """Classify untrusted trace text into fixed diagnostics, never echoing the underlying exception message.
+
+    A parse failure names the column's aliases from ``column_models`` when the column is in it. The column is named as
+    the trace reports it, so a combined rewrite round keeps its ``__iteration_N`` suffix.
+    """
     prefix = f"{_MISSING_RECORD_REASON}: {_trace_attr(trace, 'column')}: "
     if _trace_attr(trace, "column") == COL_REGEX_ENTITIES:
         # Trace strings are untrusted, including custom-validator exceptions.
@@ -892,23 +996,80 @@ def _failure_reason(trace: _TaskTrace) -> str:
     if cause_match is None:
         known = _KNOWN_FAILURE.search(error)
         return f"{prefix}{known.group(0) if known else 'generation failed'}"
+    cause = cause_match.group(1)
     solution_match = _SOLUTION_LINE.search(error)
-    reason = prefix + _summarize_failure(cause_match.group(1), solution_match.group(1) if solution_match else "")
+    solution = solution_match.group(1) if solution_match else ""
+    column = _trace_attr(trace, "column")
+    model = (column_models or {}).get(str(column))
+    if model is not None and _PARSE_FAILURE_CAUSE.fullmatch(cause):
+        reason = f"{_MISSING_RECORD_REASON}: {column} ({model.describe()}): {_parse_failure_summary(solution, model)}"
+    else:
+        reason = prefix + _summarize_failure(cause, solution)
     return reason if len(reason) <= _MAX_REASON_CHARS else f"{reason[: _MAX_REASON_CHARS - 3]}..."
 
 
 def _summarize_failure(cause: str, solution: str) -> str:
-    if re.fullmatch(r"The model output from .+ could not be parsed into the requested format while .+", cause):
-        summary = "The model output could not be parsed into the requested format"
-        if solution.startswith("The response appears to have been cut off because the model context window"):
-            return f"{summary}; Reduce input or schema size, or use a model with a larger context window"
-        if solution.startswith("The response appears to have been cut off because it reached max_tokens"):
-            return f"{summary}; Increase inference_parameters.max_tokens in the model config"
-        return f"{summary}; Simplify or modify the output schema and try again"
+    if _PARSE_FAILURE_CAUSE.fullmatch(cause):
+        return _parse_failure_summary(solution, None)
     for pattern, summary in _SAFE_FAILURE_SUMMARIES.items():
         if re.fullmatch(pattern, cause):
             return summary
     return "generation failed"
+
+
+def _parse_failure_summary(solution: str, model: _ColumnModel | None) -> str:
+    """Summarize a reply that did not parse, with the alias's max_tokens when ``model`` is known.
+
+    DataDesigner gives the max_tokens solution only when the reply's finish_reason was ``length`` (or ``max_tokens``),
+    so only that reply is called cut off at max_tokens.
+    """
+    if solution.startswith(_CONTEXT_WINDOW_SOLUTION):
+        legacy = "Reduce input or schema size, or use a model with a larger context window"
+        detail = " because it was cut off by the model's context window"
+        remedy = "reduce input or schema size, or use a model with a larger context window"
+    elif solution.startswith(_MAX_TOKENS_SOLUTION):
+        legacy = "Increase inference_parameters.max_tokens in the model config"
+        limit = f" {model.max_tokens}" if model is not None and model.max_tokens is not None else ""
+        detail = f" because it was cut off at max_tokens{limit}"
+        remedy = "raise its max_tokens" if model is not None and len(model.aliases) == 1 else "raise their max_tokens"
+    else:
+        legacy = "Simplify or modify the output schema and try again"
+        detail = ""
+        remedy = "simplify or modify the output schema and try again"
+    if model is None:
+        return f"The model output could not be parsed into the requested format; {legacy}"
+    return f"reply could not be parsed into the requested format{detail}; {remedy}"
+
+
+@dataclass(frozen=True)
+class _ColumnModel:
+    """The aliases and shared max_tokens of one model-backed column, for its failure reason."""
+
+    aliases: tuple[str, ...]
+    max_tokens: int | None
+
+    def describe(self) -> str:
+        noun = "alias" if len(self.aliases) == 1 else "aliases"
+        return f"{noun} {', '.join(self.aliases)}"
+
+
+def _column_models(columns: list[ColumnConfigT], model_configs: list[ModelConfig]) -> dict[str, _ColumnModel]:
+    """Each model-backed column's aliases and max_tokens; max_tokens is kept only when every alias shares it."""
+    configs = {config.alias: config for config in model_configs}
+    models: dict[str, _ColumnModel] = {}
+    for column in columns:
+        aliases = tuple(_extract_workflow_model_aliases([column]))
+        if not aliases:
+            continue
+        limits = {
+            getattr(getattr(configs.get(alias), "inference_parameters", None), "max_tokens", None) for alias in aliases
+        }
+        shared = next(iter(limits)) if len(limits) == 1 else None
+        models[column.name] = _ColumnModel(
+            aliases=aliases,
+            max_tokens=shared if isinstance(shared, int) else None,
+        )
+    return models
 
 
 def _extract_workflow_model_aliases(columns: list[ColumnConfigT]) -> list[str]:

@@ -366,10 +366,10 @@ its input only through unique record IDs. Equal row counts or equal text are no 
 **`session=` on `run` and `preview`.** A `Session` from `anonymizer.graph` keeps substitutes stable across calls.
 Under a stable session, `run` and `preview` reject Rewrite and a custom replace runner that overrides `run()`. The
 session and its snapshots are provisional.
-- In run mode (`consistency="run"`), a value detected under two labels can keep one substitute, where run mode used
-  to give the second label a placeholder; for such a value, record-mode (default) output is unchanged from v0.6.0.
-- What to do: in run mode, if you relied on a placeholder for the second label, read `result.replacement_map(row)`,
-  whose entries carry each label and its substitute.
+- Under a stable Session, including the fresh one that `consistency="session"` starts, a value detected under two
+  labels can keep one substitute; for such a value, record-mode (default) output is unchanged from v0.6.0.
+- What to do: under a stable Session, to see each label's substitute, read `result.replacement_map(row)`, whose
+  entries carry each label and its substitute.
 - Without a stable session, including `Session()`, a custom replace runner's `run()` and its map workflow's
   `generate_validated_maps()` are called as before `session` existed, so overrides with the older signatures keep
   working. A `run_with_detection()` override must also accept `detector` (or `**kwargs`); one that does not raises
@@ -453,8 +453,9 @@ These are additions and break nothing.
 
 - `result.outcome(row)`, `result.detection_scope` and `result.effective_entity_labels` on `run()` and `preview()`
   results (#319, #385).
-- `Substitute(consistency="record" | "run")`. `"record"` is the default and matches v0.6.0. `"run"` keeps one
-  substitute per value across the run, and two values never share one (#319, #394, #403).
+- `Substitute(consistency="record" | "session")`. `"record"` is the default and matches v0.6.0. `"session"` keeps one
+  substitute per value across the call through a fresh stable Session, and two values never share one (#319, #394,
+  #403, #464).
 - `DetectedSpan`, `DetectorRow`, `DetectorResult`, `FailedRecord`, `InvalidDetectorResultError` and `TEXT_COLUMN`,
   exported from `anonymizer` for custom detectors (#445).
 - `session=` on `run()` and `preview()`, with `Session` from `anonymizer.graph` (#408).
@@ -667,6 +668,53 @@ highlight an earlier occurrence of the same string: in `Kim said Bob left` with 
 `Kim`. It also matched the replacement map case-insensitively, which Replace does not. The highlights in the original
 text are unchanged.
 - What to do: nothing.
+
+### #463: parse failures name the column's alias
+
+**A reply that cannot be parsed names its alias.** The failed record's reason names the column and its model alias,
+for example `_augmented_entities (alias gemma-4-26b)`. When the reply stopped at max_tokens, the reason says it was cut
+off and gives the alias's limit: `reply could not be parsed into the requested format because it was cut off at
+max_tokens 8192; raise its max_tokens`. A reply that did not stop at max_tokens is not called cut off. Log lines still
+omit the alias.
+- What to do: code that matches the old text `The model output could not be parsed into the requested format` should
+  match `could not be parsed into the requested format`.
+
+### #464: Substitute session consistency
+
+**`Substitute.consistency` takes `"record"` or `"session"`.** `"record"` stays the default.
+`"session"` gives each value, by label and value, one substitute across the call: each `run` or `preview` call starts a
+fresh `Session(stable_replacements=True)`, and each CLI invocation starts its own. A stable Session passed with
+`session=` is kept, whatever `consistency` says, and `"session"` with a Session whose `stable_replacements` is off is
+refused before detection. Because a `"session"` call runs under that Session, it returns `result.session_changes` and
+logs the session-changes line at INFO, as a call with a caller's stable Session does; a `"record"` call without a
+stable Session still has `None` there. `--consistency` and `replace.consistency` in a `--config` file take the same
+values, and a flag replaces the file's value in either direction.
+- What to do: nothing. Use `consistency="session"` for one substitute per value within a call. To share substitutes
+  across calls, pass your own `Session(stable_replacements=True)` to each call with `session=`.
+
+### #465: a batch whose every reply is cut off fails its records
+
+**Every record failing on an unparsed reply is no longer a workflow error, in a small batch.** When every record of
+a workflow batch fails because its model reply could not be parsed into the requested format, for example a reply cut
+off at max_tokens, each record is listed in `failed_records` with the same reason a partly failed batch gives, and one
+warning says that all of them failed this way. This applies to a batch small enough that DataDesigner does not shut it
+down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. DataDesigner's default early shutdown
+stops a run once ten tasks have finished and at least half of the last ten failed. It counts tasks, not records, so
+the size depends on the workflow: for entity detection at default settings it is up to four records. With
+`disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any
+other failure of every record, such as an invalid API key, an unknown model, an unreachable endpoint or a mix of
+causes, still raises.
+- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
+
+### #466: augmenter runaway replies
+
+**A runaway augmenter reply fails its record sooner.** An augmenter reply longer than 8 characters per token of the
+model's `max_tokens` (131,072 characters when `max_tokens` is unset), or one holding a run of more than 4,096 spaces,
+counts as unparseable and is not parsed. When two conversations in a row end unparseable at `max_tokens`, the
+augmenter stops restarting and fails the record with the max_tokens reason, instead of spending every restart in
+`RunConfig.max_conversation_restarts` on the same request.
+- What to do: nothing. A record that failed this way may also fail with a higher `max_tokens`; the reply that hit the
+  limit was degenerate output, such as repeated closing brackets or whitespace.
 
 ### #462: a verdict counts only for the candidate it was computed for
 

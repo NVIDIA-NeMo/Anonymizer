@@ -371,7 +371,8 @@ def _reject_runner_without_session(runner: ReplacementWorkflow, config: Anonymiz
                 f"A custom replace runner that overrides {name} cannot take part in a stable Session: Anonymizer "
                 "cannot verify that an override passes the Session on, and one that does not would give substitutes "
                 "the Session never records. This includes an override that forwards **kwargs. To change the replace "
-                "model, set it through model_configs; to keep a custom runner, run without a stable Session."
+                "model, set it through model_configs; to keep a custom runner, pass no stable Session and, for "
+                "Substitute, use consistency 'record'."
             )
 
 
@@ -577,11 +578,13 @@ class Anonymizer:
                 Annotate and Hash leave it unchanged. Rewrite, and a custom replace runner that
                 overrides ``run()``, ``run_with_detection()`` or its map workflow's
                 ``generate_validated_maps()``, even one that forwards ``**kwargs``, reject a stable
-                Session with ``InvalidConfigError`` before detection.
+                Session with ``InvalidConfigError`` before detection. Under
+                ``Substitute(consistency="session")`` without a ``session``, the call uses a fresh
+                stable Session of its own; a passed Session must then be stable.
                 Its snapshot holds original values in plain text. See the Replace concepts page.
         """
         self._validate_preflight_config(config)
-        self._check_session(config, session)
+        session = self._resolve_session(config, session)
         context = read_input(data)
         input_df = context.dataframe
         t_start = time.perf_counter()
@@ -710,7 +713,7 @@ class Anonymizer:
             session: A ``Session`` kept across calls, as in :meth:`run`.
         """
         self._validate_preflight_config(config)
-        self._check_session(config, session)
+        session = self._resolve_session(config, session)
         context = read_input(data, nrows=num_records)
         input_df = context.dataframe
         t_start = time.perf_counter()
@@ -1022,8 +1025,10 @@ class Anonymizer:
         return result
 
     def validate_config(self, config: AnonymizerConfig) -> None:
-        """Validate that the active workflow config is compatible with model selections."""
+        """Validate that the active workflow config is compatible with model selections, and that its replace runner
+        can take the Session that ``consistency="session"`` starts. No record is read or processed."""
         self._validate_preflight_config(config)
+        self._resolve_session(config, None)
 
     def _run_internal(
         self,
@@ -1356,17 +1361,25 @@ class Anonymizer:
             effective_entity_labels=effective_labels,
         )
 
-    def _check_session(self, config: AnonymizerConfig, session: object) -> None:
-        """Reject, before any detection or model call, a ``session`` this run cannot take."""
-        if session is None:
-            return
-        if not isinstance(session, Session):
+    def _resolve_session(self, config: AnonymizerConfig, session: object) -> Session | None:
+        """The Session this call uses, resolved once before any input is read: under Substitute's
+        ``consistency="session"``, the caller's stable Session or else a fresh one; otherwise the caller's Session,
+        if any. A Session this call cannot take is rejected here, before detection or any model call."""
+        if session is not None and not isinstance(session, Session):
             raise InvalidConfigError(f"session must be a Session from anonymizer.graph, not {type(session).__name__}.")
-        if not session.mode.stable_replacements:
-            return
+        if isinstance(config.replace, Substitute) and config.replace.consistency == "session":
+            if session is None:
+                session = Session(stable_replacements=True)
+            elif not session.mode.stable_replacements:
+                raise InvalidConfigError(
+                    "replace.consistency is 'session', but the session passed has stable_replacements off; pass "
+                    "Session(stable_replacements=True), or no session for a fresh one."
+                )
+        if session is None or not session.mode.stable_replacements:
+            return session
         if config.replace is not None:
             _reject_runner_without_session(self._replace_runner, config)
-            return
+            return session
         # Rewrite takes no Session yet, whatever its runner, so a custom rewrite runner needs no runner check.
         raise InvalidConfigError(
             "Rewrite cannot take a stable Session. Use a replace strategy, or run Rewrite without a stable Session."

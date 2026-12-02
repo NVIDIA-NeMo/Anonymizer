@@ -63,7 +63,7 @@ class _OverlappingDetector:
         return EntityDetectionResult(frame, [], tuple(range(len(frame))))
 
 
-def _run(tmp_path: Path, consistency: Literal["record", "run"]) -> tuple[list[str], AnonymizerResult]:
+def _run(tmp_path: Path, consistency: Literal["record", "session"]) -> tuple[list[str], AnonymizerResult]:
     source = tmp_path / "in.csv"
     pd.DataFrame({"text": [REJECTED, VALID]}).to_csv(source, index=False)
     map_rows: list[str] = []
@@ -93,9 +93,9 @@ def _run(tmp_path: Path, consistency: Literal["record", "run"]) -> tuple[list[st
     return map_rows, result
 
 
-@pytest.mark.parametrize("consistency", ["record", "run"])
+@pytest.mark.parametrize("consistency", ["record", "session"])
 def test_row_rejected_at_detect_stays_out_of_map_generation(
-    tmp_path: Path, consistency: Literal["record", "run"]
+    tmp_path: Path, consistency: Literal["record", "session"]
 ) -> None:
     map_rows, result = _run(tmp_path, consistency)
     first = input_record_ids(AnonymizerInput(source=str(tmp_path / "in.csv")))[0]
