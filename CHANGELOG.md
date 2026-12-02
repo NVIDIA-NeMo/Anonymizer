@@ -725,7 +725,7 @@ candidate `met` and release it unchecked. A required check answered by such a ve
 cause `stale_assessment`. The next entry states which verdicts count.
 - What to do: see the next entry; verifiers now make their verdicts with `assess`.
 
-### Verifiers make their verdicts with `assess`
+### #469: verifiers make their verdicts with `assess`
 
 **A graph SDK verifier reads `assess` and returns what it makes.** Every verifier declares the input
 `"assess": "assessor"` (the default inputs of `Operation.verifier` are now `{"text": "text", "assess": "assessor"}`)
