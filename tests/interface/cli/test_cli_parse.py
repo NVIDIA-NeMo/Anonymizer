@@ -77,10 +77,10 @@ def test_hash_without_a_key_names_the_variable(
 
 def test_strategy_flags_reach_the_strategy(csv_file: Path) -> None:
     code, config, _ = _validate(
-        ["substitute", "--source", str(csv_file), "--instructions", "Keep it short", "--consistency", "run"]
+        ["substitute", "--source", str(csv_file), "--instructions", "Keep it short", "--consistency", "session"]
     )
     assert code == 0 and config is not None and isinstance(config.replace, Substitute)
-    assert (config.replace.instructions, config.replace.consistency) == ("Keep it short", "run")
+    assert (config.replace.instructions, config.replace.consistency) == ("Keep it short", "session")
     code, config, _ = _validate(["annotate", "--source", str(csv_file), "--format-template", "[{label}: {text}]"])
     assert config is not None and isinstance(config.replace, Annotate)
     assert config.replace.format_template == "[{label}: {text}]"
