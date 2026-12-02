@@ -40,6 +40,14 @@ Rules for the `Assessment`:
 - `target` must be the target the verifier was called for. That is why the function reads the `target` seed. An
   assessment without a target, or for another target, makes the whole run inconsistent: `result.consistent` is
   `False` and no target qualifies.
+- Build a new `Assessment` in every call, from the `text` and `target` that call received. The `target` value is
+  issued for one run and one candidate, so a verdict kept from an earlier call cannot pass a changed candidate: a
+  required check reports `stale_assessment` and the target is `not_met`.
+- Return the `Assessment` holding the very `target` object the call received. Freshness is judged by identity, so
+  an assessment that was copied, passed through `pickle`, or built in another process (for example a
+  `ProcessPoolExecutor` worker) is reported `stale_assessment`, by design. The work itself may run elsewhere, but
+  build the `Assessment` in the verifier call from the `target` it received, not from a datum taken from
+  `mentions`, `identities` or the graph.
 - `reason` is a short code you choose. It is reported for `None` verdicts and on advisories.
 
 ## Require the check, and add an advisory one

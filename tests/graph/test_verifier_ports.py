@@ -11,8 +11,10 @@ import pytest
 
 from anonymizer.engine.graph_core.authoring import (
     ASSESSMENT,
+    DATUM,
     TEXT,
     Assessment,
+    Datum,
     GraphScope,
     Operation,
     ProtectionGraph,
@@ -51,13 +53,14 @@ def test_standard_verifier_layout_constructs_and_runs(build: str, requires: tupl
     scope = GraphScope()
     a = scope.datum("hello")
 
-    def assess(text: str) -> Assessment:
-        return Assessment(True, a)
+    def assess(text: str, target: Datum) -> Assessment:
+        return Assessment(True, target)
 
+    inputs = {"text": TEXT, "target": DATUM}
     if build == "verifier":
-        op = Operation.verifier("v", assess, {"text": TEXT}, Requests.none(), checks=("c",), subject=("text",))
+        op = Operation.verifier("v", assess, inputs, Requests.none(), checks=("c",), subject=("text",))
     else:
-        op = Operation("v", assess, {"text": TEXT}, {"assessment": ASSESSMENT}, Requests.none(), checks=("c",),
+        op = Operation("v", assess, inputs, {"assessment": ASSESSMENT}, Requests.none(), checks=("c",),
                        subject=("text",))  # fmt: skip
     assert op.is_verifier
     result = protect(prepare(ProtectionGraph(scope, (a,)), Workflow("w", (op,), requires=requires)))
