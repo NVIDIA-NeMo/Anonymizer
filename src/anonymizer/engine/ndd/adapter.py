@@ -713,10 +713,6 @@ class NddAdapter:
         return uuid.uuid5(uuid.NAMESPACE_URL, serialized).hex
 
 
-# DataDesigner's cause line for a model reply that did not parse into the requested format.
-_UNPARSED_OUTPUT_CAUSE = re.compile(r"The model output from .+ could not be parsed into the requested format while .+")
-
-
 @contextmanager
 def _captured_builders(data_designer: Any, builders: list[Any]) -> Generator[None]:
     """Append each dataset builder this run's ``create`` or ``preview`` makes to ``builders``."""
@@ -768,7 +764,7 @@ def _traces_if_every_row_unparsed(
     for by_column in errors.values():
         for trace in by_column.values():
             cause_line = _CAUSE_LINE.search(str(_trace_attr(trace, "error") or ""))
-            if cause_line is None or not _UNPARSED_OUTPUT_CAUSE.fullmatch(cause_line.group(1)):
+            if cause_line is None or not _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1)):
                 return None
     return task_traces
 
