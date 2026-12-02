@@ -42,8 +42,8 @@ Retry proposals then follow the same `consistency` rules as the first
 attempt's (see the parameter table below). A substitute that matches a detected
 original, ignoring case and whitespace, becomes a `[SUBSTITUTE_<LABEL>_<n>]`
 placeholder. With the default `"record"`, different entities of a record can
-still share an ordinary model-generated substitute; with `"run"`, they never
-do, and placeholders are numbered across the run.
+still share an ordinary model-generated substitute; with `"session"`, they never
+do, and placeholders are numbered across the Session.
 
 Substitute results have a `placeholder_in_text` column. It is `True` when a row's replaced text keeps one of the
 `[SUBSTITUTE_<LABEL>_<n>]` placeholders of that row's own replacement map, so the row needs a reader. It is not a
@@ -90,9 +90,11 @@ AnonymizerConfig(replace=Substitute(
 | Field | Default | Description |
 |-------|---------|-------------|
 | `instructions` | `None` | Additional instructions for the LLM replacement generator, passed as literal text (template syntax such as `{{ }}` is not interpreted). |
-| `consistency` | `"record"` | `"record"` gives each value (with its case and whitespace variants) one substitute within its record; two different values of a record can get the same substitute. `"run"` gives each value one substitute across the whole run, and two different values never share one. A substitute equal to a real value of the record is replaced by `[SUBSTITUTE_<LABEL>_<n>]`; in `"run"`, so is a substitute another value already uses. A mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; in `"record"` this happens only to case or whitespace variants. |
+| `consistency` | `"record"` | `"record"` gives each value (with its case and whitespace variants) one substitute within its record; two different values of a record can get the same substitute. `"session"` gives each value, by label and value, one substitute across the whole call, and two different values never share one. Each call starts a fresh Session; in Python, pass the same stable Session to `run` or `preview` to share it across calls. A substitute equal to a real value of the record is replaced by `[SUBSTITUTE_<LABEL>_<n>]`; in `"session"`, so is a substitute another value already uses. A mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; in `"record"` this happens only to case or whitespace variants. |
 
-Values match on label plus text, ignoring case and whitespace differences. The default `"record"` keeps each record's substitutes independent of other records. `"run"` makes records linkable across the output and preserves how often each value occurs. In `"run"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
+Values match on label plus text, ignoring case and whitespace differences. The default `"record"` keeps each record's substitutes independent of other records. `"session"` makes records linkable across the output and preserves how often each value occurs. In `"session"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
+
+On the command line, pass `--consistency session`, or set `replace.consistency: session` in a `--config` file; a flag replaces the file's value in either direction. Each `anonymizer run` or `anonymizer preview` starts a fresh Session.
 
 !!! note "Model role"
 
@@ -204,7 +206,8 @@ saved = session.snapshot().to_bytes()  # to continue later, or in another proces
 session = Session.restore(SessionSnapshot.from_bytes(saved))
 ```
 
-- Under a stable Session, Substitute works as `consistency="run"` across every call that uses the Session. A value
+- Under a stable Session, Substitute works as `consistency="session"` across every call that uses the Session,
+  whatever its `consistency` field says. A value
   keeps one substitute per label across calls; one value under two labels can get two substitutes. The outputs of those
   calls are linkable. Limit linkage by how widely you use one
   Session. Each call logs its changes to the Session as counts at INFO, and the result carries them as
@@ -222,9 +225,11 @@ session = Session.restore(SessionSnapshot.from_bytes(saved))
 - Redact, Annotate and Hash run unchanged and leave the Session unchanged. Hash is stable across calls only when
   every call uses the same hash configuration.
 - Rewrite, and a custom replace runner that overrides `run()`, `run_with_detection()` or its map workflow's
-  `generate_validated_maps()`, reject a stable Session with `InvalidConfigError` before detection starts. Anonymizer
-  cannot verify that an override passes the Session on, so an override that forwards `**kwargs` or `session` is
-  rejected too.
+  `generate_validated_maps()`, reject a stable Session, including the fresh one that `consistency="session"` starts,
+  with `InvalidConfigError` before detection starts. Anonymizer cannot verify that an override passes the Session on,
+  so an override that forwards `**kwargs` or `session` is rejected too.
+- `consistency="session"` with a Session whose `stable_replacements` is off is rejected with `InvalidConfigError`
+  before detection. Pass a stable Session, or none for a fresh one.
 - Custom workflows and runners passed to `Anonymizer` (`detection_workflow`, `replace_runner`, `rewrite_runner`,
   `combined_rewrite_runner`) are an advanced and testing seam: Anonymizer keeps calling an override the way its base
   method was called, and when a call needs something an override cannot be shown to support, the call fails with an
