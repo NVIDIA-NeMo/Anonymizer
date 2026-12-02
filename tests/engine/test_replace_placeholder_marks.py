@@ -26,6 +26,7 @@ from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import _collision_safe_synthetic, _is_placeholder
 from anonymizer.interface.anonymizer import Anonymizer
+from anonymizer.interface.errors import InvalidConfigError
 
 TEXT = "Bob met Jon and jon."
 from tests.detector_results import as_detector_result
@@ -63,7 +64,7 @@ class _Detector:
         return EntityDetectionResult(frame, [], tuple(range(len(frame))))
 
 
-def _substitute(tmp_path: Path, label: str, session: Session | None, consistency: Literal["record", "run"]) -> str:
+def _substitute(tmp_path: Path, label: str, session: Session | None, consistency: Literal["record", "session"]) -> str:
     """``TEXT`` through ``Anonymizer.run``; the model proposes "Bob" for Jon and jon, a value of the record, so the
     value under ``label`` gets a minted placeholder, and Bob gets "Zed"."""
     proposals = {"Bob": "Zed", "Jon": "Bob", "jon": "Bob"}
@@ -104,12 +105,17 @@ SESSIONS = {
 }
 
 
-@pytest.mark.parametrize("consistency", ["record", "run"])
+@pytest.mark.parametrize("consistency", ["record", "session"])
 @pytest.mark.parametrize("session", list(SESSIONS))
 @pytest.mark.parametrize("label", [*MARKED, *CONTROLS])
 def test_a_minted_placeholder_is_not_re_cased_for_a_lower_case_spelling(
-    tmp_path: Path, label: str, session: str, consistency: Literal["record", "run"]
+    tmp_path: Path, label: str, session: str, consistency: Literal["record", "session"]
 ) -> None:
+    if consistency == "session" and session == "session":
+        # "session" refuses a Session without stable_replacements, before detection.
+        with pytest.raises(InvalidConfigError, match="stable_replacements off"):
+            _substitute(tmp_path, label, SESSIONS[session](), consistency)
+        return
     minted = _collision_safe_synthetic(label, index=1, protected_original_values=())
     output = _substitute(tmp_path, label, SESSIONS[session](), consistency)
     assert output == f"Zed met {minted} and {minted}."
