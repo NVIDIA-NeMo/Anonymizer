@@ -691,3 +691,17 @@ stable Session still has `None` there. `--consistency` and `replace.consistency`
 values, and a flag replaces the file's value in either direction.
 - What to do: nothing. Use `consistency="session"` for one substitute per value within a call. To share substitutes
   across calls, pass your own `Session(stable_replacements=True)` to each call with `session=`.
+
+### #465: a batch whose every reply is cut off fails its records
+
+**Every record failing on an unparsed reply is no longer a workflow error, in a small batch.** When every record of
+a workflow batch fails because its model reply could not be parsed into the requested format, for example a reply cut
+off at max_tokens, each record is listed in `failed_records` with the same reason a partly failed batch gives, and one
+warning says that all of them failed this way. This applies to a batch small enough that DataDesigner does not shut it
+down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. DataDesigner's default early shutdown
+stops a run once ten tasks have finished and at least half of the last ten failed. It counts tasks, not records, so
+the size depends on the workflow: for entity detection at default settings it is up to four records. With
+`disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any
+other failure of every record, such as an invalid API key, an unknown model, an unreachable endpoint or a mix of
+causes, still raises.
+- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
