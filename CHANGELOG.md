@@ -17,18 +17,19 @@ validation error when the strategy is built. v0.6.0 accepted it and left the ori
 - Changed in: #319.
 
 **`Hash` requires a secret key.** The digest is HMAC-SHA256 of the entity text with `Hash.key`, after casefolding and
-collapsing runs of whitespace (the fold Substitute uses to match variants of a value). v0.6.0 hashed the exact text
-with an unkeyed digest, which could be reversed for low-entropy values, such as dates of birth or ZIP codes, by hashing
+collapsing runs of whitespace (the fold Substitute uses to match variants of a value). v0.6.0 hashed the exact text with
+an unkeyed digest, which could be reversed for low-entropy values, such as dates of birth or ZIP codes, by hashing
 candidates. `Hash()` without a key raises a validation error that says how to pass one. `algorithm` accepts only
-`sha256`; v0.6.0 also accepted `sha1` and `md5`. The CLI reads the key from `ANONYMIZER_HASH_KEY`. Results keep the
-strategy without its key, and a config built from one is refused. JSON dumps of a config mask the key, so a saved JSON
-config does not load until you pass the key again; a pickled config keeps it. Validation errors from `Hash` and
-`AnonymizerConfig`, including their `errors()` and `json()`, do not carry the key.
+`sha256`; v0.6.0 also accepted `sha1` and `md5`. `Hash.algorithm` is typed `Literal["sha256"]`, so type checkers flag
+the other values. The CLI reads the key from `ANONYMIZER_HASH_KEY`. There is no `--key` flag, so the key stays out of
+argv and shell history. Results keep the strategy without its key, and a config built from one is refused. JSON dumps of
+a config mask the key, so a saved JSON config does not load until you pass the key again; a pickled config keeps it.
+Validation errors from `Hash` and `AnonymizerConfig`, including their `errors()` and `json()`, do not carry the key.
 - What to do: pass `Hash(key=...)`, for example from `os.environ["ANONYMIZER_HASH_KEY"]`, and set that variable for
-  `--replace hash`. Drop `algorithm="sha1"` or `"md5"`. Every token changes, and case and spacing variants of a value
+  `run hash`. Drop `algorithm="sha1"` or `"md5"`. Every token changes, and case and spacing variants of a value
   now share one token. Keep the key to get the same tokens in later runs, and pass it again when you load a saved
   config, including a dump from v0.6.0 or earlier that holds `Hash`.
-- Changed in: #381.
+- Changed in: #381, #453.
 
 **An input column named like an internal column is rejected.** `run()`, `preview()` and `export_detection_config()`
 raise `InvalidInputError`, naming each such column, when the input has a column that the pipeline uses as its own, such
@@ -43,6 +44,117 @@ value is no longer read as the pipeline's own result.
 - What to do: rename or drop the column before running.
 - Changed in: #440.
 
+**The mode is a subcommand.** `anonymizer run --replace <strategy>` becomes `anonymizer run <strategy>`
+(`redact`, `hash`, `annotate`, `substitute`), and `anonymizer run --rewrite` becomes `anonymizer run rewrite`. The
+same holds for `preview` and `validate`.
+- What to do: move the strategy name, or `rewrite`, right after the command, and drop `--replace` and `--rewrite`.
+- Changed in: #453.
+
+**A flag of another mode or strategy is an unknown option.** For example `run redact --digest-length 8` and
+`run rewrite --format-template ...` exit with `Unknown option`. They used to be dropped, most without a warning.
+`--instructions` belongs to `substitute` and `rewrite`.
+- What to do: remove the flag, or use the subcommand it belongs to (`run substitute --help` lists its flags).
+- Changed in: #453.
+
+**New flags from the models.** The CLI is generated from the config models, so a config field is a flag under the
+field's own name. `substitute` gains `--consistency`; `rewrite` gains `--use-combined-graph` and
+`--strict-entity-protection`. `--protect` and `--preserve` keep their names and their defaults now come from
+`PrivacyGoal`. Help text is each field's description. Help panels read Input and output (with `--source` and
+`--output`), then the mode, Detect and Run; `run hash --help` says the key is read from `ANONYMIZER_HASH_KEY`.
+`--entity-labels` and `--regex-rules` take one value per flag; repeat the flag for more. `--regex-rules` also takes a
+JSON list of rules.
+- Changed in: #453.
+
+**`id_column` sets the record ids.** `AnonymizerInput(id_column=...)` and `--id-column` now name the records: the
+column's values, as written (`001` and `1` are two ids, and a CSV id such as `NA` or `null` is an id, not a missing
+value), name them in failures, outcomes and a custom detector's input. A missing column, an empty or whitespace-only id,
+or a duplicate id raises `InvalidInputError`. The id column is kept in `result.dataframe` and in the written output, and
+`result.id_column` names it. The option used to be accepted and never read: file records got generated ids, the output
+did not keep the id column, and `result.id_column` was `None`.
+- What to do: make the id column's values present and unique, or leave `id_column` unset.
+- Changed in: #453.
+
+**CLI errors are one line, name the flag, and exit 2 for usage errors.** An error prints as `Error: <flag>: <message>`,
+naming the flag the user typed (`--protect`, not `privacy_goal.protect`), or `ANONYMIZER_HASH_KEY` for the key, and
+never echoes the input value. A missing key prints one line naming the variable. Words left over after a flag, most
+often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
+quote values that contain spaces`. An unknown command is not printed either. Exit codes:
+- 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, or an unsupported
+  `--output` format. It used to be 1.
+- 1: an input or I/O error, such as an unreadable source, a missing text or id column, or blank or duplicate ids.
+- Any other error is a runtime fault: it prints a traceback and exits 1.
+- What to do: scripts that test for exit code 1 on a usage error should accept 2.
+- Changed in: #453.
+
+**`--config FILE`.** Every `run`, `preview` and `validate` subcommand reads an optional YAML or JSON file in the
+`AnonymizerConfig` shape (`detect`, `replace` or `rewrite`, `emit_telemetry`) plus an optional `input` section
+(`source`, `text_column`, `id_column`, `data_summary`). Flags given on the command line replace the file's values:
+nested settings merge field by field, while a list or mapping given by a flag replaces the file's whole value; a flag
+left out keeps the file's value. A relative `input.source` is read from the working directory, and an error for a
+missing or non-file source names the path it resolved (`Input path does not exist: data.csv (resolved from the working
+directory: /abs/data.csv)`). Telemetry is off if either the file or `--no-emit-telemetry` turns it off. A file whose
+mode differs from the subcommand, a hash key in the file (the key is read from `ANONYMIZER_HASH_KEY` only; a dump's
+`null` or masked key is ignored), an unknown key at any level, a value that is not a mapping where the config takes one
+(a `privacy_goal` written as a string), or a bad value is refused with one line naming the file and the field, exit 2. A
+dump of an SDK config works as a file; its `null` sections are ignored. `--source` is no longer marked required in help:
+it may come from the file, and is required when neither gives it.
+- Changed in: #453.
+
+**SDK-only.** A `RegexRule.validator` given as a Python callable, the `Anonymizer` arguments that take live objects
+(`data_designer`, `detection_workflow`, the runners) and in-memory `TextRecordsInput` have no CLI form. A test keeps
+every other config field reachable as a flag.
+- Changed in: #453.
+
+**Other config changes.**
+- `RegexLimits.max_matches_per_rule` accepts a string of digits, such as `"5"`. Floats and bools are still refused.
+  `--regex-limits.max-matches-per-rule` used to reject every value.
+- `Detect.entity_label_examples` also accepts a JSON object as text, and `Detect.regex_rules` a JSON list or one JSON
+  rule per item. On the CLI, `--entity-label-examples '{"first_name": ["Alice"]}'` and a repeatable
+  `--regex-rules '{"label": "ticket_id", "pattern": "TKT-[0-9]+"}'`; both flags used to fail for every value. A rule's
+  `validator` from the CLI is a registered validator name; a Python callable is SDK-only.
+- `PrivacyGoal` gives `protect` and `preserve` the default texts, so `PrivacyGoal(protect=...)` alone is valid. Both
+  used to be required.
+- `RegexRule` and `BuiltinRegex` errors no longer print the pattern or the label, in the message or as `input_value`:
+  `Invalid regex pattern: missing ) at position 19.` A pattern can hold the text the rule is meant to find, and errors
+  are printed and logged.
+  - What to do: code that matched the pattern text in these messages should read `ValidationError.errors()`, whose
+    `input` still holds it.
+- Changed in: #453.
+
+**`Substitute.instructions` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be
+rendered by the prompt template, so it was dropped, changed, or failed the run. It now reaches the model verbatim.
+- What to do: nothing.
+- Changed in: #454.
+
+**`data_summary` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be rendered by
+the detection, rewrite and evaluation prompt templates, so it was dropped, changed, or failed the run. It now reaches
+every model verbatim.
+- What to do: nothing.
+- Changed in: #454.
+
+**The privacy goal is sent as written.** Template syntax in `PrivacyGoal.protect` or `.preserve`, such as `{{ x }}`
+or `{% ... %}`, used to be rendered by the rewrite, disposition, latent-detection and final-judge prompt templates, so
+it was dropped, changed, or failed the run. It now reaches each model verbatim. Prompts built from a goal with no `{`
+are unchanged.
+- What to do: nothing.
+- Changed in: #454.
+
+**Custom label names are sent as written.** Template syntax in a custom entity label, such as `{{ x }}`, used to be
+rendered by the augmentation, validation, latent-detection and entity-coverage prompt templates. It now reaches each
+model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
+- What to do: nothing.
+- Changed in: #454.
+
+**`str()` of `RiskTolerance` and `Finding` members gives the value.** Both are now `StrEnum`s, so
+`str(RiskTolerance.low)` and `f"{RiskTolerance.low}"` give `"low"` instead of `"RiskTolerance.low"`. Values,
+comparisons, `repr()` and serialized output are unchanged.
+- What to do: nothing, unless your code parses the `ClassName.member` form; use the value or `.name` instead.
+- Changed in: #455.
+
+**Updated dependency.** `cyclopts` moves from `>=3` to `>=5.1,<6`.
+- What to do: nothing, unless you pin this package yourself.
+- Changed in: #453.
+
 ### Detection
 
 **The augmenter asks for schema-constrained output.** On OpenAI-compatible providers, augmenter requests send the
@@ -51,6 +163,15 @@ A malformed augmenter response is retried under the run's restart and correction
 - What to do: nothing for most providers. To turn the schema off, set `response_format` in the model's or provider's
   `extra_body`.
 - Changed in: #319, #422.
+
+**A runaway augmenter reply fails its record sooner.** An augmenter reply longer than 8 characters per token of the
+model's `max_tokens` (131,072 characters when `max_tokens` is unset), or one holding a run of more than 4,096 spaces,
+counts as unparseable and is not parsed. When two conversations in a row end unparseable at `max_tokens`, the
+augmenter stops restarting and fails the record with the max_tokens reason, instead of spending every restart in
+`RunConfig.max_conversation_restarts` on the same request.
+- What to do: nothing. A record that failed this way may also fail with a higher `max_tokens`; the reply that hit the
+  limit was degenerate output, such as repeated closing brackets or whitespace.
+- Changed in: #466.
 
 **Detector spans are checked against the text.** A custom detector's spans must be half-open, inside the text,
 non-empty, labelled, and equal to the text they cover. v0.6.0 Replace skipped a span that broke these rules, or that
@@ -82,6 +203,15 @@ of time fail with different reasons. In v0.6.0 the budget in `RegexLimits` was w
 - What to do: review `RegexLimits` budgets tuned for wall-clock time, and update code that matches regex failure
   reasons.
 - Changed in: #319.
+
+**A validator response that copies the prompt's worked example no longer decides real candidates.** The worked
+example now uses ids `ex1`–`ex6`, which no request uses, and the prompt says after it that its ids and decisions are not
+part of the answer. Before, the example used `c1`–`c6`, the same ids as real candidates, so a model that copied the
+example answer had its decisions applied to real candidates. Ids outside the request are still ignored with a warning
+that counts them: a response that only copies the example leaves its candidates to the exact-span fallback protection,
+and a response that adds the example to a real answer has its real answer applied.
+- What to do: nothing.
+- Changed in: #467.
 
 ### Detection contract
 
@@ -145,6 +275,45 @@ class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
   `detector`. Expect more replaced text, and some failed records, with built-in detection in the Replace modes.
 - Changed in: #445, #451.
 
+**Five places that rebuild a text from replacement spans now follow one rule**: local replacement, tagged text for
+prompts, the `verify-patches` check and Rewrite's baseline use `anonymizer.engine.edits`, and `assemble_regions` keeps
+its own copy of the rule, since the graph package imports nothing outside itself. These inputs give a different
+result:
+- A tag whose range is not in the text is dropped from the tagged text a prompt sees. Before, a tag past the end was
+  appended empty, a tag reaching past the end swallowed the tail, and an inverted range repeated text. Built-in
+  detection never produces such a range; a custom detector's or runner override's entity can.
+- A Rewrite runner that overrides `run()` now gets the spans the detect step keeps, as `run_with_detection` does: of
+  nested spans the outer labelled one stays, and a record whose spans cross fails at `detect` with
+  `overlapping_output_ownership` while the other records proceed. Before, it got every span as detected, and a
+  replaced entity inside another one could leave the outer value's tail, or send the original text to the rewriter.
+- Where replaced spans still overlap (a direct caller of the replace helpers), the outer one stands at a shared start
+  (`Prefer(OUTER_FIRST)`), and a replaced entity's substitute always stands in the text the rewrite sees. Before, the
+  first in input order stood, and another entity's tag was placed by a running offset and could land on the wrong
+  characters.
+- A Replace runner whose `run()` forwards to `super().run()` fails a record whose spans cross, or otherwise break the
+  span contract, at `replace` with the detect step's reason (`overlapping_output_ownership` for a crossing pair). The
+  other records are replaced. Before, one such record failed the whole batch with `GraphRejection`.
+- Rewrite keeps the values of the spans the collapse drops in its replacement view, on every path. The disposition
+  can then ask to replace an inner value, and the `replacements_applied` check counts it: a record whose rewrite
+  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). Before, the value
+  left the view with its span, and a rewrite that kept it was released as clean. The row stays ready when the outer
+  span's substitute covers every occurrence of the value.
+- A Rewrite record whose final `replacements_applied` check fails has its rewritten text withheld (null), as a failed
+  privacy check (`high_leak`, `leakage_within_threshold`) does, on the stock runners and on a runner whose `run()`
+  forwards to the built-in one. `needs_human_review` is `True`, `trace_dataframe` keeps the candidate, and
+  `leftovers(row)` raises `ValueError` for the row. On the stock runners the outcome is `not_met` with
+  `available=False`; a runner override's result carries no outcome. Before, the text was released with the flag. A
+  check that could not be assessed still flags the record without withholding the text.
+- Availability cost: the check matches whole words and ignores case, so a single-word value to replace that is also a
+  common word (May, Will, Mark, Hope, Rose, Jordan) now withholds the record whenever the rewrite uses the word, even
+  harmlessly ("she may come"). Before, such a record was released with the flag. Values of more than one word are
+  unaffected, and `trace_dataframe` keeps the candidate.
+- `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
+  Before, `True` was sliced as 1 and a float raised `TypeError`.
+- What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
+  entities, and graph code should pass integer ranges.
+- Changed in: #455.
+
 ### Replace
 
 **Variants of a value share one substitute within a record.** Case, whitespace and Unicode-space variants of a value
@@ -179,6 +348,40 @@ unreplaced. An occurrence is a whole word spelled exactly as reported: a case or
 there (see "Detection contract"), and a repeat that crosses a kept span's edge fails the row with `unspanned_value`.
 - What to do: report a span for each occurrence, or read `failed_records`.
 - Changed in: #432, #451.
+
+**`Substitute.consistency` takes `"record"` or `"session"`.** `"record"` stays the default.
+`"session"` gives each value, by label and value, one substitute across the call: each `run` or `preview` call starts a
+fresh `Session(stable_replacements=True)`, and each CLI invocation starts its own. A stable Session passed with
+`session=` is kept, whatever `consistency` says, and `"session"` with a Session whose `stable_replacements` is off is
+refused before detection. Because a `"session"` call runs under that Session, it returns `result.session_changes` and
+logs the session-changes line at INFO, as a call with a caller's stable Session does; a `"record"` call without a
+stable Session still has `None` there. `--consistency` and `replace.consistency` in a `--config` file take the same
+values, and a flag replaces the file's value in either direction.
+- What to do: nothing. Use `consistency="session"` for one substitute per value within a call. To share substitutes
+  across calls, pass your own `Session(stable_replacements=True)` to each call with `session=`.
+- Changed in: #464.
+
+**Value matching never splits a character cluster.** Every check that counts where a detected value occurs (the
+`unspanned_value` failure, missed-repeat spans, `replacements_applied`, `no_detected_value_added`,
+`undetected_value_kept` and `result.leftovers(row)`) no longer starts a match on, or ends one before, a combining mark
+or a spacing mark (such as a Devanagari or Myanmar vowel sign): folded matching no longer finds a value inside another
+word, so "स" no longer occurs in "सीता". A zero-width joiner or variation selector after a value blocks it only when it
+joins an emoji or a mark, so "Alice" before a joiner is still found, and an emoji value followed by a joiner inside an
+emoji sequence is not; the last member of a sequence still matches, as before. In exact matching, a variation selector
+before a value no longer blocks it ("Ana" now occurs in "❤️Ana"). A zero-width non-joiner, an emoji modifier or a
+Prepend character next to a value does not block it, and a Thai repeat after a tone mark is still found.
+- What to do: nothing, unless you relied on those matches.
+- Changed in: #457.
+
+**Folded matching ignores invisible format characters.** Folded matching (Rewrite's `replacements_applied` check, the
+Replace advisories `no_detected_value_added` and `undetected_value_kept`, and `result.leftovers(row)`) now drops a soft
+hyphen, zero-width space, word joiner, bidi mark or isolate, or byte-order mark before matching, so a name with one
+inside (an invisible soft hyphen in "Ana", common in text copied from web pages and PDFs) is counted. A zero-width space
+or word joiner between two words still separates them; a soft hyphen or bidi mark inside a word joins it ("Analyn"
+written with a soft hyphen after "Ana" no longer holds "Ana" in folded matching). Exact matching (`unspanned_value` and
+missed-repeat spans) is unchanged.
+- What to do: nothing.
+- Changed in: #457.
 
 ### Rewrite
 
@@ -279,6 +482,14 @@ null answer is still scored as leaked with full confidence. The row's outcome is
   often your evaluator model leaves questions out.
 - Changed in: #448.
 
+**`Rewrite.instructions` reaches the rewrite.** It used to be accepted and never read. It is now given to the rewrite
+and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,
+the disposition and domain steps and the judges do not see it. `run rewrite --instructions ...` sets it.
+- What to do: nothing, unless you set it before; then expect it to change the rewritten text. A caller's runner
+  or `build_graph` override with the v0.6.0 signature keeps working while `instructions` is unset; to use
+  `instructions`, the override must accept it, or it raises `TypeError` for the unexpected keyword.
+- Changed in: #454.
+
 ### Evaluation
 
 **Each Replace judge runs in its own workflow.** `evaluate()` on a Replace result ran every judge as a column of one
@@ -374,10 +585,61 @@ NA or NaN) shows "not available". v0.6.0 omitted the metric for `None`, and show
 - What to do: nothing.
 - Changed in: #431.
 
+**Replace previews highlight each substitute where it landed.** `display_record()` places the highlights in the
+replaced text from the edits Replace applied. Before, it searched the replaced text for each substitute and could
+highlight an earlier occurrence of the same string: in `Kim said Bob left` with `Bob` → `Kim`, it marked the first
+`Kim`. It also matched the replacement map case-insensitively, which Replace does not. The highlights in the original
+text are unchanged.
+- What to do: nothing.
+- Changed in: #455.
+
 **Custom workflow results must say which input row they answer.** A result without source positions corresponds to
 its input only through unique record IDs. Equal row counts or equal text are no longer enough.
 - What to do: a custom detector or runner that drops or reorders rows must keep record IDs or report positions.
 - Changed in: #319.
+
+**A reused assessment no longer qualifies a changed candidate.** Before, a verifier that returned an assessment it
+had computed for an earlier candidate, in an earlier run or earlier in the same workflow, could mark a changed
+candidate `met` and release it unchecked. A required check answered by such a verdict now reports
+`stale_assessment`, and the target is `not_met` and withheld; an advisory check reports `could_not_assess` with
+cause `stale_assessment`. The next entry states which verdicts count.
+- What to do: see the next entry; verifiers now make their verdicts with `assess`.
+- Changed in: #462.
+
+**A graph SDK verifier reads `assess` and returns what it makes.** Every verifier declares the input
+`"assess": "assessor"` (the default inputs of `Operation.verifier` are now `{"text": "text", "assess": "assessor"}`)
+and returns `assess(satisfied, reason)`. A verifier without that input is rejected when its `Operation` is built,
+with `verifier_ports`; so is any other operation that reads `assess`, and an output named `assess` raises
+`seed_output_reserved`. The `target` seed is no longer issued per run: it is the graph's datum again.
+
+A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` now means the verdict was
+not made by that `assess`: kept from an earlier run, made by another verifier, returned for another check on the same
+candidate (which used to count), or built directly with `Assessment(...)`. A verdict made by the call's `assess` now
+counts after a copy, a pickle round trip or a trip through a process-pool worker, where it used to be stale. `assess`
+holds a reference to its target, not the target's text.
+
+`Anonymizer.evaluate()` reports the same advisories as before; the graph run now decides whether each judge's verdict
+counts.
+
+`assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
+`TypeError`, so the verifier call fails with `raised` and that message. Before, such a value was reported as a
+`failed` check, because only `satisfied is True` passes.
+- What to do: in each custom verifier, replace the `"target": "datum"` input with `"assess": "assessor"` (or add it)
+  and return `assess(ok, reason)` instead of `Assessment(ok, target, reason)`. A phase-scoped verifier receives a
+  tuple and returns `[a(ok) for a, ok in zip(assess, oks)]`. To call a verifier function outside a run, pass
+  `Assessor(target)`. Pass `bool(...)` to `assess` when the verdict comes from numpy or pandas.
+- Changed in: #469.
+
+**A declared Record is released whole.** In `anonymizer.graph`, when any member of a Record is withheld, the other
+members are withheld too (reason `withheld`; `withheld_by` names the cause). Records with no member in common are
+released independently, and an `OutputGroup` that shares a member with a Record is released together with it.
+`prepare(..., partial_release=True)` releases each member on its own checks. `run()`, `preview()` and `evaluate()` are
+unchanged: each row is its own Record.
+
+- What to do: nothing, unless a graph declares Records and needs per-member release; then pass
+  `partial_release=True`.
+- Graph SDK additions: `prepare` takes `partial_release=`; a new rejection code `invalid_partial_release`.
+- Changed in: #456.
 
 ### Caller-held Session
 
@@ -438,6 +700,28 @@ under detection, not under replacement or rewrite.
 - What to do: update log parsers.
 - Changed in: #432.
 
+**A reply that cannot be parsed names its alias.** The failed record's reason names the column and its model alias,
+for example `_augmented_entities (alias gemma-4-26b)`. When the reply stopped at max_tokens, the reason says it was cut
+off and gives the alias's limit: `reply could not be parsed into the requested format because it was cut off at
+max_tokens 8192; raise its max_tokens`. A reply that did not stop at max_tokens is not called cut off. Log lines still
+omit the alias.
+- What to do: code that matches the old text `The model output could not be parsed into the requested format` should
+  match `could not be parsed into the requested format`.
+- Changed in: #463.
+
+**Every record failing on an unparsed reply is no longer a workflow error, in a small batch.** When every record of
+a workflow batch fails because its model reply could not be parsed into the requested format, for example a reply cut
+off at max_tokens, each record is listed in `failed_records` with the same reason a partly failed batch gives, and one
+warning says that all of them failed this way. This applies to a batch small enough that DataDesigner does not shut it
+down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. DataDesigner's default early shutdown
+stops a run once ten tasks have finished and at least half of the last ten failed. It counts tasks, not records, so
+the size depends on the workflow: for entity detection at default settings it is up to four records. With
+`disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any
+other failure of every record, such as an invalid API key, an unknown model, an unreachable endpoint or a mix of
+causes, still raises.
+- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
+- Changed in: #465.
+
 **Measurement records gain graph stages.** With a measurement session active, each run also records the stages
 `graph_prepare`, `graph_protect` and `graph_reconcile`, and the Replace stages `ReplacementWorkflow.run` and
 `LlmReplaceWorkflow.fold`. These records carry counts and timings only.
@@ -483,331 +767,8 @@ These are additions and break nothing.
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
+- `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
 
 ## Pending changes
 
-These have not merged yet. Each moves into the sections above when it does.
-
-### #407: frozen config and one options object
-
-**Config fields cannot be reassigned.** `AnonymizerConfig`, `Detect`, `Rewrite`, `PrivacyGoal`, the replace
-strategies and the regex models are frozen.
-- What to do: use `model_copy(update=...)`.
-
-**Unknown keys are rejected.** The config and input models raise a validation error that names an unknown key,
-without echoing its value. `TextRecord` still ignores extra keys. Dumps written by v0.5.0 still load, except one
-that holds `Hash`, which needs its key (see "`Hash` requires a secret key").
-- What to do: remove or correct the key the error names.
-
-**`Rewrite.privacy_goal` is typed `PrivacyGoal`.** `None` gives the default goal.
-- What to do: nothing.
-
-**Custom detection workflows take an options object.** An object passed as `Anonymizer(detection_workflow=...)` is
-called as `run(dataframe, *, options, context, latent_goal=None)`. Import `DetectionWorkflow`, `DetectionOptions` and
-`RunContext` from `anonymizer.interface.workflows`. The per-setting keywords, and the signature check that kept older
-detectors working, are gone. `validation_single_chunk_full_text` and `compute_grouped_entities` are no longer
-keywords. A detector that still takes the old keywords fails with `TypeError` at its first call.
-- What to do: change the detector's signature. The #407 description maps each old keyword to its new place.
-
-**Custom rewrite runners take options and context.** A `rewrite_runner` or `combined_rewrite_runner` that overrides
-`run()` is called as `run(dataframe, *, options, context)`, where `options` is the `Rewrite` config. It used to be
-called with eight keywords (`model_configs`, `selected_models`, `replace_model_selection`, `privacy_goal`,
-`evaluation`, `data_summary`, `preview_num_records` and `strict_entity_protection`), and `instructions` when set.
-- What to do: change the override's signature.
-
-**Detection export needs the builders.** `export_detection_config` and `export_detection_builder_for_seed` raise
-`InvalidConfigError` when the injected detection workflow does not define the export builders.
-
-**Reserved labels are rejected earlier.** A `nagroup_g<N>` label is rejected when `Detect` or `RegexRule` is built,
-not when the run starts.
-
-### #419
-
-**#419: detector facts are checked privately.** No user-visible change. The detector declaration fields removed from
-`Detect` in #418 were never released.
-
-### #453: CLI and config surface
-
-The CLI is generated from the config models (#453), so a config field is a flag under the field's own name.
-
-**The mode is a subcommand.** `anonymizer run --replace <strategy>` becomes `anonymizer run <strategy>`
-(`redact`, `hash`, `annotate`, `substitute`), and `anonymizer run --rewrite` becomes `anonymizer run rewrite`. The
-same holds for `preview` and `validate`.
-- What to do: move the strategy name, or `rewrite`, right after the command, and drop `--replace` and `--rewrite`.
-
-**A flag of another mode or strategy is an unknown option.** For example `run redact --digest-length 8` and
-`run rewrite --format-template ...` exit with `Unknown option`. They used to be dropped, most without a warning.
-`--instructions` belongs to `substitute` and `rewrite`.
-- What to do: remove the flag, or use the subcommand it belongs to (`run substitute --help` lists its flags).
-
-**New flags from the models.** `substitute` gains `--consistency`; `rewrite` gains `--use-combined-graph` and
-`--strict-entity-protection`. `--protect` and `--preserve` keep their names and their defaults now come from
-`PrivacyGoal`. Help text is each field's description. Help panels read Input and output (with `--source` and
-`--output`), then the mode, Detect and Run; `run hash --help` says the key is read from `ANONYMIZER_HASH_KEY`.
-
-**`--algorithm` takes only `sha256`, as before; the hash key still comes from `ANONYMIZER_HASH_KEY` only.** There is
-no `--key` flag, so the key stays out of argv and shell history.
-
-**`id_column` sets the record ids.** `AnonymizerInput(id_column=...)` and `--id-column` now name the records: the
-column's values, as written (`001` and `1` are two ids, and a CSV id such as `NA` or `null` is an id, not a missing
-value), name them in failures, outcomes and a custom detector's input. A missing column, an empty or whitespace-only id,
-or a duplicate id raises `InvalidInputError`. The id column is kept in `result.dataframe` and in the written output, and
-`result.id_column` names it. The option used to be accepted and never read: file records got generated ids, the output
-did not keep the id column, and `result.id_column` was `None`.
-- What to do: make the id column's values present and unique, or leave `id_column` unset.
-
-**CLI errors are one line, name the flag, and exit 2 for usage errors.** An error prints as `Error: <flag>: <message>`,
-naming the flag the user typed (`--protect`, not `privacy_goal.protect`), or `ANONYMIZER_HASH_KEY` for the key, and
-never echoes the input value. A missing key prints one line naming the variable. Words left over after a flag, most
-often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
-quote values that contain spaces`. An unknown command is not printed either. Exit codes:
-- 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, or an unsupported
-  `--output` format. It used to be 1.
-- 1: an input or I/O error, such as an unreadable source, a missing text or id column, or blank or duplicate ids.
-- Any other error is a runtime fault: it prints a traceback and exits 1.
-- What to do: scripts that test for exit code 1 on a usage error should accept 2.
-
-`--entity-labels` and `--regex-rules` take one value per flag; repeat the flag for more. `--regex-rules` also takes a
-JSON list of rules.
-
-**`--config FILE`.** Every `run`, `preview` and `validate` subcommand reads an optional YAML or JSON file in the
-`AnonymizerConfig` shape (`detect`, `replace` or `rewrite`, `emit_telemetry`) plus an optional `input` section
-(`source`, `text_column`, `id_column`, `data_summary`). Flags given on the command line replace the file's values:
-nested settings merge field by field, while a list or mapping given by a flag replaces the file's whole value; a flag
-left out keeps the file's value. A relative `input.source` is read from the working directory, and an error for a
-missing or non-file source names the path it resolved (`Input path does not exist: data.csv (resolved from the working
-directory: /abs/data.csv)`). Telemetry is off if either the file or `--no-emit-telemetry` turns it off. A file whose
-mode differs from the subcommand, a hash key in the file (the key is read from `ANONYMIZER_HASH_KEY` only; a dump's
-`null` or masked key is ignored), an unknown key at any level, a value that is not a mapping where the config takes one
-(a `privacy_goal` written as a string), or a bad value is refused with one line naming the file and the field, exit 2. A
-dump of an SDK config works as a file; its `null` sections are ignored. `--source` is no longer marked required in help:
-it may come from the file, and is required when neither gives it.
-
-**SDK-only.** A `RegexRule.validator` given as a Python callable, the `Anonymizer` arguments that take live objects
-(`data_designer`, `detection_workflow`, the runners) and in-memory `TextRecordsInput` have no CLI form. A test keeps
-every other config field reachable as a flag.
-
-- `RegexLimits.max_matches_per_rule` accepts a string of digits, such as `"5"`. Floats and bools are still refused.
-  `--regex-limits.max-matches-per-rule` used to reject every value.
-- `Detect.entity_label_examples` also accepts a JSON object as text, and `Detect.regex_rules` a JSON list or one JSON
-  rule per item. On the CLI, `--entity-label-examples '{"first_name": ["Alice"]}'` and a repeatable
-  `--regex-rules '{"label": "ticket_id", "pattern": "TKT-[0-9]+"}'`; both flags used to fail for every value. A rule's
-  `validator` from the CLI is a registered validator name; a Python callable is SDK-only.
-- `PrivacyGoal` gives `protect` and `preserve` the default texts, so `PrivacyGoal(protect=...)` alone is valid. Both
-  used to be required.
-- `RegexRule` and `BuiltinRegex` errors no longer print the pattern or the label, in the message or as `input_value`:
-  `Invalid regex pattern: missing ) at position 19.` A pattern can hold the text the rule is meant to find, and errors
-  are printed and logged.
-  - What to do: code that matched the pattern text in these messages should read `ValidationError.errors()`, whose
-    `input` still holds it.
-- `Hash.algorithm` is typed `Literal["sha256"]`. It used to list `sha1` and `md5`, which validation refused.
-  - What to do: nothing at run time; code that passed `sha1` or `md5` already failed. Type checkers now flag it.
-
-**Updated dependency.** `cyclopts` moves from `>=3` to `>=5.1,<6`.
-- What to do: nothing, unless you pin this package yourself.
-
-### #454: Rewrite.instructions and user text in prompts
-
-**`Rewrite.instructions` reaches the rewrite.** It used to be accepted and never read. It is now given to the rewrite
-and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,
-the disposition and domain steps and the judges do not see it. `run rewrite --instructions ...` sets it.
-- What to do: nothing, unless you set it before; then expect it to change the rewritten text. A caller's runner
-  or `build_graph` override with the v0.6.0 signature keeps working while `instructions` is unset; to use
-  `instructions`, the override must accept it, or it raises `TypeError` for the unexpected keyword.
-
-**`Substitute.instructions` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be
-rendered by the prompt template, so it was dropped, changed, or failed the run. It now reaches the model verbatim.
-- What to do: nothing.
-
-**`data_summary` is sent as written.** Template syntax in it, such as `{{ x }}` or `{% ... %}`, used to be rendered by
-the detection, rewrite and evaluation prompt templates, so it was dropped, changed, or failed the run. It now reaches
-every model verbatim.
-- What to do: nothing.
-
-**The privacy goal is sent as written.** Template syntax in `PrivacyGoal.protect` or `.preserve`, such as `{{ x }}`
-or `{% ... %}`, used to be rendered by the rewrite, disposition, latent-detection and final-judge prompt templates, so
-it was dropped, changed, or failed the run. It now reaches each model verbatim. Prompts built from a goal with no `{`
-are unchanged.
-- What to do: nothing.
-
-**Custom label names are sent as written.** Template syntax in a custom entity label, such as `{{ x }}`, used to be
-rendered by the augmentation, validation, latent-detection and entity-coverage prompt templates. It now reaches each
-model verbatim. Prompts built from the default labels, or labels with no `{`, are unchanged.
-- What to do: nothing.
-
-### #455: one rule for applying edits
-
-**Five places that rebuild a text from replacement spans now follow one rule**: local replacement, tagged text for
-prompts, the `verify-patches` check and Rewrite's baseline use `anonymizer.engine.edits`, and `assemble_regions` keeps
-its own copy of the rule, since the graph package imports nothing outside itself. These inputs give a different
-result:
-- A tag whose range is not in the text is dropped from the tagged text a prompt sees. Before, a tag past the end was
-  appended empty, a tag reaching past the end swallowed the tail, and an inverted range repeated text. Built-in
-  detection never produces such a range; a custom detector's or runner override's entity can.
-- A Rewrite runner that overrides `run()` now gets the spans the detect step keeps, as `run_with_detection` does: of
-  nested spans the outer labelled one stays, and a record whose spans cross fails at `detect` with
-  `overlapping_output_ownership` while the other records proceed. Before, it got every span as detected, and a
-  replaced entity inside another one could leave the outer value's tail, or send the original text to the rewriter.
-- Where replaced spans still overlap (a direct caller of the replace helpers), the outer one stands at a shared start
-  (`Prefer(OUTER_FIRST)`), and a replaced entity's substitute always stands in the text the rewrite sees. Before, the
-  first in input order stood, and another entity's tag was placed by a running offset and could land on the wrong
-  characters.
-- A Replace runner whose `run()` forwards to `super().run()` fails a record whose spans cross, or otherwise break the
-  span contract, at `replace` with the detect step's reason (`overlapping_output_ownership` for a crossing pair). The
-  other records are replaced. Before, one such record failed the whole batch with `GraphRejection`.
-- Rewrite keeps the values of the spans the collapse drops in its replacement view, on every path. The disposition
-  can then ask to replace an inner value, and the `replacements_applied` check counts it: a record whose rewrite
-  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). Before, the value
-  left the view with its span, and a rewrite that kept it was released as clean. The row stays ready when the outer
-  span's substitute covers every occurrence of the value.
-- A Rewrite record whose final `replacements_applied` check fails has its rewritten text withheld (null), as a failed
-  privacy check (`high_leak`, `leakage_within_threshold`) does, on the stock runners and on a runner whose `run()`
-  forwards to the built-in one. `needs_human_review` is `True`, `trace_dataframe` keeps the candidate, and
-  `leftovers(row)` raises `ValueError` for the row. On the stock runners the outcome is `not_met` with
-  `available=False`; a runner override's result carries no outcome. Before, the text was released with the flag. A
-  check that could not be assessed still flags the record without withholding the text.
-- Availability cost: the check matches whole words and ignores case, so a single-word value to replace that is also a
-  common word (May, Will, Mark, Hope, Rose, Jordan) now withholds the record whenever the rewrite uses the word, even
-  harmlessly ("she may come"). Before, such a record was released with the flag. Values of more than one word are
-  unaffected, and `trace_dataframe` keeps the candidate.
-- `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
-  Before, `True` was sliced as 1 and a float raised `TypeError`.
-- What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
-  entities, and graph code should pass integer ranges.
-
-**`str()` of `RiskTolerance` and `Finding` members gives the value.** Both are now `StrEnum`s, so
-`str(RiskTolerance.low)` and `f"{RiskTolerance.low}"` give `"low"` instead of `"RiskTolerance.low"`. Values,
-comparisons, `repr()` and serialized output are unchanged.
-- What to do: nothing, unless your code parses the `ClassName.member` form; use the value or `.name` instead.
-
-**Replace previews highlight each substitute where it landed.** `display_record()` places the highlights in the
-replaced text from the edits Replace applied. Before, it searched the replaced text for each substitute and could
-highlight an earlier occurrence of the same string: in `Kim said Bob left` with `Bob` → `Kim`, it marked the first
-`Kim`. It also matched the replacement map case-insensitively, which Replace does not. The highlights in the original
-text are unchanged.
-- What to do: nothing.
-
-### #463: parse failures name the column's alias
-
-**A reply that cannot be parsed names its alias.** The failed record's reason names the column and its model alias,
-for example `_augmented_entities (alias gemma-4-26b)`. When the reply stopped at max_tokens, the reason says it was cut
-off and gives the alias's limit: `reply could not be parsed into the requested format because it was cut off at
-max_tokens 8192; raise its max_tokens`. A reply that did not stop at max_tokens is not called cut off. Log lines still
-omit the alias.
-- What to do: code that matches the old text `The model output could not be parsed into the requested format` should
-  match `could not be parsed into the requested format`.
-
-### #464: Substitute session consistency
-
-**`Substitute.consistency` takes `"record"` or `"session"`.** `"record"` stays the default.
-`"session"` gives each value, by label and value, one substitute across the call: each `run` or `preview` call starts a
-fresh `Session(stable_replacements=True)`, and each CLI invocation starts its own. A stable Session passed with
-`session=` is kept, whatever `consistency` says, and `"session"` with a Session whose `stable_replacements` is off is
-refused before detection. Because a `"session"` call runs under that Session, it returns `result.session_changes` and
-logs the session-changes line at INFO, as a call with a caller's stable Session does; a `"record"` call without a
-stable Session still has `None` there. `--consistency` and `replace.consistency` in a `--config` file take the same
-values, and a flag replaces the file's value in either direction.
-- What to do: nothing. Use `consistency="session"` for one substitute per value within a call. To share substitutes
-  across calls, pass your own `Session(stable_replacements=True)` to each call with `session=`.
-
-### #465: a batch whose every reply is cut off fails its records
-
-**Every record failing on an unparsed reply is no longer a workflow error, in a small batch.** When every record of
-a workflow batch fails because its model reply could not be parsed into the requested format, for example a reply cut
-off at max_tokens, each record is listed in `failed_records` with the same reason a partly failed batch gives, and one
-warning says that all of them failed this way. This applies to a batch small enough that DataDesigner does not shut it
-down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. DataDesigner's default early shutdown
-stops a run once ten tasks have finished and at least half of the last ten failed. It counts tasks, not records, so
-the size depends on the workflow: for entity detection at default settings it is up to four records. With
-`disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any
-other failure of every record, such as an invalid API key, an unknown model, an unreachable endpoint or a mix of
-causes, still raises.
-- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
-
-### #466: augmenter runaway replies
-
-**A runaway augmenter reply fails its record sooner.** An augmenter reply longer than 8 characters per token of the
-model's `max_tokens` (131,072 characters when `max_tokens` is unset), or one holding a run of more than 4,096 spaces,
-counts as unparseable and is not parsed. When two conversations in a row end unparseable at `max_tokens`, the
-augmenter stops restarting and fails the record with the max_tokens reason, instead of spending every restart in
-`RunConfig.max_conversation_restarts` on the same request.
-- What to do: nothing. A record that failed this way may also fail with a higher `max_tokens`; the reply that hit the
-  limit was degenerate output, such as repeated closing brackets or whitespace.
-
-### #462: a verdict counts only for the candidate it was computed for
-
-**A reused assessment no longer qualifies a changed candidate.** Before, a verifier that returned an assessment it
-had computed for an earlier candidate, in an earlier run or earlier in the same workflow, could mark a changed
-candidate `met` and release it unchecked. A required check answered by such a verdict now reports
-`stale_assessment`, and the target is `not_met` and withheld; an advisory check reports `could_not_assess` with
-cause `stale_assessment`. The next entry states which verdicts count.
-- What to do: see the next entry; verifiers now make their verdicts with `assess`.
-
-### #467: the validator's worked example
-
-**A validator response that copies the prompt's worked example no longer decides real candidates.** The worked
-example now uses ids `ex1`–`ex6`, which no request uses, and the prompt says after it that its ids and decisions are not
-part of the answer. Before, the example used `c1`–`c6`, the same ids as real candidates, so a model that copied the
-example answer had its decisions applied to real candidates. Ids outside the request are still ignored with a warning
-that counts them: a response that only copies the example leaves its candidates to the exact-span fallback protection,
-and a response that adds the example to a real answer has its real answer applied.
-- What to do: nothing.
-
-### #457: value matching as a pipeline
-
-**Value matching never splits a character cluster.** Every check that counts where a detected value occurs (the
-`unspanned_value` failure, missed-repeat spans, `replacements_applied`, `no_detected_value_added`,
-`undetected_value_kept` and `result.leftovers(row)`) no longer starts a match on, or ends one before, a combining mark
-or a spacing mark (such as a Devanagari or Myanmar vowel sign): folded matching no longer finds a value inside another
-word, so "स" no longer occurs in "सीता". A zero-width joiner or variation selector after a value blocks it only when it
-joins an emoji or a mark, so "Alice" before a joiner is still found, and an emoji value followed by a joiner inside an
-emoji sequence is not; the last member of a sequence still matches, as before. In exact matching, a variation selector
-before a value no longer blocks it ("Ana" now occurs in "❤️Ana"). A zero-width non-joiner, an emoji modifier or a
-Prepend character next to a value does not block it, and a Thai repeat after a tone mark is still found.
-- What to do: nothing, unless you relied on those matches.
-
-**Folded matching ignores invisible format characters.** Folded matching (Rewrite's `replacements_applied` check, the
-Replace advisories `no_detected_value_added` and `undetected_value_kept`, and `result.leftovers(row)`) now drops a soft
-hyphen, zero-width space, word joiner, bidi mark or isolate, or byte-order mark before matching, so a name with one
-inside (an invisible soft hyphen in "Ana", common in text copied from web pages and PDFs) is counted. A zero-width space
-or word joiner between two words still separates them; a soft hyphen or bidi mark inside a word joins it ("Analyn"
-written with a soft hyphen after "Ana" no longer holds "Ana" in folded matching). Exact matching (`unspanned_value` and
-missed-repeat spans) is unchanged.
-- What to do: nothing.
-
-### #469: verifiers make their verdicts with `assess`
-
-**A graph SDK verifier reads `assess` and returns what it makes.** Every verifier declares the input
-`"assess": "assessor"` (the default inputs of `Operation.verifier` are now `{"text": "text", "assess": "assessor"}`)
-and returns `assess(satisfied, reason)`. A verifier without that input is rejected when its `Operation` is built,
-with `verifier_ports`; so is any other operation that reads `assess`, and an output named `assess` raises
-`seed_output_reserved`. The `target` seed is no longer issued per run: it is the graph's datum again.
-
-A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` now means the verdict was
-not made by that `assess`: kept from an earlier run, made by another verifier, returned for another check on the same
-candidate (which used to count), or built directly with `Assessment(...)`. A verdict made by the call's `assess` now
-counts after a copy, a pickle round trip or a trip through a process-pool worker, where it used to be stale. `assess`
-holds a reference to its target, not the target's text. `Assessor` is a new public name in `anonymizer.graph`.
-
-`Anonymizer.evaluate()` reports the same advisories as before; the graph run now decides whether each judge's verdict
-counts.
-
-`assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
-`TypeError`, so the verifier call fails with `raised` and that message. Before, such a value was reported as a
-`failed` check, because only `satisfied is True` passes.
-- What to do: in each custom verifier, replace the `"target": "datum"` input with `"assess": "assessor"` (or add it)
-  and return `assess(ok, reason)` instead of `Assessment(ok, target, reason)`. A phase-scoped verifier receives a
-  tuple and returns `[a(ok) for a, ok in zip(assess, oks)]`. To call a verifier function outside a run, pass
-  `Assessor(target)`. Pass `bool(...)` to `assess` when the verdict comes from numpy or pandas.
-
-### Complete-Record release
-
-**A declared Record is released whole.** In `anonymizer.graph`, when any member of a Record is withheld, the other
-members are withheld too (reason `withheld`; `withheld_by` names the cause). Records with no member in common are
-released independently, and an `OutputGroup` that shares a member with a Record is released together with it.
-`prepare(..., partial_release=True)` releases each member on its own checks. `run()`, `preview()` and `evaluate()` are
-unchanged: each row is its own Record.
-
-- What to do: nothing, unless a graph declares Records and needs per-member release; then pass
-  `partial_release=True`.
-- Graph SDK additions: `prepare` takes `partial_release=`; a new rejection code `invalid_partial_release`.
+None.
