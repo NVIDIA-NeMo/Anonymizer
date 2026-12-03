@@ -8,7 +8,8 @@ from __future__ import annotations
 import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import StrEnum, auto
+from typing import NamedTuple, NewType, Protocol, assert_never, cast
 
 import regex
 
@@ -100,24 +101,23 @@ def count_values(
     usable = {i: span for i, (span, _) in enumerate(entities) if span is not None}
     detected = Spans(usable.values())
     position_of: dict[Span, int] = {}  # the first entity with each span
-    own: dict[str, int] = {}  # the first entity whose text is each key
+    own: dict[_Key, int] = {}  # the first entity whose text is each key
     for i, span in usable.items():
         position_of.setdefault(span, i)
         own.setdefault(pipeline.key(source[span.slice]), i)
     if values is None:
         values = [source[span.slice] for span in usable.values()]
-    given: dict[str, str] = {}  # each key's first given form
+    given: dict[_Key, str] = {}  # each key's first given form
     for value in values:
         given.setdefault(pipeline.key(value), value)
-    matchers = _compiled(given, pipeline)
+    matchers = _matchers(given, pipeline)
     if not matchers:
         return ()
     source_views, output_views = pipeline.views(source), pipeline.views(output)
-    leftovers: list[tuple[str, Leftover]] = []
+    leftovers: list[tuple[_Key, Leftover]] = []
     for key, matcher in matchers.items():
-        form = 0 if matcher.cased else 1
-        matches = Spans(matcher.spans(source_views[form]))
-        output_spans = Spans(matcher.spans(output_views[form]))
+        matches = Spans(matcher.spans(matcher.view(source_views)))
+        output_spans = Spans(matcher.spans(matcher.view(output_views)))
         position = own.get(key)
         if position is None:
             containers = (detected.container_of(match) for match in matches)
@@ -179,13 +179,26 @@ def format_cause(leftovers: Iterable[Leftover]) -> str:
 
 _Chars = list[tuple[str, int]]  # each character with the index of its source character
 
+# Three kinds of value that are all ``int`` or ``str`` at runtime and must not be mixed up. ``ty`` rejects one where
+# another is expected; arithmetic gives a plain ``int`` back, so a computed index is wrapped where it is meant.
+_SourceIndex = NewType("_SourceIndex", int)  # an index into the text a ``_View`` was made from
+_ViewIndex = NewType("_ViewIndex", int)  # an index into a ``_View``'s normalized text
+_Key = NewType("_Key", str)  # a value as ``_Pipeline.key`` normalizes it: what ``count_values`` groups by
+
+
+class _Step(Protocol):
+    """A normalizer step: ``text`` for keys, ``aligned`` for the texts searched (the two agree, which
+    ``test_value_matching`` checks)."""
+
+    def text(self, text: str) -> str: ...
+
+    def aligned(self, chars: _Chars) -> _Chars: ...
+
 
 class _Nfkd:
     """NFKD (the identity on ASCII). Aligned: per character, then every run of combining marks put in canonical order
     with the source indexes carried along, which is what NFKD does to the whole string; inside a reordered run the
     indexes do not increase."""
-
-    ascii_identity = True
 
     @staticmethod
     def text(text: str) -> str:
@@ -212,8 +225,6 @@ class _DropIgnorables:
     zero-width space, word joiner, bidi marks and isolates, BOM), so "An\u00ada" folds to "Ana". The zero-width joiner
     and non-joiner stay: they decide where a match may end (``_end_edge``) and, in Persian, where a word ends."""
 
-    ascii_identity = True
-
     @staticmethod
     def text(text: str) -> str:
         return text if text.isascii() else _IGNORABLE.sub("", text)
@@ -229,8 +240,6 @@ _IGNORABLE = regex.compile(r"[\p{Default_Ignorable_Code_Point}--[\u200c\u200d]]"
 class _StripMarks:
     """Drop nonspacing marks (``Mn``): accents fold away."""
 
-    ascii_identity = True
-
     @staticmethod
     def text(text: str) -> str:
         return text if text.isascii() else "".join(c for c in text if unicodedata.category(c) != "Mn")
@@ -242,8 +251,6 @@ class _StripMarks:
 
 class _CollapseWhitespace:
     """Every run of whitespace as one space, taking the index of the character after it; none at the edges."""
-
-    ascii_identity = False
 
     @staticmethod
     def text(text: str) -> str:
@@ -268,8 +275,6 @@ def _casefold(chars: _Chars) -> _Chars:
     """``str.casefold`` per character; an expansion ("ß" to "ss") keeps the one source index."""
     return [(f, i) for c, i in chars for f in (c.casefold() if not c.isascii() else c.lower())]
 
-
-_Step = type[_Nfkd] | type[_DropIgnorables] | type[_StripMarks] | type[_CollapseWhitespace]
 
 # Characters that continue the cluster before them, so a match never starts on one or ends before one: combining
 # marks (``\p{M}``, including Myanmar and other spacing marks whose UAX #29 class is Other), the UAX #29 SpacingMark
@@ -301,38 +306,38 @@ _JOINERS = frozenset("\u200d\ufe0e\ufe0f")
 _JOIN_HOST = regex.compile(r"[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{M}]")
 
 
-def _end_edge(view: _View, k: int) -> bool:
+def _end_edge(view: _View, k: _ViewIndex) -> bool:
     """Whether a match in ``view`` may end at ``k``: ``_cluster_edge``, except that a ``_JOINERS`` character there blocks
     only after a ``_JOIN_HOST`` character, decided on the source text (``FOLDED`` has stripped the virama before a
     half-form joiner)."""
     text = view.text
+    after: int = k
     if k < len(text) and text[k] in _JOINERS:
-        j = view.origin[k]
+        j = view.source_index(k)
         if j > 0 and _JOIN_HOST.match(view.source, j - 1):
             return False
-        while k < len(text) and text[k] in _JOINERS:  # past the joiners, the next character decides (a keycap's
-            k += 1  # U+20E3 is an enclosing mark, so "1" in "1\ufe0f\u20e3" does not match)
-    return _cluster_edge(text, k)
+        while after < len(text) and text[after] in _JOINERS:  # past the joiners, the next character decides (a
+            after += 1  # keycap's U+20E3 is an enclosing mark, so "1" in "1\ufe0f\u20e3" does not match)
+    return _cluster_edge(text, after)
 
 
-def _word_edges_at_breaks(view: _View, start: int, end: int) -> bool:
+def _word_edges_at_breaks(view: _View, start: _ViewIndex, end: _ViewIndex) -> bool:
     """Whether ``view.text[start:end]`` is a whole word once a dropped zero-width space or word joiner counts as a
     word edge: ``_DropIgnorables`` removes them so a name split by one matches, but where one stood between two words
     it still separates them ("Ana\u200bLee" holds "Ana"). The word joiner is a format character, not a break, in UAX
     #29; ``_BREAKS`` treats it as a separator anyway, which keeps the base behaviour and only adds matches."""
     text = view.text
 
-    def edge(inside: int, neighbour: int) -> bool:
+    def edge(inside: _ViewIndex, neighbour: _ViewIndex) -> bool:
         """No word character at ``neighbour``, or a dropped break in the source between it and ``inside``."""
         if not 0 <= neighbour < len(text) or not _WORD_CHAR.match(text, neighbour):
             return True
-        a, b = sorted((view.origin[inside], view.origin[neighbour]))
-        return any(c in _BREAKS for c in view.source[a + 1 : b])
+        return any(c in _BREAKS for c in view.source_between(inside, neighbour))
 
-    after = end
+    after: int = end
     while after < len(text) and text[after] in _JOINERS:  # as ``_JOINED_WORD``: a word goes on past a joiner
         after += 1
-    return edge(start, start - 1) and edge(end - 1, after)
+    return edge(start, _ViewIndex(start - 1)) and edge(_ViewIndex(end - 1), _ViewIndex(after))
 
 
 _BREAKS = frozenset("\u200b\u2060")
@@ -343,9 +348,43 @@ class _View:
     """One normalized form of ``source``: ``text`` and ``origin``, the source index of each of its characters."""
 
     text: str
-    origin: Sequence[int]
+    origin: Sequence[_SourceIndex]
     source: str
     breaks: bool = False  # a ``_BREAKS`` character was dropped, so ``_word_edges_at_breaks`` can apply
+
+    @classmethod
+    def identity(cls, text: str) -> _View:
+        """``text`` as its own view: every character at its own index."""
+        return cls(text, cast("Sequence[_SourceIndex]", range(len(text))), text)
+
+    @classmethod
+    def aligned(cls, chars: _Chars, source: str, breaks: bool) -> _View:
+        """The view an aligned step list spells, each character carrying its source index."""
+        return cls("".join(c for c, _ in chars), cast("list[_SourceIndex]", [i for _, i in chars]), source, breaks)
+
+    def candidates(self, needle: str) -> Iterator[_ViewIndex]:
+        """Every start of ``needle`` in the view (``occurrences``), before any edge check."""
+        return cast("Iterator[_ViewIndex]", occurrences(self.text, needle))
+
+    def source_index(self, k: _ViewIndex) -> _SourceIndex:
+        return self.origin[k]
+
+    def source_between(self, i: _ViewIndex, k: _ViewIndex) -> str:
+        """The source text strictly between the characters at ``i`` and ``k``, in either order."""
+        a, b = sorted((self.origin[i], self.origin[k]))
+        return self.source[a + 1 : b]
+
+    def source_span(self, start: _ViewIndex, end: _ViewIndex) -> Span:
+        """The source span ``self.text[start:end]`` came from."""
+        covered = self.origin[start:end]  # canonical reordering can move marks across sources
+        return Span(min(covered), max(covered) + 1)
+
+
+class _Views(NamedTuple):
+    """A text as a pipeline searches it."""
+
+    cased: _View
+    folded: _View  # the cased view again when the pipeline does not fold case
 
 
 @dataclass(frozen=True)
@@ -361,37 +400,31 @@ class _Pipeline:
             text = step.text(text)
         return text
 
-    def key(self, value: str) -> str:
+    def key(self, value: str) -> _Key:
         """``value_key``: the value normalized, less surrounding whitespace."""
-        return self.normalize(value).strip()
+        return _Key(self.normalize(value).strip())
 
-    def views(self, text: str) -> tuple[_View, _View]:
-        """The cased view and the casefolded one (the cased view again when the pipeline does not fold case)."""
+    def views(self, text: str) -> _Views:
+        """``text`` as this pipeline searches it: normalized, cased and casefolded, each character with its source
+        index."""
         if not self.normalizers and not self.fold_case:
-            view = _View(text, range(len(text)), text)  # nothing to align
-            return (view, view)
+            view = _View.identity(text)  # nothing to align
+            return _Views(view, view)
         ascii_text = text.isascii()
         if ascii_text:  # every step but whitespace collapsing is the identity, and casefold is lower: no per-char loop
-            cased = (
-                _collapsed_ascii(text)
-                if _CollapseWhitespace in self.normalizers
-                else _View(text, range(len(text)), text)
-            )
+            collapse = any(isinstance(step, _CollapseWhitespace) for step in self.normalizers)
+            cased = _collapsed_ascii(text) if collapse else _View.identity(text)
             if not self.fold_case:
-                return (cased, cased)
-            return (cased, _View(cased.text.lower(), cased.origin, text))
+                return _Views(cased, cased)
+            return _Views(cased, _View(cased.text.lower(), cased.origin, text))
         chars: _Chars = list(zip(text, range(len(text))))
         for step in self.normalizers:
-            if not (ascii_text and step.ascii_identity):
-                chars = step.aligned(chars)
-        breaks = (
-            not ascii_text and any(c in _BREAKS for c in text) and any(s is _DropIgnorables for s in self.normalizers)
-        )
-        cased = _View("".join(c for c, _ in chars), [i for _, i in chars], text, breaks)
+            chars = step.aligned(chars)
+        breaks = any(c in _BREAKS for c in text) and any(isinstance(s, _DropIgnorables) for s in self.normalizers)
+        cased = _View.aligned(chars, text, breaks)
         if not self.fold_case:
-            return (cased, cased)
-        folded = _casefold(chars)
-        return (cased, _View("".join(c for c, _ in folded), [i for _, i in folded], text, breaks))
+            return _Views(cased, cased)
+        return _Views(cased, _View.aligned(_casefold(chars), text, breaks))
 
 
 _ASCII_RUN = regex.compile(r"[^\t\n\x0b\x0c\r\x1c-\x1f ]+")  # the ASCII characters ``str.isspace`` rejects
@@ -407,13 +440,22 @@ def _collapsed_ascii(text: str) -> _View:
             origin.append(m.start())
         parts.append(m.group())
         origin.extend(range(m.start(), m.end()))
-    return _View(" ".join(parts), origin, text)
+    return _View(" ".join(parts), cast("list[_SourceIndex]", origin), text)
 
 
-_PIPELINES = {
-    MatchMode.EXACT: _Pipeline(normalizers=(), fold_case=False),
-    MatchMode.FOLDED: _Pipeline(normalizers=(_Nfkd, _DropIgnorables, _StripMarks, _CollapseWhitespace), fold_case=True),
-}
+def _pipeline(mode: MatchMode) -> _Pipeline:
+    """The pipeline for ``mode``; a new ``MatchMode`` fails ``ty`` here until it has one."""
+    match mode:
+        case MatchMode.EXACT:
+            return _Pipeline(normalizers=(), fold_case=False)
+        case MatchMode.FOLDED:
+            steps = (_Nfkd(), _DropIgnorables(), _StripMarks(), _CollapseWhitespace())
+            return _Pipeline(normalizers=steps, fold_case=True)
+        case _:
+            assert_never(mode)
+
+
+_PIPELINES = {mode: _pipeline(mode) for mode in MatchMode}
 
 # A word character for the whole-word rule: a letter, a mark or a number (the underscore is a boundary, so "Emma"
 # matches in "emma_kovacs"). Marks count, so a word goes on through a combining mark (WB4) and "Le" does not end
@@ -440,46 +482,71 @@ def _word_edges(text: str, start: int, end: int) -> bool:
     return end >= len(text) or not _is_word_char(text, end)
 
 
+class _Boundary(StrEnum):
+    """What must surround a match besides the cluster edges."""
+
+    # No letter, mark or number directly before the match, or after it past any joiners and variation selectors
+    # (``_word_edges``); a dropped zero-width space or word joiner also counts as an edge (``_word_edges_at_breaks``).
+    WHOLE_WORD = auto()
+    SUBSTRING = auto()  # nothing: a key in a script written without spaces matches inside a word
+
+
+def _boundary(needle: str) -> _Boundary | None:
+    """The boundary a needle is matched with; ``None`` for a one-character key in an unspaced script, which gets no
+    matcher."""
+    if not (_unspaced(needle[0]) and _unspaced(needle[-1])):
+        return _Boundary.WHOLE_WORD
+    return _Boundary.SUBSTRING if len(needle) >= 2 else None
+
+
 @dataclass(frozen=True)
 class _Matcher:
-    """One key as the pipeline matches it: in the cased view when ``cased``, else in the casefolded one; with a
-    ``whole_word`` check unless the key is in an unspaced script (a substring match)."""
+    """One key as the pipeline matches it."""
 
-    key: str
-    cased: bool
-    whole_word: bool
+    needle: str  # the key as searched: casefolded unless ``cased``
+    cased: bool  # searched in the cased view: a ``_short_code``, or a pipeline that does not fold case
+    boundary: _Boundary
+
+    def view(self, views: _Views) -> _View:
+        return views.cased if self.cased else views.folded
 
     def spans(self, view: _View) -> Iterator[Span]:
-        """Every match in ``view``, overlapping ones included, as a span of the original text. ``occurrences``
-        proposes each start; the cluster edges and the pattern check it."""
-        text, size = view.text, len(self.key)
-        for pos in occurrences(text, self.key):
-            end = pos + size
-            if (
-                (
-                    not self.whole_word
-                    or _word_edges(text, pos, end)
-                    or (view.breaks and _word_edges_at_breaks(view, pos, end))
-                )
-                and _cluster_edge(text, pos)
-                and _end_edge(view, end)
+        """Every match in ``view``, overlapping ones included, as a span of the original text: a candidate is a match
+        when it meets the boundary and starts and ends on cluster edges."""
+        whole_word = self.whole_word()
+        text = view.text
+        size = len(self.needle)
+        for start in view.candidates(self.needle):
+            end = _ViewIndex(start + size)
+            if whole_word and not (
+                _word_edges(text, start, end) or (view.breaks and _word_edges_at_breaks(view, start, end))
             ):
-                covered = view.origin[pos:end]  # canonical reordering can move marks across sources
-                yield Span(min(covered), max(covered) + 1)
+                continue
+            if _cluster_edge(text, start) and _end_edge(view, end):
+                yield view.source_span(start, end)
+
+    def whole_word(self) -> bool:
+        """Whether a match needs word edges on both sides."""
+        match self.boundary:
+            case _Boundary.WHOLE_WORD:
+                return True
+            case _Boundary.SUBSTRING:
+                return False
+            case _:
+                assert_never(self.boundary)
 
 
-def _compiled(keys: Iterable[str], pipeline: _Pipeline) -> dict[str, _Matcher]:
+def _matchers(keys: Iterable[_Key], pipeline: _Pipeline) -> dict[_Key, _Matcher]:
     """One matcher per distinct key, each already ``pipeline.key`` (normalizing is not idempotent: a dropped mark can
     leave marks out of canonical order, so a key is normalized once); a blank key and a one-character unspaced key get
-    none. The short-code rule picks the cased view; the unspaced rule drops the word-edge pattern."""
-    matchers: dict[str, _Matcher] = {}
-    for value in set(keys) - {""}:
-        cased = not pipeline.fold_case or _short_code(value)
-        key = value if cased else value.casefold()
-        if not (_unspaced(key[0]) and _unspaced(key[-1])):
-            matchers[value] = _Matcher(key, cased, True)
-        elif len(key) >= 2:
-            matchers[value] = _Matcher(key, cased, False)
+    none. The short-code rule picks the cased view; ``_boundary`` picks the word-edge rule."""
+    matchers: dict[_Key, _Matcher] = {}
+    for key in set(keys) - {""}:
+        cased = not pipeline.fold_case or _short_code(key)
+        needle = key if cased else key.casefold()
+        boundary = _boundary(needle)
+        if boundary is not None:
+            matchers[key] = _Matcher(needle, cased, boundary)
     return matchers
 
 
