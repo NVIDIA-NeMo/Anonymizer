@@ -18,9 +18,21 @@ from data_designer.config.models import ModelConfig
 from data_designer.interface.data_designer import DataDesigner
 
 from anonymizer.config.models import DetectionModelSelection
-from anonymizer.engine.constants import COL_DETECTED_ENTITIES, COL_TEXT
+from anonymizer.engine.constants import (
+    COL_ADMISSION_RESULTS,
+    COL_DETECTED_ENTITIES,
+    COL_SEED_DETECTION_RESULT,
+    COL_TEXT,
+)
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
 from anonymizer.engine.ndd.adapter import NddAdapter
+from anonymizer.engine.schemas import (
+    AdmissionReason,
+    AdmissionResult,
+    AdmissionResults,
+    AdmissionStatus,
+    DetectionResult,
+)
 from tests.engine.ndd.stub_provider import Reply, stub_provider
 
 _TEXT = "Alice met Bob."
@@ -95,6 +107,25 @@ def _final_values(result: EntityDetectionResult) -> list[str]:
     return sorted(entity["value"] for entity in entities["entities"])
 
 
+def _admissions_by_value(result: EntityDetectionResult) -> dict[str, AdmissionResult]:
+    frame = result.dataframe
+    row = frame.loc[frame[COL_TEXT] == _TEXT].iloc[0]
+    detection = row[COL_SEED_DETECTION_RESULT]
+    admissions = row[COL_ADMISSION_RESULTS]
+    detection = (
+        DetectionResult.model_validate_json(detection)
+        if isinstance(detection, str)
+        else DetectionResult.model_validate(detection)
+    )
+    admissions = (
+        AdmissionResults.model_validate_json(admissions)
+        if isinstance(admissions, str)
+        else AdmissionResults.model_validate(admissions)
+    )
+    values_by_ref = {observation.ref: observation.value for observation in detection.observations}
+    return {values_by_ref[admission.observation_ref]: admission for admission in admissions.results}
+
+
 def test_a_pure_copy_of_the_example_leaves_candidates_to_the_protected_fallback(tmp_path: Path) -> None:
     result, replies = _detect(tmp_path, real_answer=[])
 
@@ -103,6 +134,12 @@ def test_a_pure_copy_of_the_example_leaves_candidates_to_the_protected_fallback(
     assert result.failed_records == []
     # Its example "drop" decisions are not applied: both names stay protected.
     assert _final_values(result) == ["Alice", "Bob"]
+    admissions = _admissions_by_value(result)
+    assert set(admissions) == {"Alice", "Bob"}
+    for admission in admissions.values():
+        assert admission.status is AdmissionStatus.fallback_protected
+        assert admission.reason is AdmissionReason.missing_decision_fallback
+        assert admission.effective_label == "first_name"
 
 
 def test_a_real_answer_after_a_copied_example_is_applied(tmp_path: Path) -> None:
@@ -111,3 +148,19 @@ def test_a_real_answer_after_a_copied_example_is_applied(tmp_path: Path) -> None
     assert len(replies) == 1
     assert result.failed_records == []
     assert _final_values(result) == ["Bob"]
+
+
+def test_a_partial_real_answer_after_a_copied_example_preserves_the_omitted_candidate(tmp_path: Path) -> None:
+    result, replies = _detect(tmp_path, real_answer=[{"id": "c1", "decision": "drop"}])
+
+    assert len(replies) == 1
+    assert result.failed_records == []
+    assert _final_values(result) == ["Bob"]
+    admissions = _admissions_by_value(result)
+    assert set(admissions) == {"Alice", "Bob"}
+    assert admissions["Alice"].status is AdmissionStatus.rejected
+    assert admissions["Alice"].reason is AdmissionReason.validator_drop
+    assert admissions["Alice"].effective_label is None
+    assert admissions["Bob"].status is AdmissionStatus.fallback_protected
+    assert admissions["Bob"].reason is AdmissionReason.missing_decision_fallback
+    assert admissions["Bob"].effective_label == "first_name"
