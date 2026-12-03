@@ -15,7 +15,7 @@ from anonymizer.engine.constants import (
     COL_JUDGE_EVALUATION,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.graph_core.authoring import DATUM, TEXT, Assessment, Operation, Requests, Workflow
+from anonymizer.engine.graph_core.authoring import ASSESSOR, DATUM, Assessment, Assessor, Operation, Requests, Workflow
 from anonymizer.engine.graph_core.execution import Reason, prepare
 from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
 from anonymizer.engine.ndd.failed_record import FailedRecord
@@ -33,11 +33,11 @@ def _upper() -> Operation:
 def _verifier(name: str, verdicts: dict[str, bool | None], reason: str) -> Operation:
     """A covering verifier: the verdict is looked up by the candidate text (upper-cased by ``upper``)."""
 
-    def assess(text: str, target: Any) -> Assessment:
+    def check(text: str, assess: Assessor) -> Assessment:
         verdict = verdicts[text.lower()]
-        return Assessment(verdict, target, "" if verdict else reason)
+        return assess(verdict, "" if verdict else reason)
 
-    return Operation.verifier(name, assess, {"text": TEXT, "target": DATUM}, checks=(name,), subject=("text",))
+    return Operation.verifier(name, check, checks=(name,), subject=("text",))
 
 
 def _body(name: str, port: str, tag: str) -> Operation:
@@ -50,11 +50,11 @@ def _body(name: str, port: str, tag: str) -> Operation:
 def _reader(name: str, port: str, seen: list[str]) -> Operation:
     """A non-covering verifier reading ``port``; the callable's parameter is named after the port it binds."""
 
-    def assess(target: Any, **ports: Any) -> Assessment:
+    def check(assess: Assessor, **ports: Any) -> Assessment:
         seen.append(ports[port]["v"])
-        return Assessment(True, target)
+        return assess(True)
 
-    return Operation.verifier(name, assess, {port: METRICS, "target": DATUM})
+    return Operation.verifier(name, check, {port: METRICS, "assess": ASSESSOR})
 
 
 def _keep(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
@@ -113,7 +113,7 @@ def program() -> list[dict[str, str]]:
     # covering verifier answers is rejected at prepare.
     early = _verifier("early", dict.fromkeys(("alpha", "beta", "gamma"), True), "")
     tail = Operation("tail", lambda text: text + "!")
-    no_text = Operation.verifier("no-text", lambda target: Assessment(True, target), {"target": DATUM})
+    no_text = Operation.verifier("no-text", lambda assess: assess(True), {"assess": ASSESSOR})
     late = _verifier("late", dict.fromkeys(("alpha!", "beta!", "gamma!"), True), "")
     p3 = prepare(g, Workflow("w", (_upper(), early, tail, no_text)))
     p3_late = prepare(g, Workflow("w", (_upper(), early, tail, no_text, late)))

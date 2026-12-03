@@ -44,8 +44,8 @@ def redact_all(text: tuple[str, ...]) -> list[str]:
     return client.redact_many(list(text))
 
 
-def check(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment("Alice" not in text and "Bob" not in text, target)
+def check(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess("Alice" not in text and "Bob" not in text)
 
 
 scope = g.GraphScope()
@@ -56,7 +56,7 @@ workflow = g.Workflow(
     "batch",
     (
         g.Operation.phase_scoped("redact-all", redact_all, requests=g.Requests.exact(1)),
-        g.Operation.verifier("check", check, {"text": "text", "target": "datum"}, checks=("clean",), subject=("text",)),
+        g.Operation.verifier("check", check, {"text": "text", "assess": "assessor"}, checks=("clean",), subject=("text",)),
     ),
     requires=("clean",),
 )
@@ -73,7 +73,8 @@ exact 1
 
 The client was called once for three targets. The verifier stays per target, so each target gets its own verdict.
 A verifier can also be phase-scoped; build it with the `Operation` constructor
-(`outputs={"assessment": "assessment"}, scope="phase_scoped"`) and return one `Assessment` per target.
+(`outputs={"assessment": "assessment"}, scope="phase_scoped"`). Its `assess` input is then a tuple with one entry
+per target, so it returns `[a(ok) for a, ok in zip(assess, oks)]`: target `i`'s verdict made by `assess[i]`.
 
 ## Declare the requests
 

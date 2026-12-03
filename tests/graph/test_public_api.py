@@ -14,6 +14,7 @@ import anonymizer.graph as graph
 PUBLIC_NAMES = {
     "Advisory",
     "Assessment",
+    "Assessor",
     "CancelToken",
     "ContextScope",
     "ContextSource",
@@ -112,13 +113,13 @@ def test_required_check_must_be_answered_by_a_final_text_verifier() -> None:
         return graph.Operation(name, lambda text: calls.append(name) or text.replace(old, "[NAME]"))
 
     def verifier(name: str, check: str, verdict: bool | None = None) -> graph.Operation:
-        def assess(text: str, target: graph.Datum) -> graph.Assessment:
+        def check_text(text: str, assess: graph.Assessor) -> graph.Assessment:
             calls.append(name)
             ok = ("Alice" not in text and "Smith" not in text) if verdict is None else verdict
-            return graph.Assessment(ok, target, "" if ok else "name_present")
+            return assess(ok, "" if ok else "name_present")
 
         return graph.Operation.verifier(
-            name, assess, {"text": "text", "target": "datum"}, checks=(check,), subject=("text",)
+            name, check_text, {"text": "text", "assess": "assessor"}, checks=(check,), subject=("text",)
         )
 
     def attempt(steps: tuple, requires: tuple[str, ...]) -> tuple[str, str]:

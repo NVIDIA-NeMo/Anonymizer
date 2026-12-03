@@ -75,6 +75,7 @@ step has one, it is filled from a **seed**: a value the SDK supplies for every t
 | `session` | `session-view` | A read-only view of the run's Session (see [Session](/concepts/graph-sdk/reference#session-provisional)) |
 | `identities` | `identities` | The identity declarations on this target |
 | `record` | `record` | The record this target belongs to |
+| `assess` | `assessor` | The `Assessor` a verifier makes its verdict with; read by verifiers only |
 
 The **candidate** is the text a step produces for a target. Each step with an output port named `text` makes a new
 candidate. The **final candidate** is the text returned by the last step that outputs `text`; it is what the SDK
@@ -87,7 +88,8 @@ one model call serve a whole batch ([guide](/concepts/graph-sdk/guide-batch-targ
 ## Verifiers and checks: why they are separate
 
 A **verifier** is an operation whose function returns an **assessment** (`Assessment`): a verdict about one target,
-`satisfied=True`, `False`, or `None` when it could not decide. A **check** is a name, such as `"names_removed"`,
+`satisfied=True`, `False`, or `None` when it could not decide. The verifier makes it by calling the `assess` input
+of the same call, `assess(satisfied, reason)`; a verdict made any other way does not count. A **check** is a name, such as `"names_removed"`,
 that a verifier says its verdict answers. A workflow **requires** checks; a target **qualifies** only when every
 required check was answered on its final candidate and passed.
 

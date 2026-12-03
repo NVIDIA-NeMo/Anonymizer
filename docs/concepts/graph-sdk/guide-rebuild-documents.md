@@ -105,15 +105,15 @@ steps:
 from anonymizer import graph as g
 
 NAME = "Dana"
-CHECK = {"text": "text", "target": "datum"}
+CHECK = {"text": "text", "assess": "assessor"}
 
 
 def redact(text: str) -> str:
     return text.replace(NAME, "[NAME]")
 
 
-def no_name(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment(NAME not in text, target)
+def no_name(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess(NAME not in text)
 
 
 def checked(name: str, steps: tuple[g.Operation, ...]) -> g.Workflow:

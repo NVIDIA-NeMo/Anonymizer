@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A verifier declares exactly ``{"assessment": ASSESSMENT}``; any other layout is rejected at construction."""
+"""A verifier declares exactly ``{"assessment": ASSESSMENT}`` and reads ``assess``; any other layout is rejected at
+construction."""
 
 from __future__ import annotations
 
@@ -11,10 +12,10 @@ import pytest
 
 from anonymizer.engine.graph_core.authoring import (
     ASSESSMENT,
-    DATUM,
+    ASSESSOR,
     TEXT,
     Assessment,
-    Datum,
+    Assessor,
     GraphScope,
     Operation,
     ProtectionGraph,
@@ -47,20 +48,36 @@ def test_nonstandard_verifier_layout_is_rejected_at_construction(outputs: dict[s
     assert "odd" in info.value.detail and all(port in info.value.detail for port in outputs)
 
 
+@pytest.mark.parametrize(
+    ("inputs", "outputs"),
+    [
+        ({"text": TEXT}, {"assessment": ASSESSMENT}),  # a verifier without ``assess``
+        ({"text": TEXT, "assess": TEXT}, {"assessment": ASSESSMENT}),  # ``assess`` of another kind
+        ({"text": TEXT, "assess": ASSESSOR}, {"text": TEXT}),  # a step that is not a verifier reads ``assess``
+    ],
+    ids=["verifier-without-assess", "assess-not-assessor", "non-verifier-reads-assess"],
+)
+def test_assess_is_read_by_verifiers_only(inputs: dict[str, str], outputs: dict[str, str]) -> None:
+    with pytest.raises(GraphRejection) as info:
+        Operation("odd", lambda **_: None, inputs, outputs)
+    assert info.value.code == "verifier_ports"
+    assert "odd" in info.value.detail and "assess" in info.value.detail
+
+
 @pytest.mark.parametrize("requires", [(), ("c",)], ids=["advisory", "required"])
 @pytest.mark.parametrize("build", ["verifier", "hand-built"])
 def test_standard_verifier_layout_constructs_and_runs(build: str, requires: tuple[str, ...]) -> None:
     scope = GraphScope()
     a = scope.datum("hello")
 
-    def assess(text: str, target: Datum) -> Assessment:
-        return Assessment(True, target)
+    def check(text: str, assess: Assessor) -> Assessment:
+        return assess(True)
 
-    inputs = {"text": TEXT, "target": DATUM}
+    inputs = {"text": TEXT, "assess": ASSESSOR}
     if build == "verifier":
-        op = Operation.verifier("v", assess, inputs, Requests.none(), checks=("c",), subject=("text",))
+        op = Operation.verifier("v", check, inputs, Requests.none(), checks=("c",), subject=("text",))
     else:
-        op = Operation("v", assess, inputs, {"assessment": ASSESSMENT}, Requests.none(), checks=("c",),
+        op = Operation("v", check, inputs, {"assessment": ASSESSMENT}, Requests.none(), checks=("c",),
                        subject=("text",))  # fmt: skip
     assert op.is_verifier
     result = protect(prepare(ProtectionGraph(scope, (a,)), Workflow("w", (op,), requires=requires)))

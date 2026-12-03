@@ -46,12 +46,14 @@ odd_text = op("odd", lambda text: "clean", {"text": "text"}, {"text": NOTES})
 def verifier(name: str, inputs: dict[str, str], subject: tuple[str, ...], check: str = "c") -> Any:
     """Satisfied when the ``notes`` input says clean, else when the ``text`` input holds no name."""
 
-    def assess(target: graph.Datum, **ports: Any) -> graph.Assessment:
+    def check_notes(assess: graph.Assessor, **ports: Any) -> graph.Assessment:
         calls.append(name)
         ok = ports["notes"] == "clean" if "notes" in ports else "Alice" not in str(ports.get("text", ""))
-        return graph.Assessment(ok, target)
+        return assess(ok)
 
-    return graph.Operation.verifier(name, assess, {**inputs, "target": "datum"}, checks=(check,), subject=subject)
+    return graph.Operation.verifier(
+        name, check_notes, {**inputs, "assess": "assessor"}, checks=(check,), subject=subject
+    )
 
 
 T, N = {"text": "text"}, {"notes": NOTES}
@@ -79,6 +81,7 @@ CASES: dict[str, Callable[[], tuple[tuple[Any, ...], tuple[str, ...], tuple[str,
         (INVALID, "v.context: about no candidate"),
     ),
     "f4": lambda: ((draft, constant, verifier("v", N, ("notes",))), ("c",), (INVALID, "v.notes: about no candidate")),
+    "f8": lambda: ((draft, verifier("v", T, ("assess",))), ("c",), (INVALID, "v.assess: about no candidate")),
     "f5": lambda: ((draft, verifier("v", {"source": "text"}, ("source",))), ("c",), (REJECT, "c")),
     "f6": lambda: ((draft, verifier("v", T, ("text",)), revise), ("c",), (REJECT, "c")),
     "f7": lambda: ((op("draft", lambda text: text, T, T, subject=("text",)),), (), (INVALID, "draft: not a verifier")),
@@ -111,11 +114,10 @@ def test_verifier_subject_decides_coverage(case: str) -> None:
 
 
 def test_verifier_without_checks_or_subject_is_valid_and_not_covering() -> None:
-    """s3: the facade's evaluate judges declare neither ``checks`` nor ``subject``."""
+    """s3: a verifier may declare neither ``checks`` nor ``subject``."""
     scope = graph.GraphScope()
     target = scope.datum(SOURCE)
-    judge = graph.Operation.verifier("judge", lambda text, target: graph.Assessment(True, target),
-                                     {"text": "text", "target": "datum"})  # fmt: skip
+    judge = graph.Operation.verifier("judge", lambda text, assess: assess(True))
     prepared = graph.prepare(graph.ProtectionGraph(scope, (target,)), graph.Workflow("w", (judge,)))
     assert prepared.covering_verifiers == frozenset()
     assert graph.protect(prepared).outcome(target).qualification == "not_assessed"
@@ -126,8 +128,8 @@ def _graph() -> graph.ProtectionGraph:
     return graph.ProtectionGraph(scope, (scope.datum(SOURCE),))
 
 
-def _assess(target: graph.Datum, text: str) -> graph.Assessment:
-    return graph.Assessment(True, target)
+def _assess(assess: graph.Assessor, text: str) -> graph.Assessment:
+    return assess(True)
 
 
 @pytest.mark.parametrize(
