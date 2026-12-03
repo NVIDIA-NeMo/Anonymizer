@@ -69,7 +69,13 @@ from anonymizer.engine.ndd.model_loader import (
     resolve_model_aliases,
 )
 from anonymizer.engine.prompt_utils import jinja_literal
-from anonymizer.engine.schemas import AugmentedEntitiesSchema, EntitiesSchema, SourceTextRef, SourceView
+from anonymizer.engine.schemas import (
+    AugmentedEntitiesSchema,
+    EntitiesSchema,
+    SourceTextRef,
+    SourceView,
+    ValidationInventoryEntry,
+)
 from anonymizer.engine.workflow_columns.detection.config import (
     ChunkedValidationConfig,
     DetectionTransformConfig,
@@ -711,7 +717,7 @@ def test_validation_prompt_example_matches_conflict_skeleton_and_excerpt_offsets
 
     for entry in entries:
         assert source[entry["start_position"] : entry["end_position"]] == entry["value"]
-        if entry["id"] in {"c4", "c5"}:
+        if entry["id"] in {"ex4", "ex5"}:
             assert entry["conflict_group_id"] == "g1"
         else:
             assert entry["conflict_group_id"] is None
@@ -726,6 +732,25 @@ def test_validation_prompt_example_matches_conflict_skeleton_and_excerpt_offsets
     assert output[3]["decision"] == "reclass"
     assert output[3]["proposed_label"] == "city"
     assert output[4]["decision"] == "drop"
+
+
+@pytest.mark.parametrize("notation", list(TagNotation))
+def test_validation_prompt_example_ids_can_never_be_request_aliases(notation: TagNotation) -> None:
+    """A response copying the worked example cannot name a real candidate: every example id is outside any request."""
+    prompt = _get_validation_prompt(data_summary=None, labels=["first_name", "age", "country", "city", "state"])
+    rendered = (
+        Environment(undefined=StrictUndefined)
+        .from_string(prompt)
+        .render({COL_TAG_NOTATION: notation.value, VALIDATION_EXCERPT_VAR: "", COL_VALIDATION_SKELETON: ""})
+    )
+    example = rendered.split("Example:")[-1].split("---")[0]
+    entries = json.loads(example.split("Template: ")[1].split("\nOutput:")[0])["decisions"]
+    output = json.loads(example.split("Output: ")[1].strip())["decisions"]
+    alias_pattern = re.compile(ValidationInventoryEntry.model_fields["alias"].metadata[0].pattern)
+
+    example_ids = {entry["id"] for entry in entries} | {item["id"] for item in output}
+    assert example_ids == {f"ex{index}" for index in range(1, 7)}
+    assert not any(alias_pattern.fullmatch(example_id) for example_id in example_ids)
 
 
 def test_validation_prompt_keeps_contextual_partial_dates() -> None:

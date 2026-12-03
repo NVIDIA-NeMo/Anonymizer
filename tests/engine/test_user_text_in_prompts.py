@@ -439,7 +439,7 @@ _DEFAULT_PROMPT_SHA256 = {
     "latent": "c7a1bcd368b60f2a90cd32037f94121b20900f09c5c8d639aba1063bd567160d",
     "latent_excluded": "af9690c3521b56d1daee29b2731ee600a065b5179b5aa95ef5e707c72bd63c4b",
     "rewrite": "75d6b102d39341773ef7c3b8f0c4547a18b8e9ffb6e66bec97626c2ab507585f",
-    "validation": "0810b962ba86fd140d223118757d97db35e73a6d63b53303f6974fdc41a626de",
+    "validation": "a313578e68d7e7f5c7c273529fe823ddaddd721f67b259898fe5c3901c4e4d97",
 }
 
 
