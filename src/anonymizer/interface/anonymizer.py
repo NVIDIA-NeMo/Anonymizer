@@ -15,7 +15,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, ParamSpec, Protocol, TypedDict, TypeGuard, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, ParamSpec, TypedDict, TypeVar, cast
 
 import pandas as pd
 from data_designer.config.models import ModelProvider
@@ -35,6 +35,8 @@ from anonymizer.config.anonymizer_config import (
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 from anonymizer.config.replace_strategies import HASH_KEY_REQUIRED_MESSAGE, Hash, ReplaceMethod, Substitute
 from anonymizer.config.rewrite import PrivacyGoal
+from anonymizer.engine.cells import is_list_convertible as _is_list_convertible
+from anonymizer.engine.cells import is_missing
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
     COL_ATTRIBUTE_FIDELITY_INVALID_ENTITIES,
@@ -88,6 +90,7 @@ from anonymizer.engine.graph_core.execution import (
 )
 from anonymizer.engine.graph_core.kernel import Status, register_kind
 from anonymizer.engine.graph_core.session import Session
+from anonymizer.engine.io.output_shape import from_output_shape, to_output_shape
 from anonymizer.engine.io.reader import read_input
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import (
@@ -175,7 +178,7 @@ def _verdict(
 
     def verify(assess: Assessor, **ports: Any) -> Assessment:
         value = ports[port].get(column)
-        if value is None or value is pd.NA or (isinstance(value, float) and value != value):
+        if is_missing(value):
             if applies is not None and not applies(ports[port]):
                 return assess(None, "not_applicable")
             return assess(None, "judge_unavailable")
@@ -853,7 +856,9 @@ class Anonymizer:
         # '__nemo_anonymizer_text_input__'). The judge prompts reference the
         # internal names, so reverse the rename before the DD call and re-apply
         # it on the result.
-        internal_df = _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
+        internal_df = from_output_shape(
+            _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
+        )
 
         if rewrite_config is not None:
 
@@ -987,7 +992,7 @@ class Anonymizer:
                     )
                 ],
             )
-        renamed_trace = _rename_output_columns(judged_df, resolved_text_column=text_column)
+        renamed_trace = to_output_shape(_rename_output_columns(judged_df, resolved_text_column=text_column))
         outcomes = _reported_outcomes(
             evaluation,
             internal_df,
@@ -1325,7 +1330,7 @@ class Anonymizer:
                 "%d record(s) failed during pipeline processing: %s.", len(all_failures), _failure_tally(all_failures)
             )
         text_col = context.resolved_text_column
-        renamed_trace = _rename_output_columns(final_df, resolved_text_column=text_col)
+        renamed_trace = to_output_shape(_rename_output_columns(final_df, resolved_text_column=text_col))
         logger.info("🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures))
         record_record_metrics(
             final_df,
@@ -1523,14 +1528,6 @@ class Anonymizer:
         )
 
 
-class _ListConvertible(Protocol):
-    def tolist(self) -> object: ...
-
-
-def _is_list_convertible(value: object) -> TypeGuard[_ListConvertible]:
-    return callable(getattr(value, "tolist", None))
-
-
 def _unwrap_entities(raw: object) -> list:
     if isinstance(raw, dict):
         entities = raw.get("entities", [])
@@ -1623,6 +1620,8 @@ def _build_user_dataframe(
 ) -> pd.DataFrame:
     """Filter trace dataframe to the public column set for the active mode.
 
+    The trace has been through ``to_output_shape``, so its nested columns already hold plain Python values.
+
     Replace:     {text_col}, {text_col}_replaced, {text_col}_with_spans, final_entities,
                  placeholder_in_text (Substitute only),
                  entity_coverage, missed_entities (always after evaluate()),
@@ -1676,13 +1675,7 @@ def _build_user_dataframe(
 
     if id_column is not None:
         allowed.add(id_column)
-    user_df = t[[col for col in t.columns if col in allowed]].copy()
-    for col in (COL_FINAL_ENTITIES, COL_JUDGE_EVALUATION):
-        if col in user_df.columns and user_df[col].dtype != object:
-            # run() can load final_entities, and Rewrite evaluate() judge_evaluation, as an Arrow struct, which
-            # pandas cannot read back from parquet; plain Python objects match preview() and round-trip.
-            user_df[col] = user_df[col].tolist()
-    return user_df
+    return t[[col for col in t.columns if col in allowed]].copy()
 
 
 # ----------------------------------------------------------------- telemetry helpers

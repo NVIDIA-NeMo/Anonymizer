@@ -136,7 +136,7 @@ def test_assemble_regions_and_edits_follow_one_rule(case: str) -> None:
     """``assemble_regions`` keeps its own loop (the graph package imports nothing outside itself); this keeps it and
     the edits layer from drifting apart."""
     from anonymizer.engine.graph_core.authoring import GraphScope, Operation, ProtectionGraph
-    from tests.spec_programs._builder import rejected, run
+    from tests.graph.helpers import rejected, run
 
     regions = _RELATION_CASES[case]
     scope = GraphScope()
@@ -158,7 +158,7 @@ def test_assemble_regions_and_edits_follow_one_rule(case: str) -> None:
 
 def test_assemble_regions_refuses_a_bool_or_float_offset() -> None:
     from anonymizer.engine.graph_core.authoring import GraphScope, Operation, ProtectionGraph
-    from tests.spec_programs._builder import rejected, run
+    from tests.graph.helpers import rejected, run
 
     scope = GraphScope()
     head = scope.datum("abcd")
