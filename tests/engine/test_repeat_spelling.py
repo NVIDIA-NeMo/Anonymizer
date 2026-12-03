@@ -68,7 +68,9 @@ def _reply(alias: str, request: ChatCompletionRequest) -> str:
             }
         )
     if "decision" in messages and "keep" in messages:
-        ids = list(dict.fromkeys(re.findall(r'\\"id\\":\s*\\"([^\\"]+)\\"', messages)))
+        # Only the request's own template, never the worked example's ids.
+        request_template = messages.rsplit("Template:", 1)[-1]
+        ids = list(dict.fromkeys(re.findall(r'\\"id\\":\s*\\"([^\\"]+)\\"', request_template)))
         decisions = [{"id": i, "decision": "keep", "proposed_label": "", "reason": ""} for i in ids]
         return json.dumps({"decisions": decisions})
     if "context_before" in messages:

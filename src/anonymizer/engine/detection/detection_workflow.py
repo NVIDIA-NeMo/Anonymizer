@@ -911,10 +911,12 @@ Input text: My ((SENSITIVE:first_name|name)) is ((SENSITIVE:first_name|Amy)), ((
 {%- else -%}
 Input text: My <<SENSITIVE:first_name>>name<</SENSITIVE:first_name>> is <<SENSITIVE:first_name>>Amy<</SENSITIVE:first_name>>, <<SENSITIVE:age>>35<</SENSITIVE:age>> in <<SENSITIVE:NAGROUP_g1>>San Diego<</SENSITIVE:NAGROUP_g1>>, <<SENSITIVE:state>>California<</SENSITIVE:state>>.
 {%- endif -%}
-Template: {"decisions": [{"id": "c1", "conflict_group_id": null, "value": "name", "label": "first_name", "start_position": 3, "end_position": 7, "decision": null, "proposed_label": null, "reason": null}, {"id": "c2", "conflict_group_id": null, "value": "Amy", "label": "first_name", "start_position": 11, "end_position": 14, "decision": null, "proposed_label": null, "reason": null}, {"id": "c3", "conflict_group_id": null, "value": "35", "label": "age", "start_position": 16, "end_position": 18, "decision": null, "proposed_label": null, "reason": null}, {"id": "c4", "conflict_group_id": "g1", "value": "San Diego", "label": "country", "start_position": 22, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "c5", "conflict_group_id": "g1", "value": "Diego", "label": "first_name", "start_position": 26, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "c6", "conflict_group_id": null, "value": "California", "label": "state", "start_position": 33, "end_position": 43, "decision": null, "proposed_label": null, "reason": null}]}
+Template: {"decisions": [{"id": "ex1", "conflict_group_id": null, "value": "name", "label": "first_name", "start_position": 3, "end_position": 7, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex2", "conflict_group_id": null, "value": "Amy", "label": "first_name", "start_position": 11, "end_position": 14, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex3", "conflict_group_id": null, "value": "35", "label": "age", "start_position": 16, "end_position": 18, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex4", "conflict_group_id": "g1", "value": "San Diego", "label": "country", "start_position": 22, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex5", "conflict_group_id": "g1", "value": "Diego", "label": "first_name", "start_position": 26, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex6", "conflict_group_id": null, "value": "California", "label": "state", "start_position": 33, "end_position": 43, "decision": null, "proposed_label": null, "reason": null}]}
 Output: <<VALIDATION_EXAMPLE_OUTPUT>>
 
 ---
+The example above only shows the format; its ids (ex1-ex6) and decisions are not part of your answer.
+Decide each entry of the template below from the input text below, and answer with exactly the ids of that template.
 Input text: <<TAGGED_TEXT>>
 Template: <<VALIDATION_SKELETON>>
 """
@@ -960,14 +962,17 @@ Template: <<VALIDATION_SKELETON>>
     )
 
 
-# Validator worked example: (id, label the decision depends on, decision, proposed_label, reason).
+# Validator worked example: (id, label the decision depends on, decision, proposed_label, reason). Each reason names
+# the example's own values.
+# The ids can never be a request alias (``ValidationInventoryEntry.alias`` is ``c<n>``), so the decisions of a response
+# that copies the example are ignored rather than applied to real candidates.
 _VALIDATION_EXAMPLE_DECISIONS: tuple[tuple[str, str | None, str, str, str], ...] = (
-    ("c1", None, "drop", "", "placeholder not actual name"),
-    ("c2", "first_name", "keep", "", "real first name"),
-    ("c3", "age", "keep", "", "age quasi-identifier"),
-    ("c4", "city", "reclass", "city", "city not country"),
-    ("c5", None, "drop", "", "part of the city name, not a person"),
-    ("c6", "state", "keep", "", "state quasi-identifier"),
+    ("ex1", None, "drop", "", "name is a plain word here, not a person"),
+    ("ex2", "first_name", "keep", "", "Amy is the first name of the speaker"),
+    ("ex3", "age", "keep", "", "35 is the age of Amy"),
+    ("ex4", "city", "reclass", "city", "San Diego is a city, not a country"),
+    ("ex5", None, "drop", "", "Diego is part of the city San Diego, not a person"),
+    ("ex6", "state", "keep", "", "California is the state Amy lives in"),
 )
 
 
