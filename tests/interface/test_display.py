@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -16,9 +17,12 @@ from anonymizer.engine.constants import (
     COL_ENTITY_COVERAGE_N_CANDIDATES,
     COL_FINAL_ENTITIES,
     COL_JUDGE_EVALUATION,
+    COL_LEAKAGE_MASS,
     COL_MISSED_ENTITIES,
     COL_REPLACEMENT_MAP,
     COL_SENSITIVITY_DISPOSITION,
+    COL_UTILITY_SCORE,
+    COL_WEIGHTED_LEAKAGE_RATE,
 )
 from anonymizer.engine.rewrite.final_judge import PRIVACY_RUBRIC, QUALITY_RUBRIC, STYLE_RUBRIC
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
@@ -464,9 +468,9 @@ def test_build_replaced_entities_no_drift_with_case_mismatch() -> None:
     """Regression for #15: case variants in source-bound entities resolve correctly.
 
     An occurrence's source-bound value may differ in case from the replacement
-    map key (e.g. "the Lantern" vs "The Lantern"). The old
-    cursor-replay approach missed the map entry and used a wrong-length fallback,
-    causing cumulative drift on all subsequent entities.
+    map key (e.g. "the Lantern" vs "The Lantern"). Replace matches the map
+    exactly, so it leaves "the Lantern" in place, and every later entity is
+    placed past it without drift.
     """
     original_text = "Mara works at The Lantern in Austin. the Lantern is her home. Luis visits."
     original_entities = [
@@ -474,7 +478,7 @@ def test_build_replaced_entities_no_drift_with_case_mismatch() -> None:
         _entity("The Lantern", "company_name", 14, 25),
         _entity("Austin", "city", 29, 35),
         _entity("the Lantern", "company_name", 37, 48),
-        _entity("Luis", "first_name", 65, 69),
+        _entity("Luis", "first_name", 62, 66),
     ]
     replacement_map = [
         {"original": "Mara", "label": "first_name", "synthetic": "Leila"},
@@ -482,7 +486,7 @@ def test_build_replaced_entities_no_drift_with_case_mismatch() -> None:
         {"original": "Austin", "label": "city", "synthetic": "Boulder"},
         {"original": "Luis", "label": "first_name", "synthetic": "Diego"},
     ]
-    replaced_text = "Leila works at The Ember in Boulder. The Ember is her home. Diego visits."
+    replaced_text = "Leila works at The Ember in Boulder. the Lantern is her home. Diego visits."
 
     result = _build_replaced_entities(original_entities, replacement_map, original_text, replaced_text)
     assert len(result) == 5
@@ -832,3 +836,58 @@ def test_rewrite_needs_human_review_label_is_rewrite_need_review() -> None:
     result = render_record_html(row, record_index=0)
     assert "Rewrite Needs Review" in result
     assert "<strong>Needs Review:</strong>" not in result
+
+
+def _make_rewrite_preview(metrics: dict[str, list[object]]) -> PreviewResult:
+    df = pd.DataFrame({"text": ["Alice"], "text_rewritten": ["Someone"], **metrics})
+    return PreviewResult(
+        dataframe=df, trace_dataframe=df, resolved_text_column="text", failed_records=[], preview_num_records=1
+    )
+
+
+@pytest.mark.parametrize("missing", [pd.NA, float("nan"), None], ids=["na", "nan", "none"])
+def test_display_record_says_not_available_for_a_missing_metric(missing: object) -> None:
+    """A kept row with no usable evaluation response has null metrics; they are named, not left blank or ``nan``."""
+    preview = _make_rewrite_preview(
+        {COL_UTILITY_SCORE: [missing], COL_LEAKAGE_MASS: [missing], COL_WEIGHTED_LEAKAGE_RATE: [missing]}
+    )
+    shown: list[str] = []
+    with patch("IPython.display.display", side_effect=lambda html: shown.append(html.data)):
+        preview.display_record(0)
+
+    (html,) = shown
+    for name in ("Utility", "Leakage", "Weighted Leakage Rate"):
+        assert f"<strong>{name}:</strong> not available</span>" in html
+    assert "</strong> nan</span>" not in html
+
+
+def test_display_record_omits_a_metric_the_row_lacks() -> None:
+    preview = _make_rewrite_preview({COL_LEAKAGE_MASS: [0.5]})
+    shown: list[str] = []
+    with patch("IPython.display.display", side_effect=lambda html: shown.append(html.data)):
+        preview.display_record(0)
+
+    assert "<strong>Leakage:</strong> 0.50</span>" in shown[0]
+    assert "Utility:" not in shown[0]
+
+
+def test_build_replaced_entities_places_a_substitute_where_it_landed() -> None:
+    """The substitute "Kim" for "Bob" lands at 9-12; the "Kim" already at 0-3 is the original text, not it."""
+    original_text = "Kim said Bob left"
+    original_entities = [_entity("Bob", "first_name", 9, 12)]
+    replacement_map = [{"original": "Bob", "label": "first_name", "synthetic": "Kim"}]
+
+    result = _build_replaced_entities(original_entities, replacement_map, original_text, "Kim said Kim left")
+
+    assert [(e.value, e.start_position, e.end_position) for e in result] == [("Kim", 9, 12)]
+
+
+def test_build_replaced_entities_uses_the_substitute_replace_applied() -> None:
+    """Replace matches the map by value and label, exactly; a case-insensitive match is not a substitute it applied."""
+    original_text = "alice met Alice"
+    original_entities = [_entity("alice", "first_name", 0, 5), _entity("Alice", "first_name", 10, 15)]
+    replacement_map = [{"original": "Alice", "label": "first_name", "synthetic": "Maya"}]
+
+    result = _build_replaced_entities(original_entities, replacement_map, original_text, "alice met Maya")
+
+    assert [(e.value, e.start_position, e.end_position) for e in result] == [("alice", 0, 5), ("Maya", 10, 14)]

@@ -3,19 +3,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+import cyclopts
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from anonymizer.config.entity_labels import normalize_entity_label
+from anonymizer.config.entity_labels import in_label_scope, label_keys, normalize_entity_label
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
-from anonymizer.config.replace_strategies import ReplaceMethod
+from anonymizer.config.replace_strategies import HASH_KEY_REQUIRED_MESSAGE, Hash, ReplaceMethod
 from anonymizer.config.rewrite import (
-    DEFAULT_PRESERVE_TEXT,
-    DEFAULT_PROTECT_TEXT,
     EvaluationCriteria,
     PrivacyGoal,
     RiskTolerance,
@@ -56,8 +56,8 @@ def resolve_effective_detection_labels(
                 labels.append(rule.label)
                 known.add(normalized)
 
-    excluded = {normalize_entity_label(label) for label in excluded_entity_labels or []}
-    return [label for label in labels if normalize_entity_label(label) not in excluded]
+    excluded = label_keys(excluded_entity_labels)
+    return [label for label in labels if in_label_scope(label, excluded=excluded)]
 
 
 def is_remote_input_source(value: str) -> bool:
@@ -87,7 +87,10 @@ class AnonymizerInput(BaseModel):
 
     source: str = Field(description="Local path or HTTP(S) URL for a .csv or .parquet input file.")
     text_column: str = Field(default="text", min_length=1, description="Column containing the text to anonymize.")
-    id_column: str | None = Field(default=None, description="Optional column to use as record identifier.")
+    id_column: str | None = Field(
+        default=None,
+        description="Optional column whose values, compared as text, are the record ids; they must be present and unique.",
+    )
     data_summary: str | None = Field(
         default=None, description="Short description of the data. Improves LLM detection accuracy."
     )
@@ -101,10 +104,12 @@ class AnonymizerInput(BaseModel):
             scheme = urlparse(value).scheme
             raise ValueError(f"Unsupported input URL scheme: {scheme!r}. Use http:// or https:// URLs.")
         source = Path(value)
+        # A relative path is read from the working directory; the error names where it looked.
+        where = "" if source.is_absolute() else f" (resolved from the working directory: {source.absolute()})"
         if not source.exists():
-            raise ValueError(f"Input path does not exist: {source}")
+            raise ValueError(f"Input path does not exist: {source}{where}")
         if not source.is_file():
-            raise ValueError(f"Input path is not a file: {source}")
+            raise ValueError(f"Input path is not a file: {source}{where}")
         return value
 
 
@@ -131,6 +136,29 @@ class TextRecordsInput(BaseModel):
         return self
 
 
+class DetectionScope(BaseModel):
+    """The detection scope a run used. Finding no entities describes the result under this scope only."""
+
+    model_config = ConfigDict(frozen=True)
+
+    effective_labels: tuple[str, ...] = Field(description="Labels detection looked for, after exclusions.")
+    allowed_labels: tuple[str, ...] | None = Field(
+        description=(
+            "Labels final entities are restricted to (effective_labels when entity_labels is set). "
+            "None when entity_labels is unset: final entities may then carry labels outside effective_labels."
+        )
+    )
+    excluded_labels: tuple[str, ...] = Field(description="Configured exclusions (normalized).")
+    gliner_threshold: float = Field(description="GLiNER detection confidence threshold.")
+
+
+def _decode_json(text: str, field: str) -> Any:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{field} given as text must be JSON: {exc}") from exc
+
+
 class Detect(BaseModel):
     """Configuration for the entity detection stage."""
 
@@ -143,13 +171,14 @@ class Detect(BaseModel):
             "To inspect the default set, use `from anonymizer import DEFAULT_ENTITY_LABELS`."
         ),
     )
-    entity_label_examples: dict[str, list[str]] = Field(
+    entity_label_examples: Annotated[dict[str, list[str]], cyclopts.Parameter(accepts_keys=False, n_tokens=1)] = Field(
         default_factory=dict,
         repr=False,
         description=(
             "Configured positive detection examples organized by entity label. For default labels, these "
             "values are appended to the built-in examples. Non-default labels must also be declared "
-            "in an explicit entity_labels set; examples never activate labels implicitly."
+            "in an explicit entity_labels set; examples never activate labels implicitly. "
+            'Also accepts the mapping as JSON text: \'{"first_name": ["Alice", "Bob"]}\'.'
         ),
     )
     excluded_entity_labels: list[str] | None = Field(
@@ -188,13 +217,19 @@ class Detect(BaseModel):
         default=True,
         description="Run built-in regex recognizers for labels in the effective detection scope.",
     )
-    regex_rules: list[BuiltinRegex | RegexRule] = Field(
+    regex_rules: Annotated[list[BuiltinRegex | RegexRule], cyclopts.Parameter(accepts_keys=False, n_tokens=-1)] = Field(
         default_factory=list,
-        description="Per-label built-in settings and user-defined regex candidate rules.",
+        description=(
+            "Per-label built-in settings and user-defined regex candidate rules. Items may also be given as JSON "
+            'text, one rule or a list of rules each: \'{"label": "ticket_id", "pattern": "TKT-[0-9]+"}\'.'
+        ),
     )
     regex_limits: RegexLimits = Field(
         default_factory=RegexLimits,
-        description="Per-record, per-rule validated-match cap and character-scaled timeout for all regex rules.",
+        description=(
+            "Per-record, per-rule validated-match cap and character-scaled timeout, in CPU seconds, "
+            "for all regex rules."
+        ),
     )
 
     @field_validator("entity_labels")
@@ -223,9 +258,26 @@ class Detect(BaseModel):
             logger.warning("excluded_entity_labels contained duplicates, removed automatically.")
         return deduped
 
+    @field_validator("regex_rules", mode="before")
+    @classmethod
+    def decode_regex_rules(cls, value: Any) -> Any:
+        """Decode rules given as JSON text (the CLI's form): a whole list, or one rule per item."""
+        if isinstance(value, str):
+            value = _decode_json(value, "regex_rules")
+        if isinstance(value, list):
+            rules: list[Any] = []
+            for item in value:
+                decoded = _decode_json(item, "regex_rules") if isinstance(item, str) else item
+                # One item may hold a whole list of rules: JSON text, or the list cyclopts decoded from it.
+                rules.extend(decoded if isinstance(decoded, list) else [decoded])
+            return rules
+        return value
+
     @field_validator("entity_label_examples", mode="before")
     @classmethod
     def validate_entity_label_examples(cls, value: Any) -> dict[str, list[str]]:
+        if isinstance(value, str):
+            value = _decode_json(value, "entity_label_examples")
         if not isinstance(value, dict):
             raise ValueError("entity_label_examples must be a dictionary of label names to lists of examples.")
 
@@ -233,13 +285,13 @@ class Detect(BaseModel):
         if duplicate_keys:
             logger.warning(
                 "entity_label_examples contained label names that normalize to the same label; "
-                "merged automatically: %s",
-                duplicate_keys,
+                "merged automatically (%d labels).",
+                len(duplicate_keys),
             )
         if duplicate_value_labels:
             logger.warning(
-                "entity_label_examples contained duplicate examples; removed automatically for labels: %s",
-                duplicate_value_labels,
+                "entity_label_examples contained duplicate examples; removed automatically for %d labels.",
+                len(duplicate_value_labels),
             )
         return normalized
 
@@ -250,8 +302,8 @@ class Detect(BaseModel):
         excluded_examples = sorted(example_labels & excluded_set)
         if excluded_examples:
             logger.warning(
-                "entity_label_examples configured excluded labels; their examples will be ignored: %s",
-                excluded_examples,
+                "entity_label_examples configured excluded labels; their examples will be ignored (%d labels).",
+                len(excluded_examples),
             )
 
         active_example_labels = example_labels - excluded_set
@@ -267,8 +319,8 @@ class Detect(BaseModel):
             overlap = sorted(entity_labels_set & excluded_set)
             if overlap:
                 logger.warning(
-                    "entity_labels and excluded_entity_labels share labels that will never be detected: %s",
-                    overlap,
+                    "entity_labels and excluded_entity_labels share %d labels that will never be detected.",
+                    len(overlap),
                 )
         else:
             entity_labels_set = set(DEFAULT_ENTITY_LABELS)
@@ -320,10 +372,16 @@ class Detect(BaseModel):
 class Rewrite(BaseModel):
     """Configuration for rewrite-mode execution."""
 
-    privacy_goal: PrivacyGoal | None = Field(
+    privacy_goal: Annotated[PrivacyGoal | None, cyclopts.Parameter(name="*")] = Field(
         default=None, description="Structured privacy goal. Auto-populated with defaults if not provided."
     )
-    instructions: str | None = Field(default=None, description="Additional instructions for the rewrite LLM.")
+    instructions: str | None = Field(
+        default=None,
+        description=(
+            "Additional instructions for the rewrite and repair LLM, passed as literal text. "
+            "The evaluator and judges do not see them."
+        ),
+    )
     risk_tolerance: RiskTolerance = Field(
         default=RiskTolerance.low,
         description="Preset controlling repair thresholds and review flagging.",
@@ -345,10 +403,7 @@ class Rewrite(BaseModel):
     @model_validator(mode="after")
     def populate_default_privacy_goal(self) -> Rewrite:
         if self.privacy_goal is None:
-            self.privacy_goal = PrivacyGoal(
-                protect=DEFAULT_PROTECT_TEXT,
-                preserve=DEFAULT_PRESERVE_TEXT,
-            )
+            self.privacy_goal = PrivacyGoal()
         return self
 
     @property
@@ -381,7 +436,7 @@ class AnonymizerConfig(BaseModel):
     detect: Detect = Field(default_factory=Detect, description="Entity detection configuration.")
     replace: ReplaceMethod | None = Field(
         default=None,
-        description="Replacement method (Substitute(), Redact(), Annotate(), or Hash()).",
+        description="Replacement method (Substitute(), Redact(), Annotate(), or Hash(key=...)).",
     )
     rewrite: Rewrite | None = Field(default=None, description="Optional rewrite-mode parameters. ")
     emit_telemetry: bool = Field(
@@ -392,16 +447,31 @@ class AnonymizerConfig(BaseModel):
         ),
     )
 
+    # The two-mode and keyless-Hash checks are field-level: a model-level error carries the whole input, a Hash key
+    # included, in ``errors()`` and ``json()``. ``replace`` is declared before ``rewrite``, so ``info.data`` has it.
+
+    @field_validator("replace")
+    @classmethod
+    def validate_replace_has_key(cls, value: ReplaceMethod | None) -> ReplaceMethod | None:
+        if isinstance(value, Hash) and value.key is None:
+            raise ValueError(HASH_KEY_REQUIRED_MESSAGE)
+        return value
+
+    @field_validator("rewrite")
+    @classmethod
+    def validate_not_both_modes(cls, value: Rewrite | None, info: ValidationInfo) -> Rewrite | None:
+        if value is not None and info.data.get("replace") is not None:
+            raise ValueError(
+                "Cannot use both replace and rewrite — choose one mode."
+                " Use replace=Redact() for entity replacement, or rewrite=Rewrite() for LLM rewriting."
+            )
+        return value
+
     @model_validator(mode="after")
     def validate_exactly_one_mode(self) -> AnonymizerConfig:
         if self.replace is None and self.rewrite is None:
             raise ValueError(
                 "Exactly one of replace or rewrite must be provided."
-                " Use replace=Redact() for entity replacement, or rewrite=Rewrite() for LLM rewriting."
-            )
-        if self.replace is not None and self.rewrite is not None:
-            raise ValueError(
-                "Cannot use both replace and rewrite — choose one mode."
                 " Use replace=Redact() for entity replacement, or rewrite=Rewrite() for LLM rewriting."
             )
         return self

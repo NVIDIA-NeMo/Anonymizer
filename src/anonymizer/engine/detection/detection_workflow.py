@@ -6,9 +6,9 @@ from __future__ import annotations
 import json
 import logging
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar, cast
+from typing import cast
 
 import pandas as pd
 from data_designer.config.base import SkipConfig
@@ -16,10 +16,10 @@ from data_designer.config.column_configs import LLMStructuredColumnConfig, LLMTe
 from data_designer.config.column_types import ColumnConfigT
 from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.models import ModelConfig
-from pydantic import Field
 
 from anonymizer.config.anonymizer_config import Detect as AnonymizerDetectConfig
 from anonymizer.config.anonymizer_config import resolve_effective_detection_labels
+from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 from anonymizer.config.rewrite import PrivacyGoal
@@ -51,17 +51,18 @@ from anonymizer.engine.detection.entity_label_examples import ResolvedEntityLabe
 from anonymizer.engine.detection.postprocess import (
     EntitySpan,
     group_entities_by_value,
-    normalize_label,
-    normalize_labels,
 )
 from anonymizer.engine.detection.regex_detection import (
     resolve_regex_constrained_labels,
     resolve_regex_rules,
     validate_exportable_regex_rules,
 )
+from anonymizer.engine.graph_core.stages import run_stages
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
+from anonymizer.engine.ndd.backend import raise_if_cancelled
 from anonymizer.engine.ndd.model_loader import resolve_model_alias, resolve_model_aliases
-from anonymizer.engine.prompt_utils import substitute_placeholders
+from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholders
+from anonymizer.engine.row_partitioning import resolve_source_positions, try_resolve_source_positions
 from anonymizer.engine.schemas import (
     EntitiesByValueSchema,
     EntitiesSchema,
@@ -79,13 +80,6 @@ from anonymizer.measurement import stage_timer
 logger = logging.getLogger("anonymizer.detection")
 
 
-class _PrivatePromptLLMStructuredColumnConfig(LLMStructuredColumnConfig):
-    """Structured column config whose prompt is omitted from repr-based setup logs."""
-
-    _normalize_for_data_designer: ClassVar[bool] = True
-    prompt: str = Field(repr=False)
-
-
 # Defaults for the two chunked-validation knobs. Sourced from the Detect config
 # so there is a single source of truth; the workflow method defaults exist so
 # internal tests and ad-hoc callers do not have to wire plumbing by hand.
@@ -101,6 +95,16 @@ _DEFAULT_VALIDATION_EXCERPT_WINDOW_CHARS: int = AnonymizerDetectConfig.model_fie
 class EntityDetectionResult:
     dataframe: pd.DataFrame
     failed_records: list[FailedRecord]
+    source_positions: tuple[int, ...] = ()
+
+
+@dataclass
+class _DetectionRows:
+    """The frame the detection stages work on, the source rows it came from, and the failures so far."""
+
+    frame: pd.DataFrame
+    positions: tuple[int, ...] = ()
+    failed: list[FailedRecord] = field(default_factory=list)
 
 
 class EntityDetectionWorkflow:
@@ -161,7 +165,11 @@ class EntityDetectionWorkflow:
             preview_num_records=preview_num_records,
         )
         detected_df = detection_result.dataframe.copy()
-        return EntityDetectionResult(dataframe=detected_df, failed_records=detection_result.failed_records)
+        return EntityDetectionResult(
+            dataframe=detected_df,
+            failed_records=detection_result.failed_records,
+            source_positions=resolve_source_positions(dataframe, detected_df, detection_result.source_positions),
+        )
 
     def _build_detection_spec(
         self,
@@ -208,8 +216,10 @@ class EntityDetectionWorkflow:
             builtin_regexes=builtin_regexes,
             rules=custom_rules,
         )
-        normalized_regex_constrained_labels = normalize_labels(regex_constrained_labels)
-        model_labels = [label for label in labels if normalize_label(label) not in normalized_regex_constrained_labels]
+        normalized_regex_constrained_labels = label_keys(regex_constrained_labels)
+        model_labels = [
+            label for label in labels if in_label_scope(label, excluded=normalized_regex_constrained_labels)
+        ]
         resolved_regex_rules = resolve_regex_rules(
             labels=labels,
             builtin_regexes=builtin_regexes,
@@ -226,10 +236,8 @@ class EntityDetectionWorkflow:
         validator_aliases = resolve_model_aliases("entity_validator", selected_models)
         augmenter_alias = resolve_model_alias("entity_augmenter", selected_models)
         logger.debug(
-            "detection aliases: detector=%s, validator_pool=%s, augmenter=%s",
-            detection_alias,
-            validator_aliases,
-            augmenter_alias,
+            "detection models configured: validator_pool_size=%d",
+            len(validator_aliases),
         )
         # ModelConfig.max_parallel_requests caps concurrency *per alias*. When
         # the pool has multiple validators each gets its own cap, so total
@@ -238,12 +246,11 @@ class EntityDetectionWorkflow:
         # alias's cap accordingly.
         if len(validator_aliases) > 1:
             logger.warning(
-                "entity validation runs across a pool of %d aliases (%s). "
+                "entity validation runs across a pool of %d aliases. "
                 "max_parallel_requests is enforced per alias, so the pool "
                 "multiplies total in-flight validator calls; budget provider "
                 "TPM/RPM accordingly.",
                 len(validator_aliases),
-                validator_aliases,
             )
 
         columns = cast(
@@ -501,7 +508,11 @@ class EntityDetectionWorkflow:
             latent_df[COL_LATENT_ENTITIES] = latent_df[COL_LATENT_ENTITIES].apply(
                 lambda raw: _filter_excluded_latent_entities(raw, excluded_entity_labels)
             )
-        return EntityDetectionResult(dataframe=latent_df, failed_records=latent_result.failed_records)
+        return EntityDetectionResult(
+            dataframe=latent_df,
+            failed_records=latent_result.failed_records,
+            source_positions=resolve_source_positions(dataframe, latent_df, latent_result.source_positions),
+        )
 
     def run(
         self,
@@ -551,28 +562,37 @@ class EntityDetectionWorkflow:
                 entity_label_examples=entity_label_examples,
             )
             label_config.strict_labels = entity_labels is not None
-            detected_result = self.detect_and_validate_entities(
-                dataframe,
-                model_configs=model_configs,
-                selected_models=selected_models,
-                gliner_detection_threshold=gliner_detection_threshold,
-                validation_max_entities_per_call=validation_max_entities_per_call,
-                validation_excerpt_window_chars=validation_excerpt_window_chars,
-                validation_single_chunk_full_text=validation_single_chunk_full_text,
-                entity_labels=entity_labels,
-                excluded_entity_labels=excluded_entity_labels,
-                entity_label_examples=entity_label_examples,
-                builtin_regexes=builtin_regexes,
-                regex_rules=regex_rules,
-                data_summary=data_summary,
-                regex_limits=regex_limits,
-                preview_num_records=preview_num_records,
-                _resolved_label_config=label_config,
-            )
+            rows = _DetectionRows(dataframe)
 
-            if tag_latent_entities:
+            def detect() -> None:
+                detected_result = self.detect_and_validate_entities(
+                    dataframe,
+                    model_configs=model_configs,
+                    selected_models=selected_models,
+                    gliner_detection_threshold=gliner_detection_threshold,
+                    validation_max_entities_per_call=validation_max_entities_per_call,
+                    validation_excerpt_window_chars=validation_excerpt_window_chars,
+                    validation_single_chunk_full_text=validation_single_chunk_full_text,
+                    entity_labels=entity_labels,
+                    excluded_entity_labels=excluded_entity_labels,
+                    entity_label_examples=entity_label_examples,
+                    builtin_regexes=builtin_regexes,
+                    regex_rules=regex_rules,
+                    data_summary=data_summary,
+                    regex_limits=regex_limits,
+                    preview_num_records=preview_num_records,
+                    _resolved_label_config=label_config,
+                )
+                rows.frame = detected_result.dataframe
+                # The older two-argument result reports no positions; unique record IDs can still resolve them.
+                rows.positions = detected_result.source_positions or (
+                    try_resolve_source_positions(dataframe, detected_result.dataframe, None) or ()
+                )
+                rows.failed = detected_result.failed_records
+
+            def tag_latent() -> None:
                 latent_result = self.identify_latent_entities(
-                    detected_result.dataframe,
+                    rows.frame,
                     model_configs=model_configs,
                     selected_models=selected_models,
                     gliner_detection_threshold=gliner_detection_threshold,
@@ -584,30 +604,46 @@ class EntityDetectionWorkflow:
                     preview_num_records=preview_num_records,
                     _resolved_label_config=label_config,
                 )
-                final_df = latent_result.dataframe.copy()
-                final_failures = [*detected_result.failed_records, *latent_result.failed_records]
-            else:
-                final_df = detected_result.dataframe.copy()
-                final_failures = detected_result.failed_records
-
-            # When entity_labels is explicitly provided (even if it matches DEFAULT_ENTITY_LABELS),
-            # the augmenter is strict and out-of-scope labels are filtered.
-            # entity_labels=None is the only way to get permissive augmentation.
-            if COL_DETECTED_ENTITIES in final_df.columns:
-                allowed = set(label_config.labels) if label_config.strict_labels else None
-                excluded_entity_labels_set = set(excluded_entity_labels) if excluded_entity_labels else None
-                final_df[COL_FINAL_ENTITIES] = final_df[COL_DETECTED_ENTITIES].apply(
-                    lambda raw: _materialize_final_entities(
-                        raw,
-                        allowed_labels=allowed,
-                        excluded_entity_labels=excluded_entity_labels_set,
-                    )
+                rows.frame = latent_result.dataframe
+                # Positions the first stage could not resolve stay unreported; the caller falls back to record IDs.
+                rows.positions = rows.positions and tuple(
+                    rows.positions[position] for position in latent_result.source_positions
                 )
-                if compute_grouped:
-                    final_df[COL_ENTITIES_BY_VALUE] = final_df[COL_FINAL_ENTITIES].apply(_build_entities_by_value)
+                rows.failed = [*rows.failed, *latent_result.failed_records]
+
+            def finalize() -> None:
+                final_df = rows.frame.copy()
+                # When entity_labels is explicitly provided (even if it matches DEFAULT_ENTITY_LABELS),
+                # the augmenter is strict and out-of-scope labels are filtered.
+                # entity_labels=None is the only way to get permissive augmentation.
+                if COL_DETECTED_ENTITIES in final_df.columns:
+                    allowed = set(label_config.labels) if label_config.strict_labels else None
+                    excluded_entity_labels_set = set(excluded_entity_labels) if excluded_entity_labels else None
+                    final_df[COL_FINAL_ENTITIES] = final_df[COL_DETECTED_ENTITIES].apply(
+                        lambda raw: _materialize_final_entities(
+                            raw,
+                            allowed_labels=allowed,
+                            excluded_entity_labels=excluded_entity_labels_set,
+                        )
+                    )
+                    if compute_grouped:
+                        final_df[COL_ENTITIES_BY_VALUE] = final_df[COL_FINAL_ENTITIES].apply(_build_entities_by_value)
+                rows.frame = final_df
+
+            raise_if_cancelled(
+                run_stages(
+                    "detection",
+                    [
+                        ("detect", detect),
+                        *([("tag-latent", tag_latent)] if tag_latent_entities else []),
+                        ("finalize", finalize),
+                    ],
+                )
+            )
             result = EntityDetectionResult(
-                dataframe=final_df,
-                failed_records=final_failures,
+                dataframe=rows.frame,
+                failed_records=rows.failed,
+                source_positions=rows.positions,
             )
             measurement.update(
                 output_row_count=len(result.dataframe),
@@ -662,24 +698,20 @@ def _materialize_final_entities(
 ) -> dict:
     """Build COL_FINAL_ENTITIES, applying the configured label scope."""
     parsed = EntitiesSchema.from_raw(raw)
-    allowed = normalize_labels(allowed_labels) if allowed_labels is not None else None
-    excluded = normalize_labels(excluded_entity_labels)
-    kept = [
-        e
-        for e in parsed.entities
-        if (allowed is None or normalize_label(e.label) in allowed) and normalize_label(e.label) not in excluded
-    ]
+    allowed = label_keys(allowed_labels) if allowed_labels is not None else None
+    excluded = label_keys(excluded_entity_labels)
+    kept = [e for e in parsed.entities if in_label_scope(e.label, excluded=excluded, allowed=allowed)]
     return EntitiesSchema(entities=kept).model_dump()
 
 
 def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[str] | None) -> object:
     """Remove excluded latent labels while preserving the structured payload shape."""
-    excluded = normalize_labels(excluded_entity_labels)
+    excluded = label_keys(excluded_entity_labels)
     if not excluded:
         return raw
 
     if isinstance(raw, LatentEntitiesSchema):
-        kept = [entity for entity in raw.latent_entities if normalize_label(entity.label) not in excluded]
+        kept = [entity for entity in raw.latent_entities if in_label_scope(entity.label, excluded=excluded)]
         return LatentEntitiesSchema(latent_entities=kept).model_dump(mode="json")
 
     if isinstance(raw, str):
@@ -698,7 +730,7 @@ def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[s
             "latent_entities": [
                 entity
                 for entity in entities
-                if not isinstance(entity, dict) or normalize_label(str(entity.get("label", ""))) not in excluded
+                if not isinstance(entity, dict) or in_label_scope(str(entity.get("label", "")), excluded=excluded)
             ],
         }
 
@@ -707,7 +739,7 @@ def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[s
         return [
             entity
             for entity in raw
-            if not isinstance(entity, dict) or normalize_label(str(entity.get("label", ""))) not in excluded
+            if not isinstance(entity, dict) or in_label_scope(str(entity.get("label", "")), excluded=excluded)
         ]
 
     return raw
@@ -758,7 +790,7 @@ def _format_label_examples(
     lines: list[str] = []
     for label in labels:
         examples = examples_by_label.get(label)
-        rendered_label = _prompt_safe_configured_value(label) if label in configured_examples else label
+        rendered_label = _prompt_safe_configured_value(label) if label in configured_examples else jinja_literal(label)
         if examples:
             configured_for_label = set(configured_examples.get(label, []))
             rendered = [
@@ -879,10 +911,12 @@ Input text: My ((SENSITIVE:first_name|name)) is ((SENSITIVE:first_name|Amy)), ((
 {%- else -%}
 Input text: My <<SENSITIVE:first_name>>name<</SENSITIVE:first_name>> is <<SENSITIVE:first_name>>Amy<</SENSITIVE:first_name>>, <<SENSITIVE:age>>35<</SENSITIVE:age>> in <<SENSITIVE:NAGROUP_g1>>San Diego<</SENSITIVE:NAGROUP_g1>>, <<SENSITIVE:state>>California<</SENSITIVE:state>>.
 {%- endif -%}
-Template: {"decisions": [{"id": "c1", "conflict_group_id": null, "value": "name", "label": "first_name", "start_position": 3, "end_position": 7, "decision": null, "proposed_label": null, "reason": null}, {"id": "c2", "conflict_group_id": null, "value": "Amy", "label": "first_name", "start_position": 11, "end_position": 14, "decision": null, "proposed_label": null, "reason": null}, {"id": "c3", "conflict_group_id": null, "value": "35", "label": "age", "start_position": 16, "end_position": 18, "decision": null, "proposed_label": null, "reason": null}, {"id": "c4", "conflict_group_id": "g1", "value": "San Diego", "label": "country", "start_position": 22, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "c5", "conflict_group_id": "g1", "value": "Diego", "label": "first_name", "start_position": 26, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "c6", "conflict_group_id": null, "value": "California", "label": "state", "start_position": 33, "end_position": 43, "decision": null, "proposed_label": null, "reason": null}]}
+Template: {"decisions": [{"id": "ex1", "conflict_group_id": null, "value": "name", "label": "first_name", "start_position": 3, "end_position": 7, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex2", "conflict_group_id": null, "value": "Amy", "label": "first_name", "start_position": 11, "end_position": 14, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex3", "conflict_group_id": null, "value": "35", "label": "age", "start_position": 16, "end_position": 18, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex4", "conflict_group_id": "g1", "value": "San Diego", "label": "country", "start_position": 22, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex5", "conflict_group_id": "g1", "value": "Diego", "label": "first_name", "start_position": 26, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex6", "conflict_group_id": null, "value": "California", "label": "state", "start_position": 33, "end_position": 43, "decision": null, "proposed_label": null, "reason": null}]}
 Output: <<VALIDATION_EXAMPLE_OUTPUT>>
 
 ---
+The example above only shows the format; its ids (ex1-ex6) and decisions are not part of your answer.
+Decide each entry of the template below from the input text below, and answer with exactly the ids of that template.
 Input text: <<TAGGED_TEXT>>
 Template: <<VALIDATION_SKELETON>>
 """
@@ -898,11 +932,11 @@ Template: <<VALIDATION_SKELETON>>
         "and otherwise using the generic guidance below. "
         "Drop candidates that the data summary explicitly identifies as not sensitive, "
         "even when their entity label is correct.\n\n"
-        f"Data summary: {data_summary}\n"
+        f"Data summary: {jinja_literal(data_summary)}\n"
         if data_summary
         else ""
     )
-    excluded = sorted(normalize_labels(excluded_entity_labels))
+    excluded = sorted(label_keys(excluded_entity_labels))
     excluded_drop = (
         "- Excluded entity types: drop these and close synonyms of them; do not return keep or reclass for: "
         + ", ".join(_prompt_safe_configured_value(label) for label in excluded)
@@ -928,14 +962,17 @@ Template: <<VALIDATION_SKELETON>>
     )
 
 
-# Validator worked example: (id, label the decision depends on, decision, proposed_label, reason).
+# Validator worked example: (id, label the decision depends on, decision, proposed_label, reason). Each reason names
+# the example's own values.
+# The ids can never be a request alias (``ValidationInventoryEntry.alias`` is ``c<n>``), so the decisions of a response
+# that copies the example are ignored rather than applied to real candidates.
 _VALIDATION_EXAMPLE_DECISIONS: tuple[tuple[str, str | None, str, str, str], ...] = (
-    ("c1", None, "drop", "", "placeholder not actual name"),
-    ("c2", "first_name", "keep", "", "real first name"),
-    ("c3", "age", "keep", "", "age quasi-identifier"),
-    ("c4", "city", "reclass", "city", "city not country"),
-    ("c5", None, "drop", "", "part of the city name, not a person"),
-    ("c6", "state", "keep", "", "state quasi-identifier"),
+    ("ex1", None, "drop", "", "name is a plain word here, not a person"),
+    ("ex2", "first_name", "keep", "", "Amy is the first name of the speaker"),
+    ("ex3", "age", "keep", "", "35 is the age of Amy"),
+    ("ex4", "city", "reclass", "city", "San Diego is a city, not a country"),
+    ("ex5", None, "drop", "", "Diego is part of the city San Diego, not a person"),
+    ("ex6", "state", "keep", "", "California is the state Amy lives in"),
 )
 
 
@@ -1049,7 +1086,7 @@ def _get_augment_prompt(
             "<<VALID_CLASSES>>\n\n"
             "If no known label fits, create a concise snake_case label (e.g., clinic_name, server_name, transaction_id)."
         )
-    excluded = sorted(normalize_labels(excluded_entity_labels))
+    excluded = sorted(label_keys(excluded_entity_labels))
     if excluded:
         label_block += (
             "\n\nDo not return entities of these excluded types or close synonyms of them: "
@@ -1122,7 +1159,8 @@ Input text: <<INPUT_TEXT>>
     # passing them into the single-pass substitution of the main prompt.
     configured_examples = configured_examples or {}
     rendered_labels = [
-        _prompt_safe_configured_value(label) if label in configured_examples else label for label in labels
+        _prompt_safe_configured_value(label) if label in configured_examples else jinja_literal(label)
+        for label in labels
     ]
     label_block = label_block.replace("<<VALID_CLASSES>>", ", ".join(rendered_labels))
     active_configured_examples = {
@@ -1156,7 +1194,7 @@ Input text: <<INPUT_TEXT>>
         if data_summary
         else "\n\nFocus on:"
     )
-    context_section = f"Data summary: {data_summary}\n\n" if data_summary else ""
+    context_section = f"Data summary: {jinja_literal(data_summary)}\n\n" if data_summary else ""
     return substitute_placeholders(
         prompt,
         {
@@ -1176,12 +1214,12 @@ def _get_latent_prompt(
     privacy_goal: PrivacyGoal | None,
     excluded_entity_labels: list[str] | None = None,
 ) -> str:
-    summary_line = data_summary.strip() if data_summary else "Not provided"
+    summary_line = jinja_literal(data_summary.strip()) if data_summary else "Not provided"
     privacy_goal_text = _format_privacy_goal(privacy_goal)
-    excluded_labels = sorted(normalize_labels(excluded_entity_labels))
+    excluded_labels = sorted(label_keys(excluded_entity_labels))
     exclusion_block = (
         "\n<excluded_entity_labels>\n"
-        f"Do NOT return latent entities with these labels: {', '.join(excluded_labels)}.\n"
+        f"Do NOT return latent entities with these labels: {', '.join(map(jinja_literal, excluded_labels))}.\n"
         "</excluded_entity_labels>\n"
         if excluded_labels
         else ""
@@ -1285,4 +1323,4 @@ Now produce the JSON for the input.
 def _format_privacy_goal(privacy_goal: PrivacyGoal | None) -> str:
     if privacy_goal is None:
         return "Not provided"
-    return privacy_goal.to_prompt_string()
+    return jinja_literal(privacy_goal.to_prompt_string())

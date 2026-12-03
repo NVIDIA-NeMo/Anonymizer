@@ -4,19 +4,15 @@
 from __future__ import annotations
 
 import json
-from typing import Protocol, TypeGuard, TypeVar, cast
+from typing import TypeVar, cast
 
 from pydantic import BaseModel, ValidationError
 
+from anonymizer.engine.cells import is_list_convertible as _is_list_convertible
+from anonymizer.engine.cells import normalize_payload as normalize_payload
+from anonymizer.engine.cells import to_python as to_python
+
 T = TypeVar("T", bound=BaseModel)
-
-
-class _ListConvertible(Protocol):
-    def tolist(self) -> object: ...
-
-
-def _is_list_convertible(value: object) -> TypeGuard[_ListConvertible]:
-    return callable(getattr(value, "tolist", None))
 
 
 def _parse_raw_wrapper(
@@ -77,6 +73,7 @@ def _parse_raw_wrapper(
 
 
 def _is_empty(raw: object) -> bool:
+    # Kept apart from ``cells.is_missing`` on purpose: an empty string, dict or list is an empty payload here.
     if raw is None:
         return True
     if isinstance(raw, (str, dict, list)):
@@ -84,20 +81,13 @@ def _is_empty(raw: object) -> bool:
     return isinstance(raw, float) and raw != raw
 
 
-def to_python(raw: object) -> object:
-    """Recursively normalize nested model/array/scalar payloads to plain Python."""
-    if isinstance(raw, BaseModel):
-        return to_python(raw.model_dump(mode="python"))
-    if isinstance(raw, dict):
-        return {key: to_python(value) for key, value in raw.items()}
-    if isinstance(raw, (list, tuple)):
-        return [to_python(value) for value in raw]
-    if _is_list_convertible(raw):
-        return to_python(raw.tolist())
-    item = getattr(raw, "item", None)
-    if callable(item):
-        try:
-            return item()
-        except (TypeError, ValueError):
-            pass
-    return raw
+def read_cell(model: type[T], raw: object, *, error: type[Exception] = TypeError) -> T:
+    """Read one nested cell (model, dict, JSON string or parquet-reloaded value) as *model*.
+
+    A model instance is dumped and revalidated, not passed through. Raises *error*
+    when the cell does not normalize to a dict.
+    """
+    payload = normalize_payload(raw)
+    if not isinstance(payload, dict):
+        raise error(f"Expected {model.__name__} or dict, got {type(payload).__name__}")
+    return model.model_validate(payload)

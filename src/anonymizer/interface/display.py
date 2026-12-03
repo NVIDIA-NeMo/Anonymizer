@@ -7,12 +7,13 @@ import html
 import json
 import logging
 import re
-from dataclasses import dataclass
-from typing import Protocol, TypeGuard, cast
+from bisect import bisect_right
+from typing import Any, cast
 
 import pandas as pd
 from pydantic import BaseModel
 
+from anonymizer.engine.cells import is_list_convertible as _is_list_convertible
 from anonymizer.engine.constants import (
     COL_ATTRIBUTE_FIDELITY_INVALID_ENTITIES,
     COL_ATTRIBUTE_FIDELITY_JUDGE,
@@ -38,22 +39,17 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
+from anonymizer.engine.edits import Edit, Edits, Gap, Prefer, conflicts
+from anonymizer.engine.replace.strategies import _parse_replacements, replacement_edits
 from anonymizer.engine.schemas import (
     EntitiesByValueSchema,
     EntitiesSchema,
     EntityReplacementMapSchema,
     EntitySchema,
 )
+from anonymizer.engine.spans import BY_START_END, OUTER_FIRST, Span
 
 logger = logging.getLogger(__name__)
-
-
-class _ListConvertible(Protocol):
-    def tolist(self) -> object: ...
-
-
-def _is_list_convertible(value: object) -> TypeGuard[_ListConvertible]:
-    return callable(getattr(value, "tolist", None))
 
 
 ENTITY_COLORS: list[str] = [
@@ -85,14 +81,6 @@ LABEL_BORDER_COLORS: list[str] = [
     "#a855f7",
     "#ef4444",
 ]
-
-
-@dataclass(frozen=True)
-class _SyntheticLookupMaps:
-    by_value_label: dict[tuple[str, str], str]
-    by_value: dict[str, str]
-    by_value_label_ci: dict[tuple[str, str], str]
-    by_value_ci: dict[str, str]
 
 
 def _color_for_label(label: str) -> tuple[str, str]:
@@ -182,36 +170,31 @@ def _resolve_display_entities(row: pd.Series) -> list[EntitySchema]:
 
 
 def _render_highlighted_text(text: str, entities: list[EntitySchema]) -> str:
-    """Render text with inline entity highlights using positioned spans."""
+    """Render text with inline entity highlights using positioned spans.
+
+    An entity whose range is not a non-empty range of ``text`` is not highlighted. Among overlapping entities the
+    earlier, then the shorter, is highlighted (``Prefer(BY_START_END)``), as in tagged text.
+    """
     if not entities:
         return f"<span>{html.escape(text)}</span>"
+    highlights = [
+        Edit(span, _highlight(text[span.slice], entity.label), entity.label)
+        for entity in entities
+        if (span := entity.span_in(text)) is not None
+    ]
+    edits, _ = Edits.admit(text, highlights, Prefer(BY_START_END))
+    return "".join(html.escape(piece.text) if isinstance(piece, Gap) else piece.replacement for piece in edits.pieces())
 
-    sorted_entities = sorted(entities, key=lambda e: (e.start_position, e.end_position))
 
-    parts: list[str] = []
-    cursor = 0
-    for entity in sorted_entities:
-        if (
-            entity.start_position < cursor
-            or entity.end_position <= entity.start_position
-            or entity.end_position > len(text)
-        ):
-            continue
-
-        _, border_color = _color_for_label(entity.label)
-        parts.append(html.escape(text[cursor : entity.start_position]))
-        entity_value = html.escape(text[entity.start_position : entity.end_position])
-        parts.append(
-            f'<span style="border:1.5px solid {border_color};'
-            f'padding:1px 4px;border-radius:3px">'
-            f"{entity_value}"
-            f'<span style="color:{border_color};font-size:0.75em;font-weight:600;'
-            f'margin-left:3px;opacity:0.85">| {html.escape(entity.label)}</span></span>'
-        )
-        cursor = entity.end_position
-
-    parts.append(html.escape(text[cursor:]))
-    return "".join(parts)
+def _highlight(value: str, label: str) -> str:
+    _, border_color = _color_for_label(label)
+    return (
+        f'<span style="border:1.5px solid {border_color};'
+        f'padding:1px 4px;border-radius:3px">'
+        f"{html.escape(value)}"
+        f'<span style="color:{border_color};font-size:0.75em;font-weight:600;'
+        f'margin-left:3px;opacity:0.85">| {html.escape(label)}</span></span>'
+    )
 
 
 def _build_replaced_entities(
@@ -220,90 +203,37 @@ def _build_replaced_entities(
     original_text: str,
     replaced_text: str,
 ) -> list[EntitySchema]:
-    """Compute entity positions in the replaced text by locating synthetic values directly.
+    """Where each entity landed in the replaced text, from the edits Replace applies to the original text.
 
-    Instead of replaying cursor arithmetic (which drifts when entity values
-    differ in case from the replacement map keys), we resolve each entity's
-    synthetic value and find it in the replaced text by scanning forward.
+    A replaced entity stands at its substitute; an entity Replace left in place, and that overlaps no substitute,
+    stands at its own text. Empty when those edits do not give ``replaced_text``; the caller then searches the replaced
+    text for the substitutes.
     """
-    by_value_label: dict[tuple[str, str], str] = {}
-    by_value: dict[str, str] = {}
-    by_value_label_ci: dict[tuple[str, str], str] = {}
-    by_value_ci: dict[str, str] = {}
-    for entry in replacement_map:
-        orig = entry.get("original", "")
-        label = entry.get("label", "")
-        synth = entry.get("synthetic", "")
-        by_value_label[(orig, label)] = synth
-        by_value[orig] = synth
-        by_value_label_ci[(orig.lower(), label)] = synth
-        by_value_ci[orig.lower()] = synth
-    lookups = _SyntheticLookupMaps(
-        by_value_label=by_value_label,
-        by_value=by_value,
-        by_value_label_ci=by_value_label_ci,
-        by_value_ci=by_value_ci,
-    )
+    spans = tuple((e.start_position, e.end_position, e.value, e.label) for e in original_entities)
+    replacements = _parse_replacements({"replacements": replacement_map})
+    substitutes, _ = replacement_edits(original_text, spans, replacements, allow_value_fallback=True)
+    ends = [edit.span.end for edit in substitutes]
 
-    sorted_entities = sorted(original_entities, key=lambda e: (e.start_position, e.end_position))
-    replaced_entities: list[EntitySchema] = []
-    original_cursor = 0
-    search_from = 0
+    def clear_of_substitutes(span: Span) -> bool:
+        # The substitutes are disjoint and in order: only the first one ending after ``span`` starts can conflict.
+        after = bisect_right(ends, span.start)
+        return after == len(substitutes) or not conflicts(span, substitutes[after].span)
 
-    for entity in sorted_entities:
-        start = entity.start_position
-        end = entity.end_position
-        value = entity.value
-        label = entity.label
-        if start < original_cursor or end <= start or end > len(original_text):
-            continue
-
-        synthetic = _resolve_synthetic(value, label, lookups)
-        original_span = original_text[start:end]
-
-        pos = replaced_text.find(synthetic, search_from) if synthetic else -1
-        if pos < 0 and synthetic != original_span:
-            pos = replaced_text.find(original_span, search_from)
-            if pos >= 0:
-                synthetic = original_span
-
-        if pos < 0:
-            original_cursor = end
-            continue
-
-        replaced_entities.append(
-            EntitySchema(
-                value=replaced_text[pos : pos + len(synthetic)],
-                label=label,
-                start_position=pos,
-                end_position=pos + len(synthetic),
-            )
+    kept = [
+        Edit(span, original_text[span.slice], entity.label)
+        for entity in original_entities
+        if (span := entity.span_in(original_text)) is not None and clear_of_substitutes(span)
+    ]
+    standing, _ = Edits.admit(original_text, [*substitutes, *kept], Prefer(OUTER_FIRST))
+    placed = standing.applied()
+    if placed.source != replaced_text:
+        return []
+    return [
+        EntitySchema(
+            value=edit.replacement, label=edit.label, start_position=edit.span.start, end_position=edit.span.end
         )
-        search_from = pos + len(synthetic)
-        original_cursor = end
-
-    return replaced_entities
-
-
-def _resolve_synthetic(
-    value: str,
-    label: str,
-    lookups: _SyntheticLookupMaps,
-) -> str:
-    """Look up synthetic value with exact-match first, then case-insensitive fallback."""
-    result = lookups.by_value_label.get((value, label))
-    if result is not None:
-        return result
-    result = lookups.by_value.get(value)
-    if result is not None:
-        return result
-    result = lookups.by_value_label_ci.get((value.lower(), label))
-    if result is not None:
-        return result
-    result = lookups.by_value_ci.get(value.lower())
-    if result is not None:
-        return result
-    return value
+        for edit in placed
+    ]
 
 
 def _build_original_entities_from_map(
@@ -435,6 +365,11 @@ def _normalize_replacement_map(raw: str | dict | object) -> list[dict[str, str]]
     return result
 
 
+def _metric_text(value: Any) -> str:
+    """Format a metric to two decimals; a null metric (NaN or NA) reads "not available", as in the repair prompt."""
+    return "not available" if value is None or pd.isna(value) else f"{value:.2f}"
+
+
 def _render_scores_section(row: pd.Series, *, is_rewrite: bool = False) -> str:
     """Render scores in up to three rows: objective metrics | detection validity | judge."""
     section_rows: list[str] = []
@@ -447,15 +382,15 @@ def _render_scores_section(row: pd.Series, *, is_rewrite: bool = False) -> str:
     weighted_leakage_rate = row.get(COL_WEIGHTED_LEAKAGE_RATE)
     needs_review = row.get(COL_NEEDS_HUMAN_REVIEW)
 
-    if utility is not None:
-        metric_parts.append(f"<span style='margin-right:16px'><strong>Utility:</strong> {utility:.2f}</span>")
-    if leakage is not None:
-        metric_parts.append(f"<span style='margin-right:16px'><strong>Leakage:</strong> {leakage:.2f}</span>")
-    if weighted_leakage_rate is not None:
-        metric_parts.append(
-            "<span style='margin-right:16px'><strong>Weighted Leakage Rate:</strong> "
-            f"{weighted_leakage_rate:.2f}</span>"
-        )
+    for name, column, value in (
+        ("Utility", COL_UTILITY_SCORE, utility),
+        ("Leakage", COL_LEAKAGE_MASS, leakage),
+        ("Weighted Leakage Rate", COL_WEIGHTED_LEAKAGE_RATE, weighted_leakage_rate),
+    ):
+        if column in row.index:
+            metric_parts.append(
+                f"<span style='margin-right:16px'><strong>{name}:</strong> {_metric_text(value)}</span>"
+            )
     if needs_review is not None:
         label = "Rewrite Needs Review" if is_rewrite else "Needs Review"
         badge_color = "#ef4444" if needs_review else "#22c55e"

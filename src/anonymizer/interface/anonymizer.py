@@ -3,18 +3,21 @@
 
 from __future__ import annotations
 
-import inspect
+import contextvars
+import dataclasses
+import functools
 import logging
 import os
 import re
-import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypedDict, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, ParamSpec, TypedDict, TypeVar, cast
 
+import pandas as pd
 from data_designer.config.models import ModelProvider
 from data_designer.config.run_config import RunConfig
 from data_designer.interface.data_designer import DataDesigner
@@ -23,28 +26,32 @@ from anonymizer.config.anonymizer_config import (
     AnonymizerConfig,
     AnonymizerInput,
     Detect,
+    DetectionScope,
     EvaluateConfig,
     Rewrite,
     TextRecordsInput,
     resolve_effective_detection_labels,
 )
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
-from anonymizer.config.replace_strategies import ReplaceMethod, Substitute
+from anonymizer.config.replace_strategies import HASH_KEY_REQUIRED_MESSAGE, Hash, ReplaceMethod, Substitute
 from anonymizer.config.rewrite import PrivacyGoal
+from anonymizer.engine.cells import is_list_convertible as _is_list_convertible
+from anonymizer.engine.cells import is_missing
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
     COL_ATTRIBUTE_FIDELITY_INVALID_ENTITIES,
     COL_ATTRIBUTE_FIDELITY_VALID,
-    COL_DETECTED_ENTITIES,
     COL_DETECTION_INVALID_ENTITIES,
     COL_DETECTION_VALID,
     COL_ENTITIES_BY_VALUE,
     COL_ENTITY_COVERAGE,
     COL_FINAL_ENTITIES,
     COL_JUDGE_EVALUATION,
+    COL_LATENT_ENTITIES,
     COL_LEAKAGE_MASS,
     COL_MISSED_ENTITIES,
     COL_NEEDS_HUMAN_REVIEW,
+    COL_PLACEHOLDER_IN_TEXT,
     COL_RELATIONAL_CONSISTENCY_INVALID_RELATIONS,
     COL_RELATIONAL_CONSISTENCY_VALID,
     COL_REPLACED_TEXT,
@@ -55,31 +62,57 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_VALID,
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
-    DEFAULT_ENTITY_LABELS,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.detect_step import fold_detection_frame
+from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
 from anonymizer.engine.detection.entity_label_examples import resolve_entity_label_config
+from anonymizer.engine.detection.result import place_detection_frame, render_detector_result, validate_detector_result
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
+from anonymizer.engine.graph_core.authoring import (
+    ASSESSOR,
+    DATUM,
+    TEXT,
+    Assessment,
+    Assessor,
+    Limits,
+    Operation,
+    Requests,
+    Workflow,
+)
+from anonymizer.engine.graph_core.execution import (
+    Advisory,
+    ProtectionResult,
+    TargetOutcome,
+)
+from anonymizer.engine.graph_core.kernel import Status, register_kind
+from anonymizer.engine.graph_core.session import Session
+from anonymizer.engine.io.output_shape import from_output_shape, to_output_shape
 from anonymizer.engine.io.reader import read_input
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
+from anonymizer.engine.ndd.backend import (
+    rows_as_graph,
+    run_invocation,
+)
 from anonymizer.engine.ndd.model_loader import (
     parse_model_configs,
     parse_model_providers,
     validate_model_alias_references,
     validate_model_configs_reference_providers,
 )
+from anonymizer.engine.protection_policy import FailureReason, FailureStep
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
-from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
+from anonymizer.engine.replace.replace_runner import ReplacementWorkflow, require_detector_keyword
 from anonymizer.engine.resolved_input import ResolvedInput
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
-from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
-from anonymizer.engine.schemas import EntitiesByValueSchema
+from anonymizer.engine.rewrite.rewrite_workflow import REWRITE_METRICS, RewriteWorkflow, routes_to_rewrite
+from anonymizer.engine.row_partitioning import placed_output, record_ids, source_positions, with_record_ids
+from anonymizer.engine.signatures import accepts_keyword
 from anonymizer.interface.errors import InvalidConfigError
-from anonymizer.interface.results import AnonymizerResult, PreviewResult
+from anonymizer.interface.results import AnonymizerResult, PreviewResult, SessionCallChanges
 from anonymizer.logging import LOG_INDENT, configure_logging, reapply_log_levels
 from anonymizer.measurement import (
     record_record_metrics,
@@ -100,18 +133,185 @@ from anonymizer.telemetry import (
 )
 
 if TYPE_CHECKING:
-    import pandas as pd
     from data_designer.config.config_builder import DataDesignerConfigBuilder
-
-if sys.version_info >= (3, 14):
-    import annotationlib
 
 logger = logging.getLogger("anonymizer")
 
 
-def _has_entities_for_evaluation(raw: object) -> bool:
-    """Return whether a row should receive entity-dependent evaluation scores."""
-    return bool(EntitiesByValueSchema.from_raw(raw).entities_by_value)
+REPLACE_METRICS = register_kind("replace-metrics", lambda v: isinstance(v, dict), copy=dict)
+COVERAGE_METRICS = register_kind("coverage-metrics", lambda v: isinstance(v, dict), copy=dict)
+
+# Verifiers by verdict column: (verifier name, reason when the verdict is not 1.0).
+_ASSESSMENTS = {
+    COL_JUDGE_EVALUATION: ("rewrite-judge", ""),
+    COL_DETECTION_VALID: ("detection-validity", "detection_invalid"),
+    COL_TYPE_FIDELITY_VALID: ("type-fidelity", "type_fidelity_invalid"),
+    COL_RELATIONAL_CONSISTENCY_VALID: ("relational-consistency", "relational_inconsistent"),
+    COL_ATTRIBUTE_FIDELITY_VALID: ("attribute-fidelity", "attribute_fidelity_invalid"),
+}
+
+
+class _Judge(NamedTuple):
+    """One judge body: the runner call over the whole frame, its output port, the verdict columns it returns and
+    the ``context`` columns its port also carries for the verifiers, which judge nothing themselves."""
+
+    name: str
+    port: str
+    kind: str
+    columns: tuple[str, ...]
+    run: Callable[[pd.DataFrame], tuple[pd.DataFrame, list[FailedRecord]]]
+    context: tuple[str, ...] = ()
+
+
+_UNPLACED_CAUSE = "unplaced"
+"""The cause every verifier reports for a result row ``evaluate()`` cannot place; the row is unassessed."""
+
+
+def _verdict(
+    port: str, column: str, reason: str, *, graded: bool = True, applies: Callable[[dict], bool] | None = None
+) -> Callable[..., Assessment]:
+    """A model-free verifier over ``port``'s per-row metrics: ``None`` or NaN is unavailable, else ``== 1.0``.
+
+    ``True == 1.0``, so one comparison serves boolean verdicts and fractions; ``graded=False`` records availability.
+    An unavailable verdict on a row ``applies`` rejects is ``not_applicable``: the judge skips such rows by design.
+    """
+
+    def verify(assess: Assessor, **ports: Any) -> Assessment:
+        value = ports[port].get(column)
+        if is_missing(value):
+            if applies is not None and not applies(ports[port]):
+                return assess(None, "not_applicable")
+            return assess(None, "judge_unavailable")
+        satisfied = not graded or bool(value == 1.0)
+        return assess(satisfied, "" if satisfied else reason)
+
+    return verify
+
+
+def _evaluate_on_graph(
+    frame: pd.DataFrame, candidate_column: str, judges: Sequence[_Judge]
+) -> tuple[pd.DataFrame, list[FailedRecord], ProtectionResult]:
+    """Run each judge body over the whole frame as one invocation, then the model-free verifiers per row.
+
+    A row is a target whose datum is its candidate text; nothing reads it. Each body places its returned rows on
+    their targets by record id (``source_positions``), so a row a judge dropped, could not score or returned
+    without a unique id carries ``None`` verdicts, never a failed target. Each verifier answers an advisory check of
+    its own name about its judge's port; the workflow requires none, so the verifiers report and qualify nothing.
+    The output frame is the last body's, unfiltered; a body's own error is raised as 0.4.0 raised it.
+    """
+    texts = frame[candidate_column] if candidate_column in frame.columns else [None] * len(frame)
+    graph = rows_as_graph(texts, none_as_empty=True)
+    failures: list[FailedRecord] = []
+    current = frame
+
+    def body(judge: _Judge) -> Callable[[tuple], list[dict[str, Any]]]:
+        def judge_rows(target: tuple) -> list[dict[str, Any]]:
+            nonlocal current
+            current, failed = judge.run(current)
+            failures.extend(failed)
+            present = [c for c in (*judge.columns, *judge.context) if c in current.columns]
+            rows = current[present].to_dict("records") if present else [{} for _ in range(len(current))]
+            # Place each returned row on its own target by record id; a target no row was placed on is unavailable.
+            placed: list[dict[str, Any]] = [{} for _ in target]
+            for row, p in zip(rows, source_positions(frame, current)):
+                if p is not None:
+                    placed[p] = row or {}
+            return placed
+
+        return judge_rows
+
+    bodies = [
+        Operation.phase_scoped(j.name, body(j), {"target": DATUM}, {j.port: j.kind}, Requests.opaque()) for j in judges
+    ]
+    verifiers: list[Operation] = []
+    for judge in judges:
+        for column in judge.columns:
+            inputs = {judge.port: judge.kind, "assess": ASSESSOR}
+            subject = (judge.port,)
+            if column == COL_ENTITY_COVERAGE:
+                verify = _verdict(judge.port, column, "entities_leaked")
+                coverage = Operation.verifier(
+                    "coverage", verify, {"text": TEXT, **inputs}, checks=("coverage",), subject=subject
+                )
+                verifiers.insert(0, coverage)
+            else:
+                name, reason = _ASSESSMENTS[column]
+                verify = (
+                    _verdict(judge.port, column, reason, graded=False, applies=_judged_by_rewrite_judge)
+                    if column == COL_JUDGE_EVALUATION
+                    else _verdict(judge.port, column, reason)
+                )
+                verifiers.append(Operation.verifier(name, verify, inputs, checks=(name,), subject=subject))
+    operations = (*bodies, *verifiers)
+    workflow = Workflow("evaluate", operations)
+    limits = Limits(max_operations=len(operations), max_targets=len(graph.targets), max_mentions=0, max_context_items=0)
+    result = run_invocation(graph, workflow, limits, on_empty=bodies)
+    return current, failures, result
+
+
+def _reported_outcomes(
+    result: ProtectionResult,
+    source: pd.DataFrame,
+    output: pd.DataFrame,
+    ran: Sequence[TargetOutcome] | None,
+    ran_ids: Sequence[str] | None,
+) -> tuple[TargetOutcome, ...]:
+    """Each ``output`` row's outcome, one per row, even when no row can be placed in ``source``.
+
+    Each row is placed in ``source`` only by its unique record id (``source_positions``), as ``_evaluate_on_graph``
+    placed every judge's rows. A placed row's outcome is the evaluated result's outcome (``ran``) of the record with
+    that id (``ran_ids``), or an unassessed outcome when the result carries no outcomes or no single row with that
+    id, with each verifier appended as an advisory naming it, in verifier order, in place of any advisory an earlier
+    evaluation of the result gave the same verifier; a row whose text was edited under a kept id keeps the run's
+    verdict on the run's own text. A row that cannot be placed (no id, a null, an unknown or a repeated one) is unassessed
+    and unprotected, and each verifier reads ``could_not_assess`` with cause ``unplaced``. A placed row's advisory
+    is the one the evaluated result reports for that verifier, which already judged whether the verdict counts. A
+    verifier that gave no assessment is ``could_not_assess`` with its execution code (``raised``, or ``blocked``
+    when an earlier verifier of the row failed) as the cause. The ungraded rewrite judge reports ``scored`` when it
+    returned scores and ``not_applicable`` on a row it skips by design."""
+    ungraded = _ASSESSMENTS[COL_JUDGE_EVALUATION][0]
+    names = result.prepared.names
+    positions = source_positions(source, output)
+    verifiers = [i for i, (_, op) in enumerate(result.prepared.workflow.flatten()) if op.is_verifier]
+    errors = {(e.unit, e.node): e.reason for e in result.state.entries if e.status == Status.FAILED}
+    ledger = result.ledger()  # target-major; a verifier that never ran is ``blocked``
+    unassessed = TargetOutcome("success", "not_assessed", False, False)
+    by_id: dict[str, TargetOutcome] = {}
+    if ran is not None and ran_ids is not None and len(ran) == len(ran_ids):
+        counts = Counter(ran_ids)
+        by_id = {i: outcome for i, outcome in zip(ran_ids, ran) if counts[i] == 1}
+    source_ids = record_ids(source) or ()
+
+    def advisory(p: int, i: int) -> Advisory:
+        found = next((a for a in result.outcomes[p].advisories if a.verifier == names[i]), None)
+        if found is None:
+            cause = errors.get((p, i), ledger[p * len(names) + i][2])
+            return Advisory(names[i], names[i], "could_not_assess", cause)
+        if (found.status, found.cause) == ("could_not_assess", "not_applicable"):
+            return Advisory(names[i], names[i], "not_applicable")
+        if found.status == "passed" and names[i] == ungraded:
+            return replace(found, status="scored")
+        return found
+
+    judges = {names[i] for i in verifiers}
+
+    def reported(p: int | None) -> TargetOutcome:
+        if p is None:
+            unplaced = (Advisory(names[i], names[i], "could_not_assess", _UNPLACED_CAUSE) for i in verifiers)
+            return replace(unassessed, advisories=tuple(unplaced))
+        base = by_id.get(source_ids[p], unassessed)
+        kept = (a for a in base.advisories if a.verifier not in judges)  # an earlier evaluation's judges
+        return replace(base, advisories=(*kept, *(advisory(p, i) for i in verifiers)))
+
+    return tuple(reported(p) for p in positions)
+
+
+def _judged_by_rewrite_judge(metrics: dict) -> bool:
+    """Whether the rewrite judge scores the row: it skips rows with neither an explicit nor a latent entity; unknown
+    when the explicit column is absent. A trace without the latent column reads as having no latent entity."""
+    if COL_ENTITIES_BY_VALUE not in metrics:
+        return True
+    return routes_to_rewrite(metrics[COL_ENTITIES_BY_VALUE], metrics.get(COL_LATENT_ENTITIES))
 
 
 def _flag_missed_entities(df: pd.DataFrame) -> pd.DataFrame:
@@ -152,6 +352,33 @@ def _log_unavailable_scores(
         logger.warning("%s scores unavailable — %s.", group_label, details)
 
 
+def _reject_runner_without_session(runner: ReplacementWorkflow, config: AnonymizerConfig) -> None:
+    """Reject a replace runner that a stable Session cannot be shown to reach: one whose ``run()`` or
+    ``run_with_detection()``, or under Substitute whose map workflow's ``generate_validated_maps()``, is not the stock
+    method bound to its own object (the runner, or the runner's ``_llm_workflow``). The check compares the bound
+    method's function and the object it is bound to, so an override set on the instance counts, and so does the stock
+    function bound to another object or to the class. It does not read signatures: a ``**kwargs`` override that drops
+    ``session`` would otherwise run without it."""
+    hooks: list[tuple[str, object, Callable[..., object], object]] = [
+        ("run()", runner.run, ReplacementWorkflow.run, runner),
+        ("run_with_detection()", runner.run_with_detection, ReplacementWorkflow.run_with_detection, runner),
+    ]
+    llm_workflow = getattr(runner, "_llm_workflow", None)
+    if isinstance(config.replace, Substitute) and llm_workflow is not None:
+        name = "generate_validated_maps() on its replacement map workflow"
+        stock = LlmReplaceWorkflow.generate_validated_maps
+        hooks.append((name, llm_workflow.generate_validated_maps, stock, llm_workflow))
+    for name, method, stock, owner in hooks:
+        if getattr(method, "__func__", None) is not stock or getattr(method, "__self__", None) is not owner:
+            raise InvalidConfigError(
+                f"A custom replace runner that overrides {name} cannot take part in a stable Session: Anonymizer "
+                "cannot verify that an override passes the Session on, and one that does not would give substitutes "
+                "the Session never records. This includes an override that forwards **kwargs. To change the replace "
+                "model, set it through model_configs; to keep a custom runner, pass no stable Session and, for "
+                "Substitute, use consistency 'record'."
+            )
+
+
 def _initialize_logging() -> None:
     """Run one-time logging setup if the user hasn't already called configure_logging()."""
     from anonymizer import logging as _logging_mod
@@ -165,26 +392,8 @@ class _DetectionExampleKwargs(TypedDict, total=False):
     entity_label_examples: dict[str, list[str]]
 
 
-def _accepts_keyword(method: Callable[..., object], name: str) -> bool:
-    """Check keyword support; preserve forwarding when a callable cannot be inspected."""
-    try:
-        if sys.version_info >= (3, 14):
-            # Leave unresolvable lazy annotations (e.g. TYPE_CHECKING-only types) as forward references.
-            signature = inspect.signature(method, annotation_format=annotationlib.Format.FORWARDREF)
-        else:
-            signature = inspect.signature(method)
-        parameters = signature.parameters
-    except (TypeError, ValueError):
-        return True
-    parameter = parameters.get(name)
-    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()) or (
-        parameter is not None
-        and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    )
-
-
 def _accepts_entity_label_examples(method: Callable[..., object]) -> bool:
-    return _accepts_keyword(method, "entity_label_examples")
+    return accepts_keyword(method, "entity_label_examples")
 
 
 class _DetectionRegexKwargs(TypedDict, total=False):
@@ -196,14 +405,14 @@ class _DetectionRegexKwargs(TypedDict, total=False):
 def _detection_regex_kwargs(method: Callable[..., object], detect: Detect) -> _DetectionRegexKwargs:
     """Forward supported regex options without dropping explicitly requested behavior."""
     kwargs: _DetectionRegexKwargs = {}
-    if _accepts_keyword(method, "regex_limits"):
+    if accepts_keyword(method, "regex_limits"):
         kwargs["regex_limits"] = detect.regex_limits
     elif detect.regex_limits != RegexLimits():
         raise InvalidConfigError(
             "The configured detection_workflow does not accept regex_limits. Update the workflow "
             "to accept this keyword or remove the non-default detect.regex_limits."
         )
-    if _accepts_keyword(method, "builtin_regexes") and _accepts_keyword(method, "regex_rules"):
+    if accepts_keyword(method, "builtin_regexes") and accepts_keyword(method, "regex_rules"):
         kwargs.update(builtin_regexes=detect.builtin_regexes, regex_rules=detect.regex_rules)
         return kwargs
     if detect.regex_rules or ("builtin_regexes" in detect.model_fields_set and detect.builtin_regexes):
@@ -224,6 +433,21 @@ def _detection_example_kwargs(method: Callable[..., object], examples: dict[str,
             "Update the workflow to accept this keyword or remove detect.entity_label_examples."
         )
     return {}
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _in_copied_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Run ``fn`` in a copy of the caller's context: it sees the caller's context values, and values it sets,
+    including a caller-supplied runner's, do not leak back to the caller."""
+
+    @functools.wraps(fn)
+    def call(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        return contextvars.copy_context().run(fn, *args, **kwargs)
+
+    return call
 
 
 class Anonymizer:
@@ -268,8 +492,16 @@ class Anonymizer:
                 support and otherwise raise ``InvalidConfigError``. Methods without
                 ``entity_label_examples`` remain supported when no examples are configured;
                 configuring unsupported examples raises ``InvalidConfigError`` too.
-            replace_runner: Custom replacement workflow (advanced/testing).
-            rewrite_runner: Custom rewrite workflow (advanced/testing).
+                Its ``run`` returns a ``DetectorResult`` (only the built-in
+                ``EntityDetectionWorkflow`` class itself returns a frame); a result that
+                cannot be placed against the input raises ``InvalidDetectorResultError``
+                before any model call. The span rules and the failures a record can get
+                are in "Custom detection workflows" on the detection concepts page.
+            replace_runner: Custom replacement workflow (advanced/testing). Its ``evaluate()`` must keep each row's
+                record id: ``evaluate()`` matches judge rows to records only by id, reports a row without one
+                unassessed, and reports a row given another record's id as that record.
+            rewrite_runner: Custom rewrite workflow (advanced/testing). Its ``evaluate()`` must keep each row's record
+                id, as for ``replace_runner``.
             combined_rewrite_runner: Custom combined rewrite workflow (advanced/testing).
         """
         _initialize_logging()
@@ -295,9 +527,9 @@ class Anonymizer:
             raise InvalidConfigError(str(exc)) from exc
         logger.info("🔧 Anonymizer initialized with %d model configs", len(self._model_configs))
         det = self._selected_models.detection
-        logger.info(LOG_INDENT + "🔎 detector:  %s", det.entity_detector)
-        logger.info(LOG_INDENT + "✅ validator: %s", ", ".join(det.entity_validator))
-        logger.info(LOG_INDENT + "🧩 augmenter: %s", det.entity_augmenter)
+        logger.info(LOG_INDENT + "🔎 detector configured")
+        logger.info(LOG_INDENT + "✅ validator pool size: %d", len(det.entity_validator))
+        logger.info(LOG_INDENT + "🧩 augmenter configured")
 
         if data_designer is not None:
             self._data_designer = data_designer
@@ -311,6 +543,11 @@ class Anonymizer:
             self._data_designer.set_run_config(data_designer_run_config)
         self._adapter = NddAdapter(data_designer=self._data_designer)
         self._detection_workflow = detection_workflow or EntityDetectionWorkflow(adapter=self._adapter)
+        # Decided once: only the built-in class itself returns a detection frame; any other detector, its subclasses
+        # and spec mocks included, returns a ``DetectorResult``.
+        self._detector_kind: Literal["builtin", "custom"] = (
+            "builtin" if detection_workflow is None or type(detection_workflow) is EntityDetectionWorkflow else "custom"
+        )
         self._replace_runner = replace_runner or ReplacementWorkflow(
             llm_workflow=LlmReplaceWorkflow(adapter=self._adapter),
             detection_judge=DetectionJudgeWorkflow(adapter=self._adapter),
@@ -322,11 +559,13 @@ class Anonymizer:
         self._rewrite_runner = rewrite_runner or RewriteWorkflow(adapter=self._adapter)
         self._combined_rewrite_runner = combined_rewrite_runner or CombinedRewriteWorkflow(adapter=self._adapter)
 
+    @_in_copied_context
     def run(
         self,
         *,
         config: AnonymizerConfig,
         data: AnonymizerInput | TextRecordsInput,
+        session: Session | None = None,
     ) -> AnonymizerResult:
         """Run the full anonymization pipeline (detection + replacement).
 
@@ -336,15 +575,28 @@ class Anonymizer:
         Args:
             config: Workflow behavior — replace strategy, entity labels, thresholds.
             data: File-backed or in-memory records and optional dataset context.
+            session: A ``Session`` from ``anonymizer.graph`` (provisional). Pass the same
+                ``Session(stable_replacements=True)`` to several calls and Substitute gives each
+                detected value, by label and value, the same substitute in every call; Redact,
+                Annotate and Hash leave it unchanged. Rewrite, and a custom replace runner that
+                overrides ``run()``, ``run_with_detection()`` or its map workflow's
+                ``generate_validated_maps()``, even one that forwards ``**kwargs``, reject a stable
+                Session with ``InvalidConfigError`` before detection. Under
+                ``Substitute(consistency="session")`` without a ``session``, the call uses a fresh
+                stable Session of its own; a passed Session must then be stable.
+                Its snapshot holds original values in plain text. See the Replace concepts page.
         """
         self._validate_preflight_config(config)
+        session = self._resolve_session(config, session)
         context = read_input(data)
         input_df = context.dataframe
         t_start = time.perf_counter()
         status = TaskStatusEnum.COMPLETED
         result: AnonymizerResult | None = None
         try:
-            result = self._run_internal(config=config, data=data, context=context, preview_num_records=None)
+            result = self._run_internal(
+                config=config, data=data, context=context, preview_num_records=None, session=session
+            )
             return result
         except KeyboardInterrupt:
             status = TaskStatusEnum.CANCELED
@@ -443,12 +695,14 @@ class Anonymizer:
             num_jobs=num_jobs,
         )
 
+    @_in_copied_context
     def preview(
         self,
         *,
         config: AnonymizerConfig,
         data: AnonymizerInput | TextRecordsInput,
         num_records: int = 10,
+        session: Session | None = None,
     ) -> PreviewResult:
         """Run the pipeline on a subset of records for quick inspection.
 
@@ -459,15 +713,19 @@ class Anonymizer:
             config: Workflow behavior — replace strategy, entity labels, thresholds.
             data: File-backed or in-memory records and optional dataset context.
             num_records: Maximum records to process (default 10).
+            session: A ``Session`` kept across calls, as in :meth:`run`.
         """
         self._validate_preflight_config(config)
+        session = self._resolve_session(config, session)
         context = read_input(data, nrows=num_records)
         input_df = context.dataframe
         t_start = time.perf_counter()
         status = TaskStatusEnum.COMPLETED
         result: AnonymizerResult | None = None
         try:
-            result = self._run_internal(config=config, data=data, context=context, preview_num_records=num_records)
+            result = self._run_internal(
+                config=config, data=data, context=context, preview_num_records=num_records, session=session
+            )
             return PreviewResult(
                 dataframe=result.dataframe,
                 trace_dataframe=result.trace_dataframe,
@@ -477,10 +735,14 @@ class Anonymizer:
                 effective_entity_labels=result.effective_entity_labels,
                 id_column=result.id_column,
                 replace_method=config.replace,
-                rewrite_config=config.rewrite.privacy_goal if config.rewrite is not None else None,
+                rewrite_config=result.rewrite_config,
                 entity_labels=config.detect.entity_labels,
                 excluded_entity_labels=config.detect.excluded_entity_labels,
+                detection_scope=result.detection_scope,
                 data_summary=result.data_summary,
+                _outcomes=result._outcomes,
+                session_changes=result.session_changes,
+                _outcome_ids=result._outcome_ids,
             )
         except KeyboardInterrupt:
             status = TaskStatusEnum.CANCELED
@@ -499,6 +761,7 @@ class Anonymizer:
                 duration_sec=time.perf_counter() - t_start,
             )
 
+    @_in_copied_context
     def evaluate(
         self,
         output: AnonymizerResult | PreviewResult,
@@ -566,7 +829,7 @@ class Anonymizer:
         excluded_entity_labels = getattr(output, "excluded_entity_labels", None)
         data_summary = getattr(output, "data_summary", None)
         num_records = len(output.trace_dataframe)
-        mode_name = "rewrite" if is_rewrite else type(replace_method).__name__
+        mode_name = "rewrite" if is_rewrite else "replace"
         active_judges = ["rewrite_judge", "entity_coverage_judge"] if is_rewrite else ["entity_coverage_judge"]
         if evaluate_config.compute_detection_validity:
             active_judges.append("detection_validity_judge")
@@ -580,109 +843,131 @@ class Anonymizer:
             )
         logger.info("🧪 Running %s evaluation on %d records", mode_name, num_records)
         logger.debug(
-            "evaluation config: mode=%s, text_column=%s, detection_validity=%s, "
-            "entity_labels=%s, data_summary_provided=%s",
+            "evaluation config: mode=%s, detection_validity=%s, entity_labels=%s, data_summary_provided=%s",
             mode_name,
-            text_column,
             evaluate_config.compute_detection_validity,
             len(entity_labels) if entity_labels is not None else "default",
             bool(data_summary),
         )
         logger.debug("active evaluation judges: %s", ", ".join(active_judges))
-        logger.debug("evaluation models: %s", self._selected_models.evaluate)
+        logger.debug("evaluation models configured")
         evaluation_start = time.perf_counter()
         # trace_dataframe is in user-facing form (e.g., 'biography' instead of
         # '__nemo_anonymizer_text_input__'). The judge prompts reference the
         # internal names, so reverse the rename before the DD call and re-apply
         # it on the result.
-        internal_df = _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
-        if is_rewrite:
-            logger.info(LOG_INDENT + "⚖️ Running rewrite judges")
-            stage_start = time.perf_counter()
-            rewrite_result = self._rewrite_runner.evaluate(
-                internal_df,
-                model_configs=self._model_configs,
-                selected_models=self._selected_models.evaluate,
-                privacy_goal=rewrite_config,
-                compute_detection_validity=evaluate_config.compute_detection_validity,
-            )
-            entity_mask = (
-                rewrite_result.dataframe[COL_ENTITIES_BY_VALUE].apply(_has_entities_for_evaluation)
-                if COL_ENTITIES_BY_VALUE in rewrite_result.dataframe.columns
-                else None
-            )
-            rewrite_checks = [("rewrite judge", COL_JUDGE_EVALUATION, entity_mask)]
-            if evaluate_config.compute_detection_validity:
-                rewrite_checks.append(("detection validity", COL_DETECTION_VALID, None))
-            _log_unavailable_scores(
-                rewrite_result.dataframe,
-                rewrite_checks,
-                group_label="Rewrite evaluation",
-            )
-            logger.info(
-                LOG_INDENT + "📋 Rewrite judges complete [%.1fs]",
-                time.perf_counter() - stage_start,
-            )
-            all_failed: list[FailedRecord] = list(rewrite_result.failed_records)
-            coverage_wf = EntityCoverageWorkflow(
-                adapter=self._adapter,
-                effective_entity_labels=effective_entity_labels,
-                entity_labels=entity_labels,
-                excluded_entity_labels=excluded_entity_labels,
-                data_summary=data_summary,
-            )
-            logger.info(LOG_INDENT + "🔎 Running entity coverage")
-            stage_start = time.perf_counter()
-            judged_df, coverage_failed = coverage_wf.run_non_critical(
-                rewrite_result.dataframe,
-                model_configs=self._model_configs,
-                selected_models=self._selected_models.evaluate,
-            )
-            _log_unavailable_scores(
-                judged_df,
-                [("entity coverage", COL_ENTITY_COVERAGE, None)],
-                group_label="Entity coverage",
-            )
-            logger.info(
-                LOG_INDENT + "📋 Entity coverage complete [%.1fs]",
-                time.perf_counter() - stage_start,
-            )
-            all_failed.extend(coverage_failed)
-            judged_df = _flag_missed_entities(judged_df)
-            renamed_trace = _rename_output_columns(judged_df, resolved_text_column=text_column)
-            result = AnonymizerResult(
-                dataframe=_build_user_dataframe(
-                    renamed_trace,
-                    resolved_text_column=text_column,
-                    id_column=output.id_column,
+        internal_df = from_output_shape(
+            _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
+        )
+
+        if rewrite_config is not None:
+
+            def run_rewrite_judges(df: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
+                logger.info(LOG_INDENT + "⚖️ Running rewrite judges")
+                stage_start = time.perf_counter()
+                rewrite_result = self._rewrite_runner.evaluate(
+                    df,
+                    model_configs=self._model_configs,
+                    selected_models=self._selected_models.evaluate,
+                    privacy_goal=rewrite_config,
                     compute_detection_validity=evaluate_config.compute_detection_validity,
-                ),
-                trace_dataframe=renamed_trace,
-                resolved_text_column=text_column,
-                failed_records=all_failed,
-                id_column=output.id_column,
-                rewrite_config=rewrite_config,
-                effective_entity_labels=effective_entity_labels,
-                entity_labels=entity_labels,
-                excluded_entity_labels=excluded_entity_labels,
-                data_summary=data_summary,
+                )
+                entity_mask = (
+                    rewrite_result.dataframe.apply(_judged_by_rewrite_judge, axis=1)
+                    if COL_ENTITIES_BY_VALUE in rewrite_result.dataframe.columns
+                    else None
+                )
+                rewrite_checks = [("rewrite judge", COL_JUDGE_EVALUATION, entity_mask)]
+                if evaluate_config.compute_detection_validity:
+                    rewrite_checks.append(("detection validity", COL_DETECTION_VALID, None))
+                _log_unavailable_scores(
+                    rewrite_result.dataframe,
+                    rewrite_checks,
+                    group_label="Rewrite evaluation",
+                )
+                logger.info(
+                    LOG_INDENT + "📋 Rewrite judges complete [%.1fs]",
+                    time.perf_counter() - stage_start,
+                )
+                return rewrite_result.dataframe, list(rewrite_result.failed_records)
+
+            def run_coverage(df: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
+                coverage_wf = EntityCoverageWorkflow(
+                    adapter=self._adapter,
+                    effective_entity_labels=effective_entity_labels,
+                    entity_labels=entity_labels,
+                    excluded_entity_labels=excluded_entity_labels,
+                    data_summary=data_summary,
+                )
+                logger.info(LOG_INDENT + "🔎 Running entity coverage")
+                stage_start = time.perf_counter()
+                judged, coverage_failed = coverage_wf.run_non_critical(
+                    df,
+                    model_configs=self._model_configs,
+                    selected_models=self._selected_models.evaluate,
+                )
+                _log_unavailable_scores(
+                    judged,
+                    [("entity coverage", COL_ENTITY_COVERAGE, None)],
+                    group_label="Entity coverage",
+                )
+                logger.info(
+                    LOG_INDENT + "📋 Entity coverage complete [%.1fs]",
+                    time.perf_counter() - stage_start,
+                )
+                return judged, coverage_failed
+
+            rewrite_columns = (
+                COL_JUDGE_EVALUATION,
+                *((COL_DETECTION_VALID,) if evaluate_config.compute_detection_validity else ()),
             )
+            judged_df, all_failed, evaluation = _evaluate_on_graph(
+                internal_df,
+                COL_REWRITTEN_TEXT,
+                [
+                    _Judge(
+                        "rewrite-judges",
+                        "rewrite_metrics",
+                        REWRITE_METRICS,
+                        rewrite_columns,
+                        run_rewrite_judges,
+                        context=(COL_ENTITIES_BY_VALUE, COL_LATENT_ENTITIES),
+                    ),
+                    _Judge(
+                        "coverage-judge", "coverage_metrics", COVERAGE_METRICS, (COL_ENTITY_COVERAGE,), run_coverage
+                    ),
+                ],
+            )
+            judged_df = _flag_missed_entities(judged_df)
         else:
             if replace_method is None:
                 raise ValueError("Replace evaluation requires an associated replace method.")
-            logger.info(LOG_INDENT + "⚖️ Running replace judges")
-            stage_start = time.perf_counter()
-            replace_result = self._replace_runner.evaluate(
-                internal_df,
-                effective_entity_labels=effective_entity_labels,
-                replace_method=replace_method,
-                model_configs=self._model_configs,
-                selected_models=self._selected_models.evaluate,
-                entity_labels=entity_labels,
-                excluded_entity_labels=excluded_entity_labels,
-                compute_detection_validity=evaluate_config.compute_detection_validity,
-                data_summary=data_summary,
-            )
+
+            def run_replace_judges(df: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
+                logger.info(LOG_INDENT + "⚖️ Running replace judges")
+                stage_start = time.perf_counter()
+                replace_result = self._replace_runner.evaluate(
+                    df,
+                    effective_entity_labels=effective_entity_labels,
+                    replace_method=replace_method,
+                    model_configs=self._model_configs,
+                    selected_models=self._selected_models.evaluate,
+                    entity_labels=entity_labels,
+                    excluded_entity_labels=excluded_entity_labels,
+                    compute_detection_validity=evaluate_config.compute_detection_validity,
+                    data_summary=data_summary,
+                )
+                _log_unavailable_scores(
+                    replace_result.dataframe,
+                    replace_checks,
+                    group_label="Replace evaluation",
+                )
+                logger.info(
+                    LOG_INDENT + "📋 Replace judges complete [%.1fs]",
+                    time.perf_counter() - stage_start,
+                )
+                return replace_result.dataframe, replace_result.failed_records
+
             replace_checks = [("entity coverage", COL_ENTITY_COVERAGE, None)]
             if evaluate_config.compute_detection_validity:
                 replace_checks.append(("detection validity", COL_DETECTION_VALID, None))
@@ -694,38 +979,49 @@ class Anonymizer:
                         ("attribute fidelity", COL_ATTRIBUTE_FIDELITY_VALID, None),
                     ]
                 )
-            _log_unavailable_scores(
-                replace_result.dataframe,
-                replace_checks,
-                group_label="Replace evaluation",
+            judged_df, all_failed, evaluation = _evaluate_on_graph(
+                internal_df,
+                COL_REPLACED_TEXT,
+                [
+                    _Judge(
+                        "replace-judges",
+                        "replace_metrics",
+                        REPLACE_METRICS,
+                        tuple(column for _, column, _ in replace_checks),
+                        run_replace_judges,
+                    )
+                ],
             )
-            logger.info(
-                LOG_INDENT + "📋 Replace judges complete [%.1fs]",
-                time.perf_counter() - stage_start,
-            )
-            renamed_trace = _rename_output_columns(replace_result.dataframe, resolved_text_column=text_column)
-            result = AnonymizerResult(
-                dataframe=_build_user_dataframe(
-                    renamed_trace,
-                    resolved_text_column=text_column,
-                    id_column=output.id_column,
-                    compute_detection_validity=evaluate_config.compute_detection_validity,
-                ),
-                trace_dataframe=renamed_trace,
+        renamed_trace = to_output_shape(_rename_output_columns(judged_df, resolved_text_column=text_column))
+        outcomes = _reported_outcomes(
+            evaluation,
+            internal_df,
+            judged_df,
+            getattr(output, "_outcomes", None),  # absent on results pickled before outcomes were kept
+            getattr(output, "_outcome_ids", None),
+        )
+        result = AnonymizerResult(
+            dataframe=_build_user_dataframe(
+                renamed_trace,
                 resolved_text_column=text_column,
-                failed_records=replace_result.failed_records,
                 id_column=output.id_column,
-                replace_method=replace_method,
-                effective_entity_labels=effective_entity_labels,
-                entity_labels=entity_labels,
-                excluded_entity_labels=excluded_entity_labels,
-                data_summary=data_summary,
-            )
-
+                compute_detection_validity=evaluate_config.compute_detection_validity,
+            ),
+            trace_dataframe=renamed_trace,
+            resolved_text_column=text_column,
+            failed_records=all_failed,
+            id_column=output.id_column,
+            replace_method=None if is_rewrite else replace_method,
+            rewrite_config=rewrite_config,
+            effective_entity_labels=effective_entity_labels,
+            entity_labels=entity_labels,
+            excluded_entity_labels=excluded_entity_labels,
+            data_summary=data_summary,
+            _outcomes=outcomes,
+            _outcome_ids=record_ids(judged_df),
+        )
         if result.failed_records:
             logger.debug("%d evaluation failed record(s).", len(result.failed_records))
-            for failure in result.failed_records:
-                logger.debug("  %s (%s: %s)", failure.record_id, failure.step, failure.reason)
         logger.info(
             "🎉 Evaluation complete — %d records processed [%.1fs]",
             num_records,
@@ -734,8 +1030,10 @@ class Anonymizer:
         return result
 
     def validate_config(self, config: AnonymizerConfig) -> None:
-        """Validate that the active workflow config is compatible with model selections."""
+        """Validate that the active workflow config is compatible with model selections, and that its replace runner
+        can take the Session that ``consistency="session"`` starts. No record is read or processed."""
         self._validate_preflight_config(config)
+        self._resolve_session(config, None)
 
     def _run_internal(
         self,
@@ -744,6 +1042,7 @@ class Anonymizer:
         data: AnonymizerInput | TextRecordsInput,
         context: ResolvedInput,
         preview_num_records: int | None,
+        session: Session | None = None,
     ) -> AnonymizerResult:
         input_df = context.dataframe
         mode = "replace" if config.replace is not None else "rewrite"
@@ -769,6 +1068,7 @@ class Anonymizer:
                 data=data,
                 context=context,
                 preview_num_records=preview_num_records,
+                session=session,
             )
             measurement.update(
                 output_row_count=len(result.trace_dataframe),
@@ -783,8 +1083,11 @@ class Anonymizer:
         data: AnonymizerInput | TextRecordsInput,
         context: ResolvedInput,
         preview_num_records: int | None,
+        session: Session | None = None,
     ) -> AnonymizerResult:
-        input_df = context.dataframe
+        if config.replace is not None:
+            require_detector_keyword(self._replace_runner)
+        input_df = with_record_ids(context.dataframe)
         num_records = len(input_df)
         if preview_num_records is not None and preview_num_records != num_records:
             effective_records = min(preview_num_records, num_records)
@@ -820,17 +1123,6 @@ class Anonymizer:
         configured_label_count = len(configured_labels)
         effective_label_count = len(label_config.labels)
         removed_label_count = configured_label_count - effective_label_count
-        label_scope: list[str] | str
-        if config.detect.entity_labels is None:
-            default_labels = set(DEFAULT_ENTITY_LABELS)
-            effective_custom_labels = [label for label in label_config.labels if label not in default_labels]
-            label_scope = (
-                f"(defaults plus enabled custom regex labels; effective custom labels: {effective_custom_labels})"
-                if effective_custom_labels
-                else "(defaults; see anonymizer.DEFAULT_ENTITY_LABELS for the pre-exclusion list)"
-            )
-        else:
-            label_scope = label_config.labels
         if logger.isEnabledFor(logging.DEBUG):
             text_lengths = input_df[COL_TEXT].astype(str).str.len()
             logger.debug(
@@ -842,28 +1134,29 @@ class Anonymizer:
             )
             logger.debug(
                 "detection config: threshold=%.2f, configured_label_count=%d, "
-                "effective_label_count=%d, removed_by_exclusions=%d, labels=%s",
+                "effective_label_count=%d, removed_by_exclusions=%d",
                 config.detect.gliner_threshold,
                 configured_label_count,
                 effective_label_count,
                 removed_label_count,
-                label_scope,
             )
         else:
             logger.info(
-                "effective detection scope: %d %s (configured: %d, removed by exclusions: %d): %s",
+                "effective detection scope: %d %s (configured: %d, removed by exclusions: %d)",
                 effective_label_count,
                 "label" if effective_label_count == 1 else "labels",
                 configured_label_count,
                 removed_label_count,
-                label_scope,
             )
 
-        t0 = time.perf_counter()
-        detection_result = self._detection_workflow.run(
-            input_df,
-            model_configs=self._model_configs,
-            selected_models=self._selected_models.detection,
+        # The privacy goal admitted for this run: Rewrite, the result's rewrite_config and evaluate() all use this
+        # copy. Caller detectors still receive the caller's own object, as in the release.
+        admitted_goal = (
+            config.rewrite.privacy_goal.model_copy(deep=True)
+            if config.rewrite is not None and config.rewrite.privacy_goal is not None
+            else None
+        )
+        detection_options: dict[str, Any] = dict(
             gliner_detection_threshold=config.detect.gliner_threshold,
             validation_max_entities_per_call=config.detect.validation_max_entities_per_call,
             validation_excerpt_window_chars=config.detect.validation_excerpt_window_chars,
@@ -877,51 +1170,87 @@ class Anonymizer:
             compute_grouped_entities=config.replace is not None or config.rewrite is not None,
             preview_num_records=preview_num_records,
         )
-        detection_elapsed = time.perf_counter() - t0
-        entity_count = _count_entities(detection_result.dataframe)
-        detection_failed = len(detection_result.failed_records)
-        logger.info(
-            LOG_INDENT + "📋 Detection complete — %d entities found across %d records (%d failed) [%.1fs]",
-            entity_count,
-            len(detection_result.dataframe),
-            detection_failed,
-            detection_elapsed,
-        )
-        if COL_DETECTED_ENTITIES in detection_result.dataframe.columns:
-            label_counts = _count_labels(detection_result.dataframe[COL_DETECTED_ENTITIES])
-            if label_counts:
-                summary = ", ".join(f"{label}={count}" for label, count in label_counts.most_common())
-                logger.info(LOG_INDENT + "labels: %s", summary)
-        if config.replace is not None:
-            strategy_name = type(config.replace).__name__
-            logger.info("🔄 Running %s replacement", strategy_name)
+
+        def detect(frame: pd.DataFrame) -> EntityDetectionResult:
+            returned: object = self._detection_workflow.run(
+                frame,
+                model_configs=self._model_configs,
+                selected_models=self._selected_models.detection,
+                **detection_options,
+            )
+            if self._detector_kind == "builtin":
+                return place_detection_frame(frame, returned)
+            return render_detector_result(frame, validate_detector_result(frame, returned))
+
+        def detect_then_announce(frame: pd.DataFrame) -> EntityDetectionResult:
+            result = detect(frame)
+            logger.info("🔄 Running replacement" if config.replace is not None else "✏️ Running rewrite pipeline")
+            return result
+
+        t0 = time.perf_counter()
+        session_changes: SessionCallChanges | None = None
+        if config.replace is not None and self._replace_runner.__class__.run is not ReplacementWorkflow.run:
+            # A caller's runner overrides run(): detect, then call that override with the detection frame.
+            detection_result = detect(input_df)
+            detection_elapsed = time.perf_counter() - t0
+            detected_df, detection_failures = detection_result.dataframe, list(detection_result.failed_records)
             t0 = time.perf_counter()
+            logger.info("🔄 Running replacement")
             replace_result = self._replace_runner.run(
-                detection_result.dataframe,
+                detected_df,
                 replace_method=config.replace,
                 model_configs=self._model_configs,
                 selected_models=self._selected_models.replace,
                 preview_num_records=preview_num_records,
             )
-            replace_elapsed = time.perf_counter() - t0
-            final_df = replace_result.dataframe
-            post_detection_failures = replace_result.failed_records
-            logger.info(
-                LOG_INDENT + "📋 Replacement complete (%d failed) [%.1fs]",
-                len(post_detection_failures),
-                replace_elapsed,
+            final_df, post_detection_failures = placed_output(
+                detected_df,
+                replace_result.dataframe,
+                detection_failures,
+                list(replace_result.failed_records),
+                "replace",
             )
-        elif config.rewrite is not None:
-            logger.info("✏️ Running rewrite pipeline")
-            t0 = time.perf_counter()
-            privacy_goal = config.rewrite.privacy_goal
+            replacement_elapsed = time.perf_counter() - t0
+            outcomes = None
+        elif config.replace is not None:
+            # Only a stable Session is passed: without one, an override with the signature before ``session`` is
+            # called exactly as before.
+            stable: dict[str, Any] = (
+                {"session": session} if session is not None and session.mode.stable_replacements else {}
+            )
+            replace_result = self._replace_runner.run_with_detection(
+                input_df,
+                detect=detect_then_announce,
+                replace_method=config.replace,
+                model_configs=self._model_configs,
+                selected_models=self._selected_models.replace,
+                preview_num_records=preview_num_records,
+                **stable,
+                detector=self._detector_kind,
+            )
+            assert replace_result.detection is not None
+            detected_df, detection_failures = (
+                replace_result.detection.dataframe,
+                list(replace_result.detection.failed_records),
+            )
+            detection_elapsed = replace_result.detection_elapsed
+            replacement_elapsed = time.perf_counter() - t0 - detection_elapsed
+            final_df = replace_result.dataframe
+            post_detection_failures = replace_result.failed_records[len(detection_failures) :]
+            outcomes = replace_result.outcomes
+            if session is not None and session.mode.stable_replacements:
+                session_changes = SessionCallChanges._of(
+                    replace_result.session_changes, replace_result.placeholder_counts
+                )
+        else:
+            assert config.rewrite is not None
+            privacy_goal = admitted_goal
             if privacy_goal is None:
                 raise InvalidConfigError("rewrite.privacy_goal must not be None")
             rewrite_runner = (
                 self._combined_rewrite_runner if config.rewrite.use_combined_graph else self._rewrite_runner
             )
-            rewrite_result = rewrite_runner.run(
-                detection_result.dataframe,
+            rewrite_options: dict[str, Any] = dict(
                 model_configs=self._model_configs,
                 selected_models=self._selected_models.rewrite,
                 replace_model_selection=self._selected_models.replace,
@@ -931,28 +1260,77 @@ class Anonymizer:
                 preview_num_records=preview_num_records,
                 strict_entity_protection=config.rewrite.strict_entity_protection,
             )
-            rewrite_elapsed = time.perf_counter() - t0
-            final_df = rewrite_result.dataframe
-            post_detection_failures = rewrite_result.failed_records
+            if config.rewrite.instructions:
+                # Only when set, so a caller's runner whose run() predates the option keeps working.
+                rewrite_options["instructions"] = config.rewrite.instructions
+            if rewrite_runner.__class__.run not in (RewriteWorkflow.run, CombinedRewriteWorkflow.run):
+                # A caller's runner overrides run(): detect, fold the spans as the detect step does (a crossing pair
+                # fails its record), then call that override with the detection frame.
+                detection_result = detect(input_df)
+                detection_elapsed = time.perf_counter() - t0
+                detected_df, crossing = fold_detection_frame(detection_result.dataframe)
+                detection_failures = [*detection_result.failed_records, *crossing]
+                t0 = time.perf_counter()
+                logger.info("✏️ Running rewrite pipeline")
+                rewrite_result = rewrite_runner.run(detected_df, **rewrite_options)
+                placed_df, post_detection_failures = placed_output(
+                    detected_df,
+                    rewrite_result.dataframe,
+                    detection_failures,
+                    list(rewrite_result.failed_records),
+                    "rewrite",
+                )
+                final_df = placed_df
+                replacement_elapsed = time.perf_counter() - t0
+                outcomes = None
+            else:
+                rewrite_result = rewrite_runner.run_with_detection(
+                    input_df, detect=detect_then_announce, **rewrite_options
+                )
+                assert rewrite_result.detection is not None
+                detected_df, detection_failures = (
+                    rewrite_result.detection.dataframe,
+                    list(rewrite_result.detection.failed_records),
+                )
+                detection_elapsed = rewrite_result.detection_elapsed
+                replacement_elapsed = time.perf_counter() - t0 - detection_elapsed
+                post_detection_failures = rewrite_result.failed_records[len(detection_failures) :]
+                outcomes = rewrite_result.outcomes
+                final_df = rewrite_result.dataframe
+        entity_count = _count_entities(detected_df)
+        # Rows the graph rejects at its ``detect`` step come back with the later steps' failures; count them here.
+        rejected_at_detect = sum(f.step == "detect" for f in post_detection_failures)
+        detection_failed = len(detection_failures) + rejected_at_detect
+        logger.info(
+            LOG_INDENT + "📋 Detection complete — %d entities found across %d records (%d failed) [%.1fs]",
+            entity_count,
+            len(detected_df) - rejected_at_detect,
+            detection_failed,
+            detection_elapsed,
+        )
+        if COL_FINAL_ENTITIES in detected_df.columns:
+            label_counts = _count_labels(detected_df[COL_FINAL_ENTITIES])
+            if label_counts:
+                logger.info(LOG_INDENT + "distinct entity labels: %d", len(label_counts))
+        logger.info(
+            LOG_INDENT + "📋 %s complete (%d failed) [%.1fs]",
+            "Rewrite" if config.rewrite is not None else "Replacement",
+            len(post_detection_failures) - rejected_at_detect,
+            replacement_elapsed,
+        )
+        if session_changes is not None:
             logger.info(
-                LOG_INDENT + "📋 Rewrite complete (%d failed) [%.1fs]",
-                len(post_detection_failures),
-                rewrite_elapsed,
+                LOG_INDENT + "session changes: %s",
+                ", ".join(f"{n} {name}" for name, n in dataclasses.asdict(session_changes).items()),
             )
-        else:
-            final_df = detection_result.dataframe
-            post_detection_failures = []
 
-        all_failures = [*detection_result.failed_records, *post_detection_failures]
+        all_failures = [*detection_failures, *post_detection_failures]
         if all_failures:
-            logger.warning("%d record(s) failed during pipeline processing.", len(all_failures))
-            # Counts only: record ids can be caller-supplied identifiers, so they stay at DEBUG.
-            for (step, reason), count in Counter((f.step, " ".join(f.reason.split())) for f in all_failures).items():
-                logger.warning("  %d × %s: %s", count, step, reason)
-            for f in all_failures:
-                logger.debug("  %s (%s: %s)", f.record_id, f.step, f.reason)
+            logger.warning(
+                "%d record(s) failed during pipeline processing: %s.", len(all_failures), _failure_tally(all_failures)
+            )
         text_col = context.resolved_text_column
-        renamed_trace = _rename_output_columns(final_df, resolved_text_column=text_col)
+        renamed_trace = to_output_shape(_rename_output_columns(final_df, resolved_text_column=text_col))
         logger.info("🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures))
         record_record_metrics(
             final_df,
@@ -972,17 +1350,53 @@ class Anonymizer:
             failed_records=all_failures,
             id_column=context.resolved_id_column,
             replace_method=config.replace,
-            rewrite_config=config.rewrite.privacy_goal if config.rewrite is not None else None,
+            rewrite_config=admitted_goal,
             entity_labels=config.detect.entity_labels,
             excluded_entity_labels=config.detect.excluded_entity_labels,
+            detection_scope=DetectionScope(
+                effective_labels=sorted(label_config.labels),
+                allowed_labels=sorted(label_config.labels) if label_config.strict_labels else None,
+                excluded_labels=config.detect.excluded_entity_labels or [],
+                gliner_threshold=config.detect.gliner_threshold,
+            ),
             data_summary=data.data_summary,
+            _outcomes=outcomes,
+            session_changes=session_changes,
+            _outcome_ids=None if outcomes is None else record_ids(final_df),
             effective_entity_labels=effective_labels,
+        )
+
+    def _resolve_session(self, config: AnonymizerConfig, session: object) -> Session | None:
+        """The Session this call uses, resolved once before any input is read: under Substitute's
+        ``consistency="session"``, the caller's stable Session or else a fresh one; otherwise the caller's Session,
+        if any. A Session this call cannot take is rejected here, before detection or any model call."""
+        if session is not None and not isinstance(session, Session):
+            raise InvalidConfigError(f"session must be a Session from anonymizer.graph, not {type(session).__name__}.")
+        if isinstance(config.replace, Substitute) and config.replace.consistency == "session":
+            if session is None:
+                session = Session(stable_replacements=True)
+            elif not session.mode.stable_replacements:
+                raise InvalidConfigError(
+                    "replace.consistency is 'session', but the session passed has stable_replacements off; pass "
+                    "Session(stable_replacements=True), or no session for a fresh one."
+                )
+        if session is None or not session.mode.stable_replacements:
+            return session
+        if config.replace is not None:
+            _reject_runner_without_session(self._replace_runner, config)
+            return session
+        # Rewrite takes no Session yet, whatever its runner, so a custom rewrite runner needs no runner check.
+        raise InvalidConfigError(
+            "Rewrite cannot take a stable Session. Use a replace strategy, or run Rewrite without a stable Session."
         )
 
     def _validate_preflight_config(self, config: AnonymizerConfig) -> None:
         """Run semantic preflight checks shared by validate, run, and preview."""
         if config.rewrite is not None and config.rewrite.privacy_goal is None:
             raise InvalidConfigError("rewrite.privacy_goal must not be None")
+        # A result keeps its Hash without the key; a config copied from one is refused here, before detection.
+        if isinstance(config.replace, Hash) and config.replace.key is None:
+            raise InvalidConfigError(HASH_KEY_REQUIRED_MESSAGE)
         try:
             validate_model_alias_references(
                 self._model_configs,
@@ -1037,7 +1451,7 @@ class Anonymizer:
                 handler.enqueue(event)
         # Best-effort telemetry must not affect anonymization.
         except Exception:
-            logger.debug("Failed to emit telemetry event", exc_info=True)
+            logger.debug("Failed to emit telemetry event")
 
     def _build_telemetry_event(
         self,
@@ -1114,14 +1528,6 @@ class Anonymizer:
         )
 
 
-class _ListConvertible(Protocol):
-    def tolist(self) -> object: ...
-
-
-def _is_list_convertible(value: object) -> TypeGuard[_ListConvertible]:
-    return callable(getattr(value, "tolist", None))
-
-
 def _unwrap_entities(raw: object) -> list:
     if isinstance(raw, dict):
         entities = raw.get("entities", [])
@@ -1159,16 +1565,10 @@ def _count_labels(entities_column: pd.Series) -> Counter[str]:
 
 
 def _count_entities(df: pd.DataFrame) -> int:
-    if COL_DETECTED_ENTITIES not in df.columns:
+    """The final entities across ``df``'s rows: what later steps protect, for built-in and custom detectors alike."""
+    if COL_FINAL_ENTITIES not in df.columns:
         return 0
-    return int(df[COL_DETECTED_ENTITIES].apply(lambda raw: len(_unwrap_entities(raw))).sum())
-
-
-def _resolve_model_providers(
-    model_providers: list[ModelProvider] | str | Path | None,
-) -> list[ModelProvider]:
-    """Backward-compatible private wrapper around the shared provider parser."""
-    return parse_model_providers(model_providers)
+    return int(df[COL_FINAL_ENTITIES].apply(lambda raw: len(_unwrap_entities(raw))).sum())
 
 
 def _rename_output_columns(df: pd.DataFrame, *, resolved_text_column: str) -> pd.DataFrame:
@@ -1220,7 +1620,10 @@ def _build_user_dataframe(
 ) -> pd.DataFrame:
     """Filter trace dataframe to the public column set for the active mode.
 
+    The trace has been through ``to_output_shape``, so its nested columns already hold plain Python values.
+
     Replace:     {text_col}, {text_col}_replaced, {text_col}_with_spans, final_entities,
+                 placeholder_in_text (Substitute only),
                  entity_coverage, missed_entities (always after evaluate()),
                  detection_valid, detection_invalid_entities (only when compute_detection_validity=True)
     Rewrite:     {text_col}, {text_col}_rewritten, utility_score, leakage_mass, weighted_leakage_rate,
@@ -1251,6 +1654,7 @@ def _build_user_dataframe(
             f"{text_col}_replaced",
             f"{text_col}_with_spans",
             COL_FINAL_ENTITIES,
+            COL_PLACEHOLDER_IN_TEXT,  # Substitute only
             COL_ENTITY_COVERAGE,
             COL_MISSED_ENTITIES,
             COL_TYPE_FIDELITY_VALID,
@@ -1271,20 +1675,13 @@ def _build_user_dataframe(
 
     if id_column is not None:
         allowed.add(id_column)
-    user_df = t[[col for col in t.columns if col in allowed]].copy()
-    for col in (COL_FINAL_ENTITIES, COL_JUDGE_EVALUATION):
-        if col in user_df.columns and user_df[col].dtype != object:
-            # run() can load final_entities, and Rewrite evaluate() judge_evaluation, as an Arrow struct, which
-            # pandas cannot read back from parquet; plain Python objects match preview() and round-trip.
-            user_df[col] = user_df[col].tolist()
-    return user_df
+    return t[[col for col in t.columns if col in allowed]].copy()
 
 
 # ----------------------------------------------------------------- telemetry helpers
 
 
 _REWRITE_REPAIR_RE = re.compile(r"^rewrite-repair-(\d+)$")
-_REWRITE_EVALUATE_RE = re.compile(r"^rewrite-evaluate-(\d+)$")
 
 
 def _transformation_type_string(config: AnonymizerConfig) -> str:
@@ -1344,41 +1741,32 @@ def _collect_step_models(
     }
 
 
-def _step_to_field(step: str) -> str:
-    """Map a FailedRecord.step (workflow_name) to a schema failure-count field key."""
-    match step:
-        case "entity-detection":
-            return "entity_detection"
-        case "latent-entity-detection":
-            return "latent_detection"
-        case "replace-map-generation":
-            return "replace_map_generation"
-        case "rewrite-pipeline" | "rewrite-combined" | "rewrite-label-classification":
-            return "rewrite_pipeline"
-        case "rewrite-final-judge":
-            return "rewrite_final_judge"
-        case _ if _REWRITE_EVALUATE_RE.match(step):
-            return "rewrite_evaluate"
-        case _ if _REWRITE_REPAIR_RE.match(step):
-            return "rewrite_repair"
-        case _:
-            return "unknown"
+# Every reason Anonymizer gives a failed record.
+_KNOWN_FAILURE_REASONS = frozenset(FailureReason)
+
+
+def _failure_tally(failed: list[FailedRecord]) -> str:
+    """``step/reason=count`` per failure kind, for a log line: never a record id or value.
+
+    Only known steps and reason codes are named, since a caller's detector or runner can put anything in a failed
+    record. A failure with any other reason is counted under its step alone, and one with any other step under
+    ``other``.
+    """
+
+    def kind(failure: FailedRecord) -> str:
+        step, reason = failure.step, failure.reason
+        if step not in FailureStep.__members__.values() and FailureStep.count_of(step) == "unknown":
+            return "other"
+        return f"{step}/{reason}" if reason in _KNOWN_FAILURE_REASONS else step
+
+    return ", ".join(f"{key}={count}" for key, count in sorted(Counter(map(kind, failed)).items()))
 
 
 def _collect_failure_counts(failed: list[FailedRecord]) -> dict[str, int]:
     """Aggregate FailedRecord.step values into per-workflow failure counts."""
-    counts = {
-        "entity_detection": 0,
-        "latent_detection": 0,
-        "replace_map_generation": 0,
-        "rewrite_pipeline": 0,
-        "rewrite_evaluate": 0,
-        "rewrite_repair": 0,
-        "rewrite_final_judge": 0,
-        "unknown": 0,
-    }
+    counts = dict.fromkeys((*(step.count_field for step in FailureStep), "rewrite_evaluate", "rewrite_repair"), 0)
     for fr in failed:
-        counts[_step_to_field(fr.step)] += 1
+        counts[FailureStep.count_of(fr.step)] += 1
     return counts
 
 

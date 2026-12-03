@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import Mock
 
 import pandas as pd
@@ -36,7 +37,6 @@ from anonymizer.engine.rewrite.rewrite_generation import (
     _format_rewrite_disposition_block,
     _get_rewrite_prompt,
     _prepare_rewrite_tagged_text,
-    restore_empty_skipped_span_label_counts,
 )
 from anonymizer.engine.schemas import EntityReplacementMapSchema, RewriteOutputSchema
 
@@ -347,8 +347,8 @@ def test_prepare_rewrite_tagged_text_serializes_zero_skipped_spans_as_json_strin
 
     A dict column that is `{}` on some rows and non-empty on others gets inferred
     as incompatible Arrow types (`null` vs. `struct`) across independently-checkpointed
-    Parquet batches, so `_prepare_rewrite_tagged_text` always encodes it as a JSON
-    string -- a stable Arrow type regardless of content.
+    Parquet batches, so `ReplacementApplication.to_metrics()` always encodes it as a
+    JSON string -- a stable Arrow type regardless of content.
     """
     row = {
         COL_TEXT: "Alice",
@@ -403,56 +403,6 @@ def test_prepare_rewrite_tagged_text_serializes_non_empty_skipped_label_counts_a
     assert result[COL_REPLACEMENT_APPLICATION]["skipped_span_label_counts"] == '{"first_name": 1}'
 
 
-def test_restore_empty_skipped_span_label_counts_mixed_empty_and_non_empty() -> None:
-    df = pd.DataFrame(
-        {
-            COL_REPLACEMENT_APPLICATION: [
-                {
-                    "targeted_span_count": 1,
-                    "applied_span_count": 1,
-                    "skipped_span_count": 0,
-                    "skipped_span_label_counts": "{}",
-                },
-                {
-                    "targeted_span_count": 2,
-                    "applied_span_count": 1,
-                    "skipped_span_count": 1,
-                    "skipped_span_label_counts": '{"first_name": 1}',
-                },
-            ]
-        }
-    )
-    restore_empty_skipped_span_label_counts(df)
-    assert df[COL_REPLACEMENT_APPLICATION].iloc[0]["skipped_span_label_counts"] == {}
-    assert df[COL_REPLACEMENT_APPLICATION].iloc[1]["skipped_span_label_counts"] == {"first_name": 1}
-
-
-def test_restore_empty_skipped_span_label_counts_restores_final_trace_contract() -> None:
-    """The public `ReplacementApplication.to_metrics()` contract always returns a dict."""
-    df = pd.DataFrame(
-        {
-            COL_REPLACEMENT_APPLICATION: [
-                {
-                    "targeted_span_count": 0,
-                    "applied_span_count": 0,
-                    "skipped_span_count": 0,
-                    "skipped_span_label_counts": "{}",
-                },
-            ]
-        }
-    )
-    restore_empty_skipped_span_label_counts(df)
-    counts = df[COL_REPLACEMENT_APPLICATION].iloc[0]["skipped_span_label_counts"]
-    assert counts == {}
-    assert isinstance(counts, dict)
-
-
-def test_restore_empty_skipped_span_label_counts_noop_when_column_absent() -> None:
-    df = pd.DataFrame({"other_column": [1, 2, 3]})
-    restore_empty_skipped_span_label_counts(df)
-    assert list(df.columns) == ["other_column"]
-
-
 def test_skipped_span_label_counts_survives_multi_file_parquet_dataset(tmp_path) -> None:
     """Regression for schema drift across independently-checkpointed Parquet batches.
 
@@ -503,9 +453,8 @@ def test_skipped_span_label_counts_survives_multi_file_parquet_dataset(tmp_path)
     dataset = pyarrow_dataset.dataset(tmp_path, format="parquet")
     combined = dataset.to_table().to_pandas()
 
-    restore_empty_skipped_span_label_counts(combined)
-    assert combined[COL_REPLACEMENT_APPLICATION].iloc[0]["skipped_span_label_counts"] == {}
-    assert combined[COL_REPLACEMENT_APPLICATION].iloc[1]["skipped_span_label_counts"] == {"first_name": 1}
+    assert combined[COL_REPLACEMENT_APPLICATION].iloc[0]["skipped_span_label_counts"] == "{}"
+    assert combined[COL_REPLACEMENT_APPLICATION].iloc[1]["skipped_span_label_counts"] == '{"first_name": 1}'
 
 
 # ---------------------------------------------------------------------------
@@ -637,3 +586,119 @@ def test_columns_includes_custom_configs_for_disposition_and_text_extraction(
     assert COL_REPLACEMENT_MAP_FOR_PROMPT in custom_names
     assert COL_REWRITE_TAGGED_TEXT in custom_names
     assert COL_REWRITTEN_TEXT in custom_names
+
+
+def _overlap_row(text: str, entities: list[tuple[str, str, int]], replaced: tuple[str, str, str]) -> dict[str, Any]:
+    """A row whose entities (value, label, start) include ``replaced`` (value, label, synthetic), the only entity the
+    disposition replaces."""
+    value, label, synthetic = replaced
+    return {
+        COL_TEXT: text,
+        COL_FINAL_ENTITIES: {
+            "entities": [
+                {"value": v, "label": lab, "start_position": start, "end_position": start + len(v)}
+                for v, lab, start in entities
+            ]
+        },
+        COL_REPLACEMENT_MAP: {"replacements": [{"original": value, "label": label, "synthetic": synthetic}]},
+        COL_REWRITE_DISPOSITION_BLOCK: [
+            {"entity_value": value, "entity_label": label, "protection_method_suggestion": "replace"},
+        ],
+        COL_TAG_NOTATION: "bracket",
+        COL_TAGGED_TEXT: "unused",
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "entities", "replaced", "tagged"),
+    [
+        pytest.param(
+            "Alice Lee met Bob",
+            [("Alice", "first_name", 0), ("Alice Lee", "person", 0)],
+            ("Alice", "first_name", "Maria"),
+            "[[Maria|first_name]] Lee met Bob",
+            id="nested-at-one-start",
+        ),
+        pytest.param(
+            "Dr Alice Lee met Bob",
+            [("Lee", "last_name", 9), ("Dr Alice Lee", "person", 0)],
+            ("Lee", "last_name", "Wong"),
+            "[[Dr Alice Wong|person]] met Bob",
+            id="outer-starts-first",
+        ),
+        pytest.param(
+            "Alice Lee met Bob",
+            [("Alice Lee", "person", 0), ("Lee met", "event", 6)],
+            ("Alice Lee", "person", "Maria Wong"),
+            "[[Maria Wong|person]] met Bob",
+            id="crossing",
+        ),
+    ],
+)
+def test_prepare_rewrite_tagged_text_keeps_the_substitution_when_entities_overlap(
+    text: str, entities: list[tuple[str, str, int]], replaced: tuple[str, str, str], tagged: str
+) -> None:
+    """A runner override can hand Rewrite overlapping entities. The replaced entity's substitute stands in the
+    baseline; another entity is tagged around the substitute when it holds it whole and gets no tag when an end of it
+    falls inside the substitute."""
+    result = _prepare_rewrite_tagged_text(_overlap_row(text, entities, replaced))
+    assert result[COL_REWRITE_REPLACEMENT_READY] is True
+    assert result[COL_REWRITE_BASELINE_TEXT] == text.replace(replaced[0], replaced[2], 1)
+    assert result[COL_REWRITE_TAGGED_TEXT] == tagged
+
+
+def test_prepare_rewrite_tagged_text_keeps_the_outer_of_two_overlapping_replaced_entities() -> None:
+    """Both nested entities are to be replaced; the baseline applies the outer one (``Prefer(OUTER_FIRST)``), as the
+    detect step keeps it, and the row is ready with no tail of the inner one left."""
+    row = _overlap_row(
+        "Alice Lee met Bob", [("Alice", "first_name", 0), ("Alice Lee", "person", 0)], ("Alice", "first_name", "Maria")
+    )
+    row[COL_REPLACEMENT_MAP]["replacements"].append({"original": "Alice Lee", "label": "person", "synthetic": "Sam"})
+    row[COL_REWRITE_DISPOSITION_BLOCK].append(
+        {"entity_value": "Alice Lee", "entity_label": "person", "protection_method_suggestion": "replace"}
+    )
+    result = _prepare_rewrite_tagged_text(row)
+    assert result[COL_REWRITE_REPLACEMENT_READY] is True
+    assert result[COL_REWRITE_BASELINE_TEXT] == "Sam met Bob"
+    assert result[COL_REWRITE_TAGGED_TEXT] == "[[Sam|person]] met Bob"
+
+
+@pytest.mark.parametrize(("city", "ready"), [("replace", True), ("generalize", False)])
+def test_prepare_rewrite_tagged_text_covers_a_folded_value_only_inside_a_substitute(city: str, ready: bool) -> None:
+    """The fold keeps a dropped span's value in the view, so the disposition can ask to replace a value with no span of
+    its own. The row is ready only when the substitute of the span around it covers every occurrence."""
+    text = "Alice Smith met a colleague."
+    row = _overlap_row(text, [("Alice Smith met", "city", 0)], ("Alice Smith met", "city", "Syn1f4223"))
+    row[COL_REPLACEMENT_MAP]["replacements"].append(
+        {"original": "Alice Smith", "label": "first_name", "synthetic": "Syn8ae10d"}
+    )
+    row[COL_REWRITE_DISPOSITION_BLOCK] = [
+        {"entity_value": "Alice Smith met", "entity_label": "city", "protection_method_suggestion": city},
+        {"entity_value": "Alice Smith", "entity_label": "first_name", "protection_method_suggestion": "replace"},
+    ]
+    result = _prepare_rewrite_tagged_text(row)
+    assert result[COL_REWRITE_REPLACEMENT_READY] is ready
+    assert result[COL_REWRITE_BASELINE_TEXT] == ("Syn1f4223 a colleague." if ready else None)
+
+
+def test_prepare_rewrite_tagged_text_keeps_an_empty_range_as_an_insertion() -> None:
+    row = {
+        COL_TEXT: "Alice met Bob",
+        COL_FINAL_ENTITIES: {
+            "entities": [
+                {"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5},
+                {"value": "", "label": "marker", "start_position": 9, "end_position": 9},
+            ]
+        },
+        COL_REPLACEMENT_MAP: {"replacements": [{"original": "Alice", "label": "first_name", "synthetic": "Maria"}]},
+        COL_REWRITE_DISPOSITION_BLOCK: [
+            {"entity_value": "Alice", "entity_label": "first_name", "protection_method_suggestion": "replace"},
+        ],
+        COL_TAG_NOTATION: "bracket",
+        COL_TAGGED_TEXT: "",
+    }
+    result = _prepare_rewrite_tagged_text(row)
+    assert result[COL_REWRITE_REPLACEMENT_READY] is True
+    assert result[COL_REWRITE_BASELINE_TEXT] == "Maria met Bob"
+    assert result[COL_REWRITE_TAGGED_TEXT].startswith("[[Maria|first_name]] met")
+    assert "marker" in result[COL_REWRITE_TAGGED_TEXT]
