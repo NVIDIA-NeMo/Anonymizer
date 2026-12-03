@@ -733,16 +733,15 @@ cause `stale_assessment` on an advisory one.
 
 ### #457: value matching as a pipeline
 
-**Exact value matching never splits a character cluster.** The checks that edit text or fail a row (the
-`unspanned_value` failure and missed-repeat spans) no longer start a match on, or end one before, a combining mark or a
-spacing mark (such as a Devanagari or Myanmar vowel sign): "राम" no longer occurs in "रामायण". A zero-width joiner or
-variation selector after a value blocks it only when it joins an emoji or a mark, so "Alice" before a joiner is still
-found, and an emoji value followed by a joiner inside an emoji sequence is not; the last member of a sequence still
-matches, as before. A variation selector before a value no longer blocks it ("Ana" now occurs in "❤️Ana"). A zero-width
-non-joiner, an emoji modifier or a Prepend character next to a value does not block it, and a Thai repeat after a tone
-mark is still found. Folded matching (`replacements_applied`, `no_detected_value_added`, `undetected_value_kept` and
-`result.leftovers(row)`) keeps its word edges: only a letter or a number continues a word, so "स" still occurs in
-"सीता" there.
+**Value matching never splits a character cluster.** Every check that counts where a detected value occurs (the
+`unspanned_value` failure, missed-repeat spans, `replacements_applied`, `no_detected_value_added`,
+`undetected_value_kept` and `result.leftovers(row)`) no longer starts a match on, or ends one before, a combining mark
+or a spacing mark (such as a Devanagari or Myanmar vowel sign): folded matching no longer finds a value inside another
+word, so "स" no longer occurs in "सीता". A zero-width joiner or variation selector after a value blocks it only when it
+joins an emoji or a mark, so "Alice" before a joiner is still found, and an emoji value followed by a joiner inside an
+emoji sequence is not; the last member of a sequence still matches, as before. In exact matching, a variation selector
+before a value no longer blocks it ("Ana" now occurs in "❤️Ana"). A zero-width non-joiner, an emoji modifier or a
+Prepend character next to a value does not block it, and a Thai repeat after a tone mark is still found.
 - What to do: nothing, unless you relied on those matches.
 
 **Folded matching ignores invisible format characters.** Folded matching (Rewrite's `replacements_applied` check, the
