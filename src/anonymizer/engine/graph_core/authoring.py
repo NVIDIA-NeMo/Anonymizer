@@ -8,6 +8,7 @@ Every value here is immutable and constructing it has no effect: no retrieval, n
 
 from __future__ import annotations
 
+import copy
 import secrets
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -22,10 +23,11 @@ MENTIONS = register_kind("mentions", lambda v: isinstance(v, tuple))
 CONTEXT = register_kind("context", lambda v: isinstance(v, tuple))
 DATUM = register_kind("datum", lambda v: isinstance(v, Datum))
 ASSESSMENT = register_kind("assessment", lambda v: isinstance(v, Assessment))
+ASSESSOR = register_kind("assessor", lambda v: isinstance(v, Assessor))
 IDENTITIES = register_kind("identities", lambda v: isinstance(v, tuple) and all(isinstance(i, Identity) for i in v))
 RECORD = register_kind("record", lambda v: isinstance(v, Record))
 # Seeds an operation may not shadow with an output; a subset of ``execution.SEEDS``.
-_RESERVED_SEED_OUTPUTS = ("session", "identities", "record")
+_RESERVED_SEED_OUTPUTS = ("session", "identities", "record", "assess")
 
 
 def utf8_size(text: str) -> int:
@@ -423,13 +425,48 @@ class Requests:
 class Assessment:
     """Evidence returned by a verifier: ``satisfied`` True/False, or None when it could not assess.
 
-    ``target`` attributes the finding; evidence attributed to another target destroys attribution and makes the
-    whole invocation inconsistent.
+    Build it with the ``assess`` a verifier call receives. ``target`` attributes the finding; evidence attributed to
+    another target destroys attribution and makes the whole invocation inconsistent. A verdict counts only if it was
+    made by the ``assess`` the call received; one built directly never counts.
     """
 
     satisfied: bool | None
     target: Datum | None = None
     reason: str = ""
+    _assessor: Assessor | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True, init=False)
+class Assessor:
+    """The ``assess`` input of one verifier call: ``assess(satisfied, reason="")`` returns that call's Assessment.
+
+    It holds a reference to its target and a receipt for the run and verifier, never the target's text, so it can be
+    pickled to a worker process. A verdict it makes counts only in the call it was issued for. Outside a run,
+    ``Assessor(target)`` builds one for testing a verifier function; its verdicts have no ``target`` until a run
+    attributes them, and never count in a run. ``satisfied`` must be exactly ``True``, ``False`` or ``None``; any
+    other value, ``numpy.bool_`` and ``1`` included, raises ``TypeError``.
+    """
+
+    _target: tuple[str, str] = field(repr=False)
+    _receipt: tuple[str, int] | None = field(repr=False)
+
+    def __init__(self, target: Datum) -> None:
+        object.__setattr__(self, "_target", (target._scope, target._id))
+        object.__setattr__(self, "_receipt", None)
+
+    def __call__(self, satisfied: bool | None, reason: str = "") -> Assessment:
+        # Reconciliation passes only ``satisfied is True``, so a truthy non-bool (np.bool_, 1, "yes") would fail
+        # silently; raising makes the verifier call fail with this message instead.
+        if not (satisfied is None or type(satisfied) is bool):
+            kind = type(satisfied)
+            name = kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
+            raise TypeError(f"assess: satisfied must be True, False or None; got {name} {satisfied!r}")
+        return Assessment(satisfied, None, reason, self)
+
+    def _issued(self, run: str, node: int) -> Assessor:
+        issued = copy.copy(self)
+        object.__setattr__(issued, "_receipt", (run, node))
+        return issued
 
 
 def _reject_bare_string(field_name: str, value: object, what: str) -> None:
@@ -447,11 +484,13 @@ class Operation:
 
     Input ports bind by name to the latest earlier output, else to the per-target seeds ``text`` (current candidate),
     ``source`` (original text), ``mentions``, ``context``, ``target``, ``session`` (a read-only Session view),
-    ``identities`` (the target's declarations, by start and end) and ``record`` (the target's Record). An operation
-    whose output kind is ``assessment`` is a verifier; ``checks`` names the workflow requirements its assessment
-    answers and ``subject`` names the input ports the assessment is about (required with ``checks``; there is no
-    default). A verifier's outputs are exactly ``{"assessment": "assessment"}``; any other layout with an
-    ``assessment`` kind or port name is rejected with ``GraphRejection("verifier_ports")``.
+    ``identities`` (the target's declarations, by start and end), ``record`` (the target's Record) and ``assess`` (a
+    verifier's :class:`Assessor`). An operation whose output kind is ``assessment`` is a verifier; ``checks`` names
+    the workflow requirements its assessment answers and ``subject`` names the input ports the assessment is about
+    (required with ``checks``; there is no default). A verifier's outputs are exactly
+    ``{"assessment": "assessment"}`` and its inputs include ``{"assess": "assessor"}``; any other layout with an
+    ``assessment`` kind or port name, or an ``assess`` input on any other operation, is rejected with
+    ``GraphRejection("verifier_ports")``.
     """
 
     name: str
@@ -477,9 +516,16 @@ class Operation:
         standard = {"assessment": ASSESSMENT}
         if (ASSESSMENT in self.outputs.values() or "assessment" in self.outputs) and self.outputs != standard:
             raise GraphRejection("verifier_ports", f"{self.name}: outputs must be {standard}; got {dict(self.outputs)}")
-        # These seeds carry caller declarations and Session state; an output of the same name would replace them.
+        # These seeds carry caller declarations, Session state and the verifier's ``assess``; an output of the same
+        # name would replace them.
         if reserved := [p for p in _RESERVED_SEED_OUTPUTS if p in self.outputs]:
             raise GraphRejection("seed_output_reserved", f"{self.name}: {', '.join(reserved)}")
+        # A verdict counts only if the verifier's own ``assess`` made it, so every verifier reads that seed, and
+        # nothing else does.
+        if self.is_verifier and self.inputs.get("assess") != ASSESSOR:
+            raise GraphRejection("verifier_ports", f"{self.name}: inputs must include 'assess': {ASSESSOR!r}")
+        if not self.is_verifier and "assess" in self.inputs:
+            raise GraphRejection("verifier_ports", f"{self.name}: only a verifier reads 'assess'")
 
     @classmethod
     def verifier(
@@ -491,7 +537,7 @@ class Operation:
         checks: tuple[str, ...] = (),
         subject: tuple[str, ...] = (),
     ) -> Operation:
-        inputs = MappingProxyType(dict(inputs or {"text": TEXT}))
+        inputs = MappingProxyType(dict(inputs or {"text": TEXT, "assess": ASSESSOR}))
         _reject_bare_string("checks", checks, "check names")
         return cls(name, fn, inputs, {"assessment": ASSESSMENT}, requests, checks=tuple(checks), subject=subject)
 

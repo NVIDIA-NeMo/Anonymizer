@@ -62,8 +62,8 @@ def rewrite_with_repair(source: tuple[str, ...]) -> list[str | Exception]:
     return [ValueError("still leaks after repairs") if leaks(d) else d for d in drafts]
 
 
-def final_check(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment(not leaks(text), target, "name_present")
+def final_check(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess(not leaks(text), "name_present")
 
 
 scope = g.GraphScope()
@@ -75,7 +75,7 @@ workflow = g.Workflow(
             "rewrite", rewrite_with_repair, {"source": "text"}, requests=g.Requests.at_most(MAX_TRIES)
         ),
         g.Operation.verifier(
-            "final-check", final_check, {"text": "text", "target": "datum"}, checks=("no_name",), subject=("text",)
+            "final-check", final_check, {"text": "text", "assess": "assessor"}, checks=("no_name",), subject=("text",)
         ),
     ),
     requires=("no_name",),
@@ -109,8 +109,8 @@ scope = g.GraphScope()
 rows = tuple(scope.datum(t) for t in already_anonymized)
 check = g.Operation.verifier(
     "leftover-name",
-    lambda text, target: g.Assessment("Dana" not in text, target, "name_present"),
-    {"text": "text", "target": "datum"},
+    lambda text, assess: assess("Dana" not in text, "name_present"),
+    {"text": "text", "assess": "assessor"},
     checks=("no_leftover_name",),
     subject=("text",),
 )

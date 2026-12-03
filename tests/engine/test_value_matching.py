@@ -15,7 +15,7 @@ import pytest
 import regex
 
 from anonymizer.engine import value_matching
-from anonymizer.engine.graph_core.authoring import GraphScope, Mention
+from anonymizer.engine.graph_core.authoring import Assessor, GraphScope, Mention
 from anonymizer.engine.replace.route import _verify_no_original
 from anonymizer.engine.schemas import EntitySchema
 from anonymizer.engine.spans import Span, Spans
@@ -301,7 +301,7 @@ def test_no_original_check_compiles_no_pattern_per_value(monkeypatch: pytest.Mon
     for j, (a, b) in reversed(list(enumerate(spans))):
         text = text[:a] + f"P{j}" + text[b:]
 
-    assessment = _verify_no_original(text, source, mentions, target)
+    assessment = _verify_no_original(text, source, mentions, Assessor(target))
 
     assert (assessment.satisfied, assessment.reason) == (True, "")
     assert calls == {"escape": 0, "compile": 0}

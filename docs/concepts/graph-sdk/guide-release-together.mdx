@@ -53,8 +53,8 @@ def redact(text: str) -> str:
     return text.replace("Dana Reyes", "[NAME]").replace("Oakland", "[CITY]")
 
 
-def no_name(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment("Dana" not in text, target)
+def no_name(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess("Dana" not in text)
 
 
 workflow = g.Workflow(
@@ -62,7 +62,7 @@ workflow = g.Workflow(
     (
         g.Operation("redact", redact),
         g.Operation.verifier(
-            "check", no_name, {"text": "text", "target": "datum"}, checks=("no_name",), subject=("text",)
+            "check", no_name, {"text": "text", "assess": "assessor"}, checks=("no_name",), subject=("text",)
         ),
     ),
     requires=("no_name",),

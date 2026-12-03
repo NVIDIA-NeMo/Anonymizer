@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
-from anonymizer.engine.graph_core.authoring import ASSESSMENT, DATUM, TEXT, Assessment, Operation, Requests, Workflow
+from anonymizer.engine.graph_core.authoring import ASSESSMENT, ASSESSOR, TEXT, Assessment, Operation, Requests, Workflow
 from anonymizer.engine.graph_core.execution import prepare, protect
 from anonymizer.engine.graph_core.kernel import CancelToken
 from anonymizer.engine.graph_core.observe import report_requests
@@ -147,12 +147,12 @@ def program() -> list[dict[str, str]]:
     )
 
     def verify(swap: bool) -> Operation:
-        def call(text: tuple[str, ...], target: tuple) -> list[Assessment]:
-            blamed = (*target[1:], target[0]) if swap else target
-            return [Assessment(NAME not in t, o) for t, o in zip(text, blamed)]
+        def call(text: tuple[str, ...], assess: tuple) -> list[Assessment]:
+            blamed = (*assess[1:], assess[0]) if swap else assess
+            return [a(NAME not in t) for t, a in zip(text, blamed)]
 
         op = Operation.per_invocation(
-            "verify", call, {"text": TEXT, "target": DATUM}, {"assessment": ASSESSMENT}, Requests.none()
+            "verify", call, {"text": TEXT, "assess": ASSESSOR}, {"assessment": ASSESSMENT}, Requests.none()
         )
         return replace(op, checks=("verify",), subject=("text",))
 

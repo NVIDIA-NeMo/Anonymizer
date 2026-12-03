@@ -62,13 +62,13 @@ def program() -> list[dict[str, str]]:
     g, (t1, t2) = graph("Alice one", "Bob two")
     swap = {t1: t2, t2: t2}  # the verifier for t1 returns its finding keyed to t2
 
-    def verify(text: str, target) -> Assessment:
+    def verify(text: str, target, assess) -> Assessment:
         return Assessment(True, swap[target])
 
     r = run(
         g,
         Operation("transform", lambda text: text),
-        Operation.verifier("verify", verify, {"text": "text", "target": "datum"}),
+        Operation.verifier("verify", verify, {"text": "text", "target": "datum", "assess": "assessor"}),
     )
     quals = [r.outcome(t).qualification for t in (t1, t2)]
     c.check(

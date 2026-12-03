@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_LEAKAGE_MASS, COL_TEXT
-from anonymizer.engine.graph_core.authoring import DATUM, TEXT, Assessment, Operation, Workflow
+from anonymizer.engine.graph_core.authoring import TEXT, Assessment, Assessor, Operation, Workflow
 from anonymizer.engine.graph_core.execution import Advisory, Reason, prepare, protect
 from anonymizer.engine.replace.route import _lower, _protect_rows
 from anonymizer.engine.rewrite.rewrite_workflow import _protect_rewrite
@@ -23,10 +23,10 @@ CANARY = "canary-7f3e"
 
 
 def _check(name: str, satisfied: Any, *, attributed: bool = True, cause: str = "") -> Operation:
-    def assess(text: str, target: Any) -> Assessment:
-        return Assessment(satisfied, target if attributed else None, cause)
+    def check(text: str, assess: Assessor) -> Assessment:
+        return assess(satisfied, cause) if attributed else Assessment(satisfied, None, cause)
 
-    return Operation.verifier(name, assess, {"text": TEXT, "target": DATUM}, checks=(name,), subject=("text",))
+    return Operation.verifier(name, check, checks=(name,), subject=("text",))
 
 
 def program() -> list[dict[str, str]]:
@@ -77,9 +77,11 @@ def program() -> list[dict[str, str]]:
     want5 = (Reason("failed", "replacements_applied", "verify-patches", "unpatched_mention"),)
     c.check("E22.5", o5.qualification == "not_met" and o5.reasons == want5, f"reasons={o5.reasons}")
 
-    # E22.6 a verdict that is neither True nor None fails its check (a numpy false is not a pass).
+    # E22.6 a verdict that is not exactly True, False or None makes ``assess`` raise: a numpy false is not a pass and
+    # does not pass for a bool.
     o6 = run(g, _check("one", np.False_)).outcome(a)
-    c.check("E22.6", o6.qualification == "not_met" and o6.reason == "failed", f"qualification={o6.qualification}")
+    ok6 = o6.qualification == "not_met" and o6.reason == "raised" and isinstance(o6.error, TypeError)
+    c.check("E22.6", ok6, f"qualification={o6.qualification}, reason={o6.reason}")
 
     # E22.7 a group member withheld by its group names every member that failed.
     r7, ts7 = _run(("bad", "bad", "a"), groups=((0, 1, 2),))
@@ -103,7 +105,7 @@ def program() -> list[dict[str, str]]:
         and o8a.advisories == (Advisory("adv", "adv", "failed"),)
         and o8b.advisories == (Advisory("adv", "adv", "could_not_assess", "x"),)
         and o8c.advisories == (Advisory("adv", "adv", "passed"),)
-        and o8t.advisories == (Advisory("adv", "adv", "failed"),)
+        and (o8t.terminal, o8t.reason, o8t.advisories) == ("failed", "raised", ())
         and r8d.outcome(a).advisories == ()
         and r8d.value(a, "assessment", producer="adv") is not None
         and o8e.reasons == (Reason("failed", "req", "req"),)

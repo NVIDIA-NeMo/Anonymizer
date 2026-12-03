@@ -9,7 +9,7 @@ import contextvars
 import threading
 from typing import Any
 
-from anonymizer.engine.graph_core.authoring import Assessment, Operation, Workflow
+from anonymizer.engine.graph_core.authoring import Assessment, Assessor, Operation, Workflow
 from anonymizer.engine.graph_core.execution import prepare, protect
 from tests.spec_programs._builder import NAME, Checks, graph
 
@@ -28,14 +28,12 @@ def _nested(inner_fn=None):
         VAR.set("set-inside-inner")
         return (inner_fn or (lambda t: t.replace(NAME, "[NAME]")))(text)
 
-    def inner_verify(text: str, target) -> Assessment:
+    def inner_verify(text: str, assess: Assessor) -> Assessment:
         calls.append(("verifier", text, threading.get_ident()))
         seen["verifier_var"] = VAR.get()
-        return Assessment(NAME not in text, target)
+        return assess(NAME not in text)
 
-    verifier = Operation.verifier(
-        "verifier", inner_verify, {"text": "text", "target": "datum"}, checks=("name",), subject=("text",)
-    )
+    verifier = Operation.verifier("verifier", inner_verify, checks=("name",), subject=("text",))
     inner_ops = (Operation("transform", inner_transform), verifier)
     inner = prepare(inner_g, Workflow("inner", inner_ops, requires=("name",)))
 
@@ -46,7 +44,7 @@ def _nested(inner_fn=None):
         return r.protected.get(ia, text)
 
     outer_g, (oa,) = graph("outer text")
-    check = Operation.verifier("check", lambda text: Assessment(text != "outer text"))
+    check = Operation.verifier("check", lambda text, assess: Assessment(text != "outer text"))
     VAR.set("caller-value")
     result = protect(prepare(outer_g, Workflow("outer", (Operation("outer", outer_op), check))))
     seen["caller_after"] = VAR.get()

@@ -59,10 +59,12 @@ def emit(per_target: Callable[[int], tuple[graph.Decision, ...]], name: str = "e
 
 
 def check(name: str = "v", satisfied: Callable[[str], bool] = lambda t: True, foreign: bool = False) -> Any:
-    def assess(text: str, target: graph.Datum) -> graph.Assessment:
-        return graph.Assessment(satisfied(text), None if foreign else target)
+    def check(text: str, assess: graph.Assessor) -> graph.Assessment:
+        return graph.Assessment(satisfied(text)) if foreign else assess(satisfied(text))
 
-    return graph.Operation.verifier(name, assess, {"text": "text", "target": "datum"}, checks=("c",), subject=("text",))
+    return graph.Operation.verifier(
+        name, check, {"text": "text", "assess": "assessor"}, checks=("c",), subject=("text",)
+    )
 
 
 def build(*texts: str) -> tuple[graph.ProtectionGraph, tuple[graph.Datum, ...]]:
@@ -364,7 +366,7 @@ def test_an_ignored_decision_is_visible_only_as_a_count() -> None:
 
 def test_session_seed_is_about_no_candidate() -> None:
     v = graph.Operation.verifier(
-        "v", lambda session, target: graph.Assessment(True, target), {"session": "session-view", "target": "datum"},
+        "v", lambda session, assess: assess(True), {"session": "session-view", "assess": "assessor"},
         checks=("c",), subject=("session",),
     )  # fmt: skip
     g, _ = build("Alice")
