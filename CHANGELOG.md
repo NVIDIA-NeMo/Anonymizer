@@ -740,3 +740,25 @@ example answer had its decisions applied to real candidates. Ids outside the req
 that counts them: a response that only copies the example leaves its candidates to the exact-span fallback protection,
 and a response that adds the example to a real answer has its real answer applied.
 - What to do: nothing.
+
+### #457: value matching as a pipeline
+
+**Value matching never splits a character cluster.** Every check that counts where a detected value occurs (the
+`unspanned_value` failure, missed-repeat spans, `replacements_applied`, `no_detected_value_added`,
+`undetected_value_kept` and `result.leftovers(row)`) no longer starts a match on, or ends one before, a combining mark
+or a spacing mark (such as a Devanagari or Myanmar vowel sign): folded matching no longer finds a value inside another
+word, so "स" no longer occurs in "सीता". A zero-width joiner or variation selector after a value blocks it only when it
+joins an emoji or a mark, so "Alice" before a joiner is still found, and an emoji value followed by a joiner inside an
+emoji sequence is not; the last member of a sequence still matches, as before. In exact matching, a variation selector
+before a value no longer blocks it ("Ana" now occurs in "❤️Ana"). A zero-width non-joiner, an emoji modifier or a
+Prepend character next to a value does not block it, and a Thai repeat after a tone mark is still found.
+- What to do: nothing, unless you relied on those matches.
+
+**Folded matching ignores invisible format characters.** Folded matching (Rewrite's `replacements_applied` check, the
+Replace advisories `no_detected_value_added` and `undetected_value_kept`, and `result.leftovers(row)`) now drops a soft
+hyphen, zero-width space, word joiner, bidi mark or isolate, or byte-order mark before matching, so a name with one
+inside (an invisible soft hyphen in "Ana", common in text copied from web pages and PDFs) is counted. A zero-width space
+or word joiner between two words still separates them; a soft hyphen or bidi mark inside a word joins it ("Analyn"
+written with a soft hyphen after "Ana" no longer holds "Ana" in folded matching). Exact matching (`unspanned_value` and
+missed-repeat spans) is unchanged.
+- What to do: nothing.
