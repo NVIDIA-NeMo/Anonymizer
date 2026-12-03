@@ -13,9 +13,10 @@ import pytest
 
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_TEXT
 from anonymizer.engine.graph_core.authoring import (
-    DATUM,
+    ASSESSOR,
     TEXT,
     Assessment,
+    Assessor,
     GraphScope,
     Operation,
     OutputGroup,
@@ -31,10 +32,10 @@ CANARY = "canary-7f3e"
 
 
 def _check(name: str, satisfied: Any, *, attributed: bool = True, cause: str = "") -> Operation:
-    def assess(text: str, target: Any) -> Assessment:
-        return Assessment(satisfied, target if attributed else None, cause)
+    def check(text: str, assess: Assessor) -> Assessment:
+        return assess(satisfied, cause) if attributed else Assessment(satisfied, None, cause)
 
-    return Operation.verifier(name, assess, {"text": TEXT, "target": DATUM}, checks=(name,), subject=("text",))
+    return Operation.verifier(name, check, checks=(name,), subject=("text",))
 
 
 def test_two_failed_required_checks_are_two_reasons() -> None:
@@ -90,11 +91,14 @@ def test_replace_with_an_uncovered_span_fails_replacements_applied() -> None:
     assert o.reasons == (Reason("failed", "replacements_applied", "verify-patches", "unpatched_mention"),)
 
 
-def test_numpy_false_verdict_fails_its_check() -> None:
+def test_numpy_false_verdict_raises_in_assess() -> None:
+    """A verdict that is not exactly True, False or None makes ``assess`` raise: a numpy false is not a pass and
+    does not pass for a bool."""
     g, (a,) = graph("alpha")
     o = run(g, _check("one", np.False_)).outcome(a)
     assert o.qualification == "not_met"
-    assert o.reason == "failed"
+    assert o.reason == "raised"
+    assert isinstance(o.error, TypeError)
 
 
 def test_withheld_group_member_names_every_failed_member() -> None:
@@ -103,8 +107,8 @@ def test_withheld_group_member_names_every_failed_member() -> None:
     g = ProtectionGraph(scope, ts, groups=(OutputGroup(ts),))
     check = Operation.verifier(
         "check",
-        lambda text, target: Assessment("bad" not in text, target),
-        {"text": TEXT, "target": DATUM},
+        lambda text, assess: assess("bad" not in text),
+        {"text": TEXT, "assess": ASSESSOR},
         checks=("check",),
         subject=("text",),
     )
@@ -123,14 +127,18 @@ def _advised(*ops: Operation, requires: tuple[str, ...] = ()) -> Any:
         (False, "", Advisory("adv", "adv", "failed")),
         (None, "x", Advisory("adv", "adv", "could_not_assess", "x")),
         (True, "", Advisory("adv", "adv", "passed")),
-        (np.True_, "", Advisory("adv", "adv", "failed")),
     ],
-    ids=["failed", "could_not_assess", "passed", "numpy_true"],
+    ids=["failed", "could_not_assess", "passed"],
 )
 def test_unrequired_final_text_check_is_an_advisory(satisfied: Any, cause: str, advisory: Advisory) -> None:
     o = _advised(_check("adv", satisfied, cause=cause))
     assert o.advisories == (advisory,)
     assert o.reasons == ()
+
+
+def test_numpy_true_advisory_verdict_raises_in_assess() -> None:
+    o = _advised(_check("adv", np.True_))
+    assert (o.terminal, o.reason, o.advisories) == ("failed", "raised", ())
 
 
 def test_unrequired_check_is_not_assessed() -> None:

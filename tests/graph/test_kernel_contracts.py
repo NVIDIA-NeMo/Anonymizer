@@ -129,8 +129,8 @@ def test_verifier_only_release_maps_target_to_its_source_text() -> None:
     target = scope.datum("verified text")
     check = graph.Operation.verifier(
         "v",
-        lambda text, target: graph.Assessment(True, target),
-        {"text": "text", "target": "datum"},
+        lambda text, assess: assess(True),
+        {"text": "text", "assess": "assessor"},
         checks=("c",),
         subject=("text",),
     )
@@ -154,8 +154,8 @@ def test_final_text_of_another_kind_is_rejected() -> None:
     g = graph.ProtectionGraph(scope, (scope.datum("Alice"),))
     check = graph.Operation.verifier(
         "v",
-        lambda text, target: graph.Assessment(True, target),
-        {"text": kind, "target": "datum"},
+        lambda text, assess: assess(True),
+        {"text": kind, "assess": "assessor"},
         checks=("c",),
         subject=("text",),
     )
@@ -171,8 +171,8 @@ def test_nested_release_other_than_protected_is_rejected(release: str) -> None:
     g = graph.ProtectionGraph(scope, (scope.datum("Alice"),))
     check = graph.Operation.verifier(
         "v",
-        lambda text, target: graph.Assessment(True, target),
-        {"text": "text", "target": "datum"},
+        lambda text, assess: assess(True),
+        {"text": "text", "assess": "assessor"},
         checks=("c",),
         subject=("text",),
     )
@@ -218,8 +218,8 @@ def test_annotation_nested_in_protected_workflow_is_rejected() -> None:
     g = graph.ProtectionGraph(scope, (target,))
     check = graph.Operation.verifier(
         "v",
-        lambda text, target: graph.Assessment(True, target),
-        {"text": "text", "target": "datum"},
+        lambda text, assess: assess(True),
+        {"text": "text", "assess": "assessor"},
         checks=("c",),
         subject=("text",),
     )

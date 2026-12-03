@@ -10,6 +10,7 @@ import dataclasses
 import pytest
 
 from anonymizer.engine.graph_core.authoring import (
+    ASSESSOR,
     DATUM,
     TEXT,
     Assessment,
@@ -168,8 +169,10 @@ def test_negative_request_count_is_rejected() -> None:
 def test_verifier_blaming_other_target_makes_run_inconsistent_with_readable_evidence() -> None:
     g, (a, b) = graph("Alice one", "Alice two")
     swap = {a: b, b: a}
-    blame = Operation.verifier("blame", lambda target: Assessment(True, swap[target]), {"target": DATUM})
-    check = Operation.verifier("check", lambda text, target: Assessment(True, target), {"text": TEXT, "target": DATUM})
+    blame = Operation.verifier(
+        "blame", lambda target, assess: Assessment(True, swap[target]), {"target": DATUM, "assess": ASSESSOR}
+    )
+    check = Operation.verifier("check", lambda text, assess: assess(True))
     r = protect(prepare(g, Workflow("w", (Operation("op", lambda text: text.upper()), check, blame))))
     assert not r.consistent
     assert [r.outcome(t).qualification for t in (a, b)] == ["not_met", "not_met"]

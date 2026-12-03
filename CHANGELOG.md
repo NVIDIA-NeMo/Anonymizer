@@ -736,18 +736,12 @@ augmenter stops restarting and fails the record with the max_tokens reason, inst
 
 ### #462: a verdict counts only for the candidate it was computed for
 
-**A reused assessment no longer qualifies a changed candidate.** The `target` value a graph SDK step receives is
-now issued for one run and one candidate. It still equals the graph's datum. A required check whose `Assessment`
-does not carry the `target` passed to the call that returned it reports `stale_assessment`, and the target is
-`not_met` and withheld. An advisory check in the same state reports `could_not_assess` with cause
-`stale_assessment`. Before, a verifier that returned an assessment it had computed for an earlier candidate, in
-an earlier run or earlier in the same workflow, could mark a changed candidate `met` and release it unchecked. A
-verdict that names a datum captured from the graph, instead of the `target` its call received, is also stale.
-Verifiers that build a new assessment from their own inputs, including every built-in one, are unaffected. Freshness is
-judged by identity: an `Assessment` that holds a copy of the `target`, including one passed through `pickle` or built
-in another process, is reported stale by design: `stale_assessment` on a required check, `could_not_assess` with
-cause `stale_assessment` on an advisory one.
-- What to do: build a new `Assessment` in every verifier call, and pass it the `target` that call received.
+**A reused assessment no longer qualifies a changed candidate.** Before, a verifier that returned an assessment it
+had computed for an earlier candidate, in an earlier run or earlier in the same workflow, could mark a changed
+candidate `met` and release it unchecked. A required check answered by such a verdict now reports
+`stale_assessment`, and the target is `not_met` and withheld; an advisory check reports `could_not_assess` with
+cause `stale_assessment`. The next entry states which verdicts count.
+- What to do: see the next entry; verifiers now make their verdicts with `assess`.
 
 ### #467: the validator's worked example
 
@@ -758,6 +752,53 @@ example answer had its decisions applied to real candidates. Ids outside the req
 that counts them: a response that only copies the example leaves its candidates to the exact-span fallback protection,
 and a response that adds the example to a real answer has its real answer applied.
 - What to do: nothing.
+
+### #457: value matching as a pipeline
+
+**Value matching never splits a character cluster.** Every check that counts where a detected value occurs (the
+`unspanned_value` failure, missed-repeat spans, `replacements_applied`, `no_detected_value_added`,
+`undetected_value_kept` and `result.leftovers(row)`) no longer starts a match on, or ends one before, a combining mark
+or a spacing mark (such as a Devanagari or Myanmar vowel sign): folded matching no longer finds a value inside another
+word, so "स" no longer occurs in "सीता". A zero-width joiner or variation selector after a value blocks it only when it
+joins an emoji or a mark, so "Alice" before a joiner is still found, and an emoji value followed by a joiner inside an
+emoji sequence is not; the last member of a sequence still matches, as before. In exact matching, a variation selector
+before a value no longer blocks it ("Ana" now occurs in "❤️Ana"). A zero-width non-joiner, an emoji modifier or a
+Prepend character next to a value does not block it, and a Thai repeat after a tone mark is still found.
+- What to do: nothing, unless you relied on those matches.
+
+**Folded matching ignores invisible format characters.** Folded matching (Rewrite's `replacements_applied` check, the
+Replace advisories `no_detected_value_added` and `undetected_value_kept`, and `result.leftovers(row)`) now drops a soft
+hyphen, zero-width space, word joiner, bidi mark or isolate, or byte-order mark before matching, so a name with one
+inside (an invisible soft hyphen in "Ana", common in text copied from web pages and PDFs) is counted. A zero-width space
+or word joiner between two words still separates them; a soft hyphen or bidi mark inside a word joins it ("Analyn"
+written with a soft hyphen after "Ana" no longer holds "Ana" in folded matching). Exact matching (`unspanned_value` and
+missed-repeat spans) is unchanged.
+- What to do: nothing.
+
+### #469: verifiers make their verdicts with `assess`
+
+**A graph SDK verifier reads `assess` and returns what it makes.** Every verifier declares the input
+`"assess": "assessor"` (the default inputs of `Operation.verifier` are now `{"text": "text", "assess": "assessor"}`)
+and returns `assess(satisfied, reason)`. A verifier without that input is rejected when its `Operation` is built,
+with `verifier_ports`; so is any other operation that reads `assess`, and an output named `assess` raises
+`seed_output_reserved`. The `target` seed is no longer issued per run: it is the graph's datum again.
+
+A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` now means the verdict was
+not made by that `assess`: kept from an earlier run, made by another verifier, returned for another check on the same
+candidate (which used to count), or built directly with `Assessment(...)`. A verdict made by the call's `assess` now
+counts after a copy, a pickle round trip or a trip through a process-pool worker, where it used to be stale. `assess`
+holds a reference to its target, not the target's text. `Assessor` is a new public name in `anonymizer.graph`.
+
+`Anonymizer.evaluate()` reports the same advisories as before; the graph run now decides whether each judge's verdict
+counts.
+
+`assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
+`TypeError`, so the verifier call fails with `raised` and that message. Before, such a value was reported as a
+`failed` check, because only `satisfied is True` passes.
+- What to do: in each custom verifier, replace the `"target": "datum"` input with `"assess": "assessor"` (or add it)
+  and return `assess(ok, reason)` instead of `Assessment(ok, target, reason)`. A phase-scoped verifier receives a
+  tuple and returns `[a(ok) for a, ok in zip(assess, oks)]`. To call a verifier function outside a run, pass
+  `Assessor(target)`. Pass `bool(...)` to `assess` when the verdict comes from numpy or pandas.
 
 ### Complete-Record release
 

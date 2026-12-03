@@ -43,9 +43,11 @@ from anonymizer.engine.detection.detect_step import DetectState, detect_step
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
+    ASSESSOR,
     DATUM,
     TEXT,
     Assessment,
+    Assessor,
     Datum,
     Limits,
     Operation,
@@ -421,15 +423,15 @@ def _final_checks(evaluation: EvaluationCriteria) -> tuple[Operation, ...]:
     }
 
     def verifier(check: str, predicate: Callable[[dict[str, Any]], bool | None]) -> Operation:
-        def assess(metrics: dict[str, Any], target: Datum) -> Assessment:
+        def check_metrics(metrics: dict[str, Any], assess: Assessor) -> Assessment:
             satisfied = predicate(metrics)
             missing = _MISSING_CAUSE.get(check, "metric_unavailable")
             if satisfied is None:
-                return Assessment(None, target, missing)
-            return Assessment(satisfied, target, "" if satisfied else str(metrics.get(f"{check}_cause", "")))
+                return assess(None, missing)
+            return assess(satisfied, "" if satisfied else str(metrics.get(f"{check}_cause", "")))
 
-        inputs = {"metrics": REWRITE_METRICS, "target": DATUM}
-        return Operation.verifier(f"assess-{check}", assess, inputs, checks=(check,), subject=("metrics",))
+        inputs = {"metrics": REWRITE_METRICS, "assess": ASSESSOR}
+        return Operation.verifier(f"assess-{check}", check_metrics, inputs, checks=(check,), subject=("metrics",))
 
     return tuple(verifier(check, predicate) for check, predicate in predicates.items())
 

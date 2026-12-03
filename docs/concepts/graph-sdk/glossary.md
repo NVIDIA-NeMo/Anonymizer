@@ -13,7 +13,8 @@ Each term used in the graph SDK pages, defined once. Code names are given where 
 |---|---|
 | Advisory (`Advisory`) | The verdict of a verifier of the final candidate on a check the workflow does not require. Reported on the outcome; never changes qualification or release. |
 | Annotation workflow | A workflow with `release="annotation"`. It runs and checks like any other but never releases output. |
-| Assessment (`Assessment`) | What a verifier returns for one target: `satisfied` (`True`, `False`, or `None` for "could not decide"), the `target` it is about, and an optional `reason` string. |
+| Assessment (`Assessment`) | What a verifier returns for one target: `satisfied` (`True`, `False`, or `None` for "could not decide") and an optional `reason` string, made by calling `assess`. The run sets the `target` it is about. |
+| Assessor (`Assessor`, the `assess` input) | The function a verifier call receives to make its verdict: `assess(satisfied, reason="")`. A verdict counts only in the call whose `assess` made it. |
 | Attempt | One step called for one target (a phase-scoped call records one attempt per target), recorded on `result.attempts`. |
 | Blocked | A step that never ran for a target because an earlier step for that target failed. Also a terminal value. |
 | Candidate | A text a step produced for a target. Each step with a `text` output makes a new candidate. |
@@ -49,6 +50,6 @@ Each term used in the graph SDK pages, defined once. Code names are given where 
 | Subject | The input ports a verifier's assessment is about, such as `subject=("text",)`. |
 | Target | A datum the workflow processes and may release. |
 | Terminal | Whether a target's steps ran: `success`, `failed`, `cancelled` or `blocked`. |
-| Verifier | An operation whose function returns an `Assessment`. Built with `Operation.verifier`. |
+| Verifier | An operation whose function reads `assess` and returns the `Assessment` it made. Built with `Operation.verifier`. |
 | Withheld | Not released. A target is withheld when it is not met, or when a dependency, output group member or record member is withheld. |
 | Workflow (`Workflow`) | An ordered sequence of operations and nested workflows, with the checks it requires. |

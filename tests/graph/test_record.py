@@ -216,7 +216,11 @@ def test_phase_scoped_record_seed_groups_declared_members() -> None:
 def test_record_seed_is_about_no_candidate() -> None:
     scope, (t,) = build("one")
     verifier = graph.Operation.verifier(
-        "v", lambda record: graph.Assessment(True), {"record": "record"}, checks=("c",), subject=("record",)
+        "v",
+        lambda record, assess: assess(True),
+        {"record": "record", "assess": "assessor"},
+        checks=("c",),
+        subject=("record",),
     )
     g = graph.ProtectionGraph(scope, (t,))
     exc = rejection(lambda: graph.prepare(g, graph.Workflow("w", (verifier,), requires=("c",))))

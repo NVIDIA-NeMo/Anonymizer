@@ -11,9 +11,8 @@ from typing import Any
 import pytest
 
 from anonymizer.engine.graph_core.authoring import (
-    DATUM,
+    ASSESSOR,
     TEXT,
-    Assessment,
     Dependency,
     GraphScope,
     Operation,
@@ -27,8 +26,8 @@ from anonymizer.engine.graph_core.kernel import GraphRejection
 # A target whose text contains "bad" is not met; every other target is met.
 CHECK = Operation.verifier(
     "check",
-    lambda text, target: Assessment("bad" not in text, target),
-    {"text": TEXT, "target": DATUM},
+    lambda text, assess: assess("bad" not in text),
+    {"text": TEXT, "assess": ASSESSOR},
     checks=("check",),
     subject=("text",),
 )

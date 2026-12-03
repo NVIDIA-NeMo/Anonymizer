@@ -33,7 +33,7 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.detect_step import resolve_positions
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
-from anonymizer.engine.graph_core.authoring import DATUM, TEXT, Assessment, Operation, Requests
+from anonymizer.engine.graph_core.authoring import Assessment, Assessor, Operation, Requests
 from anonymizer.engine.graph_core.observe import report_requests
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
@@ -74,13 +74,11 @@ class _Loop:
 
 
 def _verifier(seen: list[str]) -> Operation:
-    def assess(text: str, target: Any) -> Assessment:
+    def check(text: str, assess: Assessor) -> Assessment:
         seen.append(text)
-        return Assessment("BAD" not in text, target)
+        return assess("BAD" not in text)
 
-    return Operation.verifier(
-        "assess", assess, {"text": TEXT, "target": DATUM}, Requests.none(), ("assess",), ("text",)
-    )
+    return Operation.verifier("assess", check, None, Requests.none(), ("assess",), ("text",))
 
 
 _METRICS = {

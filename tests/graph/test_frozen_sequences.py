@@ -14,8 +14,8 @@ IDENTITY = graph.Operation("identity", lambda text: text)
 
 
 def verifier(name: str, passes: Any, checks: Any) -> graph.Operation:
-    return graph.Operation(name, lambda text, target: graph.Assessment(passes(target), target),
-                           {"text": "text", "target": "datum"}, {"assessment": "assessment"},
+    return graph.Operation(name, lambda text, target, assess: assess(passes(target)),
+                           {"text": "text", "target": "datum", "assess": "assessor"}, {"assessment": "assessment"},
                            checks=checks, subject=("text",))  # fmt: skip
 
 

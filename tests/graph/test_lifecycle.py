@@ -14,6 +14,7 @@ import pytest
 
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
+    Assessor,
     ContextScope,
     ContextSource,
     GraphScope,
@@ -45,14 +46,12 @@ def _nested(
         VAR.set("set-inside-inner")
         return (inner_fn or (lambda t: t.replace(NAME, "[NAME]")))(text)
 
-    def inner_verify(text: str, target: Any) -> Assessment:
+    def inner_verify(text: str, assess: Assessor) -> Assessment:
         calls.append(("verifier", text, threading.get_ident()))
         seen["verifier_var"] = VAR.get()
-        return Assessment(NAME not in text, target)
+        return assess(NAME not in text)
 
-    verifier = Operation.verifier(
-        "verifier", inner_verify, {"text": "text", "target": "datum"}, checks=("name",), subject=("text",)
-    )
+    verifier = Operation.verifier("verifier", inner_verify, checks=("name",), subject=("text",))
     inner_ops = (Operation("transform", inner_transform), verifier)
     inner = prepare(inner_g, Workflow("inner", inner_ops, requires=("name",)))
 
@@ -63,7 +62,7 @@ def _nested(
         return r.protected.get(ia, text)
 
     outer_g, (oa,) = graph("outer text")
-    check = Operation.verifier("check", lambda text: Assessment(text != "outer text"))
+    check = Operation.verifier("check", lambda text, assess: Assessment(text != "outer text"))
     VAR.set("caller-value")
     result = protect(prepare(outer_g, Workflow("outer", (Operation("outer", outer_op), check))))
     seen["caller_after"] = VAR.get()
@@ -244,13 +243,13 @@ def test_verifier_finding_keyed_to_another_target_does_not_qualify() -> None:
     g, (t1, t2) = graph("Alice one", "Bob two")
     swap = {t1: t2, t2: t2}  # the verifier for t1 returns its finding keyed to t2
 
-    def verify(text: str, target: Any) -> Assessment:
+    def verify(text: str, target: Any, assess: Assessor) -> Assessment:
         return Assessment(True, swap[target])
 
     r = run(
         g,
         Operation("transform", lambda text: text),
-        Operation.verifier("verify", verify, {"text": "text", "target": "datum"}),
+        Operation.verifier("verify", verify, {"text": "text", "target": "datum", "assess": "assessor"}),
     )
     assert "met" not in [r.outcome(t).qualification for t in (t1, t2)]
     assert not r.protected

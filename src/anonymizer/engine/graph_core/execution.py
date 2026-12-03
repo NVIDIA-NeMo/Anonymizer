@@ -9,7 +9,6 @@ Anonymizer owns identity, accounting and qualification here; the kernel owns top
 from __future__ import annotations
 
 import contextlib
-import copy
 import hashlib
 import secrets
 import sys
@@ -22,6 +21,7 @@ from typing import Any, Literal, SupportsIndex, cast
 
 from anonymizer.engine.graph_core import kernel as k
 from anonymizer.engine.graph_core.authoring import (
+    ASSESSOR,
     CONTEXT,
     DATUM,
     IDENTITIES,
@@ -29,6 +29,7 @@ from anonymizer.engine.graph_core.authoring import (
     RECORD,
     TEXT,
     Assessment,
+    Assessor,
     ContextSource,
     ContextView,
     Datum,
@@ -56,6 +57,7 @@ SEEDS = {
     "session": SESSION_VIEW,
     "identities": IDENTITIES,
     "record": RECORD,
+    "assess": ASSESSOR,
 }
 _SEAL_KEY = secrets.token_bytes(32)
 
@@ -195,7 +197,7 @@ def _covering(ops: tuple[tuple[str, Operation], ...], plan: k.Plan, final: int) 
 
     A candidate version is the index of the operation whose ``text`` output it is, or -1 for the source text. The
     seeds ``text``, ``source``, ``mentions`` and ``target`` derive from the source text; ``context``, ``session``,
-    ``identities`` and ``record`` from none.
+    ``identities``, ``record`` and ``assess`` from none.
     Interim rule: every output of a text-producing operation derives from the version it emits, so evidence it
     returns beside its text counts as about that text. Any other operation's outputs derive from all its inputs.
     """
@@ -203,7 +205,7 @@ def _covering(ops: tuple[tuple[str, Operation], ...], plan: k.Plan, final: int) 
     covering = set()
     for i, (name, op) in enumerate(ops):
         read = {
-            port: (frozenset() if port in ("context", "session", "identities", "record") else frozenset({-1}))
+            port: (frozenset() if port in ("context", "session", "identities", "record", "assess") else frozenset({-1}))
             if source.node is None
             else outputs[source.node][source.port]
             for port, source in plan.sources[i].items()
@@ -677,52 +679,56 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
                 "session": view,
                 "identities": tuple(identities.get(d, ())),
                 "record": g.record_of(d),
+                "assess": Assessor(d),
             }
         )
     state = k.initial_state(p.plan, seeds)
     for u in closed:
         k.apply(state, k.Closed(u, "binding_failed"))
-    plan, issued = _issuing(p.plan)
-    k.execute(plan, state, cancelled, _mention_review(p))
+    run = secrets.token_hex(8)
+    k.execute(_assessing(p, run), state, cancelled, _mention_review(p))
     with _measure("graph_reconcile", **_counts(p)) as m:
-        result = _reconcile(p, state, tuple(retrievals), issued)
+        result = _reconcile(p, state, tuple(retrievals), run)
         m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
     return replace(result, session_changes=_accept_decisions(p, state, result.consistent, session))
 
 
-def _issuing(plan: k.Plan) -> tuple[k.Plan, dict[tuple[Datum, int], Datum]]:
-    """The plan with every ``datum`` input replaced by a copy issued for this invocation and candidate version.
+def _assessing(p: PreparedProtection, run: str) -> k.Plan:
+    """The plan with each verifier handed the ``assess`` issued for this run and node, and its verdicts attributed.
 
-    A copy equals the datum it stands for, so lookups and attribution are unchanged, but it is a new object per
-    invocation and per version (the index of the last text operation before the reader, -1 for the source text).
-    Every ``datum`` input is reissued, whether it is the ``target`` seed or a datum an earlier step forwarded, so a
-    step always holds the copy for the candidate it reads. A verdict counts only if its ``target`` is the copy issued
-    for the candidate it covers, so a verdict kept from an earlier call cannot cover a later candidate. Returns the
-    plan to execute and the issued copies.
+    An issued ``Assessor`` carries a receipt ``(run, node)`` and a reference to its target, never the target's text.
+    A verdict it made comes back with no ``target``; the graph datum it references is filled in here, so a verdict
+    returned for another target keeps that target and breaks attribution.
     """
-    issued: dict[tuple[Datum, int], Datum] = {}
+    datums = {(d._scope, d._id): d for d in p.graph.targets}
 
-    def issue(d: Datum, version: int) -> Datum:
-        if (d, version) not in issued:
-            issued[d, version] = copy.copy(d)
-        return issued[d, version]
+    def attributed(a: Any) -> Any:
+        if isinstance(a, Assessment) and a.target is None and a._assessor is not None:
+            return replace(a, target=datums.get(a._assessor._target))
+        return a
 
-    def handing(node: k.Node, ports: list[str], version: int) -> k.Node:
+    def issuing(node: k.Node, index: int) -> k.Node:
+        phase = node.scope == "phase_scoped"
+
         def call(**inputs: Any) -> Any:
-            for port in ports:
-                d = inputs[port]
-                phase = node.scope == "phase_scoped"
-                inputs[port] = tuple(issue(t, version) for t in d) if phase else issue(d, version)
-            return node.impl(**inputs)
+            seed = inputs["assess"]
+            inputs["assess"] = tuple(a._issued(run, index) for a in seed) if phase else seed._issued(run, index)
+            raw = node.impl(**inputs)
+            if phase and isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                return [attributed(a) for a in raw]
+            return attributed(raw)
 
         return replace(node, impl=call)
 
-    nodes, version = [], -1
-    for node in plan.nodes:
-        ports = [port for port, kind in node.inputs.items() if kind == DATUM]
-        nodes.append(handing(node, ports, version) if ports else node)
-        version = len(nodes) - 1 if "text" in node.outputs else version
-    return replace(plan, nodes=tuple(nodes)), issued
+    return replace(
+        p.plan, nodes=tuple(issuing(n, i) if "assess" in n.inputs else n for i, n in enumerate(p.plan.nodes))
+    )
+
+
+def _fresh(a: Assessment, target: Datum, run: str, node: int) -> bool:
+    """Whether ``a`` was made by the ``assess`` issued to verifier ``node`` for ``target`` in run ``run``."""
+    issued = a._assessor
+    return issued is not None and issued._receipt == (run, node) and issued._target == (target._scope, target._id)
 
 
 def _acceptance_order(graph: ProtectionGraph) -> range:
@@ -817,17 +823,15 @@ def _reconcile(
     p: PreparedProtection,
     state: k.State,
     retrievals: tuple[Retrieval, ...],
-    issued: Mapping[tuple[Datum, int], Datum],
+    run: str,
 ) -> ProtectionResult:
     """Derive outcomes from the final state: terminal, qualification, then fixed-point release.
 
-    A covering verdict attributed to its target but not carrying the ``target`` issued for the final candidate
-    (see ``_issuing``) is stale: it counts as ``stale_assessment`` for a required check and as ``could_not_assess``
-    for an advisory one. Freshness is judged by identity: the assessment must hold the very issued object, so a
-    fresh verdict that was copied, pickled or built in another process is also reported stale, by design.
+    A covering verdict attributed to its target but not made by the ``assess`` its call received (see
+    ``_assessing``) is stale: it counts as ``stale_assessment`` for a required check and as ``could_not_assess`` for
+    an advisory one.
     """
     g = p.graph
-    final = -1 if p.final_text is None else p.final_text
     requires = p.workflow.requires
     checks_of = [[c for c in op.checks if c in requires] for _, op in p.workflow.flatten()]
     advisory_of = [[c for c in op.checks if c not in requires] for _, op in p.workflow.flatten()]
@@ -849,8 +853,6 @@ def _reconcile(
         # Unattributed, foreign or swapped evidence from any verifier destroys attribution.
         assessments = [v for out in row.outputs.values() for v in out.values() if isinstance(v, Assessment)]
         consistent = consistent and all(a.target == d for a in assessments)
-        expected = issued.get((d, final))
-        stale = lambda a: a.target == d and a.target is not expected
         found: list[Advisory] = []
         for i in sorted(p.covering_verifiers):
             a = row.outputs.get(i, {}).get("assessment")
@@ -858,7 +860,7 @@ def _reconcile(
                 continue
             status = "passed" if a.satisfied is True else "could_not_assess" if a.satisfied is None else "failed"
             cause = "" if status == "passed" else a.reason
-            if stale(a):
+            if a.target == d and not _fresh(a, d, run, i):
                 status, cause = "could_not_assess", "stale_assessment"
             found += [Advisory(c, p.names[i], status, cause) for c in advisory_of[i]]
         advice.append(tuple(found))
@@ -875,7 +877,7 @@ def _reconcile(
                     continue
                 name, checks = p.names[i], checks_of[i]
                 covered.update(checks)
-                if stale(a):
+                if a.target == d and not _fresh(a, d, run, i):
                     reasons += [Reason("stale_assessment", c, name) for c in checks]
                 elif a.satisfied is None:
                     reasons += [Reason("could_not_assess", c, name, a.reason) for c in checks]

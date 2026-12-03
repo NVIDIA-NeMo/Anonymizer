@@ -46,8 +46,8 @@ def replace_mentions(text: str, mentions: tuple[g.Mention, ...]) -> str:
     return text
 
 
-def no_email(text: str, target: g.Datum) -> g.Assessment:
-    return g.Assessment(EMAIL.search(text) is None, target, "email_present")
+def no_email(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess(EMAIL.search(text) is None, "email_present")
 
 
 scope = g.GraphScope()
@@ -60,7 +60,7 @@ workflow = g.Workflow(
         g.Operation("detect", find_emails, {"source": "text", "target": "datum"}, {"mentions": "mentions"}),
         g.Operation("replace", replace_mentions, {"text": "text", "mentions": "mentions"}),
         g.Operation.verifier(
-            "rescan", no_email, {"text": "text", "target": "datum"}, checks=("no_email",), subject=("text",)
+            "rescan", no_email, {"text": "text", "assess": "assessor"}, checks=("no_email",), subject=("text",)
         ),
     ),
     requires=("no_email",),

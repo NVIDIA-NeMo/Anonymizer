@@ -154,7 +154,7 @@ def _failing(error: Exception, *, verifier: bool) -> Workflow:
         raise error
 
     if verifier:
-        step = Operation.verifier("check", fail, {"text": TEXT, "target": DATUM})
+        step = Operation.verifier("check", fail)
     else:
         step = Operation("step", fail)
     return Workflow("w", (step,))
