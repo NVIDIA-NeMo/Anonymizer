@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -172,7 +172,10 @@ def format_cause(leftovers: Iterable[Leftover]) -> str:
 # character it came from), a segmentation step that says where a match may start or end, and a matcher. ``EXACT``
 # and ``FOLDED`` are two configurations of the same pipeline (``_PIPELINES``), not branches. Each step has a plain
 # form for keys (``text``, C-speed where ``unicodedata`` allows) and an aligned form for the texts searched
-# (``aligned``); ``test_value_matching`` checks that the two agree.
+# (``aligned``); ``test_value_matching`` checks that the two agree. ASCII text skips the aligned forms: there every
+# step but ``_CollapseWhitespace`` is the identity and casefolding is ``str.lower`` (``_Pipeline.views``), which
+# ``test_ascii_views_agree_with_the_aligned_steps`` checks over every ASCII character, so a step that changes
+# ASCII text fails that test until the shortcut accounts for it.
 
 _Chars = list[tuple[str, int]]  # each character with the index of its source character
 
@@ -367,8 +370,17 @@ class _Pipeline:
         if not self.normalizers and not self.fold_case:
             view = _View(text, range(len(text)), text)  # nothing to align
             return (view, view)
-        chars: _Chars = list(zip(text, range(len(text))))
         ascii_text = text.isascii()
+        if ascii_text:  # every step but whitespace collapsing is the identity, and casefold is lower: no per-char loop
+            cased = (
+                _collapsed_ascii(text)
+                if _CollapseWhitespace in self.normalizers
+                else _View(text, range(len(text)), text)
+            )
+            if not self.fold_case:
+                return (cased, cased)
+            return (cased, _View(cased.text.lower(), cased.origin, text))
+        chars: _Chars = list(zip(text, range(len(text))))
         for step in self.normalizers:
             if not (ascii_text and step.ascii_identity):
                 chars = step.aligned(chars)
@@ -380,6 +392,22 @@ class _Pipeline:
             return (cased, cased)
         folded = _casefold(chars)
         return (cased, _View("".join(c for c, _ in folded), [i for _, i in folded], text, breaks))
+
+
+_ASCII_RUN = regex.compile(r"[^\t\n\x0b\x0c\r\x1c-\x1f ]+")  # the ASCII characters ``str.isspace`` rejects
+
+
+def _collapsed_ascii(text: str) -> _View:
+    """``_CollapseWhitespace.aligned`` for ASCII text, run by run: each run of non-space characters keeps its indexes,
+    and the space between two runs takes the index of the character after it."""
+    parts: list[str] = []
+    origin: list[int] = []
+    for m in _ASCII_RUN.finditer(text):
+        if parts:
+            origin.append(m.start())
+        parts.append(m.group())
+        origin.extend(range(m.start(), m.end()))
+    return _View(" ".join(parts), origin, text)
 
 
 _PIPELINES = {
@@ -397,14 +425,29 @@ _JOINED_WORD = (
 )
 
 
+def _is_word_char(text: str, k: int) -> bool:
+    c = text[k]
+    return c.isalnum() if c.isascii() else _WORD_CHAR.match(text, k) is not None
+
+
+def _word_edges(text: str, start: int, end: int) -> bool:
+    """Whether ``text[start:end]`` is a whole word: ``(?<!_WORD)`` holds at ``start`` and ``(?!_JOINED_WORD)`` at
+    ``end``, tested on the neighbouring characters."""
+    if start > 0 and _is_word_char(text, start - 1):
+        return False
+    while end < len(text) and text[end] in _JOINERS:
+        end += 1
+    return end >= len(text) or not _is_word_char(text, end)
+
+
 @dataclass(frozen=True)
 class _Matcher:
     """One key as the pipeline matches it: in the cased view when ``cased``, else in the casefolded one; with a
-    ``pattern`` checking whole-word edges unless the key is in an unspaced script (a substring match)."""
+    ``whole_word`` check unless the key is in an unspaced script (a substring match)."""
 
     key: str
     cased: bool
-    pattern: Callable[[str, int], object] | None  # a compiled pattern's ``match``
+    whole_word: bool
 
     def spans(self, view: _View) -> Iterator[Span]:
         """Every match in ``view``, overlapping ones included, as a span of the original text. ``occurrences``
@@ -414,8 +457,8 @@ class _Matcher:
             end = pos + size
             if (
                 (
-                    self.pattern is None
-                    or self.pattern(text, pos)
+                    not self.whole_word
+                    or _word_edges(text, pos, end)
                     or (view.breaks and _word_edges_at_breaks(view, pos, end))
                 )
                 and _cluster_edge(text, pos)
@@ -434,10 +477,9 @@ def _compiled(keys: Iterable[str], pipeline: _Pipeline) -> dict[str, _Matcher]:
         cased = not pipeline.fold_case or _short_code(value)
         key = value if cased else value.casefold()
         if not (_unspaced(key[0]) and _unspaced(key[-1])):
-            pattern = regex.compile(f"(?<!{_WORD})" + regex.escape(key) + f"(?!{_JOINED_WORD})")
-            matchers[value] = _Matcher(key, cased, pattern.match)
+            matchers[value] = _Matcher(key, cased, True)
         elif len(key) >= 2:
-            matchers[value] = _Matcher(key, cased, None)
+            matchers[value] = _Matcher(key, cased, False)
     return matchers
 
 

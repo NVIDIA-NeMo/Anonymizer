@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``count_values`` matches as the per-call rule does, and the Replace check compiles each value once per call."""
+"""``count_values`` matches as the per-call rule does, and the Replace check compiles no pattern per value."""
 
 from __future__ import annotations
 
@@ -271,8 +271,9 @@ def test_the_bound_and_the_kept_undetected_value(output: str, over_bound: bool, 
 
 
 @pytest.mark.parametrize("n", [5, 60])
-def test_no_original_check_compiles_each_value_once(monkeypatch: pytest.MonkeyPatch, n: int) -> None:
-    """``n`` distinct names, each replaced: the check builds each name's pattern once."""
+def test_no_original_check_compiles_no_pattern_per_value(monkeypatch: pytest.MonkeyPatch, n: int) -> None:
+    """``n`` distinct names, each replaced: the check compiles no pattern for any name (word edges are checked in
+    place), so its cost does not grow with a regex compile per value."""
     calls = {"escape": 0, "compile": 0}
 
     def counted(name: str) -> Callable[..., Any]:
@@ -303,7 +304,7 @@ def test_no_original_check_compiles_each_value_once(monkeypatch: pytest.MonkeyPa
     assessment = _verify_no_original(text, source, mentions, target)
 
     assert (assessment.satisfied, assessment.reason) == (True, "")
-    assert calls == {"escape": n, "compile": n}
+    assert calls == {"escape": 0, "compile": 0}
 
 
 @pytest.mark.parametrize(
@@ -659,3 +660,41 @@ def test_a_break_relaxes_only_the_edge_it_stands_at(source: str, folded: int) ->
     """A dropped zero-width space separates words only where it stood: one elsewhere in the text does not make a
     joiner followed by a letter a word edge."""
     assert count_values(source, [], "", ["Alice"], mode=MatchMode.FOLDED)[0].in_source == folded
+
+
+def test_ascii_views_agree_with_the_aligned_steps() -> None:
+    """The ASCII fast path in ``_Pipeline.views`` gives the text and source indexes the aligned steps give, over every
+    ASCII character, so a step that changes ASCII text fails here until the fast path accounts for it."""
+    rng = random.Random(1203)
+    pipeline = value_matching._PIPELINES[MatchMode.FOLDED]
+    alphabet = [chr(i) for i in range(128)]
+    for _ in range(10_000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 14)))
+        chars = list(zip(text, range(len(text))))
+        for step in pipeline.normalizers:
+            chars = step.aligned(chars)
+        folded = value_matching._casefold(chars)
+        assert _mapped(text) == (
+            ("".join(c for c, _ in chars), [i for _, i in chars]),
+            ("".join(c for c, _ in folded), [i for _, i in folded]),
+        ), repr(text)
+
+
+def test_word_edges_agree_with_the_word_pattern() -> None:
+    """``_word_edges``, checked in place, accepts a candidate exactly when ``(?<!_WORD)key(?!_JOINED_WORD)`` matches
+    there, next to joiners, variation selectors, marks, digits and letters of several scripts."""
+    rng = random.Random(1204)
+    pool = [*"aA1_ .-'ß²", "\u200d", "\ufe0e", "\ufe0f", "\u0301", "\u0903", "\u093f", "\u0660", "\u2160", "\u4e00"]
+    checked = 0
+    for _ in range(20_000):
+        key = "".join(rng.choice(pool) for _ in range(rng.randint(1, 3)))
+        text = "".join(rng.choice(pool) for _ in range(rng.randint(0, 5)))
+        text += key + "".join(rng.choice(pool) for _ in range(rng.randint(0, 5)))
+        pattern = regex.compile(
+            f"(?<!{value_matching._WORD})" + regex.escape(key) + f"(?!{value_matching._JOINED_WORD})"
+        )
+        for start in value_matching.occurrences(text, key):
+            checked += 1
+            expected = pattern.match(text, start) is not None
+            assert value_matching._word_edges(text, start, start + len(key)) == expected, (key, text, start)
+    assert checked > 20_000
