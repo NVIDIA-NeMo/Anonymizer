@@ -42,6 +42,8 @@ True ('names_removed',) ('text',)
 Rules for the `Assessment`:
 
 - `satisfied` is `True` (passed), `False` (failed) or `None` (could not decide, for example the checker was down).
+  Any other value, such as `numpy.bool_(True)` or `1`, makes `assess` raise `TypeError`, and the target fails
+  with `raised`. Convert with `bool(...)` first.
 - Make the verdict with `assess(satisfied, reason)`, using the `assess` of the same call. Every verifier declares
   the input `"assess": "assessor"`; `Operation.verifier` refuses one that does not (`verifier_ports`).
 - A verdict counts only in the call whose `assess` made it. One kept from an earlier run, made by another verifier

@@ -443,7 +443,8 @@ class Assessor:
     It holds a reference to its target and a receipt for the run and verifier, never the target's text, so it can be
     pickled to a worker process. A verdict it makes counts only in the call it was issued for. Outside a run,
     ``Assessor(target)`` builds one for testing a verifier function; its verdicts have no ``target`` until a run
-    attributes them, and never count in a run.
+    attributes them, and never count in a run. ``satisfied`` must be exactly ``True``, ``False`` or ``None``; any
+    other value, ``numpy.bool_`` and ``1`` included, raises ``TypeError``.
     """
 
     _target: tuple[str, str] = field(repr=False)
@@ -454,6 +455,12 @@ class Assessor:
         object.__setattr__(self, "_receipt", None)
 
     def __call__(self, satisfied: bool | None, reason: str = "") -> Assessment:
+        # Reconciliation passes only ``satisfied is True``, so a truthy non-bool (np.bool_, 1, "yes") would fail
+        # silently; raising makes the verifier call fail with this message instead.
+        if not (satisfied is None or type(satisfied) is bool):
+            kind = type(satisfied)
+            name = kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
+            raise TypeError(f"assess: satisfied must be True, False or None; got {name} {satisfied!r}")
         return Assessment(satisfied, None, reason, self)
 
     def _issued(self, run: str, node: int) -> Assessor:

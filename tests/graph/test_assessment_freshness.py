@@ -11,6 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
+import numpy as np
 import pytest
 
 import anonymizer.graph as graph
@@ -343,3 +344,32 @@ def test_reused_failed_and_worker_verdicts_by_row() -> None:
     ]
     assert result.protected == {targets[2]: "HELLO"}
     assert result.consistent
+
+
+@pytest.mark.parametrize(
+    ("satisfied", "qualification", "reasons"),
+    [
+        (True, "met", ()),
+        (False, "not_met", (graph.Reason("failed", "no_name", "check", "name_present"),)),
+        (None, "not_met", (graph.Reason("could_not_assess", "no_name", "check", "name_present"),)),
+        (np.bool_(True), "not_met", (graph.Reason("raised"),)),
+        (1, "not_met", (graph.Reason("raised"),)),
+        ("yes", "not_met", (graph.Reason("raised"),)),
+    ],
+    ids=["True", "False", "None", "np.bool_", "int-1", "str"],
+)
+def test_assess_accepts_only_bool_or_none(
+    satisfied: Any, qualification: str, reasons: tuple[graph.Reason, ...]
+) -> None:
+    """Reconciliation passes only ``satisfied is True``, so ``assess`` raises on a truthy non-bool instead of letting
+    it count as a silent ``failed``."""
+    rig = Rig()
+    rig.verdict = lambda assess: assess(satisfied, "name_present")
+    outcome = rig.run("[NAME] wrote this.").outcome(rig.target)
+    assert (outcome.qualification, outcome.reasons) == (qualification, reasons)
+    raised = reasons == (graph.Reason("raised"),)
+    assert outcome.terminal == ("failed" if raised else "success")
+    if raised:
+        assert isinstance(outcome.error, TypeError)
+        kind = {np.bool_: "numpy.bool", int: "int", str: "str"}[type(satisfied)]
+        assert str(outcome.error) == (f"assess: satisfied must be True, False or None; got {kind} {satisfied!r}")

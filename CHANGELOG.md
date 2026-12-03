@@ -751,7 +751,11 @@ holds a reference to its target, not the target's text. `Assessor` is a new publ
 
 `Anonymizer.evaluate()` reports the same advisories as before; the graph run now decides whether each judge's verdict
 counts.
+
+`assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
+`TypeError`, so the verifier call fails with `raised` and that message. Before, such a value was reported as a
+`failed` check, because only `satisfied is True` passes.
 - What to do: in each custom verifier, replace the `"target": "datum"` input with `"assess": "assessor"` (or add it)
   and return `assess(ok, reason)` instead of `Assessment(ok, target, reason)`. A phase-scoped verifier receives a
   tuple and returns `[a(ok) for a, ok in zip(assess, oks)]`. To call a verifier function outside a run, pass
-  `Assessor(target)`.
+  `Assessor(target)`. Pass `bool(...)` to `assess` when the verdict comes from numpy or pandas.
