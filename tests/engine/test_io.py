@@ -586,6 +586,20 @@ def test_read_input_empty_parquet_returns_empty(tmp_path: Path) -> None:
     assert COL_TEXT in result.dataframe.columns
 
 
+@pytest.mark.parametrize("column", [f"{COL_REWRITTEN_TEXT}__iteration_0", f"{COL_REWRITTEN_TEXT}__iteration_12"])
+def test_read_input_reserves_combined_rewrite_round_columns(tmp_path: Path, column: str) -> None:
+    inp = _write_input(pd.DataFrame({"bio": ["text"], column: ["note"]}), tmp_path, text_column="bio")
+    with pytest.raises(InvalidInputError, match="reserved internal column") as excinfo:
+        read_input(inp)
+    assert column in str(excinfo.value)
+
+
+def test_read_input_keeps_a_round_like_name_without_a_round_number(tmp_path: Path) -> None:
+    column = f"{COL_REWRITTEN_TEXT}__iteration_notes"
+    inp = _write_input(pd.DataFrame({"bio": ["text"], column: ["note"]}), tmp_path, text_column="bio")
+    assert column in read_input(inp).dataframe.columns
+
+
 def test_read_input_uses_the_id_column_as_the_record_id(tmp_path: Path) -> None:
     inp = _write_input(pd.DataFrame({"doc_id": [7, 3], "text": ["a", "b"]}), tmp_path, id_column="doc_id")
     resolved = read_input(inp)

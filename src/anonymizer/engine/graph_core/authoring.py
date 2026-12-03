@@ -12,10 +12,11 @@ import copy
 import secrets
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
 
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.engine.graph_core.kernel import GraphRejection, components, register_kind
 from anonymizer.engine.graph_core.session import SubjectKey
 
 TEXT = register_kind("text", lambda v: isinstance(v, str), lambda v: len(v.encode("utf-8")))
@@ -329,20 +330,13 @@ class ProtectionGraph:
                     second = (i.end, i.subject)
 
     def _check_acyclic(self) -> None:
-        """Iterative topological sort: a target left with an unsatisfied dependency lies on a cycle."""
-        edges: dict[Datum, list[Datum]] = {}
-        waiting = dict.fromkeys(self.targets, 0)
+        sorter: TopologicalSorter[Datum] = TopologicalSorter()
         for dep in self.dependencies:
-            edges.setdefault(dep.dependent, []).append(dep.on)
-            waiting[dep.on] += 1
-        ready = [d for d, n in waiting.items() if n == 0]
-        for d in ready:  # grows while iterating
-            for on in edges.get(d, ()):
-                waiting[on] -= 1
-                if waiting[on] == 0:
-                    ready.append(on)
-        if len(ready) != len(waiting):
-            raise GraphRejection("dependency_cycle")
+            sorter.add(dep.dependent, dep.on)
+        try:
+            sorter.prepare()
+        except CycleError:
+            raise GraphRejection("dependency_cycle") from None
 
     def _check_records(self, targets: set[Datum]) -> None:
         if not isinstance(self.records, tuple):
@@ -379,6 +373,28 @@ class ProtectionGraph:
     def all_records(self) -> tuple[Record, ...]:
         """Every target's Record once, ordered by each Record's earliest target."""
         return tuple(dict.fromkeys(self._record_of[d] for d in self.targets))
+
+    def release_units(self, partial: bool) -> tuple[tuple[Datum, ...], ...]:
+        """The all-or-none release units: the output groups, merged with every declared Record of two or more members.
+
+        Under partial release the output groups alone. Otherwise groups and Records that share a target merge into
+        one unit (a flat partition). A group that touches no multi-member Record keeps its members and its position;
+        a merged unit lists its members in target order. The graph's own declarations are not changed.
+        """
+        groups = [grp.members for grp in self.groups]
+        records = [r.members for r in self.records if len(r.members) > 1]
+        if partial or not records:
+            return tuple(groups)
+        # Groups are disjoint among themselves and so are Records, so a unit is a connected component of the two.
+        sets = groups + records
+        order = {d: n for n, d in enumerate(self.targets)}
+        units: list[tuple[Datum, ...]] = []
+        for component in components(sets):
+            if len(component) == 1 and component[0] < len(groups):
+                units.append(groups[component[0]])  # an untouched group keeps its declared member order
+            else:
+                units.append(tuple(sorted({m for i in component for m in sets[i]}, key=order.__getitem__)))
+        return tuple(units)
 
 
 # ---------------------------------------------------------------- operations and workflows
