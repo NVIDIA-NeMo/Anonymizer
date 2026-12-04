@@ -319,7 +319,7 @@ def test_a_value_that_is_not_a_mapping_where_the_file_needs_one_is_refused(
     assert line == f"Error: {config_path}: {where}: expected a mapping"
 
 
-@pytest.mark.parametrize("spelling", ["Key", "KEY"])
+@pytest.mark.parametrize("spelling", ["Key", "KEY", "key "])
 def test_a_case_variant_of_the_key_is_the_key(
     csv_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], spelling: str
 ) -> None:
