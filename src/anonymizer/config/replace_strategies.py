@@ -186,6 +186,11 @@ _UNENCODABLE_KEY = _RejectedKey("key must be text that encodes as UTF-8")
 _NOT_A_STRING_KEY = _RejectedKey("key must be a string")
 
 
+def names_the_key(name: object) -> bool:
+    """Whether a field name is a spelling of Hash's ``key``: any case, with or without surrounding whitespace."""
+    return isinstance(name, str) and name.strip().casefold() == "key"
+
+
 class Hash(ReplaceMethodBase):
     """Replace each entity with a keyed hash token (HMAC-SHA256 of the case- and whitespace-folded text)."""
 
@@ -219,7 +224,7 @@ class Hash(ReplaceMethodBase):
         key = data.get("key")
         if key is None:
             # Never raised here: a model-level error carries the whole input, and a mis-cased field holds the key.
-            miscased = [name for name in data if isinstance(name, str) and name.strip().casefold() == "key"]
+            miscased = [name for name in data if names_the_key(name)]
             hint = " The field is spelled `key`." if [n for n in miscased if n != "key"] else ""
             kept = {name: value for name, value in data.items() if name not in miscased}
             return {**kept, "key": _RejectedKey(HASH_KEY_REQUIRED_MESSAGE + hint)}

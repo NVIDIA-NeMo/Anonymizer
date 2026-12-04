@@ -26,7 +26,7 @@ from yaml.parser import ParserError
 from yaml.scanner import ScannerError
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect
-from anonymizer.config.replace_strategies import HASH_KEY_ENV
+from anonymizer.config.replace_strategies import HASH_KEY_ENV, names_the_key
 from anonymizer.interface.cli.errors import Arguments, _describe, _flag_after_parse
 from anonymizer.interface.cli.params import MODES, RunOptions, env_only
 from anonymizer.interface.errors import InvalidConfigError
@@ -181,9 +181,9 @@ def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> P
         raise InvalidConfigError(f"{path}: {section}: expected a mapping")
     if section == "replace" and body:
         # A dump writes the key as null (a result's keyless copy) or masked ("**********"); neither is a key.
-        for name in [name for name in body if str(name).lower() == "key" and _no_key(body[name])]:
+        for name in [name for name in body if names_the_key(name) and _no_key(body[name])]:
             del body[name]
-        if any(str(key).lower() == "key" for key in body):
+        if any(names_the_key(name) for name in body):
             raise InvalidConfigError(
                 f"{path}: replace.key is not read from a file; set {HASH_KEY_ENV} instead and remove the key from the "
                 "file"
