@@ -12,14 +12,15 @@ v1.0.0 may break compatibility with v0.6.0. Each entry says what changed, where 
 ### Configuration
 
 **Config models are immutable.** `AnonymizerConfig`, `Detect`, `Rewrite`, `PrivacyGoal`, `Substitute`, `Redact`,
-`Annotate`, `Hash`, `RegexLimits`, `BuiltinRegex`, `RegexRule` and `DetectionScope` are frozen: assigning a field raises a `ValidationError`, and the
-error does not repeat the assigned value. v0.6.0 accepted the assignment. The models are hashable and pickle as before.
+`Annotate`, `Hash`, `RegexLimits`, `BuiltinRegex` and `RegexRule` are frozen: assigning a field raises a
+`ValidationError`, and the error does not repeat the assigned value. v0.6.0 accepted the assignment. The models still
+pickle.
 - What to do: build a new model, or use `model_copy(update={...})`.
 - Changed in: #407.
 
 **Unknown config keys are rejected.** `AnonymizerConfig` and every model inside it, `AnonymizerInput`,
 `TextRecordsInput` and `EvaluateConfig` raise a `ValidationError` that names a misspelled or removed key. v0.6.0
-ignored it. `TextRecord` still ignores extra keys, so records can carry other fields.
+ignored it everywhere except in `RegexLimits`, `BuiltinRegex` and `RegexRule`. `TextRecord` still ignores extra keys, so records can carry other fields.
 - What to do: remove or correct the key the error names.
 - Changed in: #407.
 
