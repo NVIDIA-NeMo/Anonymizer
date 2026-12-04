@@ -324,3 +324,41 @@ def test_privacy_column_marks_nothing_when_no_response_was_used(
     row = _marker(monkeypatch, reply, text)
     assert row[COL_PRIVACY_QA_REANSWER] is None
     assert row[COL_PRIVACY_ITEMS_OMITTED] is None
+
+
+class _ScriptedModel:
+    """Answers each request with the next reply, parsed by the column's parser; records each prompt."""
+
+    def __init__(self, *replies: list[dict[str, Any]]) -> None:
+        self._replies = list(replies)
+        self.prompts: list[str] = []
+
+    async def agenerate(self, *, prompt: str, parser: Any, **_: Any) -> Any:
+        self.prompts.append(prompt)
+        return parser(json.dumps({"answers": self._replies.pop(0)})), []
+
+
+def _ask_privacy(model: _ScriptedModel) -> dict[str, Any]:
+    column = evaluate._make_privacy_reanswer_column("evaluator")
+    row = {COL_PRIVACY_QA: _TWO_ITEMS, COL_REWRITTEN_TEXT: "A rewrite."}
+    return asyncio.run(column(row, None, {"evaluator": model}))
+
+
+@pytest.mark.parametrize("unanswered", [[_answer(1)], [_answer(1), _answer(2, None)]], ids=["omitted", "null-answer"])
+def test_privacy_column_asks_an_unanswered_question_again(unanswered: list[dict[str, Any]]) -> None:
+    model = _ScriptedModel(unanswered, [{**_answer(2), "reason": "Asked again."}])
+    row = _ask_privacy(model)
+    assert row[COL_PRIVACY_ITEMS_OMITTED] is False
+    assert [(a["id"], a["answer"]) for a in row[COL_PRIVACY_QA_REANSWER]["answers"]] == [(1, "no"), (2, "no")]
+    assert row[COL_PRIVACY_QA_REANSWER]["answers"][1]["reason"] == "Asked again."
+    assert len(model.prompts) == 2
+    # The second request asks only the unanswered id.
+    assert '"id": 2' in model.prompts[1] and '"id": 1' not in model.prompts[1]
+
+
+def test_privacy_column_asks_again_once() -> None:
+    model = _ScriptedModel([_answer(1)], [], [_answer(2)])
+    row = _ask_privacy(model)
+    assert row[COL_PRIVACY_ITEMS_OMITTED] is True
+    assert [a["answer"] for a in row[COL_PRIVACY_QA_REANSWER]["answers"]] == ["no", "yes"]
+    assert len(model.prompts) == 2
