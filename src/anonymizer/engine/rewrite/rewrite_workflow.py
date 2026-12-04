@@ -505,19 +505,6 @@ def _flag_review(
     frame[COL_NEEDS_HUMAN_REVIEW] = pd.Series(review, index=frame.index, dtype=dtype)
 
 
-def _withhold_unassessed(frame: pd.DataFrame) -> None:
-    """Null the rewritten text of rows whose privacy evaluation had no usable response.
-
-    The final checks have already run on the text and could not assess it; without a privacy verdict it is not
-    released. Rows whose text is already null are left alone (see ``_withhold_rewritten_text`` on null columns).
-    """
-    if COL_PRIVACY_QA_REANSWER not in frame.columns:
-        return
-    unassessed = frame[COL_PRIVACY_QA_REANSWER].map(no_response).astype(bool) & frame[COL_REWRITTEN_TEXT].notna()
-    if unassessed.any():
-        frame.loc[unassessed, COL_REWRITTEN_TEXT] = None
-
-
 # A failed ``replacements_applied`` check is withheld like a privacy check: the output keeps a value the row was told
 # to replace beyond the bound. A check that could not assess (no usable disposition) is not withheld here.
 _PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replacements_applied"})
@@ -525,42 +512,43 @@ _PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replaceme
 _REWRITE_REPEATS = missed_repeat("rewrite", "builtin")
 
 
-def _withhold_failed_repairs(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:
-    """Null the rewritten text of rows whose final candidate fails a privacy check or ``replacements_applied``,
-    repaired or not.
+def _withhold(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:
+    """Null the rewritten text of rows whose final candidate is not released, after the final checks and the summary.
 
-    Their outcome is already ``not_met`` and flagged; the failing candidate is not released, whether the repair loop
-    ran out of rounds, the preset does not send the row to repair, or ``max_repair_iterations`` is 0. Call it after
-    the summary, which counts a repaired row without text as an unparsed repair.
+    A row is withheld when its privacy evaluation had no usable response (no privacy verdict), its final candidate
+    fails a privacy check or ``replacements_applied``, repaired or not (whether the repair loop ran out of rounds, the
+    preset does not send the row to repair, or ``max_repair_iterations`` is 0), or its final privacy evaluation left a
+    question unanswered (``privacy_coverage`` could not assess). An omission in an earlier round does not count
+    against a repaired candidate whose own evaluation is complete. Rows whose text is already null are left alone (see
+    ``_withhold_rewritten_text`` on null columns).
     """
-    failed = [
+    unassessed = (
+        frame[COL_PRIVACY_QA_REANSWER].map(no_response).astype(bool)
+        if COL_PRIVACY_QA_REANSWER in frame.columns
+        else pd.Series(False, index=frame.index)
+    )
+    not_released = [
         any(
-            reason.code == "failed" and reason.check in _PRIVACY_CHECKS
+            (reason.code == "failed" and reason.check in _PRIVACY_CHECKS)
+            or (reason.code == "could_not_assess" and reason.check == "privacy_coverage")
             for reason in result.outcome(target_of[record[ROW_ORDER_COL]]).reasons
         )
         for record in frame.to_dict("records")
     ]
-    withheld = pd.Series(failed, index=frame.index, dtype=bool) & frame[COL_REWRITTEN_TEXT].notna()
+    withheld = (unassessed | pd.Series(not_released, index=frame.index, dtype=bool)) & frame[COL_REWRITTEN_TEXT].notna()
     if withheld.any():
         frame.loc[withheld, COL_REWRITTEN_TEXT] = None
 
 
-def _withhold_incomplete(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:
-    """Null the rewritten text of rows whose final privacy evaluation left a question unanswered.
-
-    Their outcome is ``not_met`` with ``privacy_coverage`` unassessed, and flagged. An omission in an earlier round
-    does not count against a repaired candidate whose own evaluation is complete.
-    """
-    incomplete = [
-        any(
-            reason.code == "could_not_assess" and reason.check == "privacy_coverage"
-            for reason in result.outcome(target_of[record[ROW_ORDER_COL]]).reasons
-        )
-        for record in frame.to_dict("records")
-    ]
-    withheld = pd.Series(incomplete, index=frame.index, dtype=bool) & frame[COL_REWRITTEN_TEXT].notna()
-    if withheld.any():
-        frame.loc[withheld, COL_REWRITTEN_TEXT] = None
+def _finish_rows(
+    frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum], evaluation: EvaluationCriteria
+) -> None:
+    """Flag, summarize and withhold the model-route rows after the final checks: ``_flag_review``, the kept-row
+    summary, ``_withhold``, then a withheld or missing text as ``None``."""
+    _flag_review(frame, result, target_of, evaluation)
+    warn_kept_without_response(frame)
+    _withhold(frame, result, target_of)
+    _none_for_missing_text(frame)
 
 
 def _none_for_missing_text(frame: pd.DataFrame) -> None:
@@ -606,12 +594,7 @@ def _rewrite_lowered(
 
     result = _protect_rewrite(graph, rewrite, evaluation)
     frame = rows.frame
-    _flag_review(frame, result, target_of, evaluation)
-    warn_kept_without_response(frame)
-    _withhold_unassessed(frame)
-    _withhold_failed_repairs(frame, result, target_of)
-    _withhold_incomplete(frame, result, target_of)
-    _none_for_missing_text(frame)
+    _finish_rows(frame, result, target_of, evaluation)
     _apply_passthrough_defaults(passthrough_rows)
     return RewriteResult(
         dataframe=merge_and_reorder(frame, passthrough_rows),
@@ -759,12 +742,7 @@ class RewriteWorkflow:
             output = merge_and_reorder(passthrough_rows)
         else:
             target_of = dict(enumerate(state.owners))
-            _flag_review(frame, result, target_of, evaluation)
-            warn_kept_without_response(frame)
-            _withhold_unassessed(frame)
-            _withhold_failed_repairs(frame, result, target_of)
-            _withhold_incomplete(frame, result, target_of)
-            _none_for_missing_text(frame)
+            _finish_rows(frame, result, target_of, evaluation)
             output = merge_and_reorder(frame, passthrough_rows)
         record_stage(
             stage,
