@@ -37,6 +37,7 @@ from anonymizer.engine.constants import (
     COL_REPLACEMENT_MAP,
     COL_REPLACEMENT_MAP_SOURCE,
     COL_TEXT,
+    RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
@@ -58,7 +59,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult
-from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Session, SessionView
+from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Decision, Session, SessionView
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import (
     call_on_empty_input,
@@ -66,9 +67,10 @@ from anonymizer.engine.ndd.backend import (
     register_plain_kind,
     run_invocation,
 )
-from anonymizer.engine.protection_policy import ReviewFlag, missed_repeat
+from anonymizer.engine.protection_policy import FailureReason, FailureStep, ReviewFlag, missed_repeat
 from anonymizer.engine.replace.llm_replace_workflow import (
     REPLACEMENT_MAP_SOURCE_LLM,
+    LlmReplaceResult,
     LlmReplaceWorkflow,
     placeholder_in_text,
 )
@@ -154,6 +156,30 @@ def _flag_placeholders(output_df: pd.DataFrame) -> None:
     ]
 
 
+def _unrepeated(result: LlmReplaceResult) -> tuple[pd.DataFrame, Sequence[tuple[Decision, ...]]]:
+    """``result``'s rows and decisions less every row whose record id repeats, when rows are placed by id: such a
+    row cannot be told from its copy, so its record gets no map and fails as unanswered."""
+    frame = result.dataframe
+    if result.source_positions is not None or RECORD_ID_COLUMN not in frame.columns:
+        return frame, result.decisions
+    ids = frame[RECORD_ID_COLUMN].astype(str).tolist()
+    counts = Counter(ids)
+    keep = [row for row, record_id in enumerate(ids) if counts[record_id] == 1]
+    if len(keep) == len(ids):
+        return frame, result.decisions
+    return frame.iloc[keep].reset_index(drop=True), [result.decisions[row] for row in keep] if result.decisions else ()
+
+
+def _unanswered(source: pd.DataFrame, positions: Sequence[int], failed: list[FailedRecord]) -> list[FailedRecord]:
+    """A ``dropped_output`` failure at the map step for each ``source`` record that no placed row answers and no
+    failure names."""
+    if RECORD_ID_COLUMN not in source.columns:
+        return []
+    ids = [str(i) for i in source[RECORD_ID_COLUMN]]
+    named = {f.record_id for f in failed} | {ids[p] for p in positions}
+    return [FailedRecord(i, FailureStep.SUBSTITUTE_MAP, FailureReason.DROPPED_OUTPUT) for i in ids if i not in named]
+
+
 def _substitute_map_step(
     llm_workflow: LlmReplaceWorkflow,
     replace_method: Substitute,
@@ -178,21 +204,21 @@ def _substitute_map_step(
         # exactly as before. ``consistency="session"`` arrives as that view, which the Anonymizer resolves in
         # preflight, so the fold reads no public consistency value.
         stable: dict[str, Any] = {"session": session[0]} if session and session[0].mode.stable_replacements else {}
+        # The map workflow gets a copy: rows are placed by id against ``source``, which it cannot reorder or drop.
         result = llm_workflow.generate_validated_maps(
-            source,
+            source.copy(),
             instructions=replace_method.instructions,
             **stable,
             **map_arguments,
         )
         failures.extend(result.failed_records)
         placeholders.update(result.placeholder_counts)
-        positions = resolve_source_positions(source, result.dataframe, result.source_positions)
-        maps = (
-            result.dataframe[COL_REPLACEMENT_MAP]
-            if COL_REPLACEMENT_MAP in result.dataframe.columns
-            else repeat({}, len(positions))
-        )
-        decisions = result.decisions or repeat((), len(positions))
+        returned, decisions = _unrepeated(result)
+        positions = resolve_source_positions(source, returned, result.source_positions)
+        if map_arguments.get("preview_num_records") is None:  # a preview answers only its first rows
+            failures.extend(_unanswered(source, positions, result.failed_records))
+        maps = returned[COL_REPLACEMENT_MAP] if COL_REPLACEMENT_MAP in returned.columns else repeat({}, len(positions))
+        decisions = decisions or repeat((), len(positions))
         entries = [
             {"replacement_map": {"replacements": [dict(vars(r)) for r in _parse_replacements(rmap)]}, "decisions": d}
             for rmap, d in zip(maps, decisions)

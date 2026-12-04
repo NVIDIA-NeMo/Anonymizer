@@ -1172,8 +1172,9 @@ class Anonymizer:
         )
 
         def detect(frame: pd.DataFrame) -> EntityDetectionResult:
+            # The workflow gets a copy: its rows are placed by record id against ``frame``, which it cannot change.
             returned: object = self._detection_workflow.run(
-                frame,
+                frame.copy(),
                 model_configs=self._model_configs,
                 selected_models=self._selected_models.detection,
                 **detection_options,

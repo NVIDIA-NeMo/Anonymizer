@@ -793,3 +793,12 @@ and the error for a malformed local GLiNER entity, no longer include the input v
 alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file) was quoted in the error. The error
 still names the file, line and column.
 - What to do: nothing; open the file at the line and column given.
+
+**A custom detector or map workflow can no longer move results between records.** `run()` and `preview()` pass a
+`detection_workflow` and a caller's `LlmReplaceWorkflow.generate_validated_maps` a copy of their input frame, and place
+what they return by record id against the frame as it was before the call. A workflow that sorted, dropped or
+overwrote rows of the frame in place could put one record's spans or replacement map on another record, or lose a
+record without a failure. A record the workflow does not answer now fails with `dropped_output` at its step
+(`detect` or `substitute-map`), and a record answered by more than one map row fails the same way.
+- What to do: return results named by record id; do not rely on changes made to the input frame. The copy costs one
+  extra copy of the input frame's columns per call.
