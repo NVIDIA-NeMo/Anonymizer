@@ -826,3 +826,9 @@ generated record id hashed each row with its index label, so two equal rows unde
 file saved with a repeated index) shared an id, and a custom replacement runner's result dropped both as
 `unplaced_output`. The id now hashes the row's position; ids on a default `RangeIndex` are unchanged.
 - What to do: nothing; set `id_column` to name records yourself.
+
+**A text column named like an internal column is renamed.** A CSV or Parquet text column named like a column the
+pipeline uses internally, such as `_replacement_application`, made `run()` and `preview()` fail with an
+`AttributeError`. The text column is now renamed with the `__input` suffix, like a column that carries an output
+column's name, and the output columns are named after the renamed column.
+- What to do: read the output columns under `<name>__input`, or rename the text column.

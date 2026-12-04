@@ -153,6 +153,9 @@ def _resolve_output_column_collisions(
 
         candidate_outputs: set[str] = {f"{resolved_text_column}{suffix}" for suffix in _OUTPUT_COLUMN_SUFFIXES}
         candidate_outputs.update(_STATIC_OUTPUT_COLUMNS)
+        # A text column named like an internal column (other than the internal text name) would come back beside it.
+        if resolved_text_column != COL_TEXT and is_reserved_column(resolved_text_column):
+            candidate_outputs.add(resolved_text_column)
 
         new_collisions = sorted(name for name in candidate_outputs if name in effective_columns)
         if not new_collisions:
