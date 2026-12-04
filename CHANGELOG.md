@@ -844,3 +844,8 @@ in the provider's or the model's `extra_body` in place of `inference_parameters.
 response limit, and named the limit in a cut-off failure, from `inference_parameters.max_tokens` alone. A valid
 response longer than that smaller limit failed as unparseable. Both now use the value the request carries.
 - What to do: nothing.
+
+**Entity validation stops sending a row's queued requests after one fails.** When one validation request for a row
+failed (for example with an invalid API key), the row's other queued requests were still sent before the row was
+dropped. Requests already in flight finish; queued ones are no longer sent.
+- What to do: nothing; a failing provider now receives fewer requests.
