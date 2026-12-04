@@ -802,3 +802,9 @@ record without a failure. A record the workflow does not answer now fails with `
 (`detect` or `substitute-map`), and a record answered by more than one map row fails the same way.
 - What to do: return results named by record id; do not rely on changes made to the input frame. The copy costs one
   extra copy of the input frame's columns per call.
+
+**A mention on a copy of a target is checked against the target's text.** `ProtectionGraph` and an operation's returned
+mentions checked a mention's span against the text of the datum it named. A copy of a target (for example from
+`dataclasses.replace`) equals the target but may carry other text, so a span that did not match the target's text
+passed. Spans are now checked against the graph's own target, and accepted mentions name that target.
+- What to do: nothing; mentions that were accepted on a copy with different text now fail with `mention_slice_mismatch`.

@@ -39,6 +39,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
     _reject_bare_string,
     mention_problem,
+    rebound,
     utf8_size,
 )
 from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Decision, Session, SessionChanges, SessionMode
@@ -757,15 +758,17 @@ def _mention_review(p: PreparedProtection) -> k.Review:
     room = p.limits.max_mentions - len(p.graph.mentions)
     ports = [[port for port, name in node.outputs.items() if name == MENTIONS] for node in p.plan.nodes]
 
-    def review(index: int, published: list[tuple[int, Mapping[str, Any]]]) -> dict[int, str]:
+    def review(index: int, published: list[tuple[int, dict[str, Any]]]) -> dict[int, str]:
         nonlocal room
         failed: dict[int, str] = {}
         count = 0
         for unit, outputs in published:
+            target = p.graph.targets[unit]
             for port in ports[index]:
-                if problem := mention_problem(outputs[port], p.graph.targets[unit]):
+                if problem := mention_problem(outputs[port], target):
                     failed[unit] = problem
                     break
+                outputs[port] = rebound(outputs[port], target)
                 count += len(outputs[port])
         if count > room:  # every target of an over-limit publication fails
             return {unit: failed.get(unit, "over_limit") for unit, _ in published}
