@@ -791,7 +791,7 @@ and the error for a malformed local GLiNER entity, no longer include the input v
 
 **A YAML error in a `--config` file no longer prints the offending token.** A value that YAML reads as a tag or an
 alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file) was quoted in the error. The error
-still names the file, line and column.
+now names the file, line and column and a fixed description of the problem, and prints nothing from the file.
 - What to do: nothing; open the file at the line and column given.
 
 **A custom detector or map workflow can no longer move results between records.** `run()` and `preview()` pass a

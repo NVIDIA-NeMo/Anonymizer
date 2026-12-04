@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import functools
 import os
-import re
 from pathlib import Path
 from typing import Any, ClassVar, get_args
 
 import yaml
 from pydantic import BaseModel, ValidationError, create_model
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, YamlConfigSettingsSource
+from yaml.composer import ComposerError
+from yaml.constructor import ConstructorError
+from yaml.parser import ParserError
+from yaml.scanner import ScannerError
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect
 from anonymizer.config.replace_strategies import HASH_KEY_ENV
@@ -131,7 +134,14 @@ def _no_key(value: Any) -> bool:
     return value is None or (isinstance(value, str) and value != "" and set(value) == {"*"})
 
 
-_QUOTED = re.compile(r"\s*'[^']*'")
+# One fixed phrase per YAML error class: yaml's own problem text quotes tokens from the file (a tag or an alias, which
+# may hold the hash key), in either quote style, so none of it is printed.
+_YAML_PROBLEMS: tuple[tuple[type[yaml.YAMLError], str], ...] = (
+    (ConstructorError, "a tag or value it cannot construct"),
+    (ComposerError, "an alias or anchor it cannot resolve"),
+    (ScannerError, "text it cannot scan"),
+    (ParserError, "a structure it cannot parse"),
+)
 
 
 def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> PydanticBaseSettingsSource:
@@ -146,11 +156,10 @@ def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> P
     except UnicodeDecodeError:
         raise InvalidConfigError(f"{path}: cannot read the config file (not UTF-8 text)") from None
     except yaml.YAMLError as exc:
-        # The problem and its position only: yaml's own message quotes the offending line, and its problem quotes the
-        # offending token (a tag or alias), which may be a value such as the hash key, so quoted parts are dropped.
+        # The position and a fixed phrase only: yaml's messages quote the offending line and token.
         mark = getattr(exc, "problem_mark", None)
         where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
-        problem = _QUOTED.sub("", getattr(exc, "problem", None) or "") or "parse error"
+        problem = next((phrase for kind, phrase in _YAML_PROBLEMS if isinstance(exc, kind)), "parse error")
         raise InvalidConfigError(f"{path}: not valid YAML or JSON{where}: {problem}") from None
     except (TypeError, ValueError):  # the file is a list or scalar, which the source cannot read as settings
         raise InvalidConfigError(f"{path}: expected a mapping with {', '.join(_CONFIG_SECTIONS)}") from None
