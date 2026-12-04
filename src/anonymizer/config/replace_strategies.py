@@ -12,6 +12,8 @@ from typing import Annotated, Any, Literal
 import cyclopts
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
 
+from anonymizer.folds import value_key
+
 
 def _normalize_replace_kind(value: Any) -> Any:
     """Lowercase the ``kind`` key of dict input so ``{"kind": "Redact"}`` is accepted.
@@ -283,9 +285,8 @@ class Hash(ReplaceMethodBase):
         if self.key is None:
             # Only a result's stored copy has no key (see ``without_key``); it never hashes.
             raise ValueError(HASH_KEY_REQUIRED_MESSAGE)
-        # Same fold as Substitute's value matching ("casefold-whitespace"): casefold, then collapse whitespace.
-        # Changing it changes every token, so keep the two in step.
-        folded = " ".join(text.casefold().split()).encode("utf-8")
+        # The Session's value fold, so a Substitute slot and a Hash token agree on what one value is.
+        folded = value_key(text).encode("utf-8")
         key = self.key.get_secret_value().encode("utf-8")
         digest = hmac.new(key, folded, hashlib.sha256).hexdigest()[: self.digest_length]
         return self._render_template(
