@@ -230,18 +230,21 @@ async def ask(
     *,
     step: str,
     key: str | None = None,
+    counted: bool = True,
 ) -> ModelResponse[T]:
     """Ask ``model`` through its facade's ``agenerate``; ``parser`` returns the value and whether it filled defaults.
 
     A response that still does not parse once the budget is spent is ``unavailable``. Any other error, such as a
     provider failure, propagates. ``step`` names the step for the run's early stop, and ``key`` (``row_key(row)``)
-    identifies the row it refuses.
+    identifies the row it refuses. A request that is not ``counted`` follows one the row already counted for
+    ``step``: the stop neither counts nor refuses it.
     """
     response, _ = await ask_with_trace(
         model,
         parser,
         step=step,
         key=key,
+        counted=counted,
         prompt=prompt,
         max_correction_steps=budget.corrections,
         max_conversation_restarts=budget.restarts,
@@ -255,26 +258,30 @@ async def ask_with_trace(
     *,
     step: str,
     key: str | None = None,
+    counted: bool = True,
     **request: Any,
 ) -> tuple[ModelResponse[T], list[Any]]:
     """``ask`` with the facade's request arguments passed as given, returning the conversation trace too.
 
     The trace is empty when the response is unavailable. When the run's stop refuses the row keyed ``key`` (``step`` has
     stopped, or a stopped step refused the row before), returns ``ModelResponse.refusal()`` without a request, and it
-    does not count; otherwise the response counts toward the step's stop.
+    does not count; otherwise the response counts toward the step's stop. A request that is not ``counted`` is
+    neither refused nor counted.
     """
     stop, step = _RUN_STOP.get(), _STEP_NAMES.get().get(step, step)
+    if not counted:
+        stop = None
     if stop is not None and stop.refuses(step, key):
         return ModelResponse.refusal(), []
     requests = 0
 
-    def counted(response: str) -> tuple[T, bool]:
+    def counting(response: str) -> tuple[T, bool]:
         nonlocal requests
         requests += 1
         return parser(response)
 
     try:
-        (value, defaulted), trace = await model.agenerate(parser=counted, **request)
+        (value, defaulted), trace = await model.agenerate(parser=counting, **request)
     except ModelGenerationValidationFailureError:
         if stop is not None:
             stop.record(step, True)

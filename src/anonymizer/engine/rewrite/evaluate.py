@@ -514,22 +514,24 @@ async def _ask_privacy(model: Any, row: dict[str, Any], ids: list[int]) -> Model
 
     The second request asks only those ids, with the same budget; each answer it gives replaces that id's
     fail-closed default. The response is ``defaulted`` while any id stays unanswered, and its ``requests`` count
-    both. An unavailable second response keeps the first.
+    both. An unavailable second response keeps the first. The row counts once toward the step's stop, with its
+    first response: the second request is neither counted nor refused.
     """
     recipe = PydanticResponseRecipe(data_type=PrivacyAnswersSchema)
     unanswered: list[int] = []
 
-    async def ask_ids(ids: list[int]) -> ModelResponse[PrivacyAnswersSchema]:
+    async def ask_ids(ids: list[int], *, counted: bool = True) -> ModelResponse[PrivacyAnswersSchema]:
         prompt = recipe.apply_recipe_to_user_prompt(_render_privacy_reanswer_prompt(row, ids))
         parser = _make_privacy_answer_parser(recipe, ids, unanswered)
-        return await ask(model, prompt, parser, EVALUATE_BUDGET, step=COL_PRIVACY_QA_REANSWER, key=row_key(row))
+        key = row_key(row)
+        return await ask(model, prompt, parser, EVALUATE_BUDGET, step=COL_PRIVACY_QA_REANSWER, key=key, counted=counted)
 
     first = await ask_ids(ids)
     if first.state != "defaulted" or first.value is None or not unanswered:
         return first
     missing = list(unanswered)
     logger.debug("%s asking again for %d unanswered items.", COL_PRIVACY_QA_REANSWER, len(missing))
-    second = await ask_ids(missing)
+    second = await ask_ids(missing, counted=False)  # the row counted once, with its first response
     requests = first.requests + second.requests
     if second.value is None:
         return ModelResponse("defaulted", first.value, first.cause, requests)

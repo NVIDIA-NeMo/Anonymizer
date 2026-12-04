@@ -773,7 +773,8 @@ These are additions and break nothing.
 
 **An unanswered Rewrite privacy question is asked again.** When the privacy evaluation omits a question or answers it
 with null, one more request asks only those questions before the row is scored; only a question still unanswered is
-scored as leaked and, in the final round, withholds the row. This costs at most one extra privacy request per affected
+scored as leaked and, in the final round, withholds the row. The second request does not count toward
+the early stop. This costs at most one extra privacy request per affected
 evaluation (up to 8 with its retries).
 
 **A kept Rewrite row without text names its failed step.** Its outcome's reason is `disposition_unavailable`,
