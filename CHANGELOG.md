@@ -815,3 +815,8 @@ another row's id and a text cell was silently cut short. `run()`, `preview()` an
 Checking a file without one reads it once more as bytes, a small cost next to parsing it; remote CSV sources are not
 checked.
 - What to do: remove the NUL bytes from the file, or supply the data as Parquet.
+
+**A mis-cased Hash key field no longer reaches the validation error.** `Hash` given its key under another spelling
+(`Key`, `KEY`, `key ` with a space) raised a model-level `ValidationError` whose `errors()`, `json()` and pickled form
+held the key. The error is now raised on the `key` field without the input, and says the field is spelled `key`.
+- What to do: name the field `key`; code that read the missing-key error at the model level finds it on `key`.
