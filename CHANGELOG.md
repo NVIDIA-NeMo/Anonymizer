@@ -771,4 +771,9 @@ These are additions and break nothing.
 
 ## Pending changes
 
-None.
+**Rewrite no longer releases a replaced value followed by an accent and a joiner.** A value marked for replacement
+that the response kept with a combining accent and then a zero-width joiner after it (for example `Jose`, U+0301,
+U+200D) was not counted as left in the text, so the record was released as protected. It is now counted, and the
+record fails `replacements_applied` like any other value left in place. Replace's advisory leftover count uses the
+same rule.
+- What to do: nothing; records that were released this way now fail and are withheld.
