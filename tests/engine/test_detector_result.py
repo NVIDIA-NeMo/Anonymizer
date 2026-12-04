@@ -535,3 +535,33 @@ def test_a_result_whose_collections_are_not_sequences_is_a_batch_error(result: D
     be consumed by validation and render nothing."""
     with pytest.raises(InvalidDetectorResultError, match="tuple or a list"):
         validate_detector_result(_source(), result)
+
+
+SECRET = "MRN-QA-000001"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        DetectorResult(rows=(DetectorRow("a", spans=(_span_with(value=SECRET, score=cast(Any, "0.9")),)),)),
+        DetectorResult(rows=(DetectorRow(SECRET),)),
+        DetectorResult(failed=(FailedRecord(SECRET, "detect", "x"),)),
+        DetectorResult(rows=(DetectorRow(SECRET, spans=cast(Any, {"x"})),)),
+    ],
+    ids=["malformed-span", "unknown-row-id", "unknown-failure-id", "unknown-id-and-bad-spans"],
+)
+def test_a_rejected_detector_result_does_not_print_record_values(result: DetectorResult) -> None:
+    with pytest.raises(InvalidDetectorResultError) as raised:
+        validate_detector_result(_source(), result)
+    assert SECRET not in str(raised.value)
+
+
+def test_latent_entity_and_text_record_errors_do_not_print_their_input() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as latent:
+        LatentEntitySchema.model_validate({"value": SECRET, "label": "id", "category": "nope"})
+    with pytest.raises(ValidationError) as record:
+        TextRecordsInput.model_validate({"records": [{"id": "a", "text": [SECRET]}]})
+    assert SECRET not in str(latent.value)
+    assert SECRET not in str(record.value)

@@ -575,3 +575,9 @@ def test_flash_that_cannot_load_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_loading(monkeypatch, flash_error=ImportError("no disentangled_flash"))
     with pytest.raises(RuntimeError, match=backend.ATTENTION_ENV):
         backend.load_model("cuda", attention="disentangled_flash")
+
+
+def test_flatten_result_does_not_print_a_malformed_entity() -> None:
+    with pytest.raises(ValueError) as raised:
+        flatten_result({"entities": {"id": ["MRN-QA-000001"]}})
+    assert "MRN-QA-000001" not in str(raised.value)
