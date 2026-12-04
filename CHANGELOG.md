@@ -832,3 +832,9 @@ pipeline uses internally, such as `_replacement_application`, made `run()` and `
 `AttributeError`. The text column is now renamed with the `__input` suffix, like a column that carries an output
 column's name, and the output columns are named after the renamed column.
 - What to do: read the output columns under `<name>__input`, or rename the text column.
+
+**A Session stays loadable when accepting decisions is interrupted.** A `protect()` call interrupted while the Session
+accepted its decisions (for example by Ctrl-C) left slots newer than the Session's revision, and
+`SessionSnapshot.from_bytes` then rejected every later snapshot with `snapshot_incompatible`. The Session now takes
+the whole call's decisions or none.
+- What to do: nothing; a snapshot saved after such an interrupt can be dropped and taken again.
