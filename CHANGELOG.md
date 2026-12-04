@@ -838,3 +838,9 @@ accepted its decisions (for example by Ctrl-C) left slots newer than the Session
 `SessionSnapshot.from_bytes` then rejected every later snapshot with `snapshot_incompatible`. The Session now takes
 the whole call's decisions or none.
 - What to do: nothing; a snapshot saved after such an interrupt can be dropped and taken again.
+
+**The augmenter's response limit follows `max_tokens` set in `extra_body`.** DataDesigner sends a `max_tokens` given
+in the provider's or the model's `extra_body` in place of `inference_parameters.max_tokens`, but detection sized its
+response limit, and named the limit in a cut-off failure, from `inference_parameters.max_tokens` alone. A valid
+response longer than that smaller limit failed as unparseable. Both now use the value the request carries.
+- What to do: nothing.
