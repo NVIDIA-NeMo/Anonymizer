@@ -25,21 +25,21 @@ CHECK = Operation.verifier(
 
 @dataclass
 class Backend:
-    """Scripted replies keyed to their request; ``missing`` drops replies from the transport."""
+    """Scripted responses keyed to their request; ``missing`` drops responses from the transport."""
 
     missing: frozenset[str] = frozenset()
-    reply: dict[str, str] = field(default_factory=dict)
+    response: dict[str, str] = field(default_factory=dict)
     planned: list[tuple[str, ...]] = field(default_factory=list)
     observed: list[tuple[str, ...]] = field(default_factory=list)
 
     def generate(self, text: tuple[str, ...]) -> list[object]:
         keys = tuple(t.split(":", 1)[0] for t in text)
         self.planned.append(keys)
-        replies = [(k, self.reply.get(k, f"{k}: rewritten")) for k in keys if k not in self.missing]
-        self.observed.append(tuple(k for k, _ in replies))
-        report_requests(len(replies))
-        by_key = dict(replies)
-        return [by_key[k] if k in by_key else LookupError("no reply") for k in keys]
+        responses = [(k, self.response.get(k, f"{k}: rewritten")) for k in keys if k not in self.missing]
+        self.observed.append(tuple(k for k, _ in responses))
+        report_requests(len(responses))
+        by_key = dict(responses)
+        return [by_key[k] if k in by_key else LookupError("no response") for k in keys]
 
 
 def _run(backend: Backend) -> tuple[ProtectionResult, dict[str, Datum]]:
@@ -74,8 +74,8 @@ def _observe(result: ProtectionResult, ts: dict[str, Datum]) -> dict[str, tuple]
     return facts
 
 
-# current; out-of-order correspondence at the product level is M9's ("checked correspondence")
-def test_each_reply_attaches_to_its_own_field() -> None:
+# current; checking correspondence for out-of-order responses in the product is a later change
+def test_each_response_attaches_to_its_own_field() -> None:
     backend = Backend()
     result, ts = _run(backend)
     assert _observe(result, ts) == {n: ("released", f"{n}: rewritten", "", ()) for n in FIELDS}
@@ -86,7 +86,7 @@ def test_each_reply_attaches_to_its_own_field() -> None:
 
 
 # current: the released and the qualified-and-withheld field differ only in the release bit
-def test_a_missing_reply_fails_its_field_and_withholds_its_record_mate() -> None:
+def test_a_missing_response_fails_its_field_and_withholds_its_record_mate() -> None:
     backend = Backend(missing=frozenset({"B.body"}))
     result, ts = _run(backend)
     facts = _observe(result, ts)
@@ -102,15 +102,15 @@ def test_a_missing_reply_fails_its_field_and_withholds_its_record_mate() -> None
 
 # current: a failing check, not a transport fault, withholds the same way
 def test_a_failed_check_withholds_its_record_mate() -> None:
-    result, ts = _run(Backend(reply={"B.body": "B.body: bad"}))
+    result, ts = _run(Backend(response={"B.body": "B.body: bad"}))
     facts = _observe(result, ts)
     assert [facts[n][0] for n in FIELDS] == ["released", "released", "qualified_withheld", "not_qualified"]
     assert facts["B.subject"][3] == ("B.body",)
 
 
-# proposed (M15): group readiness dispatches a Record's fields without waiting on another Record
+# proposed (a later change): group readiness dispatches a Record's fields without waiting on another Record
 @pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="proposed: M15 binds declared Records and group readiness"
+    strict=True, raises=AssertionError, reason="proposed: a later change binds declared Records and group readiness"
 )
 def test_proposed_no_generator_call_mixes_two_records() -> None:
     backend = Backend()
