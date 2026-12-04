@@ -613,8 +613,10 @@ def _rewrite_lowered(
     order = list(entity_rows[ROW_ORDER_COL])
     target_of = dict(zip(order, graph.targets))
 
+    no_passthrough_rows = entity_rows.iloc[0:0]  # this path merges the passthrough rows after the graph
+
     def rewrite(target: tuple[Datum, ...]) -> list[dict[str, object] | RewriteUnavailable | None]:
-        entries = _rewrite_entries(rows, produce, target_of.__getitem__, entity_rows.iloc[0:0])
+        entries = _rewrite_entries(rows, produce, target_of.__getitem__, no_passthrough_rows)
         return [entries.get(datum) for datum in target]
 
     result = _protect_rewrite(graph, rewrite, evaluation)

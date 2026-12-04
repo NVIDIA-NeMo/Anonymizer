@@ -261,17 +261,22 @@ def _make_quality_answer_parser(
     return parser
 
 
+_OMITTED_PRIVACY_ANSWER_REASON = "Model omitted this item; defaulted to highest-confidence leak."
+_UNANSWERED_REASONS = frozenset({_OMITTED_PRIVACY_ANSWER_REASON, NULL_PRIVACY_ANSWER_REASON})
+
+
+def _unanswered(answers: PrivacyAnswersSchema) -> list[int]:
+    """The ids of ``answers`` the parser defaulted: omitted by the response or answered with null."""
+    return [item.id for item in answers.answers if item.reason in _UNANSWERED_REASONS]
+
+
 def _make_privacy_answer_parser(
     recipe: PydanticResponseRecipe,
     expected_ids: list[int],
-    unanswered: list[int] | None = None,
 ) -> Any:
-    """``unanswered``, when given, receives the ids the last parsed response omitted or answered with null."""
-
     def parser(response: str) -> tuple[PrivacyAnswersSchema, bool]:
         obj = recipe.parse(response)
         payload = obj.model_dump() if hasattr(obj, "model_dump") else obj
-        given = {item.get("id") for item in payload.get("answers") or () if isinstance(item, dict)}
         omitted = _omits(payload.get("answers"), expected_ids)
         payload["answers"] = _normalize_answer_items(
             payload.get("answers"),
@@ -281,19 +286,13 @@ def _make_privacy_answer_parser(
                 "id": item_id,
                 "answer": "yes",
                 "confidence": 1.0,
-                "reason": "Model omitted this item; defaulted to highest-confidence leak.",
+                "reason": _OMITTED_PRIVACY_ANSWER_REASON,
                 "evidence": [],
             },
         )
         # An explicit null answer leaves the question as unanswered as an omitted id: both count as defaulted. Only the
         # kept items count: normalization drops ids nobody asked about and every copy of a duplicate id but the first.
         defaulted = omitted or _null_answer(payload["answers"])
-        if unanswered is not None:
-            unanswered[:] = [
-                item["id"]
-                for item in payload["answers"]
-                if item["id"] not in given or item.get("reason") == NULL_PRIVACY_ANSWER_REASON
-            ]
         return PrivacyAnswersSchema.model_validate(payload, context={"expected_ids": expected_ids}), defaulted
 
     return parser
@@ -518,24 +517,24 @@ async def _ask_privacy(model: Any, row: dict[str, Any], ids: list[int]) -> Model
     first response: the second request is neither counted nor refused.
     """
     recipe = PydanticResponseRecipe(data_type=PrivacyAnswersSchema)
-    unanswered: list[int] = []
 
     async def ask_ids(ids: list[int], *, counted: bool = True) -> ModelResponse[PrivacyAnswersSchema]:
         prompt = recipe.apply_recipe_to_user_prompt(_render_privacy_reanswer_prompt(row, ids))
-        parser = _make_privacy_answer_parser(recipe, ids, unanswered)
+        parser = _make_privacy_answer_parser(recipe, ids)
         key = row_key(row)
         return await ask(model, prompt, parser, EVALUATE_BUDGET, step=COL_PRIVACY_QA_REANSWER, key=key, counted=counted)
 
     first = await ask_ids(ids)
-    if first.state != "defaulted" or first.value is None or not unanswered:
+    missing = _unanswered(first.value) if first.state == "defaulted" and first.value is not None else []
+    if not missing or first.value is None:
         return first
-    missing = list(unanswered)
     logger.debug("%s asking again for %d unanswered items.", COL_PRIVACY_QA_REANSWER, len(missing))
     second = await ask_ids(missing, counted=False)  # the row counted once, with its first response
     requests = first.requests + second.requests
     if second.value is None:
         return ModelResponse("defaulted", first.value, first.cause, requests)
-    answered = {item.id: item for item in second.value.answers if item.id not in unanswered}
+    still_unanswered = set(_unanswered(second.value))
+    answered = {item.id: item for item in second.value.answers if item.id not in still_unanswered}
     merged = [answered.get(item.id, item) for item in first.value.answers]
     value = first.value.model_copy(update={"answers": merged})
     return ModelResponse("defaulted" if len(answered) < len(missing) else "parsed", value, "", requests)
