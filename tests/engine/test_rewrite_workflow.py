@@ -2578,3 +2578,30 @@ def test_row_without_a_disposition_response_is_kept_without_text_and_flagged(
         "Rows kept without a usable model response after their retries, by step: sensitivity disposition=1. "
         "If most rows are listed, check that step's model."
     ]
+
+
+class _NoRepairResponseAdapter(_ScriptedAdapter):
+    """The repair response never parsed: the repaired row has no next text."""
+
+    def run_workflow(self, seed: pd.DataFrame, *, workflow_name: str, **kwargs: object) -> WorkflowRunResult:
+        result = super().run_workflow(seed, workflow_name=workflow_name, **kwargs)
+        if workflow_name.startswith("rewrite-repair-"):
+            result.dataframe[COL_REWRITTEN_TEXT_NEXT] = None
+        return result
+
+
+@pytest.mark.parametrize(
+    ("adapter", "reason"),
+    [
+        (_NoDispositionResponseAdapter({"rec": 0}), "disposition_unavailable"),
+        (_NoRewriteResponseAdapter({"rec": 0}), "rewrite_unavailable"),
+        (_NoRepairResponseAdapter({"rec": 1}), "repair_unavailable"),
+    ],
+    ids=["disposition", "rewrite", "repair"],
+)
+def test_a_kept_row_without_text_names_its_failed_step(adapter: _ScriptedAdapter, reason: str, tmp_path: Path) -> None:
+    result = _run_one(adapter, tmp_path)
+    assert result.failed_records == []
+    outcome = result.outcome(0)
+    assert (outcome.terminal, outcome.reason, outcome.qualification) == ("failed", reason, "not_met")
+    assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [(reason, "", "")]
