@@ -172,7 +172,7 @@ def process_file(filename: str) -> None:
 
 ### Optional engine dependencies
 
-A dependency that only some users need (today `gliner2` and `torch`, in the `notebooks` extra) follows one pattern,
+A dependency that only some users need (today `gliner2`, in the `notebooks` extra, which brings `torch` with it) follows one pattern,
 the one `engine/local_inference/gliner2/backend.py` uses:
 
 - List it in a `[project.optional-dependencies]` extra in `pyproject.toml`, never in `dependencies`.
