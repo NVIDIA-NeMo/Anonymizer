@@ -12,6 +12,7 @@ from data_designer.engine.models.recipes.response_recipes import PydanticRespons
 from pydantic import ValidationError
 
 from anonymizer.engine.constants import (
+    AUGMENTATION_DETECTION_RESULT_ID,
     COL_ADMITTED_CANDIDATES,
     COL_AUGMENTATION_ADMISSION_RESULTS,
     COL_AUGMENTATION_ATTEMPTS,
@@ -257,6 +258,30 @@ def test_whitespace_only_value_is_an_ungroundable_item() -> None:
             category=AugmentationGroundingFailureCategory.non_verbatim_value,
         ),
     )
+
+
+@pytest.mark.parametrize("excluded", [[], ["first_name"]])
+def test_augmentation_publishes_its_detection_result_and_admissions(excluded: list[str]) -> None:
+    text = "Ask May now"
+    output = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    row = asyncio.run(
+        augment_row_async(
+            row={RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
+            facade=_FakeFacade([output]),
+            prompt_template="Source: {{ __nemo_anonymizer_text_input__ }}",
+            model_alias="augmenter-model",
+            allowed_entity_labels=["first_name"],
+            excluded_entity_labels=excluded,
+        )
+    )
+
+    result = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT])
+    assert result.source_view == _view(text)
+    assert result.detection_result_id == AUGMENTATION_DETECTION_RESULT_ID
+    assert AUGMENTATION_DETECTION_RESULT_ID != SEED_DETECTION_RESULT_ID
+    admissions = AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS])
+    expected = AdmissionStatus.rejected if excluded else AdmissionStatus.accepted
+    assert admissions.results[0].status is expected
 
 
 def test_grounding_materializes_every_exact_contextual_occurrence() -> None:

@@ -243,7 +243,7 @@ def _restart_or_raise(
 
 
 async def _agenerate(facade: Any, request: dict[str, Any]) -> tuple[Any, Any]:
-    """``facade.agenerate`` with conversation restarts that stop after repeated cut-off replies."""
+    """``facade.agenerate`` with conversation restarts that stop after repeated cut-off responses."""
     cut_off_in_a_row = 0
     conversation = 0
     while True:
