@@ -590,6 +590,17 @@ class _MutatingDetector:
         return DetectorResult(rows=tuple(rows.values()))
 
 
+def _failures(result: Any) -> set[tuple[str, str, str]]:
+    return {(f.record_id, str(f.step), str(f.reason)) for f in result.failed_records}
+
+
+_DETECT_LOST = {
+    "sort": set(),
+    "drop": {("private", "detect", "dropped_output")},
+    "duplicate": {("public", "detect", "dropped_output")},
+}
+
+
 @pytest.mark.parametrize("mutate", ["sort", "drop", "duplicate"])
 def test_a_detector_that_changes_its_frame_cannot_move_results_between_records(mutate: str) -> None:
     data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
@@ -597,15 +608,37 @@ def test_a_detector_that_changes_its_frame_cannot_move_results_between_records(m
         config=AnonymizerConfig(replace=Redact()), data=data
     )
     released = dict(zip(result.dataframe["id"], result.dataframe["text_replaced"]))
-    failed = {f.record_id for f in result.failed_records}
-    expected_private = "[REDACTED_ID] is the password for Mira."
-    assert released.get("private", expected_private) == expected_private
-    assert released.get("public", PUBLIC) == PUBLIC
-    assert set(released) | failed == {"private", "public"}
+    expected = {"private": "[REDACTED_ID] is the password for Mira.", "public": PUBLIC}
+    lost = _DETECT_LOST[mutate]
+    assert _failures(result) == lost
+    assert released == {i: t for i, t in expected.items() if i not in {r for r, _, _ in lost}}
 
 
+def test_a_detector_that_reorders_its_frame_gives_rewrite_each_records_own_entities() -> None:
+    seen: list[pd.DataFrame] = []
+
+    class Stub(RewriteWorkflow):
+        def _produce(self, rows: Any, **options: Any) -> Any:
+            def produce() -> None:
+                seen.append(rows.frame.copy())
+                rows.frame[COL_REWRITTEN_TEXT] = ["rewritten"] * len(rows.frame)
+
+            return produce
+
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
+    anonymizer = Anonymizer(detection_workflow=_MutatingDetector("sort"), rewrite_runner=Stub(Mock()))  # ty: ignore[invalid-argument-type]
+    result = anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=data)
+    assert result.failed_records == []
+    entities = {
+        text: [e["value"] for e in final["entities"]]
+        for text, final in zip(seen[0][COL_TEXT], seen[0][COL_FINAL_ENTITIES])
+    }
+    assert entities == {PRIVATE: ["QA-7410"]}  # a record without entities is not rewritten
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
 @pytest.mark.parametrize("mutate", ["sort", "drop", "duplicate"])
-def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(mutate: str) -> None:
+def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(mutate: str, preview: bool) -> None:
     from anonymizer.engine.constants import COL_REPLACEMENT_MAP
     from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult
     from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
@@ -635,9 +668,50 @@ def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(
         detection_workflow=Detector(),  # ty: ignore[invalid-argument-type]
         replace_runner=ReplacementWorkflow(llm_workflow=Maps()),
     )
-    result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=data)
+    config = AnonymizerConfig(replace=Substitute())
+    result = (
+        anonymizer.preview(config=config, data=data, num_records=2)
+        if preview
+        else anonymizer.run(config=config, data=data)
+    )
     released = dict(zip(result.dataframe["id"], result.dataframe["text_replaced"]))
-    failed = {f.record_id: f.step for f in result.failed_records}
-    assert released.get("private", "PRIV-0001 is the password for Mira.") == "PRIV-0001 is the password for Mira."
-    assert released.get("public", "PUB-0002 is a printed example.") == "PUB-0002 is a printed example."
-    assert set(released) | set(failed) == {"private", "public"}
+    expected = {"private": "PRIV-0001 is the password for Mira.", "public": "PUB-0002 is a printed example."}
+    lost = {"sort": set(), "drop": {"private"}, "duplicate": {"private", "public"}}[mutate]
+    assert _failures(result) == {(i, "substitute-map", "dropped_output") for i in lost}
+    assert released == {i: t for i, t in expected.items() if i not in lost}
+
+
+class _DroppingRewrite(RewriteWorkflow):
+    """Drops the private row from the frame it is given, in place, then rewrites the rest."""
+
+    def run(self, dataframe: pd.DataFrame, **options: Any) -> Any:
+        dataframe.drop(index=dataframe.index[dataframe[COL_TEXT] == PRIVATE], inplace=True)
+        return super().run(dataframe, **options)
+
+    def _produce(self, rows: Any, **options: Any) -> Any:
+        def produce() -> None:
+            rows.frame[COL_REWRITTEN_TEXT] = ["rewritten"] * len(rows.frame)
+
+        return produce
+
+
+@pytest.mark.parametrize("mode", ["replace", "rewrite"])
+def test_a_runner_that_drops_a_row_in_place_fails_that_record(mode: str) -> None:
+    from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
+
+    class DroppingReplace(ReplacementWorkflow):
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> Any:
+            dataframe.drop(index=dataframe.index[dataframe[COL_TEXT] == PRIVATE], inplace=True)
+            return super().run(dataframe, **kwargs)
+
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
+    detector = _MutatingDetector("none")
+    if mode == "replace":
+        anonymizer = Anonymizer(detection_workflow=detector, replace_runner=DroppingReplace())  # ty: ignore[invalid-argument-type]
+        config = AnonymizerConfig(replace=Redact())
+    else:
+        anonymizer = Anonymizer(detection_workflow=detector, rewrite_runner=_DroppingRewrite(Mock()))  # ty: ignore[invalid-argument-type]
+        config = AnonymizerConfig(rewrite=Rewrite())
+    result = anonymizer.run(config=config, data=data)
+    assert _failures(result) == {("private", mode, "unplaced_output")}
+    assert result.dataframe["id"].tolist() == ["public"]
