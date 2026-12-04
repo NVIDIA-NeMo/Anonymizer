@@ -311,8 +311,8 @@ def _withhold_rewritten_text(df: pd.DataFrame) -> None:
 
 
 class RewriteUnavailable(Exception):
-    """A row's extracted rewrite is not text. ``reason`` names the step whose response was unavailable; the kernel
-    fails the record with it instead of ``raised``."""
+    """A row's extracted rewrite is not text. ``reason`` names the step whose response was unavailable; the row's
+    outcome carries it in place of the kernel's ``raised``."""
 
     def __init__(self, message: str, reason: FailureReason = FailureReason.RAISED) -> None:
         super().__init__(message)
@@ -577,6 +577,15 @@ def _none_for_missing_text(frame: pd.DataFrame) -> None:
         frame[COL_REWRITTEN_TEXT] = column.astype(object).where(column.notna(), None)
 
 
+def _named_step(outcome: TargetOutcome) -> TargetOutcome:
+    """``outcome`` with its ``raised`` reason replaced by the failed step, when ``rewrite`` returned a
+    ``RewriteUnavailable`` for the row; any other error keeps ``raised``."""
+    error = outcome.error
+    if not isinstance(error, RewriteUnavailable) or outcome.reason != FailureReason.RAISED:
+        return outcome
+    return replace(outcome, reasons=(*outcome.reasons[:-1], replace(outcome.reasons[-1], code=error.reason)))
+
+
 def _unavailable_if(outcome: TargetOutcome, withheld: bool) -> TargetOutcome:
     """``outcome`` with ``available`` False when the row's rewritten text was withheld after the final checks."""
     return replace(outcome, available=False) if withheld and outcome.available else outcome
@@ -771,7 +780,9 @@ class RewriteWorkflow:
         )
         positions = tuple(sorted([*frame[ROW_ORDER_COL], *passthrough_rows[ROW_ORDER_COL]]))
         withheld = set() if entity_rows.empty else set(frame.loc[frame[COL_REWRITTEN_TEXT].isna(), ROW_ORDER_COL])
-        outcomes = tuple(_unavailable_if(result.outcome(state.owners[order]), order in withheld) for order in positions)
+        outcomes = tuple(
+            _unavailable_if(_named_step(result.outcome(state.owners[order])), order in withheld) for order in positions
+        )
         failed = [*state.failures, *rows.failed]
         return RewriteResult(output, failed, positions, detection, detection_elapsed, outcomes)
 
