@@ -472,6 +472,7 @@ class ProtectionResult:
         touch another or share its point with one; ranges sorted equal keep the order given. This is the rule of
         ``anonymizer.engine.edits``, written here because the graph package imports nothing outside itself.
         """
+        regions = tuple(regions)  # read once: an iterator would be spent by the bounds check
         for start, end, _ in regions:
             if any(isinstance(b, bool) or not isinstance(b, SupportsIndex) for b in (start, end)):
                 raise k.GraphRejection("region_out_of_bounds", f"{start}:{end}")

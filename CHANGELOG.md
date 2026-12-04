@@ -777,3 +777,8 @@ U+200D) was not counted as left in the text, so the record was released as prote
 record fails `replacements_applied` like any other value left in place. Replace's advisory leftover count uses the
 same rule.
 - What to do: nothing; records that were released this way now fail and are withheld.
+
+**`assemble_regions` reads an iterator of regions once.** `ProtectionResult.assemble_regions` given a generator or an
+iterator (such as `DataFrame.itertuples()`) returned the source text unchanged, as if protected, and did not reject a
+failed target. It now assembles and rejects as it does for a list.
+- What to do: nothing; check any output assembled from an iterator before this fix.
