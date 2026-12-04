@@ -7,7 +7,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from numbers import Integral
+from numbers import Real
 from typing import Any
 
 import pandas as pd
@@ -320,11 +320,12 @@ class RewriteUnavailable(Exception):
 
 
 def _unavailable_step(row: dict[str, object]) -> FailureReason:
-    """The step that left ``row`` without text: the disposition, the repair (after a round), or the first rewrite."""
-    if row.get(COL_SENSITIVITY_DISPOSITION) is None:
+    """The step that left ``row`` without text: the disposition (no disposition payload, whether ``None`` or the
+    frame's NaN), the repair (after a round), or the first rewrite."""
+    if not isinstance(row.get(COL_SENSITIVITY_DISPOSITION), Mapping):
         return FailureReason.DISPOSITION_UNAVAILABLE
     iterations = row.get(COL_REPAIR_ITERATIONS)
-    if isinstance(iterations, Integral) and int(iterations) > 0:
+    if isinstance(iterations, Real) and float(iterations) > 0:  # NaN compares False: no round ran
         return FailureReason.REPAIR_UNAVAILABLE
     return FailureReason.REWRITE_UNAVAILABLE
 
