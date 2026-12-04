@@ -317,6 +317,7 @@ is the verifier's stated reason for `failed` and `could_not_assess`, and empty o
 | `unspanned_value` | Replace with a custom detector: a value the detector reported occurs in the text outside every kept span. |
 | `dropped_output` | A custom detector's result neither answered nor failed this input record. |
 | `unplaced_output` | A custom runner's `run()` returned no row that can be placed for this input record (no id, an unknown id or a repeated id). |
+| `disposition_unavailable`, `rewrite_unavailable`, `repair_unavailable` | Rewrite: the record is kept without text because that step had no usable model response after its retries. |
 | `binding_failed` | A context source this target reads did not return usable items. |
 | `cancelled` | The run was cancelled before this target finished. |
 | `blocked` | The target did not finish and no step of it failed, for example because it was never dispatched. |
