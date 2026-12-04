@@ -54,10 +54,9 @@ _ALICE = {"value": "Alice", "label": "first_name", "context_before": "Ask ", "co
 _GOOD = json.dumps({"entities": [_ALICE]})
 _UNGROUNDED = json.dumps({"entities": [{**_ALICE, "value": "ALICE"}]})
 _FENCED = f"```json\n{_GOOD}\n```"
-_RESPONSE_FORMAT = {
-    "type": "json_schema",
-    "json_schema": {"name": "AugmentedEntitiesSchema", "schema": AugmentedEntitiesSchema.model_json_schema()},
-}
+_SCHEMA = AugmentedEntitiesSchema.model_json_schema()
+_SCHEMA["$defs"]["AugmentedEntitySchema"]["required"] += ["context_before", "context_after"]
+_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmentedEntitiesSchema", "schema": _SCHEMA}}
 _FENCE_LINE = "* Your JSON response must be returned within a Markdown, ```json code fence.\n"
 _REJECTION = "response_format json_schema is not supported"
 

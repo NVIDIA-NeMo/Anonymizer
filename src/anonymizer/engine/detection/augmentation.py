@@ -87,10 +87,18 @@ _MAX_CUT_OFF_CONVERSATIONS = 2
 ResponseFormatMode = Literal["sent", "fallback", "ignored", "unconstrained"]
 # Higher wins when a row's grounding attempts were sent differently.
 _MODE_PRECEDENCE: dict[ResponseFormatMode, int] = {"unconstrained": 0, "sent": 1, "ignored": 2, "fallback": 3}
-_RESPONSE_FORMAT = {
-    "type": "json_schema",
-    "json_schema": {"name": "AugmentedEntitiesSchema", "schema": AugmentedEntitiesSchema.model_json_schema()},
-}
+
+
+def _sent_schema() -> dict[str, Any]:
+    """The augmenter schema as sent: both context keys required (empty allowed), so a constrained model always
+    writes them and a repeated value can be grounded; parsing still accepts a response without them."""
+    schema = AugmentedEntitiesSchema.model_json_schema()
+    entity = schema["$defs"]["AugmentedEntitySchema"]
+    entity["required"] = [*entity["required"], "context_before", "context_after"]
+    return schema
+
+
+_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmentedEntitiesSchema", "schema": _sent_schema()}}
 _FENCE_INSTRUCTION = "* Your JSON response must be returned within a Markdown, ```json code fence.\n"
 _REJECTION_ERRORS = (ModelBadRequestError, ModelUnsupportedParamsError, ModelUnprocessableEntityError)
 _REJECTION_MARKERS = ("response_format", "json_schema", "guided", "grammar")

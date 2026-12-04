@@ -849,3 +849,9 @@ response longer than that smaller limit failed as unparseable. Both now use the 
 failed (for example with an invalid API key), the row's other queued requests were still sent before the row was
 dropped. Requests already in flight finish; queued ones are no longer sent.
 - What to do: nothing; a failing provider now receives fewer requests.
+
+**Fewer augmenter requests when a value repeats.** The JSON schema sent to the augmentation model now requires
+`context_before` and `context_after` (empty strings allowed). A model held to the schema left them out, and a value
+that occurs more than once in the text cannot be placed without them, so each such response was sent back for
+correction. Output does not change.
+- What to do: nothing.
