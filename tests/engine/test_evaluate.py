@@ -22,6 +22,7 @@ from anonymizer.engine.constants import (
     COL_REWRITTEN_TEXT,
     COL_UTILITY_SCORE,
 )
+from anonymizer.engine.ndd.model_response import RunStop, run_stop
 from anonymizer.engine.rewrite import evaluate
 from anonymizer.engine.rewrite.evaluate import (
     EvaluateWorkflow,
@@ -362,3 +363,45 @@ def test_privacy_column_asks_again_once() -> None:
     assert row[COL_PRIVACY_ITEMS_OMITTED] is True
     assert [a["answer"] for a in row[COL_PRIVACY_QA_REANSWER]["answers"]] == ["no", "yes"]
     assert len(model.prompts) == 2
+
+
+class _OmitThenUnreadable:
+    """For rows evaluated one after another: each first privacy response omits id 2, and the response to asking
+    again never parses."""
+
+    def __init__(self) -> None:
+        self.requests = 0
+
+    async def agenerate(self, *, parser: Any, **_: Any) -> Any:
+        self.requests += 1
+        if self.requests % 2 == 0:
+            raise ModelGenerationValidationFailureError("unparsed")
+        return parser(json.dumps({"answers": [_answer(1)]})), []
+
+
+def _privacy_column(selection: RewriteModelSelection) -> Any:
+    """The privacy column's generator, as ``EvaluateWorkflow`` declares it."""
+    columns = EvaluateWorkflow(adapter=Mock()).columns(selected_models=selection, evaluation=EvaluationCriteria())
+    (column,) = [c for c in columns if isinstance(c, CustomColumnConfig) and c.name == COL_PRIVACY_QA_REANSWER]
+    return column.generator_function
+
+
+def test_an_unreadable_second_privacy_request_does_not_stop_the_step(
+    stub_rewrite_model_selection: RewriteModelSelection,
+) -> None:
+    """Each row counts once toward the step's stop: its first response is usable, so no row is refused."""
+    column = _privacy_column(stub_rewrite_model_selection)
+    alias = stub_rewrite_model_selection.evaluator
+    stop = RunStop(window=4, rate=0.5, row_key="key")
+    model = _OmitThenUnreadable()
+
+    async def evaluate_rows() -> list[dict[str, Any]]:
+        rows = [{"key": f"r{i}", COL_PRIVACY_QA: _TWO_ITEMS, COL_REWRITTEN_TEXT: f"Rewrite {i}."} for i in range(4)]
+        with run_stop(stop):
+            return [await column(row, None, {alias: model}) for row in rows]
+
+    rows = asyncio.run(evaluate_rows())
+    assert stop.stopped == []
+    assert stop.refusals.as_dict() == {}
+    assert [row[COL_PRIVACY_ITEMS_OMITTED] for row in rows] == [True] * 4  # kept, with item 2 scored as leaked
+    assert model.requests == 8
