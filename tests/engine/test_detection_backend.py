@@ -329,6 +329,19 @@ def test_gliner_backend_maps_view_relative_offsets_to_canonical_source() -> None
     assert (observation.start_position, observation.end_position) == (7, 12)
 
 
+def test_gliner_backend_accepts_detector_text_that_differs_only_in_inner_whitespace() -> None:
+    """The detector text and the source span compare under one fold (``anonymizer.folds.value_key``), so a detector
+    that joins tokens with one space keeps a span the source writes across a line break."""
+    result = _build_result(
+        canonical_text="Met Mary\n  Jane today",
+        raw_entities=[{"text": "mary jane", "label": "full_name", "start": 4, "end": 15, "score": 0.9}],
+    )
+
+    observation = result.observations[0]
+    assert observation.value == "Mary\n  Jane"
+    assert (observation.start_position, observation.end_position) == (4, 15)
+
+
 @pytest.mark.parametrize(
     ("text", "mismatched_text", "start", "end"),
     [
