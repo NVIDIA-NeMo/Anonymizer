@@ -837,11 +837,11 @@ def _scripted_models() -> dict[str, Any]:
     return {"model_configs": [_model(_EVALUATOR), _model(_REPAIRER)], "selected_models": selection}
 
 
-_DISPOSITION = {"sensitivity_disposition": []}
+_EMPTY_DISPOSITION = {"sensitivity_disposition": []}
 
 
 def _seeded_rows(
-    rewritten_text: str | None = _EVAL_TEXT, privacy_qa: dict | None = None, disposition: object = _DISPOSITION
+    rewritten_text: str | None = _EVAL_TEXT, privacy_qa: dict | None = None, disposition: object = _EMPTY_DISPOSITION
 ) -> pd.DataFrame:
     """The record under test and a clean record, each with a rewrite and the columns its evaluation reads.
 
@@ -857,7 +857,7 @@ def _seeded_rows(
             COL_REWRITE_BASELINE_TEXT: [_EVAL_TEXT, _OTHER_TEXT],
             COL_QUALITY_QA: [_EVAL_QUALITY_QA, other_quality],
             COL_PRIVACY_QA: [privacy_qa or _EVAL_PRIVACY_QA, _EVAL_PRIVACY_QA],
-            COL_SENSITIVITY_DISPOSITION: [disposition, _DISPOSITION],
+            COL_SENSITIVITY_DISPOSITION: [disposition, _EMPTY_DISPOSITION],
             COL_REWRITE_REPLACEMENT_READY: [True, True],
         }
     )
@@ -883,7 +883,7 @@ def _anonymizer_run(
     rewritten_text: str | None = _EVAL_TEXT,
     risk_tolerance: str | None = None,
     privacy_qa: dict | None = None,
-    disposition: object = _DISPOSITION,
+    disposition: object = _EMPTY_DISPOSITION,
 ) -> Any:
     """Run both records through ``Anonymizer.run()``: detection returns the seeded rows, and the loop evaluates."""
     seeded = _seeded_rows(rewritten_text, privacy_qa, disposition).drop(columns=[COL_TEXT])
@@ -1239,7 +1239,7 @@ def test_missing_rewrite_is_withheld_and_flagged_through_run(
 @pytest.mark.parametrize(
     ("disposition", "reason"),
     [
-        (_DISPOSITION, "rewrite_unavailable"),
+        (_EMPTY_DISPOSITION, "rewrite_unavailable"),
         (None, "disposition_unavailable"),
         (float("nan"), "disposition_unavailable"),  # how a frame stores a missing disposition
     ],
