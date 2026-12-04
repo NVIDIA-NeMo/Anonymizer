@@ -504,3 +504,14 @@ def test_anonymizer_run_with_five_cut_off_augmenter_replies_trips_the_early_shut
     the CHANGELOG states this limit."""
     with pytest.raises(AnonymizerWorkflowError, match="early shutdown"):
         _run_with_cut_off_augmenter(tmp_path, 5)
+
+
+def test_the_sent_schema_requires_both_context_keys_and_allows_them_empty() -> None:
+    facade = _ScriptedFacade([_GOOD])
+
+    _augment(facade, _openai())
+
+    schema = facade.calls[0]["response_format"]["json_schema"]["schema"]
+    entity = schema["$defs"]["AugmentedEntitySchema"]
+    assert {"context_before", "context_after"} <= set(entity["required"])
+    assert all(entity["properties"][key].get("minLength", 0) == 0 for key in ("context_before", "context_after"))
