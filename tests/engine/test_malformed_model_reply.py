@@ -1294,7 +1294,7 @@ def test_privacy_item_omitted_in_the_only_round_is_withheld_and_flagged(
 
     row = result.dataframe.iloc[0]
     outcome = result.outcome(0)
-    assert calls["privacy"] == 1  # no correction turn: the omitted item is imputed, not asked again
+    assert calls["privacy"] == 2  # asked again once; still unanswered, the item is imputed
     assert outcome.qualification == "not_met"
     assert _reasons(outcome) == [_COVERAGE_REASON]
     assert row["text_rewritten"] is None
@@ -1350,7 +1350,8 @@ def test_privacy_item_omitted_before_a_complete_repair_does_not_count_against_it
     In combined mode this pins that ``finalize`` takes the chosen round's omission marker: reading an earlier round's
     would carry the first round's omission onto the repaired candidate."""
     script, _ = repairer
-    script["privacy"] = [_privacy_answers({1: "yes"}), _privacy_answers({1: "no", 2: "no"})]
+    # The first evaluation omits item 2 and omits it again when asked once more.
+    script["privacy"] = [_privacy_answers({1: "yes"}), _privacy_answers({}), _privacy_answers({1: "no", 2: "no"})]
     script["repair"] = [json.dumps({"rewritten_text": _REPAIRED_TEXT})]
 
     with _captured(caplog):

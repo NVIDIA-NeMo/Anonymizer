@@ -112,11 +112,13 @@ Fill in the "answer" field for each item. Do not add or remove items.
     )
 
 
-def _render_privacy_reanswer_prompt(row: dict[str, Any]) -> str:
+def _render_privacy_reanswer_prompt(row: dict[str, Any], ids: list[int] | None = None) -> str:
+    """The privacy prompt for ``row``'s questions, or only those whose id is in ``ids``."""
     qa = parse_privacy_qa(row.get(COL_PRIVACY_QA))
     skeleton = [
         {"id": item.id, "question": item.question, "answer": "", "confidence": 1.0, "reason": "", "evidence": []}
         for item in qa.items
+        if ids is None or item.id in ids
     ]
 
     prompt = """You are a privacy auditor. Read the text and answer each question with "yes" or "no".
@@ -262,10 +264,14 @@ def _make_quality_answer_parser(
 def _make_privacy_answer_parser(
     recipe: PydanticResponseRecipe,
     expected_ids: list[int],
+    unanswered: list[int] | None = None,
 ) -> Any:
+    """``unanswered``, when given, receives the ids the last parsed response omitted or answered with null."""
+
     def parser(response: str) -> tuple[PrivacyAnswersSchema, bool]:
         obj = recipe.parse(response)
         payload = obj.model_dump() if hasattr(obj, "model_dump") else obj
+        given = {item.get("id") for item in payload.get("answers") or () if isinstance(item, dict)}
         omitted = _omits(payload.get("answers"), expected_ids)
         payload["answers"] = _normalize_answer_items(
             payload.get("answers"),
@@ -282,6 +288,12 @@ def _make_privacy_answer_parser(
         # An explicit null answer leaves the question as unanswered as an omitted id: both count as defaulted. Only the
         # kept items count: normalization drops ids nobody asked about and every copy of a duplicate id but the first.
         defaulted = omitted or _null_answer(payload["answers"])
+        if unanswered is not None:
+            unanswered[:] = [
+                item["id"]
+                for item in payload["answers"]
+                if item["id"] not in given or item.get("reason") == NULL_PRIVACY_ANSWER_REASON
+            ]
         return PrivacyAnswersSchema.model_validate(payload, context={"expected_ids": expected_ids}), defaulted
 
     return parser
@@ -488,18 +500,43 @@ def _make_privacy_reanswer_column(evaluator_alias: str) -> Any:
         qa = parse_privacy_qa(row.get(COL_PRIVACY_QA))
         expected_ids = [item.id for item in qa.items]
 
-        recipe = PydanticResponseRecipe(data_type=PrivacyAnswersSchema)
-        prompt = recipe.apply_recipe_to_user_prompt(_render_privacy_reanswer_prompt(row))
-        parser = _make_privacy_answer_parser(recipe, expected_ids)
-        response = await ask(
-            models[evaluator_alias], prompt, parser, EVALUATE_BUDGET, step=COL_PRIVACY_QA_REANSWER, key=row_key(row)
-        )
+        response = await _ask_privacy(models[evaluator_alias], row, expected_ids)
         row[COL_PRIVACY_QA_REANSWER] = _stored(response, COL_PRIVACY_QA_REANSWER)
         if response.value is not None:
             row[COL_PRIVACY_ITEMS_OMITTED] = response.state == "defaulted"
         return row
 
     return _privacy_reanswer
+
+
+async def _ask_privacy(model: Any, row: dict[str, Any], ids: list[int]) -> ModelResponse[Any]:
+    """Ask ``row``'s privacy questions, then once more for the ids the response left unanswered (omitted or null).
+
+    The second request asks only those ids, with the same budget; each answer it gives replaces that id's
+    fail-closed default. The response is ``defaulted`` while any id stays unanswered, and its ``requests`` count
+    both. An unavailable second response keeps the first.
+    """
+    recipe = PydanticResponseRecipe(data_type=PrivacyAnswersSchema)
+    unanswered: list[int] = []
+
+    async def ask_ids(ids: list[int]) -> ModelResponse[PrivacyAnswersSchema]:
+        prompt = recipe.apply_recipe_to_user_prompt(_render_privacy_reanswer_prompt(row, ids))
+        parser = _make_privacy_answer_parser(recipe, ids, unanswered)
+        return await ask(model, prompt, parser, EVALUATE_BUDGET, step=COL_PRIVACY_QA_REANSWER, key=row_key(row))
+
+    first = await ask_ids(ids)
+    if first.state != "defaulted" or first.value is None or not unanswered:
+        return first
+    missing = list(unanswered)
+    logger.debug("%s asking again for %d unanswered items.", COL_PRIVACY_QA_REANSWER, len(missing))
+    second = await ask_ids(missing)
+    requests = first.requests + second.requests
+    if second.value is None:
+        return ModelResponse("defaulted", first.value, first.cause, requests)
+    answered = {item.id: item for item in second.value.answers if item.id not in unanswered}
+    merged = [answered.get(item.id, item) for item in first.value.answers]
+    value = first.value.model_copy(update={"answers": merged})
+    return ModelResponse("defaulted" if len(answered) < len(missing) else "parsed", value, "", requests)
 
 
 def _make_quality_compare_column(evaluator_alias: str) -> Any:

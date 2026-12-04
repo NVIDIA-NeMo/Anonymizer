@@ -292,7 +292,7 @@ class _Model:
 
 
 def _marker(monkeypatch: pytest.MonkeyPatch, reply: str | None, text: str | None = "A rewrite.") -> Any:
-    monkeypatch.setattr(evaluate, "_render_privacy_reanswer_prompt", lambda row: "prompt")
+    monkeypatch.setattr(evaluate, "_render_privacy_reanswer_prompt", lambda row, ids=None: "prompt")
     column = evaluate._make_privacy_reanswer_column("evaluator")
     row = {COL_PRIVACY_QA: _TWO_ITEMS, COL_REWRITTEN_TEXT: text}
     return asyncio.run(column(row, None, {"evaluator": _Model(reply)}))
