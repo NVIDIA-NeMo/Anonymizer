@@ -9,7 +9,9 @@ Text-matching rules in the package, one place each:
   Rewrite leftover checks, ``unspanned_value``, repeat spans); ``MatchMode.FOLDED`` for advisories and audits
   (``AnonymizerResult.leftovers()``, ``unspanned_pairs``, detection repeat labels through ``normalized``).
 - Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
-  the coverage judge's literal match and the detector-span text check.
+  the coverage judge's literal match.
+- Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
+  ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
 - Label identity (``anonymizer.folds.label_key``, stripped and casefolded): label scope, label examples and spans.
 - Short codes (``is_short_code``): a value of at most three uppercase characters keeps its case in ``FOLDED``.
 
