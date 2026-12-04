@@ -693,3 +693,12 @@ def test_a_csv_without_a_nul_byte_reads_as_before(tmp_path: Path) -> None:
     result = read_input(AnonymizerInput(source=str(path), text_column="text", id_column="case_id"))
     assert result.dataframe[COL_TEXT].tolist() == ["a\x01b", "c"]
     assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["001", "NA"]
+
+
+def test_a_text_column_named_like_an_internal_column_is_renamed(tmp_path: Path) -> None:
+    inp = _write_input(
+        pd.DataFrame({"_replacement_application": ["hello"]}), tmp_path, text_column="_replacement_application"
+    )
+    result = read_input(inp)
+    assert result.resolved_text_column == "_replacement_application__input"
+    assert result.dataframe[COL_TEXT].tolist() == ["hello"]
