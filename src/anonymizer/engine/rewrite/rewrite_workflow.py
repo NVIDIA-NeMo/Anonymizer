@@ -61,7 +61,6 @@ from anonymizer.engine.graph_core.stages import run_stages
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import (
     call_on_empty_input,
-    per_target,
     raise_if_cancelled,
     rows_as_graph,
     run_invocation,
@@ -332,6 +331,32 @@ def _rewrite_entry(row: dict[str, object]) -> dict[str, object] | RewriteUnavail
     return {"text": text, "metrics": metrics}
 
 
+def _rewrite_entries(
+    rows: _Rows,
+    produce: Callable[[], None] | None,
+    owner: Callable[[Any], Datum],
+    passthrough_rows: pd.DataFrame,
+) -> dict[Datum, dict[str, object] | RewriteUnavailable]:
+    """Each row's ``rewrite`` entry by its target (``owner`` of its row order): run ``produce`` (``None`` when no row
+    takes the model route) and give the final candidate of each row in ``rows.frame``, and the unchanged text of each
+    passthrough row."""
+    if produce is not None:
+        produce()
+        # After a partial repair the frame is passing rows then repaired rows: key on the row order, not position.
+        rows.frame = rows.frame.sort_values(ROW_ORDER_COL).reset_index(drop=True)
+    entries = {owner(record[ROW_ORDER_COL]): _rewrite_entry(record) for record in rows.frame.to_dict("records")}
+    for order in passthrough_rows[ROW_ORDER_COL]:
+        target = owner(order)
+        entries[target] = _rewrite_entry(
+            {
+                COL_REWRITTEN_TEXT: target.text,
+                COL_SENSITIVITY_DISPOSITION: {"sensitivity_disposition": []},
+                **_PASSTHROUGH_DEFAULTS,
+            }
+        )
+    return entries
+
+
 def _set(flag: object) -> bool:
     return not no_response(flag) and bool(flag)
 
@@ -573,19 +598,14 @@ def _rewrite_lowered(
     """
     graph = rows_as_graph(entity_rows[COL_TEXT])
     order = list(entity_rows[ROW_ORDER_COL])
-    position = {value: i for i, value in enumerate(order)}
+    target_of = dict(zip(order, graph.targets))
 
     def rewrite(target: tuple[Datum, ...]) -> list[dict[str, object] | RewriteUnavailable | None]:
-        produce()
-        # After a partial repair the frame is passing rows then repaired rows: key on the row order, not position.
-        rows.frame = rows.frame.sort_values(ROW_ORDER_COL).reset_index(drop=True)
-        records = rows.frame.to_dict("records")
-        entries = [_rewrite_entry(record) for record in records]
-        return per_target(entries, [position[record[ROW_ORDER_COL]] for record in records], len(target))
+        entries = _rewrite_entries(rows, produce, target_of.__getitem__, entity_rows.iloc[0:0])
+        return [entries.get(datum) for datum in target]
 
     result = _protect_rewrite(graph, rewrite, evaluation)
     frame = rows.frame
-    target_of = dict(zip(order, graph.targets))
     _flag_review(frame, result, target_of, evaluation)
     warn_kept_without_response(frame)
     _withhold_unassessed(frame)
@@ -614,6 +634,8 @@ class RewriteWorkflow:
     separately via evaluate().
     """
 
+    _stage = "RewriteWorkflow.run"  # the measurement stage name
+
     def __init__(self, adapter: NddAdapter) -> None:
         self._adapter = adapter
         self._domain_wf = DomainClassificationWorkflow()
@@ -640,7 +662,7 @@ class RewriteWorkflow:
         strict_entity_protection: bool = False,
         instructions: str | None = None,
     ) -> RewriteResult:
-        with stage_timer("RewriteWorkflow.run", input_row_count=len(dataframe)) as measurement:
+        with stage_timer(self._stage, input_row_count=len(dataframe)) as measurement:
             entity_rows, passthrough_rows = _split_rewrite_rows(dataframe)
             measurement.update(
                 entity_row_count=len(entity_rows),
@@ -682,7 +704,7 @@ class RewriteWorkflow:
         self, dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], EntityDetectionResult], **options: Any
     ) -> RewriteResult:
         """Detect entities with ``detect`` and rewrite as one graph invocation; ``options`` are ``run``'s keywords."""
-        return self._run_detected(dataframe, detect, "RewriteWorkflow.run", options)
+        return self._run_detected(dataframe, detect, self._stage, options)
 
     def _run_detected(
         self,
@@ -717,19 +739,8 @@ class RewriteWorkflow:
 
         def rewrite(target: tuple[Datum, ...]) -> list[dict[str, object] | RewriteUnavailable | None]:
             entity_rows, passthrough_rows = split(set(target))
-            if not entity_rows.empty:
-                self._produce(rows, **options)()
-                rows.frame = rows.frame.sort_values(ROW_ORDER_COL).reset_index(drop=True)
-            entries = {state.owners[r[ROW_ORDER_COL]]: _rewrite_entry(r) for r in rows.frame.to_dict("records")}
-            for order in passthrough_rows[ROW_ORDER_COL]:
-                owner = state.owners[order]
-                entries[owner] = _rewrite_entry(
-                    {
-                        COL_REWRITTEN_TEXT: owner.text,
-                        COL_SENSITIVITY_DISPOSITION: {"sensitivity_disposition": []},
-                        **_PASSTHROUGH_DEFAULTS,
-                    }
-                )
+            produce = None if entity_rows.empty else self._produce(rows, **options)
+            entries = _rewrite_entries(rows, produce, state.owners.__getitem__, passthrough_rows)
             return [entries.get(datum) for datum in target]
 
         result = _protect_rewrite(graph, rewrite, evaluation, detect_op)
