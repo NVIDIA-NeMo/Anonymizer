@@ -327,42 +327,51 @@ def test_privacy_column_marks_nothing_when_no_response_was_used(
     assert row[COL_PRIVACY_ITEMS_OMITTED] is None
 
 
-class _ScriptedModel:
-    """Answers each request with the next reply, parsed by the column's parser; records each prompt."""
-
-    def __init__(self, *replies: list[dict[str, Any]]) -> None:
-        self._replies = list(replies)
-        self.prompts: list[str] = []
-
-    async def agenerate(self, *, prompt: str, parser: Any, **_: Any) -> Any:
-        self.prompts.append(prompt)
-        return parser(json.dumps({"answers": self._replies.pop(0)})), []
+def _privacy_column(selection: RewriteModelSelection) -> Any:
+    """The privacy column's generator, as ``EvaluateWorkflow`` declares it."""
+    columns = EvaluateWorkflow(adapter=Mock()).columns(selected_models=selection, evaluation=EvaluationCriteria())
+    (column,) = [c for c in columns if isinstance(c, CustomColumnConfig) and c.name == COL_PRIVACY_QA_REANSWER]
+    return column.generator_function
 
 
-def _ask_privacy(model: _ScriptedModel) -> dict[str, Any]:
-    column = evaluate._make_privacy_reanswer_column("evaluator")
+class _Responses(_Model):
+    """Responds to each request with the next of ``responses``, parsed by the column's parser; records the ids each
+    request asked."""
+
+    def __init__(self, *responses: list[dict[str, Any]]) -> None:
+        super().__init__(None)
+        self._responses = list(responses)
+        self.asked: list[list[int]] = []
+
+    async def agenerate(self, *, parser: Any, **_: Any) -> Any:
+        asked, _defaulted = parser(json.dumps({"answers": []}))  # the parser fills every id the request asked
+        self.asked.append([item.id for item in asked.answers])
+        return parser(json.dumps({"answers": self._responses.pop(0)})), []
+
+
+def _ask_privacy(model: _Responses, selection: RewriteModelSelection) -> dict[str, Any]:
     row = {COL_PRIVACY_QA: _TWO_ITEMS, COL_REWRITTEN_TEXT: "A rewrite."}
-    return asyncio.run(column(row, None, {"evaluator": model}))
+    return asyncio.run(_privacy_column(selection)(row, None, {selection.evaluator: model}))
 
 
 @pytest.mark.parametrize("unanswered", [[_answer(1)], [_answer(1), _answer(2, None)]], ids=["omitted", "null-answer"])
-def test_privacy_column_asks_an_unanswered_question_again(unanswered: list[dict[str, Any]]) -> None:
-    model = _ScriptedModel(unanswered, [{**_answer(2), "reason": "Asked again."}])
-    row = _ask_privacy(model)
+def test_privacy_column_asks_an_unanswered_question_again(
+    unanswered: list[dict[str, Any]], stub_rewrite_model_selection: RewriteModelSelection
+) -> None:
+    model = _Responses(unanswered, [{**_answer(2), "reason": "Asked again."}])
+    row = _ask_privacy(model, stub_rewrite_model_selection)
     assert row[COL_PRIVACY_ITEMS_OMITTED] is False
     assert [(a["id"], a["answer"]) for a in row[COL_PRIVACY_QA_REANSWER]["answers"]] == [(1, "no"), (2, "no")]
     assert row[COL_PRIVACY_QA_REANSWER]["answers"][1]["reason"] == "Asked again."
-    assert len(model.prompts) == 2
-    # The second request asks only the unanswered id.
-    assert '"id": 2' in model.prompts[1] and '"id": 1' not in model.prompts[1]
+    assert model.asked == [[1, 2], [2]]  # the second request asks only the unanswered id
 
 
-def test_privacy_column_asks_again_once() -> None:
-    model = _ScriptedModel([_answer(1)], [], [_answer(2)])
-    row = _ask_privacy(model)
+def test_privacy_column_asks_again_once(stub_rewrite_model_selection: RewriteModelSelection) -> None:
+    model = _Responses([_answer(1)], [], [_answer(2)])
+    row = _ask_privacy(model, stub_rewrite_model_selection)
     assert row[COL_PRIVACY_ITEMS_OMITTED] is True
     assert [a["answer"] for a in row[COL_PRIVACY_QA_REANSWER]["answers"]] == ["no", "yes"]
-    assert len(model.prompts) == 2
+    assert model.asked == [[1, 2], [2]]
 
 
 class _OmitThenUnreadable:
@@ -377,13 +386,6 @@ class _OmitThenUnreadable:
         if self.requests % 2 == 0:
             raise ModelGenerationValidationFailureError("unparsed")
         return parser(json.dumps({"answers": [_answer(1)]})), []
-
-
-def _privacy_column(selection: RewriteModelSelection) -> Any:
-    """The privacy column's generator, as ``EvaluateWorkflow`` declares it."""
-    columns = EvaluateWorkflow(adapter=Mock()).columns(selected_models=selection, evaluation=EvaluationCriteria())
-    (column,) = [c for c in columns if isinstance(c, CustomColumnConfig) and c.name == COL_PRIVACY_QA_REANSWER]
-    return column.generator_function
 
 
 def test_an_unreadable_second_privacy_request_does_not_stop_the_step(
