@@ -180,7 +180,7 @@ def test_a_malformed_file_is_one_line(
     assert line.startswith(f"Error: {config_path}: ") and message in line
 
 
-@pytest.mark.parametrize("token", ["!made-up-key-41", "!!made-up-key-41", "*made-up-key-41"])
+@pytest.mark.parametrize("token", ["!made-up-key-41", "!!made-up-key-41", "*made-up-key-41", "!made'up-key-41"])
 def test_a_yaml_error_does_not_print_the_offending_token(
     csv_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], token: str
 ) -> None:
@@ -191,7 +191,7 @@ def test_a_yaml_error_does_not_print_the_offending_token(
     assert code == 2
     line = _error(capsys)
     assert line.startswith(f"Error: {config_path}: not valid YAML or JSON at line 3, column ")
-    assert "made-up-key-41" not in line
+    assert "key-41" not in line
 
 
 def test_a_missing_file_is_one_line(tmp_path: Path, csv_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
