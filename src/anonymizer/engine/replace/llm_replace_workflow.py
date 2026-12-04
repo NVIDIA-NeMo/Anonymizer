@@ -79,6 +79,8 @@ def _pending(missing: Sequence[object], preview_num_records: int | None) -> list
 def answered_positions(dataframe: pd.DataFrame, preview_num_records: int | None) -> set[int]:
     """The ``dataframe`` positions ``generate_validated_maps`` answers: rows with nothing to replace, and the rows
     whose map it requests."""
+    if COL_ENTITIES_BY_VALUE not in dataframe.columns:  # a caller's map workflow may take a frame without it
+        return set(range(len(dataframe)))
     missing = [entity_pairs(EntitiesByValueSchema.from_raw(raw)) for raw in dataframe[COL_ENTITIES_BY_VALUE]]
     return {position for position, pairs in enumerate(missing) if not pairs} | set(
         _pending(missing, preview_num_records)
