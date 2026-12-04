@@ -794,12 +794,15 @@ alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file
 now names the file, line and column and a fixed description of the problem, and prints nothing from the file.
 - What to do: nothing; open the file at the line and column given.
 
-**A custom detector or map workflow can no longer move results between records.** `run()` and `preview()` pass a
-`detection_workflow` and a caller's `LlmReplaceWorkflow.generate_validated_maps` a copy of their input frame, and place
+**A custom detector, map workflow or runner can no longer move results between records.** `run()` and `preview()`
+pass a `detection_workflow`, a caller's `LlmReplaceWorkflow.generate_validated_maps` and a caller's Replace or Rewrite
+runner `run()` a copy of their input frame, and place
 what they return by record id against the frame as it was before the call. A workflow that sorted, dropped or
 overwrote rows of the frame in place could put one record's spans or replacement map on another record, or lose a
 record without a failure. A record the workflow does not answer now fails with `dropped_output` at its step
-(`detect` or `substitute-map`), and a record answered by more than one map row fails the same way.
+(`detect` or `substitute-map`; a preview checks only the records it asks a map for), a record answered by more than
+one map row fails the same way, and a record a runner leaves out fails with `unplaced_output` at `replace` or
+`rewrite`.
 - What to do: return results named by record id; do not rely on changes made to the input frame. The copy costs one
   extra copy of the input frame's columns per call.
 
