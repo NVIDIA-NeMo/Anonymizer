@@ -383,7 +383,7 @@ def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[s
     distinct = list(dict.fromkeys(values))
     spans = entity_spans(text, entities.entities)
     rule = matcher(mode)
-    judged = {rule.key(leftover.value): leftover for leftover in count_values(text, spans, "", distinct, mode=mode)}
+    judged = {leftover.key: leftover for leftover in count_values(text, spans, "", distinct, mode=mode)}
     detected = Spans(span for span, _ in spans if span is not None)
     outside = set()
     for value in distinct:
@@ -447,13 +447,14 @@ def _repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: di
     exact repeat can take the label of a case or accent variant the detector returned first."""
     distinct = [v for v in dict.fromkeys(values) if v]
     spans = entity_spans(text, kept.entities)
-    taken = [(span.start, span.end) for span, _ in spans if span is not None]
+    detected = Spans(span for span, _ in spans if span is not None)
+    taken = [(span.start, span.end) for span in detected]
     found: list[tuple[int, int, str]] = []
     for leftover in count_values(text, spans, "", distinct, mode=MatchMode.EXACT):
         found.extend((u.start, u.end, leftover.value) for u in leftover.undetected_spans)
-    detected = Spans(span for span, _ in spans if span is not None)
+    rule = matcher(MatchMode.EXACT)
     for value in distinct:
-        if not matcher(MatchMode.EXACT).judges(value):
+        if not rule.judges(value):
             found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
     added: list[EntitySchema] = []
     for start, end, value in sorted(set(found)):

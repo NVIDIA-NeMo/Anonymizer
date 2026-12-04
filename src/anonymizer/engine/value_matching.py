@@ -54,11 +54,14 @@ class MatchMode(StrEnum):
     FOLDED = "folded"
 
 
+_Key = NewType("_Key", str)  # a value's identity (``Matcher.key``): what ``count_values`` groups by
+
+
 @dataclass(frozen=True)
 class Leftover:
     """One detected value of a row, as the leftover checks count it (``count_values``).
 
-    ``value`` is the value counted, as first given. ``position`` is the entity a cause names (``e<position>``): the
+    ``value`` is the value counted, as first given, and ``key`` its identity (``Matcher.key``). ``position`` is the entity a cause names (``e<position>``): the
     value's own detected span; else the first of the spans holding its matches, where a match's holder is the
     containing outermost span that starts last (``Spans.container_of``); else ``None`` (``e-``). ``label`` and
     ``span`` are that entity's, or ``None``. ``in_source`` counts the value's matches in the source,
@@ -68,6 +71,7 @@ class Leftover:
 
     position: int | None
     value: str
+    key: _Key
     label: str | None
     span: Span | None
     in_source: int
@@ -115,13 +119,13 @@ def count_values(
     usable = {i: span for i, (span, _) in enumerate(entities) if span is not None}
     detected = Spans(usable.values())
     position_of: dict[Span, int] = {}  # the first entity with each span
-    own: dict[str, int] = {}  # the first entity whose text is each key
+    own: dict[_Key, int] = {}  # the first entity whose text is each key
     for i, span in usable.items():
         position_of.setdefault(span, i)
         own.setdefault(pipeline.key(source[span.slice]), i)
     if values is None:
         values = [source[span.slice] for span in usable.values()]
-    leftovers: list[tuple[str, Leftover]] = []
+    leftovers: list[Leftover] = []
     for key, found in pipeline.match(values, source, output).items():
         position = own.get(key)
         if position is None:
@@ -131,15 +135,16 @@ def count_values(
         leftover = Leftover(
             position=position,
             value=found.value,
+            key=key,
             label=label,
             span=span,
             in_source=len(found.source),
             undetected_spans=detected.uncovered(found.source),
             output_spans=found.output,
         )
-        leftovers.append((key, leftover))
-    leftovers.sort(key=lambda item: (item[1].position is None, item[1].position or 0, item[0]))
-    return tuple(leftover for _, leftover in leftovers)
+        leftovers.append(leftover)
+    leftovers.sort(key=lambda x: (x.position is None, x.position or 0, x.key))
+    return tuple(leftovers)
 
 
 def occurrences(text: str, key: str) -> Iterator[int]:
@@ -176,11 +181,11 @@ class Matcher(Protocol):
       overlapping matches included; no span ends right before a character that glues to the one before it.
     """
 
-    def key(self, value: str) -> str: ...
+    def key(self, value: str) -> _Key: ...
 
     def judges(self, value: str) -> bool: ...
 
-    def match(self, given: Iterable[str], source: str, output: str) -> dict[str, Found]: ...
+    def match(self, given: Iterable[str], source: str, output: str) -> dict[_Key, Found]: ...
 
 
 def matcher(mode: MatchMode) -> Matcher:
@@ -232,7 +237,6 @@ _Chars = list[tuple[str, int]]  # each character with the index of its source ch
 # another is expected; arithmetic gives a plain ``int`` back, so a computed index is wrapped where it is meant.
 _SourceIndex = NewType("_SourceIndex", int)  # an index into the text a ``_View`` was made from
 _ViewIndex = NewType("_ViewIndex", int)  # an index into a ``_View``'s normalized text
-_Key = NewType("_Key", str)  # a value as ``_Pipeline.key`` normalizes it: what ``count_values`` groups by
 
 
 class _Step(Protocol):
@@ -457,7 +461,7 @@ class _Pipeline:
         """Whether ``match`` builds a matcher for ``value``'s key."""
         return bool(_matchers([self.key(value)], self))
 
-    def match(self, given: Iterable[str], source: str, output: str) -> dict[str, Found]:
+    def match(self, given: Iterable[str], source: str, output: str) -> dict[_Key, Found]:
         """Each judged key's first given form and its matches in ``source`` and ``output`` (``Matcher``)."""
         first: dict[_Key, str] = {}
         for value in given:

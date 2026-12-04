@@ -8,6 +8,7 @@ from __future__ import annotations
 import random
 import unicodedata
 from collections.abc import Callable, Iterable
+from enum import StrEnum
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,7 +35,16 @@ from anonymizer.engine.value_matching import (
 # Each matcher backend, and the categories of disagreement with the reference rule ``_occurs`` it may show on the
 # shared corpus (``_category``). A new backend adds a column here and runs every ``matcher`` test.
 _BACKENDS: dict[str, Callable[[MatchMode], Matcher]] = {"pipeline": value_matching.matcher}
-_ALLOWED: dict[str, frozenset[str]] = {"pipeline": frozenset()}
+
+
+class _Disagreement(StrEnum):
+    """Why a backend may disagree with ``_occurs`` on a text (``_category``)."""
+
+    SOURCE_DECIDES = "source_decides"
+    UNEXPLAINED = "unexplained"
+
+
+_ALLOWED: dict[str, frozenset[_Disagreement]] = {"pipeline": frozenset()}
 
 
 @pytest.fixture(params=sorted(_BACKENDS))
@@ -172,9 +182,9 @@ def test_mapped_normalization_equals_normalized_on_the_corpus() -> None:
         assert len(origin) == len(plain) and len(folded_origin) == len(folded)
 
 
-def _category(text: str) -> str:
+def _category(text: str) -> _Disagreement:
     """Why a backend may disagree with ``_occurs`` on ``text``: the source decides, or nothing explains it."""
-    return "source-decides" if _source_decides(text) else "unexplained"
+    return _Disagreement.SOURCE_DECIDES if _source_decides(text) else _Disagreement.UNEXPLAINED
 
 
 def test_each_backend_finds_a_value_exactly_when_the_reference_rule_does(
@@ -187,8 +197,7 @@ def test_each_backend_finds_a_value_exactly_when_the_reference_rule_does(
     mismatches = [
         (_category(t), v, t)
         for v, t in corpus
-        if bool(folded.match(v, "", t) and any(f.output for f in folded.match(v, "", t).values()))
-        != _reference_any_value_occurs(v, t)
+        if any(f.output for f in folded.match(v, "", t).values()) != _reference_any_value_occurs(v, t)
     ]
     assert [m for m in mismatches if m[0] not in _ALLOWED[name]] == []
     assert (
@@ -205,9 +214,9 @@ def test_the_matcher_contract(matcher: tuple[str, Callable[[MatchMode], Matcher]
     assert [(f.value, [(s.start, s.end) for s in f.output]) for f in found.values()] == [
         ("Jose\u0301", [(0, 4), (5, 9)])
     ]
-    assert [(s.start, s.end) for s in exact.match(["aa"], "", "aa aa")["aa"].output] == [(0, 2), (3, 5)]
-    assert [(s.start, s.end) for s in exact.match(["中中"], "", "中中中")["中中"].output] == [(0, 2), (1, 3)]
-    assert exact.match([" Alice "], "Alice", "")["Alice"].value == " Alice "
+    assert [(s.start, s.end) for s in exact.match(["aa"], "", "aa aa")[exact.key("aa")].output] == [(0, 2), (3, 5)]
+    assert [(s.start, s.end) for s in exact.match(["中中"], "", "中中中")[exact.key("中中")].output] == [(0, 2), (1, 3)]
+    assert exact.match([" Alice "], "Alice", "")[exact.key("Alice")].value == " Alice "
     assert not folded.judges("王") and not folded.judges(" ") and folded.judges("王明")
     assert folded.match(["王", ""], "王", "王") == {}
 
