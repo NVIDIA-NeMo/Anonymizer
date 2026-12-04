@@ -772,6 +772,9 @@ These are additions and break nothing.
 ## Pending changes
 
 **The built-in detector keeps a span whose text differs from the source only in whitespace.** The check that a
-GLiNER entity's text matches its source span now casefolds and collapses whitespace on both sides, so "Mary Jane"
-matches a span written "Mary\nJane". Before, such a record failed with "Detector entity text does not match the
-source span". Spans are still taken from the source text.
+GLiNER entity's text matches its source span already ignored case and surrounding whitespace; it now also collapses
+each run of whitespace inside the text, on both sides, so "Mary Jane" matches a span written "Mary\nJane". This
+applies to built-in GLiNER detection in Replace and Rewrite. Before, such a record failed with "Detector entity text
+does not match the source span"; it is now detected and protected. Spans are still taken from the source text, so a
+Redact or Substitute on such a span replaces the whole entity, whitespace run included: a line break inside the
+entity is gone from the output.

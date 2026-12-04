@@ -12,6 +12,13 @@ Text-matching rules in the package, one place each:
   the coverage judge's literal match and the detector-span text check.
 - Label identity (``anonymizer.folds.label_key``, stripped and casefolded): label scope, label examples and spans.
 - Short codes (``is_short_code``): a value of at most three uppercase characters keeps its case in ``FOLDED``.
+
+Remaining value-occurrence rules outside this module, not yet routed through it:
+
+- ``engine/detection/augmentation.py:_find_exact_occurrences``: a copy of ``occurrences``.
+- ``measurement/metrics/rewrite.py:_contains_with_alnum_boundaries``: a substring with no letter or digit at
+  either edge.
+- ``interface/display.py:_build_replaced_entities_from_map``: a ``str.find`` loop, for display only.
 """
 
 from __future__ import annotations
