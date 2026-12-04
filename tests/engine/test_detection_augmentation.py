@@ -36,7 +36,7 @@ from anonymizer.engine.detection.augmentation import (
     augment_row_async,
 )
 from anonymizer.engine.detection.custom_columns import finalize_entities, merge_and_build_candidates
-from anonymizer.engine.detection.detection_workflow import _get_augment_prompt
+from anonymizer.engine.detection.detection_prompts import _get_augment_prompt
 from anonymizer.engine.detection.postprocess import EntitySpan, TagNotation, build_conflict_aware_tagged_text
 from anonymizer.engine.schemas import (
     AcceptedOrigin,

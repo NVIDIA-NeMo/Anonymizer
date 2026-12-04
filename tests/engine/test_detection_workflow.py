@@ -47,14 +47,16 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.augmentation import _ground_augmentation_items
 from anonymizer.engine.detection.chunked_validation import VALIDATION_EXCERPT_VAR
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
-    _filter_excluded_latent_entities,
+from anonymizer.engine.detection.detection_prompts import (
     _format_label_examples,
     _get_augment_prompt,
     _get_latent_prompt,
     _get_validation_prompt,
+)
+from anonymizer.engine.detection.detection_workflow import (
+    EntityDetectionResult,
+    EntityDetectionWorkflow,
+    _filter_excluded_latent_entities,
     _materialize_final_entities,
 )
 from anonymizer.engine.detection.postprocess import TagNotation
