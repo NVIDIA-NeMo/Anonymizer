@@ -50,6 +50,7 @@ from anonymizer.engine.detection.postprocess import (
     group_entities_by_value,
 )
 from anonymizer.engine.detection.regex_detection import (
+    ResolvedRegexRule,
     resolve_regex_constrained_labels,
     resolve_regex_rules,
     validate_exportable_regex_rules,
@@ -140,146 +141,17 @@ class EntityDetectionWorkflow:
         and :meth:`build_detection_config` (which exports it for an external runtime),
         so both paths run exactly the same workflow.
         """
-        labels = list(options.ordered_labels)
-        strict_labels = options.strict_labels
-        allowed = labels if strict_labels else None
-        excluded = list(options.excluded_labels)
-        validator_examples = options.validator_examples
-        augmenter_examples = options.augmenter_examples
-        data_summary = context.data_summary
-        selected_models = context.models.detection
-        custom_rules = list(options.regex_rules)
-        limits = options.regex_limits
-        regex_constrained_labels = resolve_regex_constrained_labels(
-            labels=labels,
-            builtin_regexes=options.builtin_regexes,
-            rules=custom_rules,
-        )
-        normalized_regex_constrained_labels = label_keys(regex_constrained_labels)
-        model_labels = [
-            label for label in labels if in_label_scope(label, excluded=normalized_regex_constrained_labels)
-        ]
-        resolved_regex_rules = resolve_regex_rules(
-            labels=labels,
-            builtin_regexes=options.builtin_regexes,
-            rules=custom_rules,
-        )
+        scope = _DetectionLabelScope.of(options)
         workflow_model_configs = self._inject_detector_params(
             model_configs=context.model_configs,
-            selected_models=selected_models,
-            labels=model_labels,
+            selected_models=context.models.detection,
+            labels=scope.model_labels,
             gliner_detection_threshold=options.gliner_threshold,
         )
-
-        detection_alias = resolve_model_alias("entity_detector", selected_models)
-        validator_aliases = resolve_model_aliases("entity_validator", selected_models)
-        augmenter_alias = resolve_model_alias("entity_augmenter", selected_models)
-        logger.debug(
-            "detection models configured: validator_pool_size=%d",
-            len(validator_aliases),
+        aliases = _DetectionAliases.of(context.models.detection)
+        return workflow_model_configs, _detection_columns(
+            options=options, context=context, scope=scope, aliases=aliases
         )
-        # ModelConfig.max_parallel_requests caps concurrency *per alias*. When
-        # the pool has multiple validators each gets its own cap, so total
-        # in-flight validator calls can reach sum(per-alias caps). Operators
-        # provisioning rate budgets for downstream providers should size each
-        # alias's cap accordingly.
-        if len(validator_aliases) > 1:
-            logger.warning(
-                "entity validation runs across a pool of %d aliases. "
-                "max_parallel_requests is enforced per alias, so the pool "
-                "multiplies total in-flight validator calls; budget provider "
-                "TPM/RPM accordingly.",
-                len(validator_aliases),
-            )
-
-        columns = cast(
-            list[ColumnConfigT],
-            [
-                RegexDetectionConfig(
-                    name=COL_REGEX_ENTITIES,
-                    rules=resolved_regex_rules,
-                    timeout_seconds=limits.min_timeout_seconds,
-                    timeout_seconds_per_million_characters=limits.timeout_seconds_per_million_characters,
-                    max_matches_per_rule=limits.max_matches_per_rule,
-                ),
-                DetectionTransformConfig(
-                    name=COL_DETECTOR_SOURCE,
-                    operation=DetectionTransformOperation.PREPARE_DETECTOR_SOURCE,
-                    drop=True,
-                ),
-                LLMTextColumnConfig(
-                    name=COL_RAW_DETECTED,
-                    prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
-                    model_alias=detection_alias,
-                    skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value="")
-                    if not model_labels
-                    else None,
-                ),
-                DetectionTransformConfig(
-                    name=COL_SEED_ENTITIES,
-                    operation=DetectionTransformOperation.PARSE_DETECTED_ENTITIES,
-                    detection_result_id=SEED_DETECTION_RESULT_ID,
-                    source_instance=detection_alias,
-                    regex_constrained_entity_labels=sorted(regex_constrained_labels),
-                    propagate_skip=False,
-                ),
-                DetectionTransformConfig(
-                    name=COL_SEED_VALIDATION_CANDIDATES,
-                    operation=DetectionTransformOperation.PREPARE_VALIDATION_INPUTS,
-                ),
-                ChunkedValidationConfig(
-                    name=COL_VALIDATION_DECISIONS,
-                    pool=list(validator_aliases),
-                    max_entities_per_call=options.validation_max_entities_per_call,
-                    excerpt_window_chars=options.validation_excerpt_window_chars,
-                    allowed_entity_labels=allowed,
-                    excluded_entity_labels=excluded,
-                    prompt_template=_get_validation_prompt(
-                        data_summary=data_summary,
-                        labels=labels,
-                        examples_by_label=validator_examples,
-                        configured_examples=augmenter_examples,
-                        excluded_entity_labels=excluded,
-                    ),
-                    drop=True,
-                ),
-                DetectionTransformConfig(
-                    name=COL_ADMISSION_RESULTS,
-                    operation=DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS,
-                    allowed_entity_labels=allowed,
-                    excluded_entity_labels=excluded,
-                    regex_constrained_entity_labels=sorted(regex_constrained_labels),
-                ),
-                DetectionTransformConfig(
-                    name=COL_SEED_ENTITIES_JSON,
-                    operation=DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES,
-                ),
-                AugmentationConfig(
-                    name=COL_AUGMENTED_ENTITIES,
-                    prompt_template=_get_augment_prompt(
-                        data_summary=data_summary,
-                        labels=model_labels,
-                        strict_labels=strict_labels,
-                        configured_examples=augmenter_examples,
-                        excluded_entity_labels=excluded,
-                    ),
-                    model_alias=augmenter_alias,
-                    allowed_entity_labels=allowed,
-                    excluded_entity_labels=excluded,
-                    enabled=bool(model_labels),
-                    regex_constrained_entity_labels=sorted(regex_constrained_labels),
-                ),
-                DetectionTransformConfig(
-                    name=COL_MERGED_ENTITIES,
-                    operation=DetectionTransformOperation.MERGE_AND_BUILD_CANDIDATES,
-                ),
-                DetectionTransformConfig(
-                    name=COL_DETECTED_ENTITIES,
-                    operation=DetectionTransformOperation.FINALIZE_ENTITIES,
-                ),
-            ],
-        )
-        return workflow_model_configs, columns
 
     def build_detection_config(
         self,
@@ -481,6 +353,174 @@ class EntityDetectionWorkflow:
             config.inference_parameters.extra_body["flat_ner"] = False
             break
         return resolved
+
+
+@dataclass(frozen=True)
+class _DetectionLabelScope:
+    """The labels one detection call works with, and the regex rules that serve them."""
+
+    labels: list[str]
+    allowed: list[str] | None
+    excluded: list[str]
+    model_labels: list[str]
+    """The labels the detector and augmenter look for: those no regex rule constrains."""
+    regex_constrained_labels: set[str]
+    regex_rules: list[ResolvedRegexRule]
+
+    @classmethod
+    def of(cls, options: DetectionOptions) -> _DetectionLabelScope:
+        labels = list(options.ordered_labels)
+        custom_rules = list(options.regex_rules)
+        regex_constrained_labels = resolve_regex_constrained_labels(
+            labels=labels,
+            builtin_regexes=options.builtin_regexes,
+            rules=custom_rules,
+        )
+        normalized_regex_constrained_labels = label_keys(regex_constrained_labels)
+        return cls(
+            labels=labels,
+            allowed=labels if options.strict_labels else None,
+            excluded=list(options.excluded_labels),
+            model_labels=[
+                label for label in labels if in_label_scope(label, excluded=normalized_regex_constrained_labels)
+            ],
+            regex_constrained_labels=regex_constrained_labels,
+            regex_rules=resolve_regex_rules(
+                labels=labels,
+                builtin_regexes=options.builtin_regexes,
+                rules=custom_rules,
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class _DetectionAliases:
+    detector: str
+    validators: Sequence[str]
+    augmenter: str
+
+    @classmethod
+    def of(cls, selected_models: DetectionModelSelection) -> _DetectionAliases:
+        validator_aliases = resolve_model_aliases("entity_validator", selected_models)
+        logger.debug(
+            "detection models configured: validator_pool_size=%d",
+            len(validator_aliases),
+        )
+        # ModelConfig.max_parallel_requests caps concurrency *per alias*. When
+        # the pool has multiple validators each gets its own cap, so total
+        # in-flight validator calls can reach sum(per-alias caps). Operators
+        # provisioning rate budgets for downstream providers should size each
+        # alias's cap accordingly.
+        if len(validator_aliases) > 1:
+            logger.warning(
+                "entity validation runs across a pool of %d aliases. "
+                "max_parallel_requests is enforced per alias, so the pool "
+                "multiplies total in-flight validator calls; budget provider "
+                "TPM/RPM accordingly.",
+                len(validator_aliases),
+            )
+        return cls(
+            detector=resolve_model_alias("entity_detector", selected_models),
+            validators=validator_aliases,
+            augmenter=resolve_model_alias("entity_augmenter", selected_models),
+        )
+
+
+def _detection_columns(
+    *,
+    options: DetectionOptions,
+    context: RunContext,
+    scope: _DetectionLabelScope,
+    aliases: _DetectionAliases,
+) -> list[ColumnConfigT]:
+    """The core detection workflow's columns: regex, detector, validation, augmentation and finalization."""
+    return cast(
+        list[ColumnConfigT],
+        [
+            RegexDetectionConfig(
+                name=COL_REGEX_ENTITIES,
+                rules=scope.regex_rules,
+                timeout_seconds=options.regex_limits.min_timeout_seconds,
+                timeout_seconds_per_million_characters=options.regex_limits.timeout_seconds_per_million_characters,
+                max_matches_per_rule=options.regex_limits.max_matches_per_rule,
+            ),
+            DetectionTransformConfig(
+                name=COL_DETECTOR_SOURCE,
+                operation=DetectionTransformOperation.PREPARE_DETECTOR_SOURCE,
+                drop=True,
+            ),
+            LLMTextColumnConfig(
+                name=COL_RAW_DETECTED,
+                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
+                model_alias=aliases.detector,
+                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value="")
+                if not scope.model_labels
+                else None,
+            ),
+            DetectionTransformConfig(
+                name=COL_SEED_ENTITIES,
+                operation=DetectionTransformOperation.PARSE_DETECTED_ENTITIES,
+                detection_result_id=SEED_DETECTION_RESULT_ID,
+                source_instance=aliases.detector,
+                regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+                propagate_skip=False,
+            ),
+            DetectionTransformConfig(
+                name=COL_SEED_VALIDATION_CANDIDATES,
+                operation=DetectionTransformOperation.PREPARE_VALIDATION_INPUTS,
+            ),
+            ChunkedValidationConfig(
+                name=COL_VALIDATION_DECISIONS,
+                pool=list(aliases.validators),
+                max_entities_per_call=options.validation_max_entities_per_call,
+                excerpt_window_chars=options.validation_excerpt_window_chars,
+                allowed_entity_labels=scope.allowed,
+                excluded_entity_labels=scope.excluded,
+                prompt_template=_get_validation_prompt(
+                    data_summary=context.data_summary,
+                    labels=scope.labels,
+                    examples_by_label=options.validator_examples,
+                    configured_examples=options.augmenter_examples,
+                    excluded_entity_labels=scope.excluded,
+                ),
+                drop=True,
+            ),
+            DetectionTransformConfig(
+                name=COL_ADMISSION_RESULTS,
+                operation=DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS,
+                allowed_entity_labels=scope.allowed,
+                excluded_entity_labels=scope.excluded,
+                regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+            ),
+            DetectionTransformConfig(
+                name=COL_SEED_ENTITIES_JSON,
+                operation=DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES,
+            ),
+            AugmentationConfig(
+                name=COL_AUGMENTED_ENTITIES,
+                prompt_template=_get_augment_prompt(
+                    data_summary=context.data_summary,
+                    labels=scope.model_labels,
+                    strict_labels=options.strict_labels,
+                    configured_examples=options.augmenter_examples,
+                    excluded_entity_labels=scope.excluded,
+                ),
+                model_alias=aliases.augmenter,
+                allowed_entity_labels=scope.allowed,
+                excluded_entity_labels=scope.excluded,
+                enabled=bool(scope.model_labels),
+                regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+            ),
+            DetectionTransformConfig(
+                name=COL_MERGED_ENTITIES,
+                operation=DetectionTransformOperation.MERGE_AND_BUILD_CANDIDATES,
+            ),
+            DetectionTransformConfig(
+                name=COL_DETECTED_ENTITIES,
+                operation=DetectionTransformOperation.FINALIZE_ENTITIES,
+            ),
+        ],
+    )
 
 
 def _materialize_final_entities(
