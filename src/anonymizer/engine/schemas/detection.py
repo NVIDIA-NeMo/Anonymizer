@@ -538,6 +538,8 @@ class LatentConfidence(StrEnum):
 
 
 class LatentEntitySchema(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)  # its fields hold record text
+
     category: LatentCategory
     label: str = Field(
         min_length=1,

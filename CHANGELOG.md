@@ -782,3 +782,9 @@ same rule.
 iterator (such as `DataFrame.itertuples()`) returned the source text unchanged, as if protected, and did not reject a
 failed target. It now assembles and rejects as it does for a list.
 - What to do: nothing; check any output assembled from an iterator before this fix.
+
+**Rejected detector results and record inputs no longer print record text.** `InvalidDetectorResultError` names a
+malformed span by its position, field and type (for example `span 0: score is float32`) instead of printing the span,
+and names an unknown record id by its type. Validation errors from `TextRecord`, `TextRecordsInput` and a latent entity,
+and the error for a malformed local GLiNER entity, no longer include the input value.
+- What to do: find the rejected span by its position in the row; scores must still be `int` or `float`.
