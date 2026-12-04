@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
@@ -41,11 +40,6 @@ class EntitySpan(Positioned):
             "score": self.score,
             "source": self.source,
         }
-
-
-def is_reserved_entity_label(label: str) -> bool:
-    """Return whether a label is reserved for internal prompt markup."""
-    return re.fullmatch(r"nagroup_g[1-9][0-9]*", normalize_entity_label(label)) is not None
 
 
 class TagNotation(StrEnum):
