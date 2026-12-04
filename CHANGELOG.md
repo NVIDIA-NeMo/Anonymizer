@@ -808,3 +808,10 @@ mentions checked a mention's span against the text of the datum it named. A copy
 `dataclasses.replace`) equals the target but may carry other text, so a span that did not match the target's text
 passed. Spans are now checked against the graph's own target, and accepted mentions name that target.
 - What to do: nothing; mentions that were accepted on a copy with different text now fail with `mention_slice_mismatch`.
+
+**A CSV file with a NUL byte is refused.** pandas' CSV reader ends a field at a NUL byte, so an id could read as
+another row's id and a text cell was silently cut short. `run()`, `preview()` and the CLI now raise
+`InvalidInputError` naming the column and the 1-based row (not the value) when a local CSV file holds a NUL byte.
+Checking a file without one reads it once more as bytes, a small cost next to parsing it; remote CSV sources are not
+checked.
+- What to do: remove the NUL bytes from the file, or supply the data as Parquet.
