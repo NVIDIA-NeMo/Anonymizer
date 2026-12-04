@@ -388,7 +388,7 @@ def _run_invocation(plan: Plan, state: State, index: int, units: list[int], revi
             case None:
                 events[unit] = Failed(unit, index, "missing_output", None, count)
             case Exception():
-                events[unit] = Failed(unit, index, "raised", entry, count)
+                events[unit] = Failed(unit, index, getattr(entry, "reason", "raised"), entry, count)
             case _:
                 published.append((unit, entry, count))
     events.update(_publish(node, index, published, review))

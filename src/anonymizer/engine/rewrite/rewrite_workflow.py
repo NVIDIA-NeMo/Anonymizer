@@ -7,6 +7,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from numbers import Integral
 from typing import Any
 
 import pandas as pd
@@ -310,14 +311,29 @@ def _withhold_rewritten_text(df: pd.DataFrame) -> None:
 
 
 class RewriteUnavailable(Exception):
-    """A row's extracted rewrite is not text; the reason is the message."""
+    """A row's extracted rewrite is not text. ``reason`` names the step whose response was unavailable; the kernel
+    fails the record with it instead of ``raised``."""
+
+    def __init__(self, message: str, reason: FailureReason = FailureReason.RAISED) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _unavailable_step(row: dict[str, object]) -> FailureReason:
+    """The step that left ``row`` without text: the disposition, the repair (after a round), or the first rewrite."""
+    if row.get(COL_SENSITIVITY_DISPOSITION) is None:
+        return FailureReason.DISPOSITION_UNAVAILABLE
+    iterations = row.get(COL_REPAIR_ITERATIONS)
+    if isinstance(iterations, Integral) and int(iterations) > 0:
+        return FailureReason.REPAIR_UNAVAILABLE
+    return FailureReason.REWRITE_UNAVAILABLE
 
 
 def _rewrite_entry(row: dict[str, object]) -> dict[str, object] | RewriteUnavailable:
     """One target's ``rewrite`` output: its text and the metrics the final checks read."""
     text = row[COL_REWRITTEN_TEXT]
     if not isinstance(text, str):
-        return RewriteUnavailable("the rewritten text is not a string")
+        return RewriteUnavailable("the rewritten text is not a string", _unavailable_step(row))
     metrics = {
         "utility_score": row.get(COL_UTILITY_SCORE),
         "leakage_mass": row.get(COL_LEAKAGE_MASS),

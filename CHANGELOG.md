@@ -775,3 +775,6 @@ These are additions and break nothing.
 with null, one more request asks only those questions before the row is scored; only a question still unanswered is
 scored as leaked and, in the final round, withholds the row. This costs at most one extra privacy request per affected
 evaluation (up to 8 with its retries).
+
+**A kept Rewrite row without text names its failed step.** Its outcome's reason is `disposition_unavailable`,
+`rewrite_unavailable` or `repair_unavailable` instead of `raised`.

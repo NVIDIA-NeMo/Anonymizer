@@ -2573,7 +2573,7 @@ def test_row_without_a_disposition_response_is_kept_without_text_and_flagged(
     assert outcome.qualification == "not_met"
     assert not outcome.available
     assert not outcome.protected
-    assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [("raised", "", "")]
+    assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [("disposition_unavailable", "", "")]
     assert [record.getMessage() for record in caplog.records if record.name == "anonymizer.rewrite.responses"] == [
         "Rows kept without a usable model response after their retries, by step: sensitivity disposition=1. "
         "If most rows are listed, check that step's model."
