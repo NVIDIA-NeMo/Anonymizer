@@ -19,6 +19,7 @@ from anonymizer.engine.schemas import (
     SourceView,
 )
 from anonymizer.engine.spans import Span
+from anonymizer.folds import value_key
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +51,9 @@ class _GlinerDetectionBackend:
     ) -> DetectionResult:
         """Convert raw output to observations, rejecting source-text mismatches.
 
-        Whitespace is trimmed from source bounds before publishing each value.
-        GLiNER derives text and offsets from the same span, so a text mismatch
+        Whitespace is trimmed from source bounds before publishing each value. The
+        detector text and the source span compare under ``value_key`` (case and
+        runs of whitespace folded). GLiNER derives text and offsets from the same span, so a text mismatch
         indicates inconsistent source text or offset mapping at the integration
         boundary. Fail the record rather than silently lose protection, and
         include only offsets in the error to avoid exposing source text.
@@ -88,7 +90,7 @@ class _GlinerDetectionBackend:
                 )
             span = Span(view_relative_start, view_relative_end).shifted(source_view.start_position)
             source_value = canonical_text[span.slice]
-            if detector_text.casefold() != source_value.strip().casefold():
+            if value_key(detector_text) != value_key(source_value):
                 raise ValueError(
                     f"Detector entity text does not match the source span at offsets [{span.start}, {span.end})"
                 )
