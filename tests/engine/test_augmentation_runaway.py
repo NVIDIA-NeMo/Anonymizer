@@ -246,14 +246,14 @@ def test_the_reply_limit_follows_the_model_max_tokens(tmp_path: Path, max_tokens
 
 
 @pytest.mark.parametrize("where", ["model", "provider"])
-def test_the_reply_limit_follows_max_tokens_set_in_extra_body(tmp_path: Path, where: str) -> None:
-    # The request carries extra_body's max_tokens (2,000) over the top-level one (1,000): the 9,000-character reply
+def test_the_response_limit_follows_max_tokens_set_in_extra_body(tmp_path: Path, where: str) -> None:
+    # The request carries extra_body's max_tokens (2,000) over the top-level one (1,000): the 9,000-character response
     # fits the limit the model actually had.
-    reply = json.dumps({"entities": [{**_ALICE, "reason": "x" * 8_900}]})
+    response = json.dumps({"entities": [{**_ALICE, "reason": "x" * 8_900}]})
     extra = {f"{where}_extra_body": {"max_tokens": 2_000}}
     bodies: list[dict[str, Any]] = []
 
-    result = _run(tmp_path, _degenerate, bodies, restarts=0, max_tokens=1_000, alice_reply=reply, **extra)
+    result = _run(tmp_path, _degenerate, bodies, restarts=0, max_tokens=1_000, alice_reply=response, **extra)
 
     assert all(body["max_tokens"] == 2_000 for body in bodies)
     assert result.failed_records == []

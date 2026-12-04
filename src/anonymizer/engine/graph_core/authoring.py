@@ -307,6 +307,7 @@ class ProtectionGraph:
             if m.datum not in targets:
                 # Context must not supply a mention endpoint or replacement span.
                 raise GraphRejection("mention_not_on_target" if m.datum in declared else "unknown_reference")
+        # Each target keyed by itself: an equal copy of a target looks up the graph's own datum, whose text counts.
         own = {t: t for t in targets}
         object.__setattr__(self, "mentions", tuple(rebound((m,), own[m.datum])[0] for m in self.mentions))
         if problem := mention_problem(self.mentions):
