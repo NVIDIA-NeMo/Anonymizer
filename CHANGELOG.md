@@ -820,3 +820,9 @@ checked.
 (`Key`, `KEY`, `key ` with a space) raised a model-level `ValidationError` whose `errors()`, `json()` and pickled form
 held the key. The error is now raised on the `key` field without the input, and says the field is spelled `key`.
 - What to do: name the field `key`; code that read the missing-key error at the model level finds it on `key`.
+
+**Rows with a repeated index label and the same text keep their own record ids.** Without an `id_column`, the
+generated record id hashed each row with its index label, so two equal rows under one label (for example a Parquet
+file saved with a repeated index) shared an id, and a custom replacement runner's result dropped both as
+`unplaced_output`. The id now hashes the row's position; ids on a default `RangeIndex` are unchanged.
+- What to do: nothing; set `id_column` to name records yourself.
