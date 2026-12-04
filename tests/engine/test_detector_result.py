@@ -565,3 +565,79 @@ def test_latent_entity_and_text_record_errors_do_not_print_their_input() -> None
         TextRecordsInput.model_validate({"records": [{"id": "a", "text": [SECRET]}]})
     assert SECRET not in str(latent.value)
     assert SECRET not in str(record.value)
+
+
+PRIVATE, PUBLIC = "QA-7410 is the password for Mira.", "QA-7410 is a printed example."
+
+
+class _MutatingDetector:
+    """Changes the frame it is given in place, then answers the private record by id with one span."""
+
+    def __init__(self, mutate: str) -> None:
+        self.mutate = mutate
+
+    def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
+        if self.mutate == "sort":
+            dataframe.sort_values(COL_TEXT, inplace=True, ignore_index=True)
+        elif self.mutate == "drop":
+            dataframe.drop(index=dataframe.index[dataframe[COL_TEXT] == PRIVATE], inplace=True)
+        elif self.mutate == "duplicate":
+            dataframe.loc[dataframe[COL_TEXT] == PUBLIC] = dataframe.loc[dataframe[COL_TEXT] == PRIVATE].to_numpy()
+        rows = {
+            record_id: DetectorRow(record_id, spans=(DetectedSpan(0, 7, "id", "QA-7410"),) if text == PRIVATE else ())
+            for record_id, text in zip(dataframe[RECORD_ID_COLUMN], dataframe[COL_TEXT])
+        }
+        return DetectorResult(rows=tuple(rows.values()))
+
+
+@pytest.mark.parametrize("mutate", ["sort", "drop", "duplicate"])
+def test_a_detector_that_changes_its_frame_cannot_move_results_between_records(mutate: str) -> None:
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
+    result = Anonymizer(detection_workflow=_MutatingDetector(mutate)).run(  # ty: ignore[invalid-argument-type]
+        config=AnonymizerConfig(replace=Redact()), data=data
+    )
+    released = dict(zip(result.dataframe["id"], result.dataframe["text_replaced"]))
+    failed = {f.record_id for f in result.failed_records}
+    expected_private = "[REDACTED_ID] is the password for Mira."
+    assert released.get("private", expected_private) == expected_private
+    assert released.get("public", PUBLIC) == PUBLIC
+    assert set(released) | failed == {"private", "public"}
+
+
+@pytest.mark.parametrize("mutate", ["sort", "drop", "duplicate"])
+def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(mutate: str) -> None:
+    from anonymizer.engine.constants import COL_REPLACEMENT_MAP
+    from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult
+    from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
+
+    synthetic = {PRIVATE: "PRIV-0001", PUBLIC: "PUB-0002"}
+
+    class Detector:
+        def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
+            spans = (DetectedSpan(0, 7, "id", "QA-7410"),)
+            return DetectorResult(rows=tuple(DetectorRow(i, spans) for i in dataframe[RECORD_ID_COLUMN]))
+
+    class Maps(LlmReplaceWorkflow):
+        def __init__(self) -> None:
+            pass
+
+        def generate_validated_maps(self, dataframe: pd.DataFrame, **_: Any) -> LlmReplaceResult:
+            _MutatingDetector(mutate).run(dataframe)
+            out = dataframe.copy().reset_index(drop=True)
+            out[COL_REPLACEMENT_MAP] = [
+                {"replacements": [{"original": "QA-7410", "label": "id", "synthetic": synthetic[t]}]}
+                for t in out[COL_TEXT]
+            ]
+            return LlmReplaceResult(dataframe=out, failed_records=[])
+
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
+    anonymizer = Anonymizer(
+        detection_workflow=Detector(),  # ty: ignore[invalid-argument-type]
+        replace_runner=ReplacementWorkflow(llm_workflow=Maps()),
+    )
+    result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=data)
+    released = dict(zip(result.dataframe["id"], result.dataframe["text_replaced"]))
+    failed = {f.record_id: f.step for f in result.failed_records}
+    assert released.get("private", "PRIV-0001 is the password for Mira.") == "PRIV-0001 is the password for Mira."
+    assert released.get("public", "PUB-0002 is a printed example.") == "PUB-0002 is a printed example."
+    assert set(released) | set(failed) == {"private", "public"}
