@@ -10,9 +10,10 @@ tricky strings and edge cases that real detector output produces.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -37,7 +38,7 @@ from anonymizer.engine.constants import (
     COL_VALIDATION_INVENTORIES,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.augmentation import augment_row
+from anonymizer.engine.detection.augmentation import augment_row_async
 from anonymizer.engine.detection.chunked_validation import VALIDATION_EXCERPT_VAR
 from anonymizer.engine.detection.custom_columns import (
     _parse_entity_spans,
@@ -211,15 +212,17 @@ def _augment(
     excluded_labels: list[str] | None = None,
 ) -> None:
     facade = Mock()
-    facade.generate.return_value = (AugmentedEntitiesSchema.model_validate({"entities": entities}), [])
+    facade.agenerate = AsyncMock(return_value=(AugmentedEntitiesSchema.model_validate({"entities": entities}), []))
     row[RECORD_ID_COLUMN] = "record-1"
-    augment_row(
-        row=row,
-        prompt_template="Source: {{ __nemo_anonymizer_text_input__ }}",
-        model_alias="augmenter-model",
-        facade=facade,
-        allowed_entity_labels=allowed_labels,
-        excluded_entity_labels=excluded_labels or [],
+    asyncio.run(
+        augment_row_async(
+            row=row,
+            prompt_template="Source: {{ __nemo_anonymizer_text_input__ }}",
+            model_alias="augmenter-model",
+            facade=facade,
+            allowed_entity_labels=allowed_labels,
+            excluded_entity_labels=excluded_labels or [],
+        )
     )
 
 

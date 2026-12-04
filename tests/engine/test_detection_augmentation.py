@@ -12,7 +12,6 @@ from data_designer.engine.models.recipes.response_recipes import PydanticRespons
 from pydantic import ValidationError
 
 from anonymizer.engine.constants import (
-    AUGMENTATION_DETECTION_RESULT_ID,
     COL_ADMITTED_CANDIDATES,
     COL_AUGMENTATION_ADMISSION_RESULTS,
     COL_AUGMENTATION_ATTEMPTS,
@@ -34,7 +33,6 @@ from anonymizer.engine.detection.augmentation import (
     _ground_augmentation_items,
     _ground_item,
     _repair_message,
-    augment_row,
     augment_row_async,
 )
 from anonymizer.engine.detection.custom_columns import finalize_entities, merge_and_build_candidates
@@ -170,7 +168,6 @@ def _run_augmentation(
     row: dict[str, Any],
     facade: _FakeFacade,
     *,
-    use_async: bool = False,
     allowed_entity_labels: tuple[str, ...] = ("first_name",),
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
@@ -181,16 +178,15 @@ def _run_augmentation(
         "allowed_entity_labels": list(allowed_entity_labels),
         "excluded_entity_labels": [],
     }
-    return asyncio.run(augment_row_async(**kwargs)) if use_async else augment_row(**kwargs)
+    return asyncio.run(augment_row_async(**kwargs))
 
 
-@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
     ("bounds", "has_groups"),
     [([], False), ([(0, 5)], False), ([(0, 5), (5, 11)], False), ([(0, 5), (3, 11)], True), ([(0, 11), (6, 11)], True)],
 )
 def test_plain_prompt_ignores_seed_spans_and_preserves_literal_source(
-    use_async: bool, bounds: list[tuple[int, int]], has_groups: bool
+    bounds: list[tuple[int, int]], has_groups: bool
 ) -> None:
     text = "Santa Clara mentions the literal NAGROUP_g99."
     seeds = [
@@ -213,7 +209,7 @@ def test_plain_prompt_ignores_seed_spans_and_preserves_literal_source(
         "allowed_entity_labels": None,
         "excluded_entity_labels": [],
     }
-    result = asyncio.run(augment_row_async(**kwargs)) if use_async else augment_row(**kwargs)
+    result = asyncio.run(augment_row_async(**kwargs))
     prompt = facade.calls[0]["prompt"]
     assert "A tag named NAGROUP_gN" not in prompt
     assert "never return it as a label" not in prompt
@@ -261,39 +257,6 @@ def test_whitespace_only_value_is_an_ungroundable_item() -> None:
             category=AugmentationGroundingFailureCategory.non_verbatim_value,
         ),
     )
-
-
-@pytest.mark.parametrize("excluded", [[], ["first_name"]])
-def test_sync_and_async_augmentation_share_preparation_and_results(excluded: list[str]) -> None:
-    text = "Ask May now"
-    output = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
-    sync_facade = _FakeFacade([output])
-    async_facade = _FakeFacade([output])
-    kwargs: dict[str, Any] = {
-        "prompt_template": "Source: {{ __nemo_anonymizer_text_input__ }}",
-        "model_alias": "augmenter-model",
-        "allowed_entity_labels": ["first_name"],
-        "excluded_entity_labels": excluded,
-        "system_prompt": "Augmentation rules",
-    }
-
-    sync_result = augment_row(row={RECORD_ID_COLUMN: "record-1", COL_TEXT: text}, facade=sync_facade, **kwargs)
-    async_result = asyncio.run(
-        augment_row_async(row={RECORD_ID_COLUMN: "record-1", COL_TEXT: text}, facade=async_facade, **kwargs)
-    )
-
-    assert sync_result == async_result
-    assert len(sync_facade.calls) == len(async_facade.calls) == 1
-    for field in ("prompt", "system_prompt", "purpose"):
-        assert sync_facade.calls[0][field] == async_facade.calls[0][field]
-    assert "Source: Ask May now" in sync_facade.calls[0]["prompt"]
-    result = DetectionResult.model_validate(sync_result[COL_AUGMENTATION_DETECTION_RESULT])
-    assert result.source_view == _view(text)
-    assert result.detection_result_id == AUGMENTATION_DETECTION_RESULT_ID
-    assert AUGMENTATION_DETECTION_RESULT_ID != SEED_DETECTION_RESULT_ID
-    admissions = AdmissionResults.model_validate(sync_result[COL_AUGMENTATION_ADMISSION_RESULTS])
-    expected = AdmissionStatus.rejected if excluded else AdmissionStatus.accepted
-    assert admissions.results[0].status is expected
 
 
 def test_grounding_materializes_every_exact_contextual_occurrence() -> None:
@@ -431,10 +394,9 @@ def test_augmentation_retries_failed_items_once_and_publishes_lifecycle_state() 
     ]
 
 
-@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("retry_result", ["corrected", "invalid", "omitted", "partial"])
 def test_targeted_retry_preserves_grounded_items_and_records_only_safe_diagnostics(
-    use_async: bool, retry_result: str, caplog: pytest.LogCaptureFixture
+    retry_result: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     text = "Ask Alice now. Ask Bob later. Ask Carol soon."
     alice = {"value": "Alice", "context_before": "Ask ", "context_after": " now.", "label": "first_name"}
@@ -455,7 +417,7 @@ def test_targeted_retry_preserves_grounded_items_and_records_only_safe_diagnosti
         COL_TEXT: text,
         COL_SEED_ENTITIES_JSON: json.dumps(seed_state["entities"]),
     }
-    result = _run_augmentation(row, facade, use_async=use_async)
+    result = _run_augmentation(row, facade)
     assert json.loads(result[COL_SEED_ENTITIES_JSON]) == seed_state["entities"]
     assert len(facade.calls) == 2
     repair_prompt = facade.calls[1]["prompt"]
@@ -500,13 +462,11 @@ def test_targeted_retry_preserves_grounded_items_and_records_only_safe_diagnosti
     assert "augmenter-model" not in caplog.text
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_all_grounding_failures_return_empty_augmentation(use_async: bool) -> None:
+def test_all_grounding_failures_return_empty_augmentation() -> None:
     invalid = _output({"value": "MAY", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
     result = _run_augmentation(
         {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"},
         _FakeFacade([invalid, invalid]),
-        use_async=use_async,
     )
     assert result[COL_AUGMENTED_ENTITIES] == {"entities": []}
     assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
@@ -562,10 +522,9 @@ def test_corrections_receive_ids_after_merging_in_source_order() -> None:
     assert [(item.observation_id, item.value) for item in observations] == [("o1", "Alice"), ("o2", "Bob")]
 
 
-@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("failure_kind", ["transport", "schema"])
 @pytest.mark.parametrize("on_retry", [False, True])
-def test_real_augmentation_failures_still_raise(use_async: bool, failure_kind: str, on_retry: bool) -> None:
+def test_real_augmentation_failures_still_raise(failure_kind: str, on_retry: bool) -> None:
     class FailingFacade(_FakeFacade):
         def generate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
             if self.responses:
@@ -579,7 +538,6 @@ def test_real_augmentation_failures_still_raise(use_async: bool, failure_kind: s
         _run_augmentation(
             {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"},
             FailingFacade([invalid] if on_retry else []),
-            use_async=use_async,
         )
 
 
@@ -684,15 +642,17 @@ def test_plain_rediscovery_uses_shared_reconciliation(
         COL_TEXT: text,
         COL_ADMITTED_CANDIDATES: AdmittedCandidates(candidates=(seed,)).model_dump(mode="json"),
     }
-    augment_row(
-        row=row,
-        prompt_template=_get_augment_prompt(data_summary=None, labels=["city", "first_name"]),
-        model_alias="augmenter-model",
-        facade=_FakeFacade(
-            [_output({"value": value, "label": label, "context_before": before, "context_after": after})]
-        ),
-        allowed_entity_labels=["city", "first_name"],
-        excluded_entity_labels=[],
+    asyncio.run(
+        augment_row_async(
+            row=row,
+            prompt_template=_get_augment_prompt(data_summary=None, labels=["city", "first_name"]),
+            model_alias="augmenter-model",
+            facade=_FakeFacade(
+                [_output({"value": value, "label": label, "context_before": before, "context_after": after})]
+            ),
+            allowed_entity_labels=["city", "first_name"],
+            excluded_entity_labels=[],
+        )
     )
     merge_and_build_candidates(row)
     finalize_entities(row)
@@ -714,17 +674,19 @@ def test_organization_control_omission_is_distinct_from_reconciliation(omit_orga
             {"value": "Cedar Labs", "label": "organization", "context_before": "Contact ", "context_after": " today."}
         )
     )
-    row = augment_row(
-        row={
-            RECORD_ID_COLUMN: "record-1",
-            COL_TEXT: text,
-            COL_ADMITTED_CANDIDATES: AdmittedCandidates().model_dump(mode="json"),
-        },
-        prompt_template=_get_augment_prompt(data_summary=None, labels=["organization"]),
-        model_alias="augmenter-model",
-        facade=_FakeFacade([output]),
-        allowed_entity_labels=["organization"],
-        excluded_entity_labels=[],
+    row = asyncio.run(
+        augment_row_async(
+            row={
+                RECORD_ID_COLUMN: "record-1",
+                COL_TEXT: text,
+                COL_ADMITTED_CANDIDATES: AdmittedCandidates().model_dump(mode="json"),
+            },
+            prompt_template=_get_augment_prompt(data_summary=None, labels=["organization"]),
+            model_alias="augmenter-model",
+            facade=_FakeFacade([output]),
+            allowed_entity_labels=["organization"],
+            excluded_entity_labels=[],
+        )
     )
     observations = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations
     merge_and_build_candidates(row)
