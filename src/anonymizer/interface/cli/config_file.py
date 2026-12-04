@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 from pathlib import Path
 from typing import Any, ClassVar, get_args
 
@@ -130,6 +131,9 @@ def _no_key(value: Any) -> bool:
     return value is None or (isinstance(value, str) and value != "" and set(value) == {"*"})
 
 
+_QUOTED = re.compile(r"\s*'[^']*'")
+
+
 def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> PydanticBaseSettingsSource:
     """The ``--config`` file as a settings source: an ``AnonymizerConfig`` in YAML or JSON (JSON is YAML) plus an
     optional ``input`` section. The file may set only this subcommand's mode, and never the hash key."""
@@ -142,12 +146,12 @@ def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> P
     except UnicodeDecodeError:
         raise InvalidConfigError(f"{path}: cannot read the config file (not UTF-8 text)") from None
     except yaml.YAMLError as exc:
-        # The problem and its position only: yaml's own message quotes the offending line.
+        # The problem and its position only: yaml's own message quotes the offending line, and its problem quotes the
+        # offending token (a tag or alias), which may be a value such as the hash key, so quoted parts are dropped.
         mark = getattr(exc, "problem_mark", None)
         where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
-        raise InvalidConfigError(
-            f"{path}: not valid YAML or JSON{where}: {getattr(exc, 'problem', None) or 'parse error'}"
-        ) from None
+        problem = _QUOTED.sub("", getattr(exc, "problem", None) or "") or "parse error"
+        raise InvalidConfigError(f"{path}: not valid YAML or JSON{where}: {problem}") from None
     except (TypeError, ValueError):  # the file is a list or scalar, which the source cannot read as settings
         raise InvalidConfigError(f"{path}: expected a mapping with {', '.join(_CONFIG_SECTIONS)}") from None
     unknown = sorted(str(key) for key in data if key not in _CONFIG_SECTIONS)

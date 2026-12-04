@@ -788,3 +788,8 @@ malformed span by its position, field and type (for example `span 0: score is fl
 and names an unknown record id by its type. Validation errors from `TextRecord`, `TextRecordsInput` and a latent entity,
 and the error for a malformed local GLiNER entity, no longer include the input value.
 - What to do: find the rejected span by its position in the row; scores must still be `int` or `float`.
+
+**A YAML error in a `--config` file no longer prints the offending token.** A value that YAML reads as a tag or an
+alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file) was quoted in the error. The error
+still names the file, line and column.
+- What to do: nothing; open the file at the line and column given.
