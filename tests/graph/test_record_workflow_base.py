@@ -13,14 +13,22 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from anonymizer.engine.graph_core.authoring import Datum, GraphScope, Operation, ProtectionGraph, Requests, Workflow
-from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+from anonymizer.engine.graph_core.authoring import Datum, GraphScope, Operation, ProtectionGraph, Requests
+from anonymizer.engine.graph_core.execution import ProtectionResult, TargetOutcome
 from anonymizer.engine.graph_core.observe import report_requests
+from tests.graph.helpers import Recorder, run
 
 FIELDS = ("A.subject", "A.body", "B.subject", "B.body")
-CHECK = Operation.verifier(
-    "check", lambda text, assess: assess("bad" not in text), checks=("check",), subject=("text",)
-)
+
+
+@dataclass(frozen=True)
+class FieldFacts:
+    """What the result says about one field."""
+
+    state: str
+    candidate: str | None
+    reason: str = ""
+    blocking: tuple[str, ...] = ()
 
 
 @dataclass
@@ -51,38 +59,43 @@ def _run(backend: Backend) -> tuple[ProtectionResult, dict[str, Datum]]:
         records=(scope.record((ts["A.subject"], ts["A.body"])), scope.record((ts["B.subject"], ts["B.body"]))),
     )
     generate = Operation.phase_scoped("generate", backend.generate, requests=Requests.unknown())
-    return protect(prepare(graph, Workflow("w", (generate, CHECK), requires=("check",)))), ts
+    return run(graph, generate, Recorder().verifier("check", needle="bad")), ts
 
 
-def _observe(result: ProtectionResult, ts: dict[str, Datum]) -> dict[str, tuple]:
-    """Per field: release state, candidate, last reason, blocking members."""
+def _state(outcome: TargetOutcome) -> str:
+    """Released, qualified but withheld, a failed terminal, or not qualified."""
+    if outcome.protected:
+        return "released"
+    if outcome.qualification == "met":
+        return "qualified_withheld"
+    if outcome.terminal != "success":
+        return outcome.terminal
+    return "not_qualified"
+
+
+def _observe(result: ProtectionResult, ts: dict[str, Datum]) -> dict[str, FieldFacts]:
     names = {t: n for n, t in ts.items()}
     facts = {}
     for name, t in ts.items():
         o = result.outcome(t)
-        state = (
-            "released"
-            if o.protected
-            else "qualified_withheld"
-            if o.qualification == "met"
-            else o.terminal
-            if o.terminal != "success"
-            else "not_qualified"
-        )
         candidate = result.value(t, producer="generate")
-        facts[name] = (state, candidate, o.reason, tuple(names[w] for w in o.withheld_by))
+        facts[name] = FieldFacts(_state(o), candidate, o.reason, tuple(names[w] for w in o.withheld_by))
     return facts
+
+
+def _requests(result: ProtectionResult) -> int | None:
+    return dict(result.summary().observed)["requests"].value
 
 
 # current; checking correspondence for out-of-order responses in the product is a later change
 def test_each_response_attaches_to_its_own_field() -> None:
     backend = Backend()
     result, ts = _run(backend)
-    assert _observe(result, ts) == {n: ("released", f"{n}: rewritten", "", ()) for n in FIELDS}
+    assert _observe(result, ts) == {n: FieldFacts("released", f"{n}: rewritten") for n in FIELDS}
     # The old boundary: one whole-set call over every field of both Records.
     assert backend.planned == [FIELDS]
     assert backend.observed == [FIELDS]
-    assert dict(result.summary().observed)["requests"].value == 4
+    assert _requests(result) == 4
 
 
 # current: the released and the qualified-and-withheld field differ only in the release bit
@@ -90,22 +103,22 @@ def test_a_missing_response_fails_its_field_and_withholds_its_record_mate() -> N
     backend = Backend(missing=frozenset({"B.body"}))
     result, ts = _run(backend)
     facts = _observe(result, ts)
-    assert facts["A.subject"] == ("released", "A.subject: rewritten", "", ())
-    assert facts["A.body"] == ("released", "A.body: rewritten", "", ())
-    assert facts["B.subject"] == ("qualified_withheld", "B.subject: rewritten", "withheld", ("B.body",))
-    assert facts["B.body"][0] == "failed"
-    assert facts["B.body"][1] is None
+    assert facts["A.subject"] == FieldFacts("released", "A.subject: rewritten")
+    assert facts["A.body"] == FieldFacts("released", "A.body: rewritten")
+    assert facts["B.subject"] == FieldFacts("qualified_withheld", "B.subject: rewritten", "withheld", ("B.body",))
+    assert facts["B.body"].state == "failed"
+    assert facts["B.body"].candidate is None
     assert backend.planned == [FIELDS]
     assert backend.observed == [("A.subject", "A.body", "B.subject")]
-    assert dict(result.summary().observed)["requests"].value == 3
+    assert _requests(result) == 3
 
 
 # current: a failing check, not a transport fault, withholds the same way
 def test_a_failed_check_withholds_its_record_mate() -> None:
     result, ts = _run(Backend(response={"B.body": "B.body: bad"}))
     facts = _observe(result, ts)
-    assert [facts[n][0] for n in FIELDS] == ["released", "released", "qualified_withheld", "not_qualified"]
-    assert facts["B.subject"][3] == ("B.body",)
+    assert [facts[n].state for n in FIELDS] == ["released", "released", "qualified_withheld", "not_qualified"]
+    assert facts["B.subject"].blocking == ("B.body",)
 
 
 # proposed (a later change): group readiness dispatches a Record's fields without waiting on another Record
