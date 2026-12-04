@@ -72,6 +72,7 @@ from anonymizer.engine.replace.llm_replace_workflow import (
     REPLACEMENT_MAP_SOURCE_LLM,
     LlmReplaceResult,
     LlmReplaceWorkflow,
+    answered_positions,
     placeholder_in_text,
 )
 from anonymizer.engine.replace.replace_runner import ReplacementResult, _drop_malformed_entities
@@ -170,14 +171,20 @@ def _unrepeated(result: LlmReplaceResult) -> tuple[pd.DataFrame, Sequence[tuple[
     return frame.iloc[keep].reset_index(drop=True), [result.decisions[row] for row in keep] if result.decisions else ()
 
 
-def _unanswered(source: pd.DataFrame, positions: Sequence[int], failed: list[FailedRecord]) -> list[FailedRecord]:
-    """A ``dropped_output`` failure at the map step for each ``source`` record that no placed row answers and no
-    failure names."""
+def _unanswered(
+    source: pd.DataFrame, due: set[int], positions: Sequence[int], failed: list[FailedRecord]
+) -> list[FailedRecord]:
+    """A ``dropped_output`` failure at the map step for each ``source`` record at a ``due`` position that no placed
+    row answers and no failure names."""
     if RECORD_ID_COLUMN not in source.columns:
         return []
     ids = [str(i) for i in source[RECORD_ID_COLUMN]]
     named = {f.record_id for f in failed} | {ids[p] for p in positions}
-    return [FailedRecord(i, FailureStep.SUBSTITUTE_MAP, FailureReason.DROPPED_OUTPUT) for i in ids if i not in named]
+    return [
+        FailedRecord(ids[p], FailureStep.SUBSTITUTE_MAP, FailureReason.DROPPED_OUTPUT)
+        for p in sorted(due)
+        if ids[p] not in named
+    ]
 
 
 def _substitute_map_step(
@@ -215,8 +222,8 @@ def _substitute_map_step(
         placeholders.update(result.placeholder_counts)
         returned, decisions = _unrepeated(result)
         positions = resolve_source_positions(source, returned, result.source_positions)
-        if map_arguments.get("preview_num_records") is None:  # a preview answers only its first rows
-            failures.extend(_unanswered(source, positions, result.failed_records))
+        due = answered_positions(source, map_arguments.get("preview_num_records"))  # a preview answers its first rows
+        failures.extend(_unanswered(source, due, positions, result.failed_records))
         maps = returned[COL_REPLACEMENT_MAP] if COL_REPLACEMENT_MAP in returned.columns else repeat({}, len(positions))
         decisions = decisions or repeat((), len(positions))
         entries = [
