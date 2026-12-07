@@ -111,7 +111,7 @@ fails for it, counted with case and accents folded, and `result.leftovers(row)` 
 partly overlaps a kept span (it crosses a span's edge, as the first "New York" does in "New York University is in New
 York." with spans on "York University" and the second "New York") gets no span: the row fails at the `detect` step with
 `unspanned_value`, as with a custom detector. The added span replaces the whole matched word, so text around a detected
-value, such as `#` in `order #W3916020`, is replaced with it. Rewrite passes a missed repeat to the rewriter in its
+value, such as `#` in `order #W3916020`, is replaced with it. A caller's Replace runner that overrides `run()` receives the detection frame directly and gets no repeat spans. Rewrite passes a missed repeat to the rewriter in its
 replacement view, as before.
 
 Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing seam. A runner that overrides `run()`
