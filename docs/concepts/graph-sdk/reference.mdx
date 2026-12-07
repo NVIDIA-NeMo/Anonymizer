@@ -34,6 +34,7 @@ Import the module as `from anonymizer import graph as g`.
 | `Operation` | One step. Also `Operation.verifier` and `Operation.phase_scoped`. |
 | `Workflow` | An ordered sequence of operations, nested workflows and branches. |
 | `Branch` | A per-target choice between workflows, made by a selector operation. |
+| `Repair` | A bounded evaluate, decide and repair loop, expanded once per iteration. |
 | `Requests` | A step's declared external requests per call. |
 | `Assessment` | A verifier's verdict for one target. |
 | `Assessor` | The `assess` input a verifier call receives; it makes that call's `Assessment`. |
@@ -129,6 +130,27 @@ delivered.
   outputs other than `{"arm": "arm"}`.
   `branch_output_unbound`: a port in `outputs` that some arm leaves unbound, or that arms give different kinds.
 
+**`Repair(name, body, evaluate, decide, max_iterations, findings="findings")`**: a step of a `Workflow` that evaluates
+each target's candidate and repairs it until `decide` passes it or the bound is reached.
+
+- `evaluate` is an operation, or a `Workflow`, that reads the current `text` and produces the port `findings`.
+- `decide` has outputs `{"arm": "arm"}` and returns `"pass"` or `"repair"`; any other value fails the target as
+  `no_eligible_path`. Replacing `decide` changes routing without touching `evaluate`, and the reverse.
+- On `"repair"`, `body` (a `Workflow`) reads the prior candidate `text`, the `findings` about it and `remaining`
+  (kind `count`: the repairs left after this one), and its new `text` is evaluated again.
+- `evaluate` runs at most `max_iterations + 1` times (once at a limit of 0); `body` and `decide` at most
+  `max_iterations` times. No decision is asked after the last evaluation.
+- After the loop, `text` and `findings` are the last evaluated candidate's. A verifier counts only for the candidate
+  it read, so that candidate qualifies on its own iteration's evidence; a verdict returned from another iteration is
+  `stale_assessment`. Reaching the bound never withholds anything by itself: release comes from the required checks.
+- The loop is expanded before anything runs, one round per iteration on `Branch`: operation names are
+  `<repair>/<i>/<operation>`, plus `<repair>/<i>/bound` (no requests), which supplies `remaining`. So `Limits`,
+  `capabilities` and `request_budget` see the worst case at `prepare`: `max_iterations` bodies and decisions and
+  `max_iterations + 1` evaluations per target. A phase-scoped operation in `body` or `evaluate` is called once per
+  iteration over the targets that reach it, in target order.
+- `invalid_repair`: `max_iterations` not an `int` of at least 0, `body` not a `Workflow`, `evaluate` neither an
+  operation nor a `Workflow`, `decide` without outputs `{"arm": "arm"}`, or an empty `findings`.
+
 **`Operation.verifier(name, fn, inputs=None, requests=Requests(), checks=(), subject=())`**: an operation with
 outputs `{"assessment": "assessment"}`. `inputs` defaults to `{"text": "text", "assess": "assessor"}`, and must
 include `"assess": "assessor"`.
@@ -186,7 +208,7 @@ value.
 ### Built-in kinds and seeds
 
 The built-in kinds are `text`, `mentions`, `context`, `datum`, `assessment`, `assessor`, `session-view`, `decisions`,
-`identities`, `record` and `arm`.
+`identities`, `record`, `arm` and `count`.
 
 | Seed | Kind | Value |
 |---|---|---|
@@ -311,8 +333,10 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 | `compose(parts)` | Final candidates of `parts` joined in the given order |
 | `reconstruct(parts, source)` | Final candidates joined in the order of the positions `source` maps them to |
 | `assemble_regions(source, regions)` | `source` with each `(start, end, target)` range replaced by that target's final candidate |
-| `ledger()` | `((target, operation, status), ...)` for every target and step; `skipped` for an arm its branch did not select |
+| `ledger(iterations=False)` | `((target, operation, status), ...)` for every target and step, with the step's `Repair` iteration as a fourth item when `iterations=True`; `skipped` for an arm its branch did not select |
 | `producer(target, port="text")` | The name of the step whose `port` output the target ends with, following its selected arms; `None` for a seed value or an unselected path |
+| `iterations(target)` | `dict` of each `Repair`'s name to the last iteration the target reached (0: evaluated once) |
+| `exhausted(target)` | The `Repair` names whose every allowed repair the target used; a path fact, never a reason |
 | `selections(target)` | `dict` of each branch selector's name to the arm key it chose for the target |
 | `attempts` | One `Attempt` per target for each step call that happened; a phase-scoped call records one per target it received |
 | `retrievals` | One `Retrieval` per context source |
@@ -361,7 +385,8 @@ is the assessment's `reason` for `failed` and `could_not_assess`, or `stale_asse
 Results of `Anonymizer.evaluate()` also use the statuses `scored` and `not_applicable` for their judges; see [Evaluation](/concepts/evaluation#outcomes-after-evaluate).
 
 **`InspectionSummary`**: `operations`, `targets`, `planned_requests`, `terminals`, `qualifications`, `reasons`,
-`observed`, `protected`, `consistent`, `budget`; `render() -> str`. Before a run only the first three are set.
+`observed`, `protected`, `consistent`, `budget`, `iterations` (targets per `"<repair>=<iteration reached>"`),
+`exhausted` (targets per `Repair` that used every repair); `render() -> str`. Before a run only the first three are set.
 `reasons` counts each target's `reason`, the code of its last `Reason`; the summary holds no text content. In
 `observed`, `requests` is the sum of the requests steps reported: exact when every step that could make requests
 reported (a step that declares no requests counts as reported), a lower bound when only some did, and unknown when
@@ -393,7 +418,7 @@ These arrive from the SDK but their classes are not exported. Read their fields;
 |---|---|---|
 | Context item | Elements of the `context` input | `source` (source name, `"datum"` or `"view"`), `index`, `text` (a value of kind `kind`), `kind` |
 | Retrieval | `ProtectionResult.retrievals` | `source`, `status` (`ok`, `failed`, `overflow`, `over_byte_ceiling`, `invalid_item`, `not_started`), `declared_max_items`, `observed_items`, `observed_bytes` |
-| Attempt | `ProtectionResult.attempts` | `target`, `operation`, `status` (`succeeded` or `failed`; the type also names `running`, `blocked` and `cancelled`, which a finished result does not contain), `reason`, `ref` (a random identifier for the entry) |
+| Attempt | `ProtectionResult.attempts` | `target`, `operation`, `status` (`succeeded` or `failed`; the type also names `running`, `blocked` and `cancelled`, which a finished result does not contain), `reason`, `ref` (a random identifier for the entry), `iteration` (the `Repair` iteration, 0 outside one) |
 | Count | `planned_requests`, `observed` | `value` (`int` or `None`), `bound` (`exact`, `upper`, `lower`, `unknown`); prints as `exact 3` or `unknown` |
 
 ## In the `Anonymizer` class
@@ -466,6 +491,7 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `final_text_not_text` | The last `text` output has a kind other than `text`. |
 | `verifier_subject_invalid` | A verifier with `checks` but no `subject`; a subject port that is not an input or traces to no text; or `subject` on a non-verifier. |
 | `required_check_not_final` | A required check with no verifier of the final candidate on some path. `detail` names it. |
+| `invalid_repair` | A `Repair` with a bad `max_iterations`, `body`, `evaluate`, `decide` or `findings`. |
 | `invalid_branch` | A `Branch` with no arms, an arm that is not a `Workflow`, an empty, repeated or `/`-containing arm key, or a selector without outputs `{"arm": "arm"}`. |
 | `branch_output_unbound` | A port in `Branch.outputs` that some arm leaves unbound or that arms give different kinds. |
 | `not_a_session` | `session=` is not a `Session` (also at `protect`). |

@@ -26,6 +26,7 @@ DATUM = register_kind("datum", lambda v: isinstance(v, Datum))
 ASSESSMENT = register_kind("assessment", lambda v: isinstance(v, Assessment))
 ASSESSOR = register_kind("assessor", lambda v: isinstance(v, Assessor))
 ARM = register_kind("arm", lambda v: isinstance(v, str))
+COUNT = register_kind("count", lambda v: type(v) is int)
 IDENTITIES = register_kind("identities", lambda v: isinstance(v, tuple) and all(isinstance(i, Identity) for i in v))
 RECORD = register_kind("record", lambda v: isinstance(v, Record))
 # Seeds an operation may not shadow with an output; a subset of ``execution.SEEDS``.
@@ -476,7 +477,7 @@ class Assessor:
     """
 
     _target: tuple[str, str] = field(repr=False)
-    _receipt: tuple[str, int] | None = field(repr=False)
+    _receipt: tuple[str, int, int] | None = field(repr=False)
 
     def __init__(self, target: Datum) -> None:
         object.__setattr__(self, "_target", (target._scope, target._id))
@@ -491,9 +492,9 @@ class Assessor:
             raise TypeError(f"assess: satisfied must be True, False or None; got {name} {satisfied!r}")
         return Assessment(satisfied, None, reason, self)
 
-    def _issued(self, run: str, node: int) -> Assessor:
+    def _issued(self, run: str, node: int, iteration: int = 0) -> Assessor:
         issued = copy.copy(self)
-        object.__setattr__(issued, "_receipt", (run, node))
+        object.__setattr__(issued, "_receipt", (run, node, iteration))
         return issued
 
 
@@ -609,7 +610,7 @@ class Workflow:
     """
 
     name: str
-    steps: tuple[Operation | Workflow | Branch, ...]
+    steps: tuple[Operation | Workflow | Branch | Repair, ...]
     release: Literal["protected", "annotation"] = "protected"
     requires: tuple[str, ...] = ()
 
@@ -623,7 +624,7 @@ class Workflow:
         for step in self.steps:
             if isinstance(step, Workflow):
                 out.extend(step.flatten(f"{prefix}{step.name}/"))
-            elif isinstance(step, Branch):
+            elif isinstance(step, (Branch, Repair)):
                 out.extend(step.flatten(prefix))
             else:
                 out.append((f"{prefix}{step.name}", step))
@@ -666,6 +667,65 @@ class Branch:
         out: list[tuple[str, Operation]] = [(f"{prefix}{self.name}/{self.select.name}", self.select)]
         for key, arm in cast(tuple[tuple[str, Workflow], ...], self.arms):
             out.extend(arm.flatten(f"{prefix}{self.name}/{key}/"))
+        return tuple(out)
+
+
+@dataclass(frozen=True)
+class Repair:
+    """A bounded evaluate, decide and repair loop, run per target.
+
+    ``evaluate`` (an operation, or a workflow) reads the current candidate and produces the port ``findings``.
+    ``decide`` is an operation with outputs ``{"arm": "arm"}`` that returns ``"pass"`` or ``"repair"``; any other
+    value fails the target as ``no_eligible_path``. On ``"repair"``, ``body`` runs on the prior candidate
+    (``text``), the ``findings`` about it and ``remaining`` (the repairs left after this one, kind ``count``), and
+    its new candidate is evaluated again. ``evaluate`` runs at most ``max_iterations + 1`` times (once at a limit of
+    0), ``body`` and ``decide`` at most ``max_iterations`` times: after the last evaluation no decision is asked.
+
+    After the loop, ``text`` and ``findings`` are the last evaluated candidate's; what else an iteration produces
+    stays inside it. A verifier counts only for the candidate it read, so the last candidate qualifies on its own
+    iteration's evidence only. Reaching the bound is not a reason to withhold anything.
+
+    The loop is expanded once per iteration before anything runs, so admission counts the worst case: operation
+    names are ``<repair>/<iteration>/<operation>``, with ``<repair>/<i>/bound`` the node that supplies ``remaining``.
+    """
+
+    name: str
+    body: Workflow
+    evaluate: Operation | Workflow
+    decide: Operation
+    max_iterations: int
+    findings: str = "findings"
+
+    def __post_init__(self) -> None:
+        if type(self.max_iterations) is not int or self.max_iterations < 0:
+            raise GraphRejection("invalid_repair", f"{self.name}: max_iterations must be an int >= 0")
+        if not isinstance(self.body, Workflow) or not isinstance(self.evaluate, (Operation, Workflow)):
+            raise GraphRejection(
+                "invalid_repair", f"{self.name}: body must be a Workflow, evaluate an Operation or Workflow"
+            )
+        if dict(self.decide.outputs) != {"arm": ARM}:
+            raise GraphRejection("invalid_repair", f"{self.name}: decide outputs must be {{'arm': {ARM!r}}}")
+        if not isinstance(self.findings, str) or not self.findings:
+            raise GraphRejection("invalid_repair", f"{self.name}: findings must name a port")
+
+    def bound(self, iteration: int) -> Operation:
+        """The node of ``iteration`` that supplies ``remaining``."""
+        left = self.max_iterations - iteration
+        return Operation("bound", lambda: left, inputs={}, outputs={"remaining": COUNT})
+
+    def flatten(self, prefix: str = "") -> tuple[tuple[str, Operation], ...]:
+        out: list[tuple[str, Operation]] = []
+        for i in range(self.max_iterations + 1):
+            at = f"{prefix}{self.name}/{i}/"
+            if i:
+                out.append((f"{at}bound", self.bound(i)))
+                out.extend(self.body.flatten(at))
+            if isinstance(self.evaluate, Workflow):
+                out.extend(self.evaluate.flatten(at))
+            else:
+                out.append((f"{at}{self.evaluate.name}", self.evaluate))
+            if i < self.max_iterations:
+                out.append((f"{at}{self.decide.name}", self.decide))
         return tuple(out)
 
 

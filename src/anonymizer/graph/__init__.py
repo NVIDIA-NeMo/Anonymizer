@@ -30,6 +30,7 @@ from anonymizer.engine.graph_core.authoring import (
     OutputGroup,
     ProtectionGraph,
     Record,
+    Repair,
     Requests,
     Workflow,
 )
@@ -78,6 +79,7 @@ __all__ = [
     "ProtectionResult",
     "Reason",
     "Record",
+    "Repair",
     "Requests",
     "Session",
     "SessionMode",

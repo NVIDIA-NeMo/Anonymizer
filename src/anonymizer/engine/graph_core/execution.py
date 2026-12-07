@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from itertools import islice
-from typing import Any, Literal, SupportsIndex, cast
+from typing import Any, Literal, SupportsIndex, cast, overload
 
 from anonymizer.engine.graph_core import kernel as k
 from anonymizer.engine.graph_core.authoring import (
@@ -37,6 +37,7 @@ from anonymizer.engine.graph_core.authoring import (
     Limits,
     Operation,
     ProtectionGraph,
+    Repair,
     Workflow,
     _reject_bare_string,
     mention_problem,
@@ -91,6 +92,9 @@ class PreparedProtection:
     seal: str = field(default="", repr=False)
     session_mode: SessionMode = SessionMode()
     partial_release: bool = False
+    # Per node its iteration (0 outside a Repair); per Repair its name, bound and the node of each iteration's bound.
+    _iterations: tuple[int, ...] = field(default=(), repr=False)
+    _repairs: tuple[tuple[str, int, tuple[int, ...]], ...] = field(default=(), repr=False)
 
     def summary(self) -> InspectionSummary:
         return InspectionSummary(self.names, len(self.graph.targets), self.planned_requests)
@@ -144,7 +148,15 @@ def _prepare(
         return tuple(
             x
             for s in w.steps
-            for x in ((s,) if isinstance(s, Workflow) else (a for _, a in _arms(s)) if isinstance(s, Branch) else ())
+            for x in (
+                (s,)
+                if isinstance(s, Workflow)
+                else (a for _, a in _arms(s))
+                if isinstance(s, Branch)
+                else (s.body, *((s.evaluate,) if isinstance(s.evaluate, Workflow) else ()))
+                if isinstance(s, Repair)
+                else ()
+            )
         )
 
     def requirements(w: Workflow) -> tuple[str, ...]:
@@ -172,8 +184,11 @@ def _prepare(
         raise k.GraphRejection("hard_budget_without_visibility")  # never downgraded to soft
     if request_budget is not None and planned.value is not None and planned.value > request_budget:
         raise k.GraphRejection("over_request_budget")
-    plan = k.compile_sequence(_lower(workflow.steps, ""), {**SEEDS, "context": _context_kind(graph)})
+    lowered = _Lowered()
+    plan = k.compile_sequence(_lower(workflow.steps, "", lowered), {**SEEDS, "context": _context_kind(graph)})
     nodes = plan.nodes
+    if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # flatten and lowering must agree
+        raise RuntimeError("lowered nodes differ from the flattened workflow")
     finals = sorted(_versions(plan.exits["text"]))
     for i in finals:
         if i >= 0 and nodes[i].outputs["text"] != TEXT:
@@ -202,6 +217,8 @@ def _prepare(
         admitted,
         final_text,
         session_mode=mode,
+        _iterations=tuple(lowered.iterations),
+        _repairs=tuple(lowered.repairs),
         partial_release=partial_release,
     )
     return replace(prepared, seal=_seal(prepared))
@@ -211,20 +228,65 @@ def _arms(b: Branch) -> tuple[tuple[str, Workflow], ...]:
     return cast(tuple[tuple[str, Workflow], ...], b.arms)
 
 
-def _lower(steps: tuple[Operation | Workflow | Branch, ...], prefix: str) -> tuple[k.Node | k.Branch, ...]:
+@dataclass
+class _Lowered:
+    """What lowering records beside the kernel items: each node's iteration, and per Repair its name, bound and
+    the index of each iteration's ``bound`` node (iterations 1 and later)."""
+
+    iterations: list[int] = field(default_factory=list)
+    repairs: list[tuple[str, int, tuple[int, ...]]] = field(default_factory=list)
+
+    def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> k.Node:
+        self.iterations.append(iteration)
+        return k.Node(name, op.inputs, op.outputs, op.fn, op.scope, **kw)
+
+
+def _lower(
+    steps: tuple[Operation | Workflow | Branch | Repair, ...], prefix: str, acc: _Lowered, iteration: int = 0
+) -> tuple[k.Node | k.Branch, ...]:
     """Kernel items in the order and with the names of ``Workflow.flatten``."""
     out: list[k.Node | k.Branch] = []
     for step in steps:
         if isinstance(step, Workflow):
-            out.extend(_lower(step.steps, f"{prefix}{step.name}/"))
+            out.extend(_lower(step.steps, f"{prefix}{step.name}/", acc, iteration))
         elif isinstance(step, Branch):
-            sel = step.select
-            select = k.Node(f"{prefix}{step.name}/{sel.name}", sel.inputs, sel.outputs, sel.fn, sel.scope)
-            arms = tuple((key, _lower(arm.steps, f"{prefix}{step.name}/{key}/")) for key, arm in _arms(step))
+            select = acc.node(f"{prefix}{step.name}/{step.select.name}", step.select, iteration)
+            arms = tuple(
+                (key, _lower(arm.steps, f"{prefix}{step.name}/{key}/", acc, iteration)) for key, arm in _arms(step)
+            )
             out.append(k.Branch(select, arms, step.outputs))
+        elif isinstance(step, Repair):
+            out.extend(_lower_repair(step, prefix, acc))
         else:
-            out.append(k.Node(f"{prefix}{step.name}", step.inputs, step.outputs, step.fn, step.scope))
+            out.append(acc.node(f"{prefix}{step.name}", step, iteration))
     return tuple(out)
+
+
+def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Branch]:
+    """One round per iteration; each round but the last ends in a branch on ``decide``: ``pass`` (empty) or
+    ``repair`` (the next round). ``text`` and ``findings`` leave each branch."""
+    bounds: list[int] = []
+
+    def round_(i: int) -> list[k.Node | k.Branch]:
+        at = f"{prefix}{r.name}/{i}/"
+        items: list[k.Node | k.Branch] = []
+        if i:
+            bounds.append(len(acc.iterations))
+            items.append(acc.node(f"{at}bound", r.bound(i), i))
+            items.extend(_lower(r.body.steps, at, acc, i))
+        if isinstance(r.evaluate, Workflow):
+            items.extend(_lower(r.evaluate.steps, at, acc, i))
+        else:
+            items.append(acc.node(f"{at}{r.evaluate.name}", r.evaluate, i))
+        if i < r.max_iterations:
+            decide = acc.node(f"{at}{r.decide.name}", r.decide, i)
+            arms = (("pass", ()), ("repair", tuple(round_(i + 1))))
+            items.append(k.Branch(decide, arms, ("text", r.findings)))
+        return items
+
+    items = round_(0)
+    acc.repairs.append((f"{prefix}{r.name}", r.max_iterations, tuple(bounds)))
+    return items
 
 
 def _versions(source: k.Source | k.Choice) -> frozenset[int]:
@@ -375,6 +437,7 @@ class Attempt:
     status: AttemptStatus
     reason: str = ""
     ref: str = ""
+    iteration: int = 0  # the Repair iteration the operation ran in; 0 outside a Repair
 
 
 @dataclass(frozen=True)
@@ -440,6 +503,8 @@ class InspectionSummary:
     protected: int | None = None
     consistent: bool | None = None
     budget: str | None = None  # exceeded | within | unknown: observed requests against planned_requests
+    iterations: tuple[tuple[str, int], ...] = ()  # targets per "<repair>=<last iteration reached>"
+    exhausted: tuple[tuple[str, int], ...] = ()  # targets per Repair that used every allowed repair
 
     def render(self) -> str:
         ops = ", ".join(name[:64] for name in self.operations)
@@ -456,6 +521,8 @@ class InspectionSummary:
                 f"reasons: {fmt(self.reasons)}; protected: {self.protected}; consistent: {self.consistent}",
                 f"observed: {fmt(self.observed)}; budget: {self.budget}",
             ]
+            if self.iterations:
+                lines.append(f"repair iterations: {fmt(self.iterations)}; exhausted: {fmt(self.exhausted)}")
         return "\n".join(lines)
 
 
@@ -571,12 +638,26 @@ class ProtectionResult:
     def attempts(self) -> tuple[Attempt, ...]:
         names = self.prepared.names
         return tuple(
-            Attempt(self.targets[e.unit], names[e.node], cast(AttemptStatus, e.status.value), e.reason, e.ref)
+            Attempt(
+                self.targets[e.unit],
+                names[e.node],
+                cast(AttemptStatus, e.status.value),
+                e.reason,
+                e.ref,
+                self.prepared._iterations[e.node],
+            )
             for e in self.state.entries
         )
 
-    def ledger(self) -> tuple[tuple[Datum, str, str], ...]:
-        """One terminal per target and operation, dispatched or not.
+    @overload
+    def ledger(self, iterations: Literal[False] = False) -> tuple[tuple[Datum, str, str], ...]: ...
+
+    @overload
+    def ledger(self, iterations: Literal[True]) -> tuple[tuple[Datum, str, str, int], ...]: ...
+
+    def ledger(self, iterations: bool = False) -> tuple[tuple[Any, ...], ...]:
+        """One terminal per target and operation, dispatched or not; with ``iterations=True`` each entry also
+        carries the operation's Repair iteration (0 outside a Repair).
 
         A node that never ran is ``blocked`` when its target had already failed or closed, else ``cancelled`` if
         the invocation was cancelled; a later cancellation does not relabel an earlier failure's blocked nodes.
@@ -586,10 +667,20 @@ class ProtectionResult:
             failed = bool(row.closed) or k.Status.FAILED in row.status
             stopped = k.Status.CANCELLED if self.state.cancelled and not failed else k.Status.BLOCKED
             ledger += [
-                (d, name, (stopped if s == k.Status.PENDING else s).value)
-                for name, s in zip(self.prepared.names, row.status)
+                (d, name, (stopped if s == k.Status.PENDING else s).value, it)
+                for name, s, it in zip(self.prepared.names, row.status, self.prepared._iterations)
             ]
-        return tuple(ledger)
+        return tuple(ledger) if iterations else tuple(e[:3] for e in ledger)
+
+    def iterations(self, target: Datum) -> dict[str, int]:
+        """Per Repair, the last iteration ``target`` reached (0: only the first evaluation)."""
+        row = self.state.rows[self._index(target)]
+        return {name: _reached(row, bounds) for name, _, bounds in self.prepared._repairs}
+
+    def exhausted(self, target: Datum) -> tuple[str, ...]:
+        """The Repairs whose every allowed repair ``target`` used (a path fact, never a reason to withhold)."""
+        row = self.state.rows[self._index(target)]
+        return tuple(n for n, bound, bounds in self.prepared._repairs if bound and _reached(row, bounds) == bound)
 
     def summary(self) -> InspectionSummary:
         p = self.prepared
@@ -628,6 +719,8 @@ class ProtectionResult:
             sum(o.protected for o in self.outcomes),
             self.consistent,
             budget,
+            tuple(sorted(Counter(f"{n}={i}" for d in self.targets for n, i in self.iterations(d).items()).items())),
+            tuple(sorted(Counter(n for d in self.targets for n in self.exhausted(d)).items())),
         )
 
     def _observed_requests(self) -> tuple[Count, int]:
@@ -710,6 +803,10 @@ def _measure(stage: str, **fields: Any) -> contextlib.AbstractContextManager[dic
 def _counts(p: PreparedProtection) -> dict[str, int]:
     """The content-free sizes a boundary measurement carries."""
     return {"operation_count": len(p.names), "target_count": len(p.graph.targets)}
+
+
+def _reached(row: k.Row, bounds: tuple[int, ...]) -> int:
+    return max((i + 1 for i, b in enumerate(bounds) if row.status[b] == k.Status.SUCCEEDED), default=0)
 
 
 def _final_node(p: PreparedProtection, row: k.Row) -> int | None:
@@ -797,7 +894,7 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
 def _assessing(p: PreparedProtection, run: str) -> k.Plan:
     """The plan with each verifier handed the ``assess`` issued for this run and node, and its verdicts attributed.
 
-    An issued ``Assessor`` carries a receipt ``(run, node)`` and a reference to its target, never the target's text.
+    An issued ``Assessor`` carries a receipt ``(run, node, iteration)`` and a reference to its target, never the target's text.
     A verdict it made comes back with no ``target``; the graph datum it references is filled in here, so a verdict
     returned for another target keeps that target and breaks attribution.
     """
@@ -813,7 +910,8 @@ def _assessing(p: PreparedProtection, run: str) -> k.Plan:
 
         def call(**inputs: Any) -> Any:
             seed = inputs["assess"]
-            inputs["assess"] = tuple(a._issued(run, index) for a in seed) if phase else seed._issued(run, index)
+            it = p._iterations[index]
+            inputs["assess"] = tuple(a._issued(run, index, it) for a in seed) if phase else seed._issued(run, index, it)
             raw = node.impl(**inputs)
             if phase and isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
                 return [attributed(a) for a in raw]
@@ -826,10 +924,12 @@ def _assessing(p: PreparedProtection, run: str) -> k.Plan:
     )
 
 
-def _fresh(a: Assessment, target: Datum, run: str, node: int) -> bool:
-    """Whether ``a`` was made by the ``assess`` issued to verifier ``node`` for ``target`` in run ``run``."""
+def _fresh(a: Assessment, target: Datum, run: str, node: int, iteration: int = 0) -> bool:
+    """Whether ``a`` was made by the ``assess`` issued to verifier ``node`` at ``iteration`` for ``target`` in run
+    ``run``; a verdict from another visit of the same logical verifier is not."""
     issued = a._assessor
-    return issued is not None and issued._receipt == (run, node) and issued._target == (target._scope, target._id)
+    receipt = (run, node, iteration)
+    return issued is not None and issued._receipt == receipt and issued._target == (target._scope, target._id)
 
 
 def _acceptance_order(graph: ProtectionGraph) -> range:
@@ -968,7 +1068,7 @@ def _reconcile(
                 continue
             status = "passed" if a.satisfied is True else "could_not_assess" if a.satisfied is None else "failed"
             cause = "" if status == "passed" else a.reason
-            if a.target == d and not _fresh(a, d, run, i):
+            if a.target == d and not _fresh(a, d, run, i, p._iterations[i]):
                 status, cause = "could_not_assess", "stale_assessment"
             found += [Advisory(c, p.names[i], status, cause) for c in advisory_of[i]]
         advice.append(tuple(found))
@@ -985,7 +1085,7 @@ def _reconcile(
                     continue
                 name, checks = p.names[i], checks_of[i]
                 covered.update(checks)
-                if a.target == d and not _fresh(a, d, run, i):
+                if a.target == d and not _fresh(a, d, run, i, p._iterations[i]):
                     reasons += [Reason("stale_assessment", c, name) for c in checks]
                 elif a.satisfied is None:
                     reasons += [Reason("could_not_assess", c, name, a.reason) for c in checks]

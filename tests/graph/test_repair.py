@@ -1,0 +1,273 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Repair: a bounded evaluate, decide and repair loop expanded per iteration, with evidence per visit."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from anonymizer.engine.graph_core.authoring import (
+    Assessment,
+    Assessor,
+    Limits,
+    Operation,
+    Repair,
+    Requests,
+    Workflow,
+)
+from anonymizer.engine.graph_core.execution import prepare, protect
+from anonymizer.engine.graph_core.kernel import CancelToken, register_kind, run_in_frame
+from anonymizer.engine.graph_core.observe import report_requests
+from tests.graph.helpers import graph, rejected
+
+NAMES = ("Alice", "Bob", "Carol")
+FINDINGS = register_kind("test-findings", lambda v: isinstance(v, tuple))
+
+
+class Calls:
+    def __init__(self) -> None:
+        self.log: list[tuple[str, Any]] = []
+
+    def count(self, name: str) -> int:
+        return sum(1 for n, _ in self.log if n == name)
+
+
+def find(calls: Calls, name: str = "find") -> Operation:
+    def fn(text: str) -> tuple[str, ...]:
+        calls.log.append((name, text))
+        report_requests(1)
+        return tuple(n for n in NAMES if n in text)
+
+    return Operation(name, fn, outputs={"findings": FINDINGS}, requests=Requests.exact(1))
+
+
+def clean(calls: Calls) -> Operation:
+    def fn(text: str, assess: Assessor) -> Assessment:
+        calls.log.append(("clean", text))
+        return assess(not any(n in text for n in NAMES))
+
+    return Operation.verifier("clean", fn, checks=("clean",), subject=("text",))
+
+
+def decide(calls: Calls, rule: Any = None) -> Operation:
+    def fn(findings: tuple[str, ...]) -> str:
+        calls.log.append(("decide", findings))
+        return rule(findings) if rule else ("repair" if findings else "pass")
+
+    return Operation("decide", fn, inputs={"findings": FINDINGS}, outputs={"arm": "arm"})
+
+
+def redact_one(calls: Calls) -> Operation:
+    def fn(text: str, findings: tuple[str, ...], remaining: int) -> str:
+        calls.log.append(("redact", (text, remaining)))
+        return text.replace(findings[0], "[X]") if findings else text
+
+    return Operation(
+        "redact", fn, inputs={"text": "text", "findings": FINDINGS, "remaining": "count"}, requests=Requests.exact(2)
+    )
+
+
+def loop(calls: Calls, n: int, *, rule: Any = None, evaluate: Any = None) -> Workflow:
+    ev = evaluate or Workflow("ev", (find(calls), clean(calls)))
+    r = Repair("fix", Workflow("body", (redact_one(calls),)), ev, decide(calls, rule), n)
+    return Workflow("w", (r,), requires=("clean",))
+
+
+def test_initial_pass_no_repair() -> None:
+    calls = Calls()
+    g, (a,) = graph("nobody here")
+    result = protect(prepare(g, loop(calls, 2)))
+    assert (calls.count("find"), calls.count("decide"), calls.count("redact")) == (1, 1, 0)
+    assert result.protected == {a: "nobody here"}
+    assert result.iterations(a) == {"fix": 0} and result.exhausted(a) == ()
+
+
+def test_one_repair() -> None:
+    calls = Calls()
+    g, (a,) = graph("Alice wrote")
+    result = protect(prepare(g, loop(calls, 3)))
+    assert result.protected == {a: "[X] wrote"}
+    assert result.iterations(a) == {"fix": 1}
+    assert result.producer(a) == "fix/1/redact"
+    assert ("redact", ("Alice wrote", 2)) in calls.log  # prior candidate and remaining bound
+    assert [(x.operation, x.iteration) for x in result.attempts if x.operation.endswith("find")] == [
+        ("fix/0/find", 0),
+        ("fix/1/find", 1),
+    ]
+
+
+def test_repair_exhausted_withholds_only_on_failed_check() -> None:
+    calls = Calls()
+    g, (a,) = graph("Alice Bob Carol")
+    result = protect(prepare(g, loop(calls, 1)))
+    assert (calls.count("find"), calls.count("decide"), calls.count("redact")) == (2, 1, 1)
+    assert result.exhausted(a) == ("fix",)
+    assert result.content() == ((a, "[X] Bob Carol"),)  # the last candidate, never an earlier one
+    assert [r.code for r in result.outcome(a).reasons] == ["failed"]
+
+
+def test_repair_exhausted_with_passing_checks_releases() -> None:
+    calls = Calls()
+    g, (a,) = graph("Alice Bob")
+    result = protect(prepare(g, loop(calls, 2)))
+    assert result.exhausted(a) == ("fix",)
+    assert result.protected == {a: "[X] [X]"}  # the bound is not a reason; earlier failed evidence does not count
+    assert result.summary().exhausted == (("fix", 1),)
+    assert result.summary().iterations == (("fix=2", 1),)
+
+
+def test_limit_zero_evaluates_once() -> None:
+    calls = Calls()
+    g, (a,) = graph("Alice")
+    p = prepare(g, loop(calls, 0))
+    assert p.names == ("fix/0/find", "fix/0/clean")
+    result = protect(p)
+    assert (calls.count("find"), calls.count("decide")) == (1, 0)
+    assert result.exhausted(a) == ()
+    assert [r.code for r in result.outcome(a).reasons] == ["failed"]
+
+
+def test_mixed_targets_take_their_own_paths() -> None:
+    calls = Calls()
+    g, (a, b) = graph("plain", "Alice")
+    result = protect(prepare(g, loop(calls, 2)))
+    assert result.protected == {a: "plain", b: "[X]"}
+    assert (a, "fix/1/redact", "skipped", 1) in result.ledger(iterations=True)
+    assert (b, "fix/1/redact", "succeeded") in result.ledger()
+
+
+def test_no_eligible_path() -> None:
+    calls = Calls()
+    g, (a,) = graph("Alice")
+    result = protect(prepare(g, loop(calls, 1, rule=lambda f: "maybe")))
+    assert result.outcome(a).reason == "no_eligible_path"
+
+
+def test_worst_case_visits_counted() -> None:
+    calls = Calls()
+    g, _ = graph("Alice", "Bob")
+    p = prepare(g, loop(calls, 2))
+    # per target: 3 evaluations x 1 + 2 bodies x 2 = 7; two targets
+    assert (p.planned_requests.value, p.planned_requests.bound) == (14, "upper")
+    assert sum(n.endswith("/find") for n in p.names) == 3
+    assert sum(n.endswith("/decide") for n in p.names) == 2
+    assert sum(n.endswith("/redact") for n in p.names) == 2
+
+
+def test_unsupported_hard_budget_rejected_before_effect() -> None:
+    calls = Calls()
+    g, _ = graph("Alice")
+    assert rejected(lambda: prepare(g, loop(calls, 2), request_budget=6)) == "over_request_budget"
+    assert rejected(lambda: prepare(g, loop(calls, 50), limits=Limits(max_operations=32))) == "over_limit"
+    assert calls.log == []
+
+
+def test_invalid_repair() -> None:
+    calls = Calls()
+    body = Workflow("b", ())
+    assert rejected(lambda: Repair("r", body, find(calls), decide(calls), -1)) == "invalid_repair"
+    assert rejected(lambda: Repair("r", body, find(calls), decide(calls), True)) == "invalid_repair"
+    assert rejected(lambda: Repair("r", body, find(calls), find(calls), 1)) == "invalid_repair"
+
+
+def test_stale_verdict_from_prior_visit() -> None:
+    """The final candidate's coverage never uses an earlier iteration's evidence: a verifier that returns the
+    passing verdict it made at iteration 0 on the repaired candidate does not qualify it."""
+    calls = Calls()
+    kept: list[Assessment] = []
+
+    def sticky(text: str, assess: Assessor) -> Assessment:
+        if not kept:
+            kept.append(assess(True))
+        return kept[0]
+
+    v = Operation.verifier("clean", sticky, checks=("clean",), subject=("text",))
+    g, (a,) = graph("Alice")
+    w = loop(calls, 1, rule=lambda f: "repair", evaluate=Workflow("ev", (find(calls), v)))
+    result = protect(prepare(g, w))
+    assert result.iterations(a) == {"fix": 1}
+    assert not result.outcome(a).protected
+    assert [r.code for r in result.outcome(a).reasons] == ["stale_assessment"]
+
+
+def test_evidence_at_iteration_zero_does_not_cover_a_skipped_bound() -> None:
+    """A target that passes at iteration 0 is qualified by iteration 0's verdict; the bound's verifier never ran
+    for it and is not required of it."""
+    calls = Calls()
+    g, (a,) = graph("plain")
+    result = protect(prepare(g, loop(calls, 3)))
+    assert result.outcome(a).protected
+    assert calls.count("clean") == 1
+
+
+def test_changing_only_decide_changes_routing() -> None:
+    """Swap the eligibility rule and hold the evaluator fixed: routing changes, the evaluator's requests and
+    findings at the first evaluation are identical."""
+    runs = []
+    for rule in (None, lambda f: "pass"):
+        calls = Calls()
+        g, (a,) = graph("Alice")
+        result = protect(prepare(g, loop(calls, 2, rule=rule)))
+        first = [x for x in result.attempts if x.operation == "fix/0/find"]
+        runs.append((result, a, calls, first, result.value(a, "findings", producer="fix/0/find")))
+    (r1, a1, c1, f1, v1), (r2, a2, c2, f2, v2) = runs
+    assert r1.iterations(a1) == {"fix": 1} and r2.iterations(a2) == {"fix": 0}
+    assert [(x.operation, x.status, x.iteration) for x in f1] == [(x.operation, x.status, x.iteration) for x in f2]
+    assert v1 == v2 == ("Alice",)
+    assert [c for c in c1.log if c[0] == "find"][:1] == [c for c in c2.log if c[0] == "find"][:1]
+    assert r1.summary().observed[-1][1].value != r2.summary().observed[-1][1].value  # the repair's own work
+
+
+def test_replacing_one_evaluate_operation_keeps_the_others() -> None:
+    """Inside a nested evaluate, replace one operation and hold the rest: the others' attempts and requests are
+    identical."""
+
+    def scorer(name: str, out: str) -> Operation:
+        return Operation(name, lambda text: out, outputs={"score": "text"})
+
+    runs = []
+    for score in (scorer("score", "a"), scorer("score2", "b")):
+        calls = Calls()
+        g, (a,) = graph("Alice")
+        ev = Workflow("ev", (find(calls), score, clean(calls)))
+        result = protect(prepare(g, loop(calls, 2, evaluate=ev)))
+        kept = [
+            (x.operation, x.status, x.iteration)
+            for x in result.attempts
+            if not x.operation.endswith(("score", "score2"))
+        ]
+        runs.append((kept, calls.log, tuple(result.protected.values())))
+    assert runs[0][0] == runs[1][0]
+    assert runs[0][1] == runs[1][1]
+    assert runs[0][2] == runs[1][2]
+
+
+def test_phase_scoped_body_runs_once_per_iteration_over_reaching_targets() -> None:
+    calls = Calls()
+    seen: list[tuple[str, ...]] = []
+
+    def body(text: tuple[str, ...], findings: tuple[tuple[str, ...], ...]) -> list[str]:
+        seen.append(text)
+        return [t.replace(f[0], "[X]") for t, f in zip(text, findings)]
+
+    phase = Operation.phase_scoped("redact", body, inputs={"text": "text", "findings": FINDINGS})
+    r = Repair("fix", Workflow("body", (phase,)), Workflow("ev", (find(calls), clean(calls))), decide(calls), 3)
+    g, (a, b, c) = graph("Alice Bob", "Carol", "plain")
+    result = protect(prepare(g, Workflow("w", (r,), requires=("clean",))))
+    assert seen == [("Alice Bob", "Carol"), ("[X] Bob",)]
+    assert result.protected == {a: "[X] [X]", b: "[X]", c: "plain"}
+
+
+def test_cancel_before_next_iteration() -> None:
+    calls = Calls()
+    token = CancelToken()
+
+    def rule(findings: tuple[str, ...]) -> str:
+        token.cancel()
+        return "repair"
+
+    g, (a,) = graph("Alice")
+    result = run_in_frame(protect, prepare(g, loop(calls, 2, rule=rule)), token=token)
+    assert calls.count("redact") == 0
+    assert result.outcome(a).terminal == "cancelled"

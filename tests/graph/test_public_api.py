@@ -36,6 +36,7 @@ PUBLIC_NAMES = {
     "ProtectionResult",
     "Reason",
     "Record",
+    "Repair",
     "Requests",
     "Session",
     "SessionMode",
