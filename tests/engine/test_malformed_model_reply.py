@@ -837,10 +837,16 @@ def _scripted_models() -> dict[str, Any]:
     return {"model_configs": [_model(_EVALUATOR), _model(_REPAIRER)], "selected_models": selection}
 
 
-def _seeded_rows(rewritten_text: str | None = _EVAL_TEXT, privacy_qa: dict | None = None) -> pd.DataFrame:
+_EMPTY_DISPOSITION = {"sensitivity_disposition": []}
+
+
+def _seeded_rows(
+    rewritten_text: str | None = _EVAL_TEXT, privacy_qa: dict | None = None, disposition: object = _EMPTY_DISPOSITION
+) -> pd.DataFrame:
     """The record under test and a clean record, each with a rewrite and the columns its evaluation reads.
 
-    ``privacy_qa`` replaces the record under test's privacy questions; the clean record keeps the one it answers."""
+    ``privacy_qa`` and ``disposition`` replace the record under test's privacy questions and disposition; the clean
+    record keeps the ones it answers."""
     other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": _OTHER_TEXT}]}
     entities = {"entities_by_value": [{"value": "7312", "labels": ["card_last_four"]}]}
     return pd.DataFrame(
@@ -851,7 +857,7 @@ def _seeded_rows(rewritten_text: str | None = _EVAL_TEXT, privacy_qa: dict | Non
             COL_REWRITE_BASELINE_TEXT: [_EVAL_TEXT, _OTHER_TEXT],
             COL_QUALITY_QA: [_EVAL_QUALITY_QA, other_quality],
             COL_PRIVACY_QA: [privacy_qa or _EVAL_PRIVACY_QA, _EVAL_PRIVACY_QA],
-            COL_SENSITIVITY_DISPOSITION: [{"sensitivity_disposition": []}] * 2,
+            COL_SENSITIVITY_DISPOSITION: [disposition, _EMPTY_DISPOSITION],
             COL_REWRITE_REPLACEMENT_READY: [True, True],
         }
     )
@@ -877,9 +883,10 @@ def _anonymizer_run(
     rewritten_text: str | None = _EVAL_TEXT,
     risk_tolerance: str | None = None,
     privacy_qa: dict | None = None,
+    disposition: object = _EMPTY_DISPOSITION,
 ) -> Any:
     """Run both records through ``Anonymizer.run()``: detection returns the seeded rows, and the loop evaluates."""
-    seeded = _seeded_rows(rewritten_text, privacy_qa).drop(columns=[COL_TEXT])
+    seeded = _seeded_rows(rewritten_text, privacy_qa, disposition).drop(columns=[COL_TEXT])
     # The built-in detector, stubbed: its frame carries the seeded stage columns into the rewrite.
     detector = EntityDetectionWorkflow(adapter=Mock())
     detector.run = Mock(
@@ -940,7 +947,7 @@ def test_repair_response_unparsed_keeps_the_row_withheld_and_flagged(
     assert pd.isna(row[COL_LEAKAGE_MASS])
     assert row[COL_NEEDS_HUMAN_REVIEW]
     outcome = result.outcomes[0]
-    assert outcome.qualification == "not_met"
+    assert (outcome.terminal, outcome.reason, outcome.qualification) == ("failed", "repair_unavailable", "not_met")
     assert not outcome.available
     assert not outcome.protected
     assert calls["repair"] == repair_calls  # a first request and 3 corrections, then no further round
@@ -1228,6 +1235,30 @@ def test_missing_rewrite_is_withheld_and_flagged_through_run(
     assert not result.dataframe.iloc[1][COL_NEEDS_HUMAN_REVIEW]
 
 
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+@pytest.mark.parametrize(
+    ("disposition", "reason"),
+    [
+        (_EMPTY_DISPOSITION, "rewrite_unavailable"),
+        (None, "disposition_unavailable"),
+        (float("nan"), "disposition_unavailable"),  # how a frame stores a missing disposition
+    ],
+    ids=["rewrite", "disposition", "disposition-nan"],
+)
+def test_a_row_kept_without_text_names_its_failed_step_through_run(
+    tmp_path: Path,
+    repairer: tuple[dict[str, list[str]], dict[str, int]],
+    workflow: type[RewriteWorkflow],
+    disposition: object,
+    reason: str,
+) -> None:
+    result = _anonymizer_run(tmp_path, workflow, max_repair_iterations=0, rewritten_text=None, disposition=disposition)
+
+    outcome = result.outcome(0)
+    assert (outcome.terminal, outcome.reason, outcome.qualification) == ("failed", reason, "not_met")
+    assert result.outcome(1).qualification == "met"
+
+
 # --- Privacy coverage: a privacy response that leaves a question unanswered leaves its candidate not met ---
 
 _COVERAGE_REASON = ("could_not_assess", "privacy_coverage", "assess-privacy_coverage", "privacy_items_omitted")
@@ -1294,7 +1325,7 @@ def test_privacy_item_omitted_in_the_only_round_is_withheld_and_flagged(
 
     row = result.dataframe.iloc[0]
     outcome = result.outcome(0)
-    assert calls["privacy"] == 1  # no correction turn: the omitted item is imputed, not asked again
+    assert calls["privacy"] == 2  # asked again once; still unanswered, the item is imputed
     assert outcome.qualification == "not_met"
     assert _reasons(outcome) == [_COVERAGE_REASON]
     assert row["text_rewritten"] is None
@@ -1350,7 +1381,8 @@ def test_privacy_item_omitted_before_a_complete_repair_does_not_count_against_it
     In combined mode this pins that ``finalize`` takes the chosen round's omission marker: reading an earlier round's
     would carry the first round's omission onto the repaired candidate."""
     script, _ = repairer
-    script["privacy"] = [_privacy_answers({1: "yes"}), _privacy_answers({1: "no", 2: "no"})]
+    # The first evaluation omits item 2 and omits it again when asked once more.
+    script["privacy"] = [_privacy_answers({1: "yes"}), _privacy_answers({}), _privacy_answers({1: "no", 2: "no"})]
     script["repair"] = [json.dumps({"rewritten_text": _REPAIRED_TEXT})]
 
     with _captured(caplog):

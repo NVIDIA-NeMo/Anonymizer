@@ -507,7 +507,8 @@ null answer is still scored as leaked with full confidence. The row's outcome is
 - Availability cost: in v0.6.0 such rows were released when the leak scored for the unanswered question stayed under
   the threshold. They are now withheld.
 - An omission in an earlier repair round does not count against a repaired candidate that answered every question.
-- The run ends with a warning counting the rows whose privacy evaluation omitted a question in any round.
+- The run ends with a warning counting the rows whose privacy evaluation, in any round, still left a question
+  unanswered after asking again.
 - What to do: treat these rows like rows whose privacy evaluation was unavailable; the warning's count shows how
   often your evaluator model leaves questions out.
 - Changed in: #448.
@@ -891,3 +892,15 @@ dropped. Requests already in flight finish; queued ones are no longer sent.
 that occurs more than once in the text cannot be placed without them, so each such response was sent back for
 correction. Output unchanged on the models measured.
 - What to do: nothing.
+
+**An unanswered Rewrite privacy question is asked again.** When the privacy evaluation omits a question or answers it
+with null, one more request asks only those questions before the row is scored. Only a question still unanswered is
+scored as leaked and, in the final round, withholds the row. The second request does not count toward the early stop,
+and a stopped step does not refuse it.
+- Cost: one more privacy request, with its retries, for each evaluation that leaves a question unanswered.
+- What to do: nothing; fewer rows are withheld for an unanswered question.
+
+**A kept Rewrite row without text names its failed step.** The outcome's reason is `disposition_unavailable`,
+`rewrite_unavailable` or `repair_unavailable` instead of `raised`. An exception your own step returns still gives
+`raised`.
+- What to do: code that matched `raised` for these rows matches the three codes instead.

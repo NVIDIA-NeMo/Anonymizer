@@ -7,6 +7,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from numbers import Real
 from typing import Any
 
 import pandas as pd
@@ -61,7 +62,6 @@ from anonymizer.engine.graph_core.stages import run_stages
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import (
     call_on_empty_input,
-    per_target,
     raise_if_cancelled,
     rows_as_graph,
     run_invocation,
@@ -311,14 +311,30 @@ def _withhold_rewritten_text(df: pd.DataFrame) -> None:
 
 
 class RewriteUnavailable(Exception):
-    """A row's extracted rewrite is not text; the reason is the message."""
+    """A row's extracted rewrite is not text. ``reason`` names the step whose response was unavailable; the row's
+    outcome carries it in place of the kernel's ``raised``."""
+
+    def __init__(self, message: str, reason: FailureReason = FailureReason.RAISED) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _unavailable_step(row: dict[str, object]) -> FailureReason:
+    """The step that left ``row`` without text: the disposition (no disposition payload, whether ``None`` or the
+    frame's NaN), the repair (after a round), or the first rewrite."""
+    if not isinstance(row.get(COL_SENSITIVITY_DISPOSITION), Mapping):
+        return FailureReason.DISPOSITION_UNAVAILABLE
+    iterations = row.get(COL_REPAIR_ITERATIONS)
+    if isinstance(iterations, Real) and float(iterations) > 0:  # NaN compares False: no round ran
+        return FailureReason.REPAIR_UNAVAILABLE
+    return FailureReason.REWRITE_UNAVAILABLE
 
 
 def _rewrite_entry(row: dict[str, object]) -> dict[str, object] | RewriteUnavailable:
     """One target's ``rewrite`` output: its text and the metrics the final checks read."""
     text = row[COL_REWRITTEN_TEXT]
     if not isinstance(text, str):
-        return RewriteUnavailable("the rewritten text is not a string")
+        return RewriteUnavailable("the rewritten text is not a string", _unavailable_step(row))
     metrics = {
         "utility_score": row.get(COL_UTILITY_SCORE),
         "leakage_mass": row.get(COL_LEAKAGE_MASS),
@@ -330,6 +346,32 @@ def _rewrite_entry(row: dict[str, object]) -> dict[str, object] | RewriteUnavail
         "privacy_items_omitted": _set(row.get(COL_PRIVACY_ITEMS_OMITTED)),
     }
     return {"text": text, "metrics": metrics}
+
+
+def _rewrite_entries(
+    rows: _Rows,
+    produce: Callable[[], None] | None,
+    owner: Callable[[Any], Datum],
+    passthrough_rows: pd.DataFrame,
+) -> dict[Datum, dict[str, object] | RewriteUnavailable]:
+    """Each row's ``rewrite`` entry by its target (``owner`` of its row order): run ``produce`` (``None`` when no row
+    takes the model route) and give the final candidate of each row in ``rows.frame``, and the unchanged text of each
+    passthrough row."""
+    if produce is not None:
+        produce()
+        # After a partial repair the frame is passing rows then repaired rows: key on the row order, not position.
+        rows.frame = rows.frame.sort_values(ROW_ORDER_COL).reset_index(drop=True)
+    entries = {owner(record[ROW_ORDER_COL]): _rewrite_entry(record) for record in rows.frame.to_dict("records")}
+    for order in passthrough_rows[ROW_ORDER_COL]:
+        target = owner(order)
+        entries[target] = _rewrite_entry(
+            {
+                COL_REWRITTEN_TEXT: target.text,
+                COL_SENSITIVITY_DISPOSITION: {"sensitivity_disposition": []},
+                **_PASSTHROUGH_DEFAULTS,
+            }
+        )
+    return entries
 
 
 def _set(flag: object) -> bool:
@@ -480,19 +522,6 @@ def _flag_review(
     frame[COL_NEEDS_HUMAN_REVIEW] = pd.Series(review, index=frame.index, dtype=dtype)
 
 
-def _withhold_unassessed(frame: pd.DataFrame) -> None:
-    """Null the rewritten text of rows whose privacy evaluation had no usable response.
-
-    The final checks have already run on the text and could not assess it; without a privacy verdict it is not
-    released. Rows whose text is already null are left alone (see ``_withhold_rewritten_text`` on null columns).
-    """
-    if COL_PRIVACY_QA_REANSWER not in frame.columns:
-        return
-    unassessed = frame[COL_PRIVACY_QA_REANSWER].map(no_response).astype(bool) & frame[COL_REWRITTEN_TEXT].notna()
-    if unassessed.any():
-        frame.loc[unassessed, COL_REWRITTEN_TEXT] = None
-
-
 # A failed ``replacements_applied`` check is withheld like a privacy check: the output keeps a value the row was told
 # to replace beyond the bound. A check that could not assess (no usable disposition) is not withheld here.
 _PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replacements_applied"})
@@ -500,42 +529,43 @@ _PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replaceme
 _REWRITE_REPEATS = missed_repeat("rewrite", "builtin")
 
 
-def _withhold_failed_repairs(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:
-    """Null the rewritten text of rows whose final candidate fails a privacy check or ``replacements_applied``,
-    repaired or not.
+def _withhold(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:
+    """Null the rewritten text of rows whose final candidate is not released, after the final checks and the summary.
 
-    Their outcome is already ``not_met`` and flagged; the failing candidate is not released, whether the repair loop
-    ran out of rounds, the preset does not send the row to repair, or ``max_repair_iterations`` is 0. Call it after
-    the summary, which counts a repaired row without text as an unparsed repair.
+    A row is withheld when its privacy evaluation had no usable response (no privacy verdict), its final candidate
+    fails a privacy check or ``replacements_applied``, repaired or not (whether the repair loop ran out of rounds, the
+    preset does not send the row to repair, or ``max_repair_iterations`` is 0), or its final privacy evaluation left a
+    question unanswered (``privacy_coverage`` could not assess). An omission in an earlier round does not count
+    against a repaired candidate whose own evaluation is complete. Rows whose text is already null are left alone (see
+    ``_withhold_rewritten_text`` on null columns).
     """
-    failed = [
+    unassessed = (
+        frame[COL_PRIVACY_QA_REANSWER].map(no_response).astype(bool)
+        if COL_PRIVACY_QA_REANSWER in frame.columns
+        else pd.Series(False, index=frame.index)
+    )
+    not_released = [
         any(
-            reason.code == "failed" and reason.check in _PRIVACY_CHECKS
+            (reason.code == "failed" and reason.check in _PRIVACY_CHECKS)
+            or (reason.code == "could_not_assess" and reason.check == "privacy_coverage")
             for reason in result.outcome(target_of[record[ROW_ORDER_COL]]).reasons
         )
         for record in frame.to_dict("records")
     ]
-    withheld = pd.Series(failed, index=frame.index, dtype=bool) & frame[COL_REWRITTEN_TEXT].notna()
+    withheld = (unassessed | pd.Series(not_released, index=frame.index, dtype=bool)) & frame[COL_REWRITTEN_TEXT].notna()
     if withheld.any():
         frame.loc[withheld, COL_REWRITTEN_TEXT] = None
 
 
-def _withhold_incomplete(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:
-    """Null the rewritten text of rows whose final privacy evaluation left a question unanswered.
-
-    Their outcome is ``not_met`` with ``privacy_coverage`` unassessed, and flagged. An omission in an earlier round
-    does not count against a repaired candidate whose own evaluation is complete.
-    """
-    incomplete = [
-        any(
-            reason.code == "could_not_assess" and reason.check == "privacy_coverage"
-            for reason in result.outcome(target_of[record[ROW_ORDER_COL]]).reasons
-        )
-        for record in frame.to_dict("records")
-    ]
-    withheld = pd.Series(incomplete, index=frame.index, dtype=bool) & frame[COL_REWRITTEN_TEXT].notna()
-    if withheld.any():
-        frame.loc[withheld, COL_REWRITTEN_TEXT] = None
+def _finish_rows(
+    frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum], evaluation: EvaluationCriteria
+) -> None:
+    """Flag, summarize and withhold the model-route rows after the final checks: ``_flag_review``, the kept-row
+    summary, ``_withhold``, then a withheld or missing text as ``None``."""
+    _flag_review(frame, result, target_of, evaluation)
+    warn_kept_without_response(frame)
+    _withhold(frame, result, target_of)
+    _none_for_missing_text(frame)
 
 
 def _none_for_missing_text(frame: pd.DataFrame) -> None:
@@ -546,6 +576,15 @@ def _none_for_missing_text(frame: pd.DataFrame) -> None:
     column = frame[COL_REWRITTEN_TEXT]
     if column.isna().any():
         frame[COL_REWRITTEN_TEXT] = column.astype(object).where(column.notna(), None)
+
+
+def _named_step(outcome: TargetOutcome) -> TargetOutcome:
+    """``outcome`` with its ``raised`` reason replaced by the failed step, when ``rewrite`` returned a
+    ``RewriteUnavailable`` for the row; any other error keeps ``raised``."""
+    error = outcome.error
+    if not isinstance(error, RewriteUnavailable) or outcome.reason != FailureReason.RAISED:
+        return outcome
+    return replace(outcome, reasons=(*outcome.reasons[:-1], replace(outcome.reasons[-1], code=error.reason)))
 
 
 def _unavailable_if(outcome: TargetOutcome, withheld: bool) -> TargetOutcome:
@@ -573,25 +612,17 @@ def _rewrite_lowered(
     """
     graph = rows_as_graph(entity_rows[COL_TEXT])
     order = list(entity_rows[ROW_ORDER_COL])
-    position = {value: i for i, value in enumerate(order)}
+    target_of = dict(zip(order, graph.targets))
+
+    no_passthrough_rows = entity_rows.iloc[0:0]  # this path merges the passthrough rows after the graph
 
     def rewrite(target: tuple[Datum, ...]) -> list[dict[str, object] | RewriteUnavailable | None]:
-        produce()
-        # After a partial repair the frame is passing rows then repaired rows: key on the row order, not position.
-        rows.frame = rows.frame.sort_values(ROW_ORDER_COL).reset_index(drop=True)
-        records = rows.frame.to_dict("records")
-        entries = [_rewrite_entry(record) for record in records]
-        return per_target(entries, [position[record[ROW_ORDER_COL]] for record in records], len(target))
+        entries = _rewrite_entries(rows, produce, target_of.__getitem__, no_passthrough_rows)
+        return [entries.get(datum) for datum in target]
 
     result = _protect_rewrite(graph, rewrite, evaluation)
     frame = rows.frame
-    target_of = dict(zip(order, graph.targets))
-    _flag_review(frame, result, target_of, evaluation)
-    warn_kept_without_response(frame)
-    _withhold_unassessed(frame)
-    _withhold_failed_repairs(frame, result, target_of)
-    _withhold_incomplete(frame, result, target_of)
-    _none_for_missing_text(frame)
+    _finish_rows(frame, result, target_of, evaluation)
     _apply_passthrough_defaults(passthrough_rows)
     return RewriteResult(
         dataframe=merge_and_reorder(frame, passthrough_rows),
@@ -613,6 +644,8 @@ class RewriteWorkflow:
     generation, and the evaluate-repair loop. The final judge runs
     separately via evaluate().
     """
+
+    _stage = "RewriteWorkflow.run"  # the measurement stage name
 
     def __init__(self, adapter: NddAdapter) -> None:
         self._adapter = adapter
@@ -640,7 +673,7 @@ class RewriteWorkflow:
         strict_entity_protection: bool = False,
         instructions: str | None = None,
     ) -> RewriteResult:
-        with stage_timer("RewriteWorkflow.run", input_row_count=len(dataframe)) as measurement:
+        with stage_timer(self._stage, input_row_count=len(dataframe)) as measurement:
             entity_rows, passthrough_rows = _split_rewrite_rows(dataframe)
             measurement.update(
                 entity_row_count=len(entity_rows),
@@ -682,7 +715,7 @@ class RewriteWorkflow:
         self, dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], EntityDetectionResult], **options: Any
     ) -> RewriteResult:
         """Detect entities with ``detect`` and rewrite as one graph invocation; ``options`` are ``run``'s keywords."""
-        return self._run_detected(dataframe, detect, "RewriteWorkflow.run", options)
+        return self._run_detected(dataframe, detect, self._stage, options)
 
     def _run_detected(
         self,
@@ -717,19 +750,8 @@ class RewriteWorkflow:
 
         def rewrite(target: tuple[Datum, ...]) -> list[dict[str, object] | RewriteUnavailable | None]:
             entity_rows, passthrough_rows = split(set(target))
-            if not entity_rows.empty:
-                self._produce(rows, **options)()
-                rows.frame = rows.frame.sort_values(ROW_ORDER_COL).reset_index(drop=True)
-            entries = {state.owners[r[ROW_ORDER_COL]]: _rewrite_entry(r) for r in rows.frame.to_dict("records")}
-            for order in passthrough_rows[ROW_ORDER_COL]:
-                owner = state.owners[order]
-                entries[owner] = _rewrite_entry(
-                    {
-                        COL_REWRITTEN_TEXT: owner.text,
-                        COL_SENSITIVITY_DISPOSITION: {"sensitivity_disposition": []},
-                        **_PASSTHROUGH_DEFAULTS,
-                    }
-                )
+            produce = None if entity_rows.empty else self._produce(rows, **options)
+            entries = _rewrite_entries(rows, produce, state.owners.__getitem__, passthrough_rows)
             return [entries.get(datum) for datum in target]
 
         result = _protect_rewrite(graph, rewrite, evaluation, detect_op)
@@ -748,12 +770,7 @@ class RewriteWorkflow:
             output = merge_and_reorder(passthrough_rows)
         else:
             target_of = dict(enumerate(state.owners))
-            _flag_review(frame, result, target_of, evaluation)
-            warn_kept_without_response(frame)
-            _withhold_unassessed(frame)
-            _withhold_failed_repairs(frame, result, target_of)
-            _withhold_incomplete(frame, result, target_of)
-            _none_for_missing_text(frame)
+            _finish_rows(frame, result, target_of, evaluation)
             output = merge_and_reorder(frame, passthrough_rows)
         record_stage(
             stage,
@@ -766,7 +783,9 @@ class RewriteWorkflow:
         )
         positions = tuple(sorted([*frame[ROW_ORDER_COL], *passthrough_rows[ROW_ORDER_COL]]))
         withheld = set() if entity_rows.empty else set(frame.loc[frame[COL_REWRITTEN_TEXT].isna(), ROW_ORDER_COL])
-        outcomes = tuple(_unavailable_if(result.outcome(state.owners[order]), order in withheld) for order in positions)
+        outcomes = tuple(
+            _unavailable_if(_named_step(result.outcome(state.owners[order])), order in withheld) for order in positions
+        )
         failed = [*state.failures, *rows.failed]
         return RewriteResult(output, failed, positions, detection, detection_elapsed, outcomes)
 

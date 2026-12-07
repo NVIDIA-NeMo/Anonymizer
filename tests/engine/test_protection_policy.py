@@ -51,7 +51,9 @@ def _graph_reasons() -> set[str]:
 
 # The failure reasons the code emits: the graph package's (scanned from its source), the detect step's refusal, and the
 # seam's dropped and unplaced records.
-_EMITTED_REASONS = _graph_reasons() | {"unspanned_value", "dropped_output", "unplaced_output"}
+# Rewrite's kept rows carry their failed step through ``RewriteUnavailable.reason``, not a graph string literal.
+_REWRITE_REASONS = {"disposition_unavailable", "rewrite_unavailable", "repair_unavailable"}
+_EMITTED_REASONS = _graph_reasons() | {"unspanned_value", "dropped_output", "unplaced_output"} | _REWRITE_REASONS
 
 
 def test_the_tally_knows_every_emitted_reason() -> None:
