@@ -46,6 +46,9 @@ def applied_pairs(raw_map: object, text: object, raw_entities: object) -> list[d
     source = cell_text(text)
     entities = EntitiesSchema.from_raw(raw_entities).entities
     spans = tuple((e.start_position, e.end_position, e.value, e.label) for e in entities)
+    # Over-counts toward including: these are all final entities, without Replace's covered-span collapse
+    # (``accepted_mentions``), so an inner pair under an outer span that has no substitute can stand as an edit here
+    # and count as applied although Replace kept the outer span. Such a pair is judged, as every pair was before.
     edits, _ = replacement_edits(source, spans, _parse_replacements(raw_map), allow_value_fallback=True)
     applied = {(source[edit.span.slice], edit.replacement) for edit in edits}
     return [pair for pair in pairs if (pair["original"], pair["synthetic"]) in applied]
