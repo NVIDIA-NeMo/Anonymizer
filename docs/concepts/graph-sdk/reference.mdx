@@ -152,7 +152,9 @@ each target's candidate and repairs it until `decide` passes it or the bound is 
 - `body` and `evaluate` operations share the names `<repair>/<i>/<operation>`, so two with one name, or one named
   `bound`, are rejected (`duplicate_operation_name`). `capabilities=` must list every expanded name except the
   `bound` nodes, which run no caller code and are always admitted.
-- `invalid_repair`: `max_iterations` not an `int` of at least 0, `body` not a `Workflow` or without an operation that outputs `text`, `evaluate` neither an
+- `invalid_repair`: `max_iterations` not an `int` of at least 0, `body` not a `Workflow` or without an operation that outputs `text` (one inside a nested `Branch` arm counts, so a
+  body whose selected arm produces no new text still passes this check; the check is conservative and only catches a
+  body that can never produce one), `evaluate` neither an
   operation nor a `Workflow`, `decide` without outputs `{"arm": "arm"}`, or an empty `findings`.
 
 **`Operation.verifier(name, fn, inputs=None, requests=Requests(), checks=(), subject=())`**: an operation with
