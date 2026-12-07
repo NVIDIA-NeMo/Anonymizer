@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 from typing import ClassVar, cast
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from anonymizer.engine.constants import (
     COL_RELATIONAL_CONSISTENCY_INVALID_RELATIONS,
@@ -15,6 +15,7 @@ from anonymizer.engine.constants import (
     COL_REPLACED_TEXT,
     _jinja,
 )
+from anonymizer.engine.evaluation.judge_base import _VerdictSchema
 from anonymizer.engine.evaluation.replace.replace_judge import _ReplaceJudgeWorkflow
 from anonymizer.engine.prompt_utils import substitute_placeholders
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeKind
@@ -51,7 +52,11 @@ class RelationCheck(BaseModel):
     )
 
 
-class RelationalConsistencyJudgmentSchema(BaseModel):
+class RelationalConsistencyJudgmentSchema(_VerdictSchema):
+    VERDICT: ClassVar[str] = "all_consistent"
+    DETAILS: ClassVar[str] = "relations"
+    DETAILS_ARE_CHECKS: ClassVar[bool] = True
+
     all_consistent: bool = Field(
         description=("True only if every relation in `relations` has passes=true. False if even one fails.")
     )
@@ -59,22 +64,6 @@ class RelationalConsistencyJudgmentSchema(BaseModel):
         default_factory=list,
         description=("Every relation actually checked in this record. Empty when no checkable relations exist."),
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_positive_null_details(cls, value: object) -> object:
-        if not isinstance(value, dict) or value.get("all_consistent") is not True or value.get("relations") is not None:
-            return value
-        return {**value, "relations": []}
-
-    @model_validator(mode="after")
-    def validate_verdict_details_consistency(self) -> RelationalConsistencyJudgmentSchema:
-        has_failure = any(not relation.passes for relation in self.relations)
-        if self.all_consistent and has_failure:
-            raise ValueError("relations must not contain a failing check when all_consistent is True.")
-        if not self.all_consistent and not has_failure:
-            raise ValueError("relations must contain at least one failing check when all_consistent is False.")
-        return self
 
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@ import logging
 from typing import ClassVar, cast
 
 import pandas as pd
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_INVALID_REPLACEMENTS,
@@ -16,6 +16,7 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_VALID,
     ENTITY_LABEL_EXAMPLES,
 )
+from anonymizer.engine.evaluation.judge_base import _VerdictSchema
 from anonymizer.engine.evaluation.replace.replace_judge import _ReplaceJudgeWorkflow
 from anonymizer.engine.prompt_utils import substitute_placeholders
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeKind
@@ -38,7 +39,10 @@ class InvalidReplacement(BaseModel):
     reasoning: str = Field(description="One short sentence naming the specific class or format violation.")
 
 
-class TypeFidelityJudgmentSchema(BaseModel):
+class TypeFidelityJudgmentSchema(_VerdictSchema):
+    VERDICT: ClassVar[str] = "all_valid"
+    DETAILS: ClassVar[str] = "invalid_replacements"
+
     all_valid: bool = Field(
         description=(
             "True only if every synthetic replacement preserves the entity class AND the "
@@ -49,25 +53,6 @@ class TypeFidelityJudgmentSchema(BaseModel):
         default_factory=list,
         description="Every replacement that fails type fidelity. Empty when all_valid is True.",
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_positive_null_details(cls, value: object) -> object:
-        if (
-            not isinstance(value, dict)
-            or value.get("all_valid") is not True
-            or value.get("invalid_replacements") is not None
-        ):
-            return value
-        return {**value, "invalid_replacements": []}
-
-    @model_validator(mode="after")
-    def validate_verdict_details_consistency(self) -> TypeFidelityJudgmentSchema:
-        if self.all_valid and self.invalid_replacements:
-            raise ValueError("invalid_replacements must be empty when all_valid is True.")
-        if not self.all_valid and not self.invalid_replacements:
-            raise ValueError("invalid_replacements must be non-empty when all_valid is False.")
-        return self
 
 
 # ---------------------------------------------------------------------------

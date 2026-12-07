@@ -7,13 +7,14 @@ import logging
 from datetime import datetime
 from typing import ClassVar, cast
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from anonymizer.engine.constants import (
     COL_ATTRIBUTE_FIDELITY_INVALID_ENTITIES,
     COL_ATTRIBUTE_FIDELITY_JUDGE,
     COL_ATTRIBUTE_FIDELITY_VALID,
 )
+from anonymizer.engine.evaluation.judge_base import _VerdictSchema
 from anonymizer.engine.evaluation.replace.replace_judge import _ReplaceJudgeWorkflow
 from anonymizer.engine.prompt_utils import substitute_placeholders
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeKind
@@ -47,7 +48,11 @@ class AttributeCheck(BaseModel):
     )
 
 
-class AttributeFidelityJudgmentSchema(BaseModel):
+class AttributeFidelityJudgmentSchema(_VerdictSchema):
+    VERDICT: ClassVar[str] = "all_valid"
+    DETAILS: ClassVar[str] = "entities"
+    DETAILS_ARE_CHECKS: ClassVar[bool] = True
+
     all_valid: bool = Field(
         description=("True only if every entry in `entities` has passes=true. False if even one fails.")
     )
@@ -58,22 +63,6 @@ class AttributeFidelityJudgmentSchema(BaseModel):
             "Triples with no salient attributes (opaque identifiers) are omitted."
         ),
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_positive_null_details(cls, value: object) -> object:
-        if not isinstance(value, dict) or value.get("all_valid") is not True or value.get("entities") is not None:
-            return value
-        return {**value, "entities": []}
-
-    @model_validator(mode="after")
-    def validate_verdict_details_consistency(self) -> AttributeFidelityJudgmentSchema:
-        has_failure = any(not entity.passes for entity in self.entities)
-        if self.all_valid and has_failure:
-            raise ValueError("entities must not contain a failing check when all_valid is True.")
-        if not self.all_valid and not has_failure:
-            raise ValueError("entities must contain at least one failing check when all_valid is False.")
-        return self
 
 
 # ---------------------------------------------------------------------------
