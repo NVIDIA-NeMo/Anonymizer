@@ -175,9 +175,13 @@ def _prepare(
     # A producer read selects an operation by its flattened name, so each name must be unique.
     if duplicates := [name for name, n in Counter(name for name, _ in ops).items() if n > 1]:
         raise k.GraphRejection("duplicate_operation_name", ", ".join(duplicates))
+    # Lowering only builds the plan's items; it runs nothing and reads no callable.
+    lowered = _Lowered()
+    items = _lower(workflow.steps, "", lowered)
     admitted = frozenset(name for name, _ in ops) if capabilities is None else frozenset(capabilities)
-    # A Repair's synthetic ``bound`` nodes run no caller code, so they need no capability.
-    admitted |= {name for name, op in ops if getattr(op.fn, "_repair_bound", False)}
+    # A Repair's synthetic ``bound`` nodes run no caller code, so they need no capability. Their names come from
+    # the Repair declarations, and no caller operation can take one (``duplicate_operation_name``).
+    admitted |= lowered.bounds
     _admit(graph, ops, limits, admitted)
     if mode.stable_replacements and not any(DECISIONS in op.outputs.values() for _, op in ops):
         raise k.GraphRejection("session_without_resolution")
@@ -186,8 +190,7 @@ def _prepare(
         raise k.GraphRejection("hard_budget_without_visibility")  # never downgraded to soft
     if request_budget is not None and planned.value is not None and planned.value > request_budget:
         raise k.GraphRejection("over_request_budget")
-    lowered = _Lowered()
-    plan = k.compile_sequence(_lower(workflow.steps, "", lowered), {**SEEDS, "context": _context_kind(graph)})
+    plan = k.compile_sequence(items, {**SEEDS, "context": _context_kind(graph)})
     nodes = plan.nodes
     if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # flatten and lowering must agree
         raise RuntimeError("lowered nodes differ from the flattened workflow")
@@ -237,6 +240,7 @@ class _Lowered:
 
     iterations: list[int] = field(default_factory=list)
     repairs: list[tuple[str, int, tuple[int, ...]]] = field(default_factory=list)
+    bounds: set[str] = field(default_factory=set)  # the names of the synthetic bound nodes
 
     def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> k.Node:
         self.iterations.append(iteration)
@@ -275,6 +279,7 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Bran
         items: list[k.Node | k.Branch | k.Scope] = []
         if i:
             bounds.append(len(acc.iterations))
+            acc.bounds.add(f"{at}bound")
             items.append(acc.node(f"{at}bound", r.bound(i), i))
             items.extend(_lower(r.body.steps, at, acc, i))
         if isinstance(r.evaluate, Workflow):

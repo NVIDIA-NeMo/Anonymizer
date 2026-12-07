@@ -714,12 +714,7 @@ class Repair:
     def bound(self, iteration: int) -> Operation:
         """The node of ``iteration`` that supplies ``remaining``."""
         left = self.max_iterations - iteration
-
-        def remaining() -> int:
-            return left
-
-        setattr(remaining, "_repair_bound", True)  # admitted without being named in capabilities
-        return Operation("bound", remaining, inputs={}, outputs={"remaining": COUNT})
+        return Operation("bound", lambda: left, inputs={}, outputs={"remaining": COUNT})
 
     def flatten(self, prefix: str = "") -> tuple[tuple[str, Operation], ...]:
         out: list[tuple[str, Operation]] = []
