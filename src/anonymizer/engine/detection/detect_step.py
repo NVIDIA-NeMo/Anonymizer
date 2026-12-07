@@ -40,14 +40,8 @@ from anonymizer.engine.protection_policy import FailureReason, FailureStep, Repe
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema
 from anonymizer.engine.schemas.detection import EntitySchema
-from anonymizer.engine.value_matching import (
-    MatchMode,
-    count_values,
-    entity_spans,
-    normalized,
-    occurrences,
-    value_key,
-)
+from anonymizer.engine.spans import Spans
+from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, normalized, plain_outside
 
 RecordId = NewType("RecordId", str)
 """The facade's label for one input record, from its ``_anonymizer_record_id``; it lives within one call."""
@@ -388,22 +382,17 @@ def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[s
     fails closed: it is outside when a plain search finds it anywhere no kept span contains."""
     distinct = list(dict.fromkeys(values))
     spans = entity_spans(text, entities.entities)
-    judged = {
-        value_key(leftover.value, mode): leftover for leftover in count_values(text, spans, "", distinct, mode=mode)
-    }
-    kept = [(span.start, span.end) for span, _ in spans if span is not None]
+    rule = matcher(mode)
+    judged = {leftover.key: leftover for leftover in count_values(text, spans, "", distinct, mode=mode)}
+    detected = Spans(span for span, _ in spans if span is not None)
     outside = set()
     for value in distinct:
-        leftover = judged.get(value_key(value, mode))
+        leftover = judged.get(rule.key(value))
         if leftover is not None and leftover.undetected_spans:
             outside.add(value)
-        elif leftover is None and value and _found_outside(value, text, kept):
+        elif leftover is None and plain_outside(value, text, detected):
             outside.add(value)
     return outside
-
-
-def _found_outside(value: str, text: str, kept: list[tuple[int, int]]) -> bool:
-    return any(not any(s <= start and start + len(value) <= e for s, e in kept) for start in occurrences(text, value))
 
 
 def _listed_pairs(listed: object) -> list[tuple[str, list[str]]]:
@@ -458,18 +447,15 @@ def _repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: di
     exact repeat can take the label of a case or accent variant the detector returned first."""
     distinct = [v for v in dict.fromkeys(values) if v]
     spans = entity_spans(text, kept.entities)
-    taken = [(span.start, span.end) for span, _ in spans if span is not None]
+    detected = Spans(span for span, _ in spans if span is not None)
+    taken = [(span.start, span.end) for span in detected]
     found: list[tuple[int, int, str]] = []
-    judged = set()
     for leftover in count_values(text, spans, "", distinct, mode=MatchMode.EXACT):
-        judged.add(value_key(leftover.value, MatchMode.EXACT))
         found.extend((u.start, u.end, leftover.value) for u in leftover.undetected_spans)
+    rule = matcher(MatchMode.EXACT)
     for value in distinct:
-        if value_key(value, MatchMode.EXACT) not in judged:
-            for start in occurrences(text, value):
-                end = start + len(value)
-                if not any(s <= start and end <= e for s, e in taken):
-                    found.append((start, end, value))
+        if not rule.judges(value):
+            found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
     added: list[EntitySchema] = []
     for start, end, value in sorted(set(found)):
         label = labels.get(normalized(value))

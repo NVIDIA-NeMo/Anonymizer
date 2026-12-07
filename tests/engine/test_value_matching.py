@@ -8,6 +8,7 @@ from __future__ import annotations
 import random
 import unicodedata
 from collections.abc import Callable, Iterable
+from enum import StrEnum
 from types import SimpleNamespace
 from typing import Any
 
@@ -21,8 +22,8 @@ from anonymizer.engine.schemas import EntitySchema
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import (
     Leftover,
+    Matcher,
     MatchMode,
-    _occurs,
     count_values,
     entity_spans,
     format_cause,
@@ -30,6 +31,58 @@ from anonymizer.engine.value_matching import (
 from anonymizer.engine.value_matching import (
     normalized as _normalized,
 )
+
+# Each matcher backend, and the categories of disagreement with the reference rule ``_occurs`` it may show on the
+# shared corpus (``_category``). A new backend adds a column here and runs every ``matcher`` test.
+_BACKENDS: dict[str, Callable[[MatchMode], Matcher]] = {"pipeline": value_matching.matcher}
+
+
+class _Disagreement(StrEnum):
+    """Why a backend may disagree with ``_occurs`` on a text (``_category``)."""
+
+    SOURCE_DECIDES = "source_decides"
+    UNEXPLAINED = "unexplained"
+
+
+_ALLOWED: dict[str, frozenset[_Disagreement]] = {"pipeline": frozenset()}
+
+
+@pytest.fixture(params=sorted(_BACKENDS))
+def matcher(request: pytest.FixtureRequest) -> tuple[str, Callable[[MatchMode], Matcher]]:
+    return request.param, _BACKENDS[request.param]
+
+
+def _occurs(value: str, text: str, folded: str) -> bool:
+    """Whether ``value`` occurs in ``text`` (both ``normalized``; ``folded`` is ``text`` casefolded): the reference
+    rule, written as one search rather than as the pipeline.
+
+    Case-insensitive unless ``is_short_code``. No match starts on a ``_GLUE_CLASS`` character that does not follow a
+    control, or ends before one, except a ``_JOINERS`` character that does not follow a ``_JOIN_HOST`` character. A
+    value whose first and last characters are in ``_UNSPACED`` matches as a substring when it has two or more
+    characters, and never when it has one; any other value matches where no letter, mark or number directly precedes
+    or follows it.
+    """
+    vm = value_matching
+    if not value:
+        return False
+    if not vm.is_short_code(value):
+        value, text = value.casefold(), folded
+    glued = {
+        m.start()
+        for m in regex.finditer(vm._GLUE_CLASS, text)
+        if not (m.start() > 0 and vm._CONTROL.match(text, m.start() - 1))
+    }
+    loose = {k for k in glued if text[k] in vm._JOINERS and (k == 0 or vm._JOIN_HOST.match(text, k - 1) is None)}
+    if vm._unspaced(value[0]) and vm._unspaced(value[-1]):
+        if len(value) < 2:
+            return False
+        pattern = regex.compile(regex.escape(value))
+    else:
+        pattern = regex.compile(f"(?<!{vm._WORD})" + regex.escape(value) + f"(?!{vm._JOINED_WORD})")
+    return any(
+        m.start() not in glued and (m.end() not in glued or m.end() in loose)
+        for m in pattern.finditer(text, overlapped=True)
+    )
 
 
 def _mapped(text: str) -> tuple[tuple[str, list[int]], tuple[str, list[int]]]:
@@ -129,17 +182,54 @@ def test_mapped_normalization_equals_normalized_on_the_corpus() -> None:
         assert len(origin) == len(plain) and len(folded_origin) == len(folded)
 
 
-def test_count_values_finds_a_value_exactly_when_the_presence_rule_does() -> None:
+def _category(text: str) -> _Disagreement:
+    """Why a backend may disagree with ``_occurs`` on ``text``: the source decides, or nothing explains it."""
+    return _Disagreement.SOURCE_DECIDES if _source_decides(text) else _Disagreement.UNEXPLAINED
+
+
+def test_each_backend_finds_a_value_exactly_when_the_reference_rule_does(
+    matcher: tuple[str, Callable[[MatchMode], Matcher]],
+) -> None:
+    """The differential test: every disagreement with the reference on the shared corpus is in an allowed category."""
+    name, backend = matcher
+    folded = backend(MatchMode.FOLDED)
     corpus = _corpus(20_000)
     mismatches = [
-        (v, t)
+        (_category(t), v, t)
         for v, t in corpus
-        if any(c.in_output for c in _counts("", [], t, v)) != _reference_any_value_occurs(v, t)
+        if any(f.output for f in folded.match(v, "", t).values()) != _reference_any_value_occurs(v, t)
     ]
-    assert mismatches == []
+    assert [m for m in mismatches if m[0] not in _ALLOWED[name]] == []
     assert (
         sum(_reference_any_value_occurs(v, t) for v, t in corpus) > 1_500
     )  # matches, not only misses (marks of every kind now end more words)
+
+
+def test_the_matcher_contract(matcher: tuple[str, Callable[[MatchMode], Matcher]]) -> None:
+    """Spans of the original text, overlaps included; the key is the identity, under the first given form; values
+    are searched as given; a one-character unspaced key is not judged."""
+    _, backend = matcher
+    folded, exact = backend(MatchMode.FOLDED), backend(MatchMode.EXACT)
+    found = folded.match(["Jose\u0301", "José"], "", "Ｊosé jOSÉ")
+    assert [(f.value, [(s.start, s.end) for s in f.output]) for f in found.values()] == [
+        ("Jose\u0301", [(0, 4), (5, 9)])
+    ]
+    assert [(s.start, s.end) for s in exact.match(["aa"], "", "aa aa")[exact.key("aa")].output] == [(0, 2), (3, 5)]
+    assert [(s.start, s.end) for s in exact.match(["中中"], "", "中中中")[exact.key("中中")].output] == [(0, 2), (1, 3)]
+    assert exact.match([" Alice "], "Alice", "")[exact.key("Alice")].value == " Alice "
+    assert not folded.judges("王") and not folded.judges(" ") and folded.judges("王明")
+    assert folded.match(["王", ""], "王", "王") == {}
+
+
+def test_case_variants_are_three_folded_values_with_one_count() -> None:
+    """Today's grouping (``keep``): the ``FOLDED`` key keeps case, so each spelling is its own Leftover."""
+    source = "Alice met ALICE and alice."
+    leftovers = count_values(source, [], source, ["Alice", "alice", "ALICE"], mode=MatchMode.FOLDED)
+    assert [(x.value, x.in_source, x.in_output) for x in leftovers] == [
+        ("ALICE", 3, 3),
+        ("Alice", 3, 3),
+        ("alice", 3, 3),
+    ]
 
 
 def test_every_reported_span_is_a_span_of_the_text_holding_the_value() -> None:
@@ -401,8 +491,8 @@ def test_matching_holds_on_a_wide_unicode_corpus() -> None:
             for span in x.output_spans:
                 assert 0 <= span.start < span.end <= len(text)
                 held = _normalized(text[span.slice])
-                assert (key if value_matching._short_code(key) else key.casefold()) in (
-                    held if value_matching._short_code(key) else held.casefold()
+                assert (key if value_matching.is_short_code(key) else key.casefold()) in (
+                    held if value_matching.is_short_code(key) else held.casefold()
                 )
     assert found > 150  # matches, not only misses (marks of every kind now end more words)
 
@@ -456,13 +546,13 @@ def test_count_values_maps_each_text_once_for_every_value(monkeypatch: pytest.Mo
     """Every value reads the same offset map of each text it searches, so a long row with many values is mapped once
     per text, not once per value."""
     origins: dict[str, set[int]] = {}
-    spans = value_matching._Matcher.spans
+    spans = value_matching._KeyMatcher.spans
 
     def recorded(self: Any, view: Any) -> Any:
         origins.setdefault(view.text, set()).add(id(view.origin))
         return spans(self, view)
 
-    monkeypatch.setattr(value_matching._Matcher, "spans", recorded)
+    monkeypatch.setattr(value_matching._KeyMatcher, "spans", recorded)
     names = ["Alice", "Bruno", "Chen", "Dara", "Emeka"]
     source = " ".join(f"{name} met {name}." for name in names)
     output = source.replace("Alice", "[NAME]")

@@ -334,8 +334,9 @@ def test_gliner_backend_maps_view_relative_offsets_to_canonical_source() -> None
     [
         ("Alice met Bob", "Carol", 0, 5),
         ("😀 Alice and Bob", "Alice", 3, 8),
+        ("Met Mary\n  Jane and Bob", "mary jane", 4, 15),
     ],
-    ids=["different-value", "utf16-style-offsets"],
+    ids=["different-value", "utf16-style-offsets", "inner-whitespace"],
 )
 def test_gliner_backend_rejects_source_mismatch_even_with_valid_observations(
     text: str, mismatched_text: str, start: int, end: int

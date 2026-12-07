@@ -5,10 +5,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from anonymizer.folds import label_key
+
 
 def normalize_entity_label(label: str) -> str:
     """Return the canonical identity used for entity-label comparisons: the one label fold."""
-    return label.strip().casefold()
+    return label_key(label)
 
 
 def label_keys(labels: Iterable[str] | None) -> set[str]:

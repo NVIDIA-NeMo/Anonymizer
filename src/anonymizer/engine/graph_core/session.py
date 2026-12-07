@@ -20,14 +20,10 @@ from types import MappingProxyType
 from typing import Any
 
 from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.folds import value_key as normalize  # the ``casefold-whitespace-v1`` normalization
 
 NORMALIZATIONS = frozenset({"casefold-whitespace-v1"})
 _FORMAT, _VERSION = "anonymizer.session", 1
-
-
-def normalize(value: str) -> str:
-    """The ``casefold-whitespace-v1`` normalization: casefolded, with each run of whitespace one space."""
-    return " ".join(value.casefold().split())
 
 
 @dataclass(frozen=True)
