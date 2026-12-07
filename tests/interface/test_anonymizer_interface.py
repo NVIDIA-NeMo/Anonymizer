@@ -348,7 +348,7 @@ class _RunOnlyDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
         latent_goal: PrivacyGoal | None = None,
-    ) -> EntityDetectionResult:
+    ) -> DetectorResult:
         raise AssertionError("unreachable")
 
 

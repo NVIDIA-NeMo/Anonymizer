@@ -433,7 +433,7 @@ class Anonymizer:
         artifact_path: str | Path | None = None,
         data_designer: DataDesigner | None = None,
         data_designer_run_config: RunConfig | None = None,
-        detection_workflow: DetectionWorkflow | None = None,
+        detection_workflow: DetectionWorkflow | EntityDetectionWorkflow | None = None,
         replace_runner: ReplacementWorkflow | None = None,
         rewrite_runner: RewriteWorkflow | None = None,
         combined_rewrite_runner: CombinedRewriteWorkflow | None = None,
@@ -506,8 +506,8 @@ class Anonymizer:
         if data_designer_run_config is not None:
             self._data_designer.set_run_config(data_designer_run_config)
         self._adapter = NddAdapter(data_designer=self._data_designer)
-        self._detection_workflow: DetectionWorkflow = detection_workflow or EntityDetectionWorkflow(
-            adapter=self._adapter
+        self._detection_workflow: DetectionWorkflow | EntityDetectionWorkflow = (
+            detection_workflow or EntityDetectionWorkflow(adapter=self._adapter)
         )
         # Decided once: only the built-in class itself returns a detection frame; any other detector, its subclasses
         # and spec mocks included, returns a ``DetectorResult``.

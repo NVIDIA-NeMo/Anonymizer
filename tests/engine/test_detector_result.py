@@ -222,7 +222,7 @@ def test_a_spans_only_detector_runs_through_substitute() -> None:
         ]
         return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
 
-    anonymizer = Anonymizer(detection_workflow=_SpansOnly())  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=_SpansOnly())
     with patch.object(NddAdapter, "run_workflow", run_workflow):
         result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=DATA)
     assert result.failed_records == []
@@ -248,7 +248,7 @@ def test_a_spans_only_detector_gives_rewrite_the_columns_it_reads(combined: bool
         return runner
 
     anonymizer = Anonymizer(
-        detection_workflow=_SpansOnly(),  # ty: ignore[invalid-argument-type]
+        detection_workflow=_SpansOnly(),
         rewrite_runner=capture(RewriteWorkflow(Mock())),
         combined_rewrite_runner=capture(CombinedRewriteWorkflow(Mock())),
     )
@@ -267,7 +267,7 @@ def test_a_spans_only_detector_gives_rewrite_the_columns_it_reads(combined: bool
 
 def test_the_detection_log_line_counts_a_custom_detectors_spans(caplog: pytest.LogCaptureFixture) -> None:
     """It counted ``_detected_entities`` only, so a custom detector always logged 0 entities."""
-    anonymizer = Anonymizer(detection_workflow=_SpansOnly())  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=_SpansOnly())
     with caplog.at_level(logging.INFO, logger="anonymizer"):
         anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=DATA)
     assert "Detection complete — 3 entities found across 2 records" in caplog.text
@@ -289,7 +289,7 @@ def test_a_record_left_out_of_a_reordered_partial_result_fails_once_as_dropped_o
 
             return produce
 
-    anonymizer = Anonymizer(detection_workflow=Partial(), rewrite_runner=Stub(Mock()))  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=Partial(), rewrite_runner=Stub(Mock()))
     config = AnonymizerConfig(replace=Redact()) if mode == "replace" else AnonymizerConfig(rewrite=Rewrite())
     result = anonymizer.run(config=config, data=data)
     assert result.failed_records == [FailedRecord("B", "detect", "dropped_output")]
@@ -423,9 +423,7 @@ def test_a_malformed_span_raises_before_any_model_call() -> None:
     adapter_calls: list[str] = []
     with patch.object(NddAdapter, "run_workflow", lambda *a, **k: adapter_calls.append("x")):
         with pytest.raises(InvalidDetectorResultError, match="malformed span"):
-            Anonymizer(detection_workflow=Malformed()).run(  # ty: ignore[invalid-argument-type]
-                config=AnonymizerConfig(rewrite=Rewrite()), data=DATA
-            )
+            Anonymizer(detection_workflow=Malformed()).run(config=AnonymizerConfig(rewrite=Rewrite()), data=DATA)
     assert adapter_calls == []
 
 
