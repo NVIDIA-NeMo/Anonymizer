@@ -326,3 +326,23 @@ def test_bound_nodes_need_no_capability() -> None:
     named = tuple(n for n in prepare(g, w).names if not n.endswith("/bound"))
     result = protect(prepare(g, w, capabilities=named))
     assert result.protected == {a: "[X]"}
+
+
+def test_a_marked_caller_operation_is_not_admitted() -> None:
+    """Admission never reads attributes of a caller's callable: a marker like the bound nodes' grants nothing."""
+
+    def fn(text: str) -> str:
+        return text
+
+    setattr(fn, "_repair_bound", True)
+    g, _ = graph("x")
+    w = Workflow("w", (Operation("op", fn),))
+    assert rejected(lambda: prepare(g, w, capabilities=("nothing",))) == "capability_not_admitted"
+
+
+def test_a_mock_operation_is_not_admitted() -> None:
+    from unittest.mock import MagicMock
+
+    g, _ = graph("x")
+    w = Workflow("w", (Operation("op", MagicMock(return_value="x")),))
+    assert rejected(lambda: prepare(g, w, capabilities=("nothing",))) == "capability_not_admitted"
