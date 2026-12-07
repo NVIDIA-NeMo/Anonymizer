@@ -306,7 +306,7 @@ detector.
   entity, such as the month in "May said she may come back in May." or the country in
   "Jordan flew to Jordan." with the name detected, because each repeat is not yet judged in its context.
 - A `replace_runner` that overrides `run_with_detection` is called without a detector-kind keyword again, as before
-  #432 (plus `session` for a stable Session). With a custom detector such an override raised `TypeError` on an
+  #445 (plus `session` for a stable Session). With a custom detector such an override raised `TypeError` on an
   `unspanned_check` keyword before.
 - Substitute rows gain a `placeholder_in_text` column, `True` when the replaced text keeps a placeholder substitute
   (`[SUBSTITUTE_<LABEL>_<n>]`) of the row's own replacement map. The row is not failed and stays `met`, as in Rewrite,
