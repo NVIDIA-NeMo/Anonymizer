@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
-    Literal,
     NamedTuple,
     ParamSpec,
     Protocol,
@@ -113,7 +112,7 @@ from anonymizer.engine.ndd.model_loader import (
 )
 from anonymizer.engine.protection_policy import FailureReason, FailureStep
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
-from anonymizer.engine.replace.replace_runner import ReplacementWorkflow, require_detector_keyword
+from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.resolved_input import ResolvedInput
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import REWRITE_METRICS, RewriteWorkflow, routes_to_rewrite
@@ -508,11 +507,6 @@ class Anonymizer:
         self._adapter = NddAdapter(data_designer=self._data_designer)
         self._detection_workflow: DetectionWorkflow | EntityDetectionWorkflow = (
             detection_workflow or EntityDetectionWorkflow(adapter=self._adapter)
-        )
-        # Decided once, and read only for the missed-repeat rule: the built-in class itself, or any other detector
-        # (its subclasses and spec mocks included).
-        self._detector_kind: Literal["builtin", "custom"] = (
-            "builtin" if detection_workflow is None or type(detection_workflow) is EntityDetectionWorkflow else "custom"
         )
         self._replace_runner = replace_runner or ReplacementWorkflow(
             llm_workflow=LlmReplaceWorkflow(adapter=self._adapter),
@@ -1047,8 +1041,6 @@ class Anonymizer:
         preview_num_records: int | None,
         session: Session | None = None,
     ) -> AnonymizerResult:
-        if config.replace is not None:
-            require_detector_keyword(self._replace_runner)
         input_df = with_record_ids(resolved.dataframe)
         num_records = len(input_df)
         if preview_num_records is not None and preview_num_records != num_records:
@@ -1154,7 +1146,6 @@ class Anonymizer:
                 selected_models=self._selected_models.replace,
                 preview_num_records=preview_num_records,
                 **stable,
-                detector=self._detector_kind,
             )
             assert replace_result.detection is not None
             detected_df, detection_failures = (

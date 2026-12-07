@@ -3,8 +3,7 @@
 
 """The release decisions Replace and Rewrite share, named once.
 
-``missed_repeat`` is the one situation whose answer depends on the mode and the detector kind; it returns a
-``RepeatHandling``. The others have a fixed answer: a record fails with one of the ``FailureReason`` members, a
+``missed_repeat`` is the one situation whose answer depends on the mode; it returns a ``RepeatHandling``. The others have a fixed answer: a record fails with one of the ``FailureReason`` members, a
 Rewrite row is flagged for review by one of the ``ReviewFlag`` members and stays met, and Rewrite withholds a final
 candidate that fails a privacy check, whose privacy evaluation had no usable response, or whose privacy evaluation
 left a question unanswered. The fact checks that feed these decisions stay with their verifiers. The enums are
@@ -19,7 +18,6 @@ from enum import StrEnum
 from typing import Literal
 
 Mode = Literal["replace", "rewrite"]
-Detector = Literal["builtin", "custom"]
 
 _REWRITE_ROUND_RE = re.compile(r"rewrite-(evaluate|repair)-\d+")
 
@@ -28,7 +26,6 @@ class RepeatHandling(StrEnum):
     """What happens to a reported value that occurs in the text outside every kept span."""
 
     FAIL = "fail"
-    PROTECT = "protect"
     RELEASE = "release"
 
 
@@ -112,13 +109,11 @@ class ReviewFlag(StrEnum):
     PLACEHOLDER_IN_TEXT = "placeholder_in_text"
 
 
-def missed_repeat(mode: Mode, detector: Detector) -> RepeatHandling:
+def missed_repeat(mode: Mode) -> RepeatHandling:
     """What happens to a reported value that occurs in the text outside every kept span.
 
-    Replace replaces spans only: a custom detector must span every occurrence, so the row fails with
-    ``FailureReason.UNSPANNED_VALUE``; the built-in detector's repeat gets a span. Rewrite passes it to the rewriter in its
-    replacement view, for either detector kind.
+    Replace replaces spans only: every occurrence must be spanned, so the row fails with
+    ``FailureReason.UNSPANNED_VALUE`` (the built-in detector spans its own missed repeats before it returns). Rewrite
+    passes it to the rewriter in its replacement view.
     """
-    if mode == "rewrite":
-        return RepeatHandling.RELEASE
-    return RepeatHandling.FAIL if detector == "custom" else RepeatHandling.PROTECT
+    return RepeatHandling.RELEASE if mode == "rewrite" else RepeatHandling.FAIL

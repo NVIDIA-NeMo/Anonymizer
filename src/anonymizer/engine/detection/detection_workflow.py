@@ -36,6 +36,7 @@ from anonymizer.engine.constants import (
     COL_SEED_ENTITIES,
     COL_SEED_ENTITIES_JSON,
     COL_SEED_VALIDATION_CANDIDATES,
+    COL_TEXT,
     COL_VALIDATION_DECISIONS,
     RECORD_ID_COLUMN,
     SEED_DETECTION_RESULT_ID,
@@ -56,6 +57,7 @@ from anonymizer.engine.detection.regex_detection import (
     resolve_regex_rules,
     validate_exportable_regex_rules,
 )
+from anonymizer.engine.detection.repeat_spans import first_labels, repeat_spans
 from anonymizer.engine.detection.result import (
     DetectedSpan,
     DetectorRow,
@@ -67,7 +69,7 @@ from anonymizer.engine.graph_core.stages import run_stages
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import raise_if_cancelled
 from anonymizer.engine.ndd.model_loader import resolve_model_alias, resolve_model_aliases
-from anonymizer.engine.row_partitioning import resolve_source_positions, try_resolve_source_positions
+from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions, try_resolve_source_positions
 from anonymizer.engine.schemas import (
     EntitiesByValueSchema,
     EntitiesSchema,
@@ -615,7 +617,8 @@ def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult)
     """The built-in detector's frame ``result`` as a ``DetectorResult`` for ``source``'s records.
 
     Each returned row is placed at its input position and named by that record's id. Its spans are its final
-    entities, its extra values the by-value pairs no span reports, and its latent entries its latent entities. The
+    entities plus a span at each missed repeat (``_builtin_row``), its extra values the by-value pairs no span
+    reports, and its latent entries its latent entities. The
     frame itself is kept, with the record id column, for its diagnostic columns. A frame that cannot be placed is a
     wiring fault and raises ``AnonymizerWorkflowError``, as does a frame whose record ids disagree with its positions.
     """
@@ -626,25 +629,35 @@ def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult)
     if carried is not None and [str(i) for i in carried] != record_ids:
         raise AnonymizerWorkflowError("The detection result's record ids disagree with the rows it is placed at")
     frame = result.dataframe.reset_index(drop=True).assign(**{RECORD_ID_COLUMN: record_ids})
-    rows = tuple(_builtin_row(record_id, cells) for record_id, (_, cells) in zip(record_ids, frame.iterrows()))
+    texts = [cell_text(source[COL_TEXT].iloc[position]) for position in positions] if COL_TEXT in source else []
+    rows = tuple(
+        _builtin_row(record_id, cells, texts[row] if texts else "")
+        for row, (record_id, (_, cells)) in enumerate(zip(record_ids, frame.iterrows()))
+    )
     return _BuiltinDetectorResult(rows=rows, failed=tuple(result.failed_records), frame=frame)
 
 
-def _builtin_row(record_id: str, cells: pd.Series) -> DetectorRow:
+def _builtin_row(record_id: str, cells: pd.Series, text: str) -> DetectorRow:
+    """One returned row as a ``DetectorRow``, with a span (``source="repeat"``) at each missed repeat of a value it
+    reports, in Replace and Rewrite alike (``repeat_spans``)."""
     entities = EntitiesSchema.from_raw(cells.get(COL_FINAL_ENTITIES)).entities
+    listed = cells.get(COL_ENTITIES_BY_VALUE)
+    pairs = [
+        (item.value, list(item.labels))
+        for item in (EntitiesByValueSchema.from_raw(listed).entities_by_value if _present(listed) else [])
+        if item.value
+    ]
+    values = [e.value for e in entities] + [value for value, _ in pairs]
+    added = repeat_spans(text, EntitiesSchema(entities=entities), values, first_labels(entities, pairs))
     spans = tuple(
         DetectedSpan(
             start=e.start_position, end=e.end_position, label=e.label, value=e.value, score=e.score, source=e.source
         )
-        for e in entities
+        for e in [*entities, *added]
     )
     spanned = {(s.value, s.label) for s in spans}
-    listed = cells.get(COL_ENTITIES_BY_VALUE)
     extra = tuple(
-        (item.value, label)
-        for item in (EntitiesByValueSchema.from_raw(listed).entities_by_value if _present(listed) else [])
-        for label in item.labels
-        if item.value and label and (item.value, label) not in spanned
+        (value, label) for value, labels in pairs for label in labels if label and (value, label) not in spanned
     )
     latent_cell = cells.get(COL_LATENT_ENTITIES)
     latent = tuple(_latent_entities(latent_cell)) if _present(latent_cell) else ()

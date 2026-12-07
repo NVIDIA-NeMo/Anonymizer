@@ -1,18 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The release decisions Replace and Rewrite share: ``missed_repeat`` per mode and detector kind, and the fixed ones."""
+"""The release decisions Replace and Rewrite share: ``missed_repeat`` per mode, and the fixed ones."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import get_args
 
 import anonymizer.engine.graph_core
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.protection_policy import (
-    Detector,
     FailureReason,
     FailureStep,
     RepeatHandling,
@@ -62,20 +60,16 @@ def test_the_tally_knows_every_emitted_reason() -> None:
     assert _KNOWN_FAILURE_REASONS == _EMITTED_REASONS
 
 
-def test_rewrite_releases_a_missed_repeat_for_either_detector_kind() -> None:
-    """Rewrite's runners take no detector kind, so its answer must not depend on it."""
-    assert {missed_repeat("rewrite", d) for d in get_args(Detector)} == {"release"}
-
-
 def test_the_ruled_decisions() -> None:
-    assert missed_repeat("replace", "custom") == "fail"
-    assert missed_repeat("replace", "builtin") == "protect"
+    # The built-in detector spans its own missed repeats, so one rule serves every detector.
+    assert missed_repeat("replace") == "fail"
+    assert missed_repeat("rewrite") == "release"
     assert FailureReason.UNSPANNED_VALUE == "unspanned_value"
     assert FailureReason.DROPPED_OUTPUT == "dropped_output"
     assert FailureReason.UNPLACED_OUTPUT == "unplaced_output"
     assert _UNPLACED_CAUSE == "unplaced"
     assert list(ReviewFlag) == ["undetected_value_kept", "placeholder_in_text"]
-    assert list(RepeatHandling) == ["fail", "protect", "release"]
+    assert list(RepeatHandling) == ["fail", "release"]
 
 
 def test_the_members_are_plain_strings_where_they_are_read() -> None:

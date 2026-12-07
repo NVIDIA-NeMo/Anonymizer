@@ -239,3 +239,45 @@ def test_a_crossing_pair_on_a_replace_override_fails_its_record_not_the_batch() 
     assert {type(f.reason) for f in result.failed_records} == {str}
     assert list(result.dataframe["text"]) == ["Bob left.", "Ann Lee left."]
     assert list(result.dataframe["text_replaced"]) == ["[REDACTED_FIRST_NAME] left.", "[REDACTED_FULL_NAME] left."]
+
+
+# --- a missed repeat on every runner path ------------------------------------------------------------------------------
+
+_REPEATS = {"f": "สมชายบอกให้สมชายมา", "j": "Alice met Alice‍👩."}
+_REPEAT_DATA = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in _REPEATS.items()])
+
+
+def _first_occurrence(frame: pd.DataFrame, **_: Any) -> EntityDetectionResult:
+    """The built-in detector's pipeline, scripted: a span on the first occurrence of the name only."""
+    out = frame.copy()
+    entities = []
+    for text in out[COL_TEXT]:
+        value = "สมชาย" if "สมชาย" in text else "Alice"
+        entities.append(
+            {"entities": [{"value": value, "label": "first_name", "start_position": 0, "end_position": len(value)}]}
+        )
+    out[COL_FINAL_ENTITIES] = entities
+    out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
+    return EntityDetectionResult(out, [], tuple(range(len(out))))
+
+
+@pytest.mark.parametrize("override", [False, True], ids=["built-in-runner", "forwarding-run"])
+def test_the_built_in_detectors_missed_repeat_is_replaced_on_every_runner_path(override: bool) -> None:
+    """The built-in detector spans a missed repeat itself, so a Replace runner whose ``run()`` forwards to
+    ``super().run()`` replaces it too: before, only the built-in runner's detect step added the span, and the
+    override released the repeat."""
+
+    class Forwarding(ReplacementWorkflow):
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
+            return super().run(dataframe, **kwargs)
+
+    runner: dict[str, Any] = {"replace_runner": Forwarding()} if override else {}
+    result = Anonymizer(detection_workflow=builtin_stub(_first_occurrence), **runner).run(
+        config=AnonymizerConfig(replace=Redact()), data=_REPEAT_DATA
+    )
+
+    assert result.failed_records == []
+    assert list(result.dataframe["text_replaced"]) == [
+        "[REDACTED_FIRST_NAME]บอกให้[REDACTED_FIRST_NAME]มา",
+        "[REDACTED_FIRST_NAME] met [REDACTED_FIRST_NAME]‍👩.",
+    ]

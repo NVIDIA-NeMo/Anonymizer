@@ -425,8 +425,8 @@ def test_a_built_in_substitute_run_replaces_every_repeat_with_one_map_entry() ->
 
 
 def test_the_built_in_rewrite_view_is_the_view_of_its_final_entities() -> None:
-    """Rewrite releases a missed repeat to the rewriter as before, and the view it reads is exactly the view
-    derived from the row's final entities."""
+    """The built-in detector spans a missed repeat in Rewrite too, and the view the rewriter reads is exactly the
+    view derived from the row's final entities."""
     seen: list[pd.DataFrame] = []
 
     class Stub(RewriteWorkflow):
@@ -441,7 +441,7 @@ def test_the_built_in_rewrite_view_is_the_view_of_its_final_entities() -> None:
     anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=REPEATS)
     row = seen[0].iloc[0]
     assert row[COL_ENTITIES_BY_VALUE] == _build_entities_by_value(row[COL_FINAL_ENTITIES])
-    assert all(e.get("source") != "repeat" for e in row[COL_FINAL_ENTITIES]["entities"])
+    assert any(e.get("source") == "repeat" for e in row[COL_FINAL_ENTITIES]["entities"])
 
 
 def test_a_malformed_span_raises_before_any_model_call() -> None:

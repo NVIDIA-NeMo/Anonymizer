@@ -44,6 +44,7 @@ from anonymizer.engine.detection.detection_workflow import (
 from anonymizer.engine.detection.postprocess import EntitySpan, build_tagged_text, get_tag_notation
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
+from tests.detector_results import as_detector_result
 
 _TEXT = "Alice Smith met a colleague."
 # (value, label, start, end): the first name lies inside the city.
@@ -211,11 +212,19 @@ _PROVIDERS = [
 ]
 
 
-def _run(tmp_path: Path, mode: str, override: bool = True) -> Any:
+class _Custom:
+    """A custom detector returning ``_detect``'s spans: it adds no span at a missed repeat, as the built-in does."""
+
+    def run(self, dataframe: pd.DataFrame, **_: object) -> Any:
+        return as_detector_result(dataframe, _detect(dataframe))
+
+
+def _run(tmp_path: Path, mode: str, override: bool = True, builtin: bool = True) -> Any:
     """Run ``_TEXT`` in ``mode``, through a forwarding ``run()`` override or, with ``override`` False, the stock
-    runner (``run_with_detection``)."""
-    detector = EntityDetectionWorkflow(adapter=Mock())
-    detector.detect_frame = Mock(side_effect=_detect)
+    runner (``run_with_detection``); with ``builtin`` False, through a custom detector."""
+    detector: Any = EntityDetectionWorkflow(adapter=Mock()) if builtin else _Custom()
+    if builtin:
+        detector.detect_frame = Mock(side_effect=_detect)
     anonymizer = Anonymizer(
         model_providers=_PROVIDERS, artifact_path=tmp_path / "artifacts", detection_workflow=detector
     )
@@ -295,16 +304,16 @@ def test_the_stock_runner_withholds_a_folded_value_the_rewrite_keeps_as_not_met(
 def test_a_value_kept_only_within_the_bound_stays_released_and_met(
     tmp_path: Path, prompts: dict[str, list[str]], monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """The source holds "Alice" twice and detection finds only the first. The rewrite replaces the detected one and
-    keeps the other: within the bound, so ``replacements_applied`` holds, the text is released and the outcome is
-    ``met``; only ``undetected_value_kept`` flags it."""
+    """The source holds "Alice" twice and a custom detector spans only the first (the built-in would span the
+    repeat). The rewrite replaces the detected one and keeps the other: within the bound, so ``replacements_applied``
+    holds, the text is released and the outcome is ``met``; only ``undetected_value_kept`` flags it."""
     entities = [("Alice", "first_name", 0, 5)]
     monkeypatch.setattr(sys.modules[__name__], "_TEXT", "Alice met a colleague. Alice left.")
     monkeypatch.setattr(sys.modules[__name__], "_ENTITIES", entities)
     replacements = [{"original": "Alice", "label": "first_name", "synthetic": _SYNTHETIC["first_name"]}]
     monkeypatch.setitem(_REPLIES, "replacement", json.dumps({"replacements": replacements}))
 
-    result = _run(tmp_path, mode, override=False)
+    result = _run(tmp_path, mode, override=False, builtin=False)
 
     assert result.failed_records == []
     outcome = result.outcome(0)

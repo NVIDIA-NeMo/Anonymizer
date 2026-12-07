@@ -55,7 +55,6 @@ from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans
 from anonymizer.interface import anonymizer as facade
 from anonymizer.interface.anonymizer import Anonymizer
-from anonymizer.interface.errors import InvalidConfigError
 from tests.detector_results import as_detector_result, builtin_stub, input_record_ids
 
 TEXT = "Alice Smith lives in Paris."  # Alice 0-5, Smith 6-11, Alice Smith 0-11, Paris 21-26
@@ -990,10 +989,6 @@ def _one_row_run(
             frame[COL_ENTITIES_BY_VALUE] = pd.Series([view], index=frame.index, dtype=object)
             return EntityDetectionResult(frame, [], (0,))
 
-        def run(self, dataframe: pd.DataFrame, **kwargs: object) -> Any:
-            # The built-in leg returns its frame, as the built-in workflow does.
-            return super().run(dataframe) if custom else self.frame(dataframe)
-
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
@@ -1001,13 +996,14 @@ def _one_row_run(
 
     frames: list[pd.DataFrame] = []
     anonymizer = Anonymizer(
-        detection_workflow=cast(EntityDetectionWorkflow, Detector()),
+        # The built-in leg: the built-in workflow with this frame as its pipeline's, so it spans its own repeats.
+        detection_workflow=cast(EntityDetectionWorkflow, Detector())
+        if custom
+        else builtin_stub(lambda dataframe, **_: Detector().frame(dataframe)),
         rewrite_runner=_capturing(RewriteWorkflow(Mock()), frames),
         combined_rewrite_runner=cast(CombinedRewriteWorkflow, _capturing(CombinedRewriteWorkflow(Mock()), frames)),
         **({"replace_runner": replace_runner} if replace_runner is not None else {}),
     )
-    if not custom:  # the built-in detection path, with this detector standing in for the built-in workflow
-        anonymizer._detector_kind = "builtin"
     config = {
         "redact": AnonymizerConfig(replace=Redact()),
         "hash": AnonymizerConfig(replace=Hash(key="s3cr3t")),
@@ -1232,7 +1228,7 @@ def test_a_one_character_unspaced_value_is_kept_or_fails_the_row(mode: str, tmp_
 
 
 class _OldRunner(ReplacementWorkflow):
-    """An override written for the earlier signature: no ``detector`` keyword and no ``**kwargs``."""
+    """An override with the signature before ``detector`` and ``session``: no ``detector`` keyword, no ``**kwargs``."""
 
     def run_with_detection(  # ty: ignore[invalid-method-override]
         self,
@@ -1244,71 +1240,27 @@ class _OldRunner(ReplacementWorkflow):
         selected_models: Any,
         preview_num_records: int | None = None,
     ) -> Any:
-        raise AssertionError("not reached: the facade rejects the override before detection")
+        return super().run_with_detection(
+            dataframe,
+            detect=detect,
+            replace_method=replace_method,
+            model_configs=model_configs,
+            selected_models=selected_models,
+            preview_num_records=preview_num_records,
+        )
 
 
 @pytest.mark.parametrize("custom", [False, True], ids=["builtin", "custom"])
-def test_an_old_signature_run_with_detection_override_fails_early_naming_the_keyword(
-    custom: bool, tmp_path: Path
-) -> None:
-    """With a custom detector the facade passed ``unspanned_check=True`` and the override raised ``TypeError``
-    (a review on the line); the built-in leg ran. Both now fail before detection with an error that names
-    ``detector`` and how to update the override."""
+def test_a_run_with_detection_override_without_a_detector_keyword_runs(custom: bool, tmp_path: Path) -> None:
+    """The facade passes no detector kind (the built-in detector spans its own repeats), so an override written
+    without the keyword runs for either detector."""
     text = "Bob met Ann."
     spans = [_at(text, "Bob", "first_name"), _at(text, "Ann", "first_name")]
-    with pytest.raises(InvalidConfigError, match=r"_OldRunner\.run_with_detection does not accept the detector"):
-        _one_row_run(
-            tmp_path, text, spans, None, "redact", custom=custom, replace_runner=_OldRunner(llm_workflow=Mock())
-        )
-
-
-def test_an_instance_level_override_without_the_keyword_fails_early(tmp_path: Path) -> None:
-    """The facade calls ``runner.run_with_detection``, so a function set on the instance is checked too."""
-    runner = ReplacementWorkflow(llm_workflow=Mock())
-    runner.run_with_detection = _OldRunner.run_with_detection.__get__(runner)  # ty: ignore[invalid-assignment]
-    text = "Bob met Ann."
-    spans = [_at(text, "Bob", "first_name"), _at(text, "Ann", "first_name")]
-    with pytest.raises(InvalidConfigError, match="does not accept the detector"):
-        _one_row_run(tmp_path, text, spans, None, "redact", replace_runner=runner)
-
-
-def test_a_positional_only_detector_parameter_fails_early(tmp_path: Path) -> None:
-    class PositionalRunner(ReplacementWorkflow):
-        def run_with_detection(  # ty: ignore[invalid-method-override]
-            self,
-            dataframe: pd.DataFrame,
-            detector: str = "builtin",
-            /,
-            *,
-            detect: Any,
-            replace_method: Any,
-            model_configs: Any,
-            selected_models: Any,
-            preview_num_records: int | None = None,
-        ) -> Any:
-            raise AssertionError("not reached")
-
-    text = "Bob met Ann."
-    spans = [_at(text, "Bob", "first_name"), _at(text, "Ann", "first_name")]
-    with pytest.raises(InvalidConfigError, match="does not accept the detector"):
-        _one_row_run(tmp_path, text, spans, None, "redact", replace_runner=PositionalRunner(llm_workflow=Mock()))
-
-
-def test_an_override_that_takes_the_detector_keyword_receives_the_detector_kind(tmp_path: Path) -> None:
-    kinds: list[str] = []
-
-    class NewRunner(ReplacementWorkflow):
-        def run_with_detection(self, dataframe: pd.DataFrame, **kwargs: Any) -> Any:
-            kinds.append(kwargs["detector"])
-            return super().run_with_detection(dataframe, **kwargs)
-
-    text = "Bob met Ann."
-    spans = [_at(text, "Bob", "first_name"), _at(text, "Ann", "first_name")]
-    for custom in (False, True):
-        _one_row_run(
-            tmp_path, text, spans, None, "redact", custom=custom, replace_runner=NewRunner(llm_workflow=Mock())
-        )
-    assert kinds == ["builtin", "custom"]
+    result, _ = _one_row_run(
+        tmp_path, text, spans, None, "redact", custom=custom, replace_runner=_OldRunner(llm_workflow=Mock())
+    )
+    assert result.failed_records == []
+    assert list(result.dataframe["text_replaced"]) == ["[REDACTED_FIRST_NAME] met [REDACTED_FIRST_NAME]."]
 
 
 def test_a_rewrite_runner_override_receives_no_detector_keyword(tmp_path: Path) -> None:
