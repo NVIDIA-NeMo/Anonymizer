@@ -134,6 +134,12 @@ def test_original_value_leak_counts_folded_variants_as_the_matcher_does(value: s
     assert _output_contains_original_value(output, value)
 
 
+def test_original_value_leak_ignores_a_value_continued_by_a_combining_mark() -> None:
+    """A vowel sign after "राम" continues the word "रामायण", so the name is not in the output."""
+    assert not _output_contains_original_value("ने रामायण पढ़ी।", "राम")
+    assert _output_contains_original_value("राम ने पढ़ी।", "राम")
+
+
 @pytest.fixture
 def trace_input_df() -> pd.DataFrame:
     return pd.DataFrame({"text": ["Alice works at Acme"], RECORD_ID_COLUMN: ["record-a"]})

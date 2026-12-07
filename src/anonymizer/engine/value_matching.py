@@ -55,8 +55,10 @@ class MatchMode(StrEnum):
     invisible format characters (``_DropIgnorables``), so "An\u00ada" matches "Ana"; a dropped zero-width space or word
     joiner still separates two words.
 
-    ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, ``unspanned_pairs`` in the detect step, and the
-    ``normalized`` label keys of detection repeats."""
+    ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, the measured leak count
+    (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
+    step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
+    inserted it, in the display's map fallback."""
 
     EXACT = "exact"
     FOLDED = "folded"

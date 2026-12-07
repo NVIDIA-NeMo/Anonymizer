@@ -777,8 +777,8 @@ causes, still raises.
 **The measured leak count uses the package's matching rule.** The `original_value_leak_*` fields of a measurement
 record counted an original value found by exact substring with no letter or digit at either edge. They now use the
 matcher's folded rule (`MatchMode.FOLDED`), as `AnonymizerResult.leftovers()` does. A case, accent or invisible-format
-variant of the value now counts ("acme" for `Acme`), and a value followed by a combining mark that continues the word
-no longer counts ("राम" inside "रामायण").
+variant of the value now counts ("acme" for `Acme`), and so does a common word that folds to a detected name ("may"
+for `May`). A value followed by a combining mark that continues the word no longer counts ("राम" inside "रामायण").
 - What to do: expect different leak counts in measurement records; compare runs from before and after this change
   with care.
 - Changed in: #TBD.
