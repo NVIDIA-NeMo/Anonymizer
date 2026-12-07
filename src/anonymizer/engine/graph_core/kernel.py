@@ -112,7 +112,15 @@ class Branch:
     """
 
     select: Node
-    arms: tuple[tuple[str, tuple[Node | Branch, ...]], ...]
+    arms: tuple[tuple[str, tuple[Node | Branch | Scope, ...]], ...]
+    outputs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Items whose outputs stay inside, except the ports in ``outputs``, which leave with their latest value."""
+
+    items: tuple[Node | Branch | Scope, ...]
     outputs: tuple[str, ...]
 
 
@@ -144,10 +152,11 @@ class Plan:
     exits: Mapping[str, Source | Choice] = field(default_factory=lambda: MappingProxyType({}))
 
 
-def compile_sequence(nodes: tuple[Node | Branch, ...], seeds: Mapping[str, str]) -> Plan:
+def compile_sequence(nodes: tuple[Node | Branch | Scope, ...], seeds: Mapping[str, str]) -> Plan:
     """Bind each input port to the latest earlier output of the same name on its path, else to a seed; check kinds.
 
-    A :class:`Branch` compiles to its selector followed by each arm's nodes in declared order.
+    A :class:`Branch` compiles to its selector followed by each arm's nodes in declared order; a :class:`Scope` to
+    its items, after which only its declared outputs stay bound.
     """
     flat: list[Node] = []
     sources: list[Mapping[str, Source | Choice]] = []
@@ -160,11 +169,18 @@ def compile_sequence(nodes: tuple[Node | Branch, ...], seeds: Mapping[str, str])
         known(name)
 
     def walk(
-        items: tuple[Node | Branch, ...],
+        items: tuple[Node | Branch | Scope, ...],
         latest: dict[str, tuple[Source | Choice, str]],
         arms: tuple[tuple[int, str], ...],
     ) -> dict[str, tuple[Source | Choice, str]]:
         for item in items:
+            if isinstance(item, Scope):
+                end = walk(item.items, dict(latest), arms)
+                for port in item.outputs:
+                    if port not in end:
+                        raise GraphRejection("branch_output_unbound", port)
+                    latest[port] = end[port]
+                continue
             node = item.select if isinstance(item, Branch) else item
             for name in (*node.inputs.values(), *node.outputs.values()):
                 known(name)

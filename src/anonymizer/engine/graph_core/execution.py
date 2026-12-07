@@ -176,6 +176,8 @@ def _prepare(
     if duplicates := [name for name, n in Counter(name for name, _ in ops).items() if n > 1]:
         raise k.GraphRejection("duplicate_operation_name", ", ".join(duplicates))
     admitted = frozenset(name for name, _ in ops) if capabilities is None else frozenset(capabilities)
+    # A Repair's synthetic ``bound`` nodes run no caller code, so they need no capability.
+    admitted |= {name for name, op in ops if getattr(op.fn, "_repair_bound", False)}
     _admit(graph, ops, limits, admitted)
     if mode.stable_replacements and not any(DECISIONS in op.outputs.values() for _, op in ops):
         raise k.GraphRejection("session_without_resolution")
@@ -243,9 +245,9 @@ class _Lowered:
 
 def _lower(
     steps: tuple[Operation | Workflow | Branch | Repair, ...], prefix: str, acc: _Lowered, iteration: int = 0
-) -> tuple[k.Node | k.Branch, ...]:
+) -> tuple[k.Node | k.Branch | k.Scope, ...]:
     """Kernel items in the order and with the names of ``Workflow.flatten``."""
-    out: list[k.Node | k.Branch] = []
+    out: list[k.Node | k.Branch | k.Scope] = []
     for step in steps:
         if isinstance(step, Workflow):
             out.extend(_lower(step.steps, f"{prefix}{step.name}/", acc, iteration))
@@ -262,14 +264,15 @@ def _lower(
     return tuple(out)
 
 
-def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Branch]:
+def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Branch | k.Scope]:
     """One round per iteration; each round but the last ends in a branch on ``decide``: ``pass`` (empty) or
-    ``repair`` (the next round). ``text`` and ``findings`` leave each branch."""
+    ``repair`` (the next round). ``text`` and ``findings`` leave each branch, and the whole loop is one scope, so
+    nothing else any round produces (round 0 included) is bound after it."""
     bounds: list[int] = []
 
-    def round_(i: int) -> list[k.Node | k.Branch]:
+    def round_(i: int) -> list[k.Node | k.Branch | k.Scope]:
         at = f"{prefix}{r.name}/{i}/"
-        items: list[k.Node | k.Branch] = []
+        items: list[k.Node | k.Branch | k.Scope] = []
         if i:
             bounds.append(len(acc.iterations))
             items.append(acc.node(f"{at}bound", r.bound(i), i))
@@ -286,7 +289,7 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Bran
 
     items = round_(0)
     acc.repairs.append((f"{prefix}{r.name}", r.max_iterations, tuple(bounds)))
-    return items
+    return [k.Scope(tuple(items), ("text", r.findings))]
 
 
 def _versions(source: k.Source | k.Choice) -> frozenset[int]:
