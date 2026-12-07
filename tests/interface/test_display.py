@@ -449,10 +449,6 @@ def test_build_original_entities_from_map_case_insensitive() -> None:
     assert result[0].start_position == 13
 
 
-_WHOLE_WORD_PENDING = pytest.mark.xfail(strict=True, reason="the display fallback matches inside words")
-
-
-@_WHOLE_WORD_PENDING
 def test_build_original_entities_from_map_matches_whole_words_only() -> None:
     from anonymizer.interface.display import _build_original_entities_from_map
 
@@ -460,7 +456,6 @@ def test_build_original_entities_from_map_matches_whole_words_only() -> None:
     assert [(e.value, e.start_position) for e in result] == [("al", 6)]
 
 
-@_WHOLE_WORD_PENDING
 def test_build_replaced_entities_from_map_matches_whole_words_only() -> None:
     from anonymizer.interface.display import _build_replaced_entities_from_map
 

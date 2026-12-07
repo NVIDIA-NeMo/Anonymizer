@@ -6,8 +6,9 @@
 Text-matching rules in the package, one place each:
 
 - Value occurrence (this module): ``MatchMode.EXACT`` for checks that edit text or fail a row (the Replace and
-  Rewrite leftover checks, ``unspanned_value``, repeat spans); ``MatchMode.FOLDED`` for advisories and audits
-  (``AnonymizerResult.leftovers()``, the measured leak count, ``unspanned_pairs``, detection repeat labels through
+  Rewrite leftover checks, ``unspanned_value``, repeat spans) and for finding a substitute where Replace inserted it
+  (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
+  measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
   ``normalized``).
 - Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
   the coverage judge's literal match.
@@ -19,7 +20,6 @@ Text-matching rules in the package, one place each:
 Remaining value-occurrence rules outside this module, not yet routed through it:
 
 - ``engine/detection/augmentation.py:_find_exact_occurrences``: a copy of ``occurrences``.
-- ``interface/display.py:_build_replaced_entities_from_map``: a ``str.find`` loop, for display only.
 """
 
 from __future__ import annotations

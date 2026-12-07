@@ -553,6 +553,13 @@ with none (fewer than two for relational consistency) passes without a judge cal
 - What to do: nothing. Expect judge scores to change only for rows whose map holds such pairs.
 - Changed in: M5.
 
+**The record display highlights whole words only in its map fallback.** When a Replace row's entities do not place
+the substitutes, `display_record()` finds the map's values in the texts. It matched by substring, so "Al" was
+highlighted inside "Also" and "Tom" inside "Tomorrow". Now originals are found as whole words with case and accents
+folded, and substitutes as whole words spelled as inserted, by the package's matching rule.
+- What to do: nothing. Display only; results and scores do not change.
+- Changed in: M5.
+
 ### Results
 
 **Input columns named like combined Rewrite's round columns are refused.** An input column named after an internal

@@ -6,7 +6,6 @@ from __future__ import annotations
 import html
 import json
 import logging
-import re
 from bisect import bisect_right
 from typing import Any, cast
 
@@ -48,6 +47,7 @@ from anonymizer.engine.schemas import (
     EntitySchema,
 )
 from anonymizer.engine.spans import BY_START_END, OUTER_FIRST, Span
+from anonymizer.engine.value_matching import MatchMode, matcher, occurrences
 
 logger = logging.getLogger(__name__)
 
@@ -242,26 +242,11 @@ def _build_original_entities_from_map(
 ) -> list[EntitySchema]:
     """Build entity positions by finding original values in original text.
 
-    Fallback when _detected_entities is empty but replacement_map exists.
-    Uses case-insensitive matching to align with how the detection engine
-    finds entities (e.g. "The Lantern" matching "the Lantern" in text).
+    Fallback when _detected_entities is empty but replacement_map exists. Finds each original as a whole word under
+    the matcher's ``MatchMode.FOLDED`` rule, so case and accents are folded (e.g. "The Lantern" matching "the Lantern"
+    in text), as the detection engine finds entities.
     """
-    result: list[EntitySchema] = []
-    for entry in replacement_map:
-        original = str(entry.get("original", ""))
-        label = str(entry.get("label", ""))
-        if not original or not label:
-            continue
-        for match in re.finditer(re.escape(original), original_text, flags=re.IGNORECASE):
-            result.append(
-                EntitySchema(
-                    value=original_text[match.start() : match.end()],
-                    label=label,
-                    start_position=match.start(),
-                    end_position=match.end(),
-                )
-            )
-    return sorted(result, key=lambda e: (e.start_position, e.end_position))
+    return _entities_from_map(replacement_map, "original", original_text, MatchMode.FOLDED)
 
 
 def _build_replaced_entities_from_map(
@@ -270,29 +255,33 @@ def _build_replaced_entities_from_map(
 ) -> list[EntitySchema]:
     """Build entity positions by finding synthetic values in replaced text.
 
-    Fallback when _detected_entities is empty but replacement_map exists (e.g. LLM
-    replace path where entity format differs).
+    Fallback when _detected_entities is empty but replacement_map exists (e.g. LLM replace path where entity format
+    differs). Replace inserted each synthetic as spelled, so it is found as a whole word under ``MatchMode.EXACT``.
     """
+    return _entities_from_map(replacement_map, "synthetic", replaced_text, MatchMode.EXACT)
+
+
+def _entities_from_map(
+    replacement_map: list[dict[str, str]], field: str, text: str, mode: MatchMode
+) -> list[EntitySchema]:
+    """Every whole-word match of each entry's ``field`` value in ``text`` under ``mode``, labelled with its entry's
+    label. A value the matcher cannot judge (a one-character key in an unspaced script) is found wherever it occurs."""
+    rule = matcher(mode)
     result: list[EntitySchema] = []
     for entry in replacement_map:
-        synthetic = str(entry.get("synthetic", ""))
+        value = str(entry.get(field, ""))
         label = str(entry.get("label", ""))
-        if not synthetic or not label:
+        if not value or not label:
             continue
-        start = 0
-        while True:
-            pos = replaced_text.find(synthetic, start)
-            if pos < 0:
-                break
-            result.append(
-                EntitySchema(
-                    value=synthetic,
-                    label=label,
-                    start_position=pos,
-                    end_position=pos + len(synthetic),
-                )
-            )
-            start = pos + len(synthetic)
+        if rule.judges(value):
+            found = rule.match([value], "", text).get(rule.key(value))
+            spans = [(span.start, span.end) for span in found.output] if found is not None else []
+        else:
+            spans = [(start, start + len(value)) for start in occurrences(text, value)]
+        result.extend(
+            EntitySchema(value=text[start:end], label=label, start_position=start, end_position=end)
+            for start, end in spans
+        )
     return sorted(result, key=lambda e: (e.start_position, e.end_position))
 
 
