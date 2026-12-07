@@ -342,10 +342,11 @@ class Session:
             return SessionChanges()
         accepted = reused = revised = ignored = fallbacks = 0
         revision = self._revision + 1
+        staged: dict[Slot, _Entry] = {}  # published only once every decision is read, so a failure changes nothing
         for d, by in decisions:
-            current = self._slots.get(d.slot)
+            current = staged.get(d.slot) or self._slots.get(d.slot)
             if current is None:
-                self._slots[d.slot] = _Entry(d.value, revision, by)
+                staged[d.slot] = _Entry(d.value, revision, by)
                 accepted += 1
                 fallbacks += d.slot[0] is FALLBACK
             elif current.assignment == d.value:
@@ -353,12 +354,14 @@ class Session:
             elif d.supersedes:
                 revision = max(revision, current.revision + 1)
                 old = (current.assignment, current.revision, current.by)
-                self._slots[d.slot] = _Entry(d.value, revision, by, (*current.superseded, old))
+                staged[d.slot] = _Entry(d.value, revision, by, (*current.superseded, old))
                 revised += 1
             else:
                 ignored += 1
-        if accepted or revised:
+        if staged:
+            # The revision first: an interrupt between the two leaves no slot newer than the revision.
             self._revision = revision
+            self._slots.update(staged)
         return SessionChanges(accepted, reused, revised, ignored, fallbacks)
 
 

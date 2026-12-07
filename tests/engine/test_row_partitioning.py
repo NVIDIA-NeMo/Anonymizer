@@ -6,7 +6,9 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from anonymizer.engine.row_partitioning import ROW_ORDER_COL, merge_and_reorder, split_rows
+from anonymizer.engine.constants import RECORD_ID_COLUMN
+from anonymizer.engine.ndd.adapter import NddAdapter
+from anonymizer.engine.row_partitioning import ROW_ORDER_COL, merge_and_reorder, split_rows, with_record_ids
 
 _MIXED_VALUES = [1, 0, 3, 0, 5]
 
@@ -91,3 +93,15 @@ def test_roundtrip_preserves_columns_added_after_split() -> None:
     combined = merge_and_reorder(matching, non_matching)
     assert list(combined["val"]) == [1, 0, 3]
     assert list(combined["extra"]) == ["processed", "skipped", "processed"]
+
+
+def test_repeated_index_labels_give_each_row_its_own_id() -> None:
+    frame = pd.DataFrame({"text": ["Ticket TKT-101"] * 2}, index=pd.Index([0, 0]))
+    ids = with_record_ids(frame)[RECORD_ID_COLUMN].tolist()
+    assert len(set(ids)) == 2
+
+
+def test_ids_on_a_range_index_are_the_row_hash_with_its_position() -> None:
+    frame = pd.DataFrame({"text": ["a", "b", "a"]})
+    expected = [NddAdapter.compute_record_id(row) for _, row in frame.iterrows()]
+    assert with_record_ids(frame)[RECORD_ID_COLUMN].tolist() == expected

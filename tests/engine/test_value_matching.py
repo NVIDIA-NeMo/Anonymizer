@@ -614,6 +614,7 @@ def test_thai_sara_am_blocks_only_the_exact_match() -> None:
             id="virama-after",
         ),
         pytest.param("\u0915\u094d\u200d\u0937 \u0915\u094d", "\u0915\u094d", 1, 1, id="virama-zwj"),
+        pytest.param("Jose\u0301\u200d said hi", "Jos\u00e9", 0, 1, id="accent-zwj"),
         pytest.param("\u0915\u094d\u0937\u093e", "\u0915", 0, 0, id="conjunct-prefix"),
         pytest.param(
             "\u0e2a\u0e21\u0e0a\u0e32\u0e22\u0e1a\u0e2d\u0e01\u0e43\u0e2b\u0e49\u0e2a\u0e21\u0e0a\u0e32\u0e22\u0e21\u0e32",

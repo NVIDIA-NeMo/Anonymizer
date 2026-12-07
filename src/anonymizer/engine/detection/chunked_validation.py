@@ -516,10 +516,19 @@ def _chunk_worker_count(params: ChunkedValidationParams, chunk_count: int) -> in
 
 async def _bounded_dispatch_chunk_async(
     semaphore: asyncio.Semaphore,
+    failed: asyncio.Event,
     kwargs: dict[str, Any],
 ) -> RawValidationDecisionsSchema:
+    """One chunk once a slot is free; a chunk still queued when another has failed is cancelled unsent, since the row
+    is dropped anyway (an invalid key, say, would fail every request)."""
     async with semaphore:
-        return await _dispatch_chunk_async(**kwargs)
+        if failed.is_set():
+            raise asyncio.CancelledError
+        try:
+            return await _dispatch_chunk_async(**kwargs)
+        except BaseException:
+            failed.set()
+            raise
 
 
 async def chunked_validate_row_async(
@@ -533,8 +542,9 @@ async def chunked_validate_row_async(
         chunk_results: list[RawValidationDecisionsSchema] = []
     else:
         semaphore = asyncio.Semaphore(_chunk_worker_count(params, len(dispatch_kwargs_per_chunk)))
+        failed = asyncio.Event()
         tasks = [
-            asyncio.create_task(_bounded_dispatch_chunk_async(semaphore, kwargs))
+            asyncio.create_task(_bounded_dispatch_chunk_async(semaphore, failed, kwargs))
             for kwargs in dispatch_kwargs_per_chunk
         ]
         try:

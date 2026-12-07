@@ -478,3 +478,33 @@ def test_label_counts_is_busy_during_protect_and_size_still_reads() -> None:
 
     graph.protect(prepared(emit(during), texts=("0",), session=session), session=session)
     assert seen == [0, "session_busy"]
+
+
+def test_a_failure_while_accepting_leaves_the_session_as_it_was(monkeypatch: pytest.MonkeyPatch) -> None:
+    from anonymizer.engine.graph_core import session as session_module
+
+    entry, made = session_module._Entry, [0]
+
+    def failing_entry(*args: Any) -> Any:
+        made[0] += 1
+        if made[0] == 3:
+            raise MemoryError("while accepting")
+        return entry(*args)
+
+    session = graph.Session(stable_replacements=True)
+    decisions = tuple(graph.Decision((graph.SubjectKey(f"s{i}"), "first_name", f"n{i}"), f"V{i}") for i in range(5))
+    scope = graph.GraphScope()
+    op = graph.Operation(
+        "emit",
+        lambda text: {"text": text, "decisions": decisions},
+        {"text": "text"},
+        {"text": "text", "decisions": "decisions"},
+    )
+    prepared_graph = graph.prepare(
+        graph.ProtectionGraph(scope, (scope.datum("x"),)), graph.Workflow("w", (op,)), session=session
+    )
+    monkeypatch.setattr(session_module, "_Entry", failing_entry)
+    with pytest.raises(MemoryError):
+        graph.protect(prepared_graph, session=session)
+    assert (session.size, session.revision) == (0, 0)
+    graph.SessionSnapshot.from_bytes(session.snapshot().to_bytes())
