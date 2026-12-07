@@ -222,7 +222,7 @@ def test_a_spans_only_detector_runs_through_substitute() -> None:
         ]
         return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
 
-    anonymizer = Anonymizer(detection_workflow=_SpansOnly())  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=_SpansOnly())
     with patch.object(NddAdapter, "run_workflow", run_workflow):
         result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=DATA)
     assert result.failed_records == []
@@ -248,7 +248,7 @@ def test_a_spans_only_detector_gives_rewrite_the_columns_it_reads(combined: bool
         return runner
 
     anonymizer = Anonymizer(
-        detection_workflow=_SpansOnly(),  # ty: ignore[invalid-argument-type]
+        detection_workflow=_SpansOnly(),
         rewrite_runner=capture(RewriteWorkflow(Mock())),
         combined_rewrite_runner=capture(CombinedRewriteWorkflow(Mock())),
     )
@@ -267,7 +267,7 @@ def test_a_spans_only_detector_gives_rewrite_the_columns_it_reads(combined: bool
 
 def test_the_detection_log_line_counts_a_custom_detectors_spans(caplog: pytest.LogCaptureFixture) -> None:
     """It counted ``_detected_entities`` only, so a custom detector always logged 0 entities."""
-    anonymizer = Anonymizer(detection_workflow=_SpansOnly())  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=_SpansOnly())
     with caplog.at_level(logging.INFO, logger="anonymizer"):
         anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=DATA)
     assert "Detection complete — 3 entities found across 2 records" in caplog.text
@@ -289,7 +289,7 @@ def test_a_record_left_out_of_a_reordered_partial_result_fails_once_as_dropped_o
 
             return produce
 
-    anonymizer = Anonymizer(detection_workflow=Partial(), rewrite_runner=Stub(Mock()))  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=Partial(), rewrite_runner=Stub(Mock()))
     config = AnonymizerConfig(replace=Redact()) if mode == "replace" else AnonymizerConfig(rewrite=Rewrite())
     result = anonymizer.run(config=config, data=data)
     assert result.failed_records == [FailedRecord("B", "detect", "dropped_output")]
@@ -423,9 +423,7 @@ def test_a_malformed_span_raises_before_any_model_call() -> None:
     adapter_calls: list[str] = []
     with patch.object(NddAdapter, "run_workflow", lambda *a, **k: adapter_calls.append("x")):
         with pytest.raises(InvalidDetectorResultError, match="malformed span"):
-            Anonymizer(detection_workflow=Malformed()).run(  # ty: ignore[invalid-argument-type]
-                config=AnonymizerConfig(rewrite=Rewrite()), data=DATA
-            )
+            Anonymizer(detection_workflow=Malformed()).run(config=AnonymizerConfig(rewrite=Rewrite()), data=DATA)
     assert adapter_calls == []
 
 
@@ -535,3 +533,183 @@ def test_a_result_whose_collections_are_not_sequences_is_a_batch_error(result: D
     be consumed by validation and render nothing."""
     with pytest.raises(InvalidDetectorResultError, match="tuple or a list"):
         validate_detector_result(_source(), result)
+
+
+SECRET = "MRN-QA-000001"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        DetectorResult(rows=(DetectorRow("a", spans=(_span_with(value=SECRET, score=cast(Any, "0.9")),)),)),
+        DetectorResult(rows=(DetectorRow(SECRET),)),
+        DetectorResult(failed=(FailedRecord(SECRET, "detect", "x"),)),
+        DetectorResult(rows=(DetectorRow(SECRET, spans=cast(Any, {"x"})),)),
+    ],
+    ids=["malformed-span", "unknown-row-id", "unknown-failure-id", "unknown-id-and-bad-spans"],
+)
+def test_a_rejected_detector_result_does_not_print_record_values(result: DetectorResult) -> None:
+    with pytest.raises(InvalidDetectorResultError) as raised:
+        validate_detector_result(_source(), result)
+    assert SECRET not in str(raised.value)
+
+
+def test_latent_entity_and_text_record_errors_do_not_print_their_input() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as latent:
+        LatentEntitySchema.model_validate({"value": SECRET, "label": "id", "category": "nope"})
+    with pytest.raises(ValidationError) as record:
+        TextRecordsInput.model_validate({"records": [{"id": "a", "text": [SECRET]}]})
+    assert SECRET not in str(latent.value)
+    assert SECRET not in str(record.value)
+
+
+PRIVATE, PUBLIC = "QA-7410 is the password for Mira.", "QA-7410 is a printed example."
+
+
+class _MutatingDetector:
+    """Changes the frame it is given in place, then answers the private record by id with one span."""
+
+    def __init__(self, mutate: str) -> None:
+        self.mutate = mutate
+
+    def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
+        if self.mutate == "sort":
+            dataframe.sort_values(COL_TEXT, inplace=True, ignore_index=True)
+        elif self.mutate == "drop":
+            dataframe.drop(index=dataframe.index[dataframe[COL_TEXT] == PRIVATE], inplace=True)
+        elif self.mutate == "duplicate":
+            dataframe.loc[dataframe[COL_TEXT] == PUBLIC] = dataframe.loc[dataframe[COL_TEXT] == PRIVATE].to_numpy()
+        rows = {
+            record_id: DetectorRow(record_id, spans=(DetectedSpan(0, 7, "id", "QA-7410"),) if text == PRIVATE else ())
+            for record_id, text in zip(dataframe[RECORD_ID_COLUMN], dataframe[COL_TEXT])
+        }
+        return DetectorResult(rows=tuple(rows.values()))
+
+
+def _failures(result: Any) -> set[tuple[str, str, str]]:
+    return {(f.record_id, str(f.step), str(f.reason)) for f in result.failed_records}
+
+
+_DETECT_LOST = {
+    "sort": set(),
+    "drop": {("private", "detect", "dropped_output")},
+    "duplicate": {("public", "detect", "dropped_output")},
+}
+
+
+@pytest.mark.parametrize("mutate", ["sort", "drop", "duplicate"])
+def test_a_detector_that_changes_its_frame_cannot_move_results_between_records(mutate: str) -> None:
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
+    result = Anonymizer(detection_workflow=_MutatingDetector(mutate)).run(
+        config=AnonymizerConfig(replace=Redact()), data=data
+    )
+    released = dict(zip(result.dataframe["id"], result.dataframe["text_replaced"]))
+    expected = {"private": "[REDACTED_ID] is the password for Mira.", "public": PUBLIC}
+    lost = _DETECT_LOST[mutate]
+    assert _failures(result) == lost
+    assert released == {i: t for i, t in expected.items() if i not in {r for r, _, _ in lost}}
+
+
+def test_a_detector_that_reorders_its_frame_gives_rewrite_each_records_own_entities() -> None:
+    seen: list[pd.DataFrame] = []
+
+    class Stub(RewriteWorkflow):
+        def _produce(self, rows: Any, **options: Any) -> Any:
+            def produce() -> None:
+                seen.append(rows.frame.copy())
+                rows.frame[COL_REWRITTEN_TEXT] = ["rewritten"] * len(rows.frame)
+
+            return produce
+
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
+    anonymizer = Anonymizer(detection_workflow=_MutatingDetector("sort"), rewrite_runner=Stub(Mock()))
+    result = anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=data)
+    assert result.failed_records == []
+    entities = {
+        text: [e["value"] for e in final["entities"]]
+        for text, final in zip(seen[0][COL_TEXT], seen[0][COL_FINAL_ENTITIES])
+    }
+    assert entities == {PRIVATE: ["QA-7410"]}  # a record without entities is not rewritten
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
+@pytest.mark.parametrize("mutate", ["sort", "drop", "duplicate"])
+def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(mutate: str, preview: bool) -> None:
+    from anonymizer.engine.constants import COL_REPLACEMENT_MAP
+    from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult
+    from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
+
+    synthetic = {PRIVATE: "PRIV-0001", PUBLIC: "PUB-0002"}
+
+    class Detector:
+        def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
+            spans = (DetectedSpan(0, 7, "id", "QA-7410"),)
+            return DetectorResult(rows=tuple(DetectorRow(i, spans) for i in dataframe[RECORD_ID_COLUMN]))
+
+    class Maps(LlmReplaceWorkflow):
+        def __init__(self) -> None:
+            pass
+
+        def generate_validated_maps(self, dataframe: pd.DataFrame, **_: Any) -> LlmReplaceResult:
+            _MutatingDetector(mutate).run(dataframe)
+            out = dataframe.copy().reset_index(drop=True)
+            out[COL_REPLACEMENT_MAP] = [
+                {"replacements": [{"original": "QA-7410", "label": "id", "synthetic": synthetic[t]}]}
+                for t in out[COL_TEXT]
+            ]
+            return LlmReplaceResult(dataframe=out, failed_records=[])
+
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
+    anonymizer = Anonymizer(
+        detection_workflow=Detector(),
+        replace_runner=ReplacementWorkflow(llm_workflow=Maps()),
+    )
+    config = AnonymizerConfig(replace=Substitute())
+    result = (
+        anonymizer.preview(config=config, data=data, num_records=2)
+        if preview
+        else anonymizer.run(config=config, data=data)
+    )
+    released = dict(zip(result.dataframe["id"], result.dataframe["text_replaced"]))
+    expected = {"private": "PRIV-0001 is the password for Mira.", "public": "PUB-0002 is a printed example."}
+    lost = {"sort": set(), "drop": {"private"}, "duplicate": {"private", "public"}}[mutate]
+    assert _failures(result) == {(i, "substitute-map", "dropped_output") for i in lost}
+    assert released == {i: t for i, t in expected.items() if i not in lost}
+
+
+class _DroppingRewrite(RewriteWorkflow):
+    """Drops the private row from the frame it is given, in place, then rewrites the rest."""
+
+    def run(self, dataframe: pd.DataFrame, **options: Any) -> Any:
+        dataframe.drop(index=dataframe.index[dataframe[COL_TEXT] == PRIVATE], inplace=True)
+        return super().run(dataframe, **options)
+
+    def _produce(self, rows: Any, **options: Any) -> Any:
+        def produce() -> None:
+            rows.frame[COL_REWRITTEN_TEXT] = ["rewritten"] * len(rows.frame)
+
+        return produce
+
+
+@pytest.mark.parametrize("mode", ["replace", "rewrite"])
+def test_a_runner_that_drops_a_row_in_place_fails_that_record(mode: str) -> None:
+    from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
+
+    class DroppingReplace(ReplacementWorkflow):
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> Any:
+            dataframe.drop(index=dataframe.index[dataframe[COL_TEXT] == PRIVATE], inplace=True)
+            return super().run(dataframe, **kwargs)
+
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
+    detector = _MutatingDetector("none")
+    if mode == "replace":
+        anonymizer = Anonymizer(detection_workflow=detector, replace_runner=DroppingReplace())
+        config = AnonymizerConfig(replace=Redact())
+    else:
+        anonymizer = Anonymizer(detection_workflow=detector, rewrite_runner=_DroppingRewrite(Mock()))
+        config = AnonymizerConfig(rewrite=Rewrite())
+    result = anonymizer.run(config=config, data=data)
+    assert _failures(result) == {("private", mode, "unplaced_output")}
+    assert result.dataframe["id"].tolist() == ["public"]

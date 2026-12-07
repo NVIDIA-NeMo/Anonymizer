@@ -26,7 +26,7 @@ from data_designer.config.column_types import ColumnConfigT
 from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.models import ModelConfig
 from data_designer.config.run_config import RunConfig
-from data_designer.config.seed import SamplingStrategy
+from data_designer.config.seed import PartitionBlock, SamplingStrategy
 from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.utils.constants import TRACE_COLUMN_POSTFIX
 from data_designer.config.utils.trace_type import TraceType
@@ -155,6 +155,23 @@ _MODEL_TRACE_PURPOSE: ContextVar[str | None] = ContextVar("anonymizer_dd_model_t
 def _normalize_column_for_data_designer(column: ColumnConfigT) -> ColumnConfigT:
     """Prepare a column config for DataDesigner's JSON storage."""
     return prepare_json_storage_column(column)
+
+
+def _config_builder(
+    *,
+    model_configs: list[ModelConfig],
+    columns: list[ColumnConfigT],
+    seed_source: LocalFileSeedSource,
+    selection: PartitionBlock | None = None,
+) -> DataDesignerConfigBuilder:
+    """The DataDesigner config for ``columns`` over ``seed_source``, read in order (one partition when given)."""
+    config_builder = DataDesignerConfigBuilder(model_configs=model_configs)
+    config_builder.with_seed_dataset(
+        seed_source, sampling_strategy=SamplingStrategy.ORDERED, selection_strategy=selection
+    )
+    for column in columns:
+        config_builder.add_column(_normalize_column_for_data_designer(column))
+    return config_builder
 
 
 @dataclass(frozen=True)
@@ -454,7 +471,9 @@ class NddAdapter:
         source_frame = WorkflowSourceFrame.capture(workflow_input_df)
         logger.debug("NDD workflow starting with %d records", len(workflow_input_df))
         col_names = [c.name for c in columns]
-        column_models = _column_models(columns, model_configs)
+        providers = getattr(self._data_designer, "_model_providers", None) or ()
+        provider_extra_bodies = {getattr(p, "name", ""): getattr(p, "extra_body", None) for p in providers}
+        column_models = _column_models(columns, model_configs, provider_extra_bodies)
         logger.debug("NDD workflow column count: %d", len(col_names))
         available_model_aliases = [m.alias for m in model_configs]
         model_aliases = _extract_workflow_model_aliases(columns) or available_model_aliases
@@ -569,10 +588,7 @@ class NddAdapter:
         seed_df = prepare_json_storage_seed(source_frame.seed())
         seed_source = LocalFileSeedSource.from_dataframe(seed_df, seed_path)
 
-        config_builder = DataDesignerConfigBuilder(model_configs=model_configs)
-        config_builder.with_seed_dataset(seed_source, sampling_strategy=SamplingStrategy.ORDERED)
-        for column in columns:
-            config_builder.add_column(_normalize_column_for_data_designer(column))
+        config_builder = _config_builder(model_configs=model_configs, columns=columns, seed_source=seed_source)
 
         builders: list[Any] = []
         with (
@@ -654,11 +670,7 @@ class NddAdapter:
             seed_source = LocalFileSeedSource.from_dataframe(workflow_input_df, str(seed_path))
         except Exception as exc:
             raise AnonymizerWorkflowError(f"Workflow seed preparation failed: {exc}") from exc
-        config_builder = DataDesignerConfigBuilder(model_configs=model_configs)
-        config_builder.with_seed_dataset(seed_source, sampling_strategy=SamplingStrategy.ORDERED)
-        for column in columns:
-            config_builder.add_column(_normalize_column_for_data_designer(column))
-        return config_builder
+        return _config_builder(model_configs=model_configs, columns=columns, seed_source=seed_source)
 
     def build_config_for_seed(
         self,
@@ -677,24 +689,17 @@ class NddAdapter:
         existing shared seed. ``num_jobs > 1`` selects one worker's ordered partition
         (``job_index`` of ``num_jobs``), matching how the orchestrator shards the seed.
         """
-        from data_designer.config.seed import PartitionBlock
-
         if num_jobs < 1:
             raise ValueError(f"num_jobs must be >= 1, got {num_jobs}")
         if not (0 <= job_index < num_jobs):
             raise ValueError(f"job_index must be in [0, num_jobs), got job_index={job_index}, num_jobs={num_jobs}")
 
-        config_builder = DataDesignerConfigBuilder(model_configs=model_configs)
-        seed_source = LocalFileSeedSource(path=str(seed_path))
-        selection = PartitionBlock(index=job_index, num_partitions=num_jobs) if num_jobs > 1 else None
-        config_builder.with_seed_dataset(
-            seed_source,
-            sampling_strategy=SamplingStrategy.ORDERED,
-            selection_strategy=selection,
+        return _config_builder(
+            model_configs=model_configs,
+            columns=columns,
+            seed_source=LocalFileSeedSource(path=str(seed_path)),
+            selection=PartitionBlock(index=job_index, num_partitions=num_jobs) if num_jobs > 1 else None,
         )
-        for column in columns:
-            config_builder.add_column(_normalize_column_for_data_designer(column))
-        return config_builder
 
     def _attach_record_ids(self, df: pd.DataFrame) -> pd.DataFrame:
         if RECORD_ID_COLUMN in df.columns:
@@ -1053,8 +1058,26 @@ class _ColumnModel:
         return f"{noun} {', '.join(self.aliases)}"
 
 
-def _column_models(columns: list[ColumnConfigT], model_configs: list[ModelConfig]) -> dict[str, _ColumnModel]:
-    """Each model-backed column's aliases and max_tokens; max_tokens is kept only when every alias shares it."""
+def effective_max_tokens(model_config: object, provider_extra_body: object) -> int | None:
+    """The max_tokens a request for ``model_config`` carries: DataDesigner merges ``extra_body`` over the request body,
+    the provider's over the model's, so a ``max_tokens`` there wins over ``inference_parameters.max_tokens``."""
+    parameters = getattr(model_config, "inference_parameters", None)
+    for body in (provider_extra_body, getattr(parameters, "extra_body", None)):
+        if isinstance(body, Mapping) and "max_tokens" in body:
+            value = body["max_tokens"]
+            return value if type(value) is int else None
+    value = getattr(parameters, "max_tokens", None)
+    return value if type(value) is int else None
+
+
+def _column_models(
+    columns: list[ColumnConfigT],
+    model_configs: list[ModelConfig],
+    provider_extra_bodies: Mapping[str, object] | None = None,
+) -> dict[str, _ColumnModel]:
+    """Each model-backed column's aliases and max_tokens (``effective_max_tokens``, given each provider's extra_body
+    by provider name); max_tokens is kept only when every alias shares it."""
+    provider_extra_bodies = provider_extra_bodies or {}
     configs = {config.alias: config for config in model_configs}
     models: dict[str, _ColumnModel] = {}
     for column in columns:
@@ -1062,7 +1085,10 @@ def _column_models(columns: list[ColumnConfigT], model_configs: list[ModelConfig
         if not aliases:
             continue
         limits = {
-            getattr(getattr(configs.get(alias), "inference_parameters", None), "max_tokens", None) for alias in aliases
+            effective_max_tokens(
+                configs.get(alias), provider_extra_bodies.get(getattr(configs.get(alias), "provider", None) or "")
+            )
+            for alias in aliases
         }
         shared = next(iter(limits)) if len(limits) == 1 else None
         models[column.name] = _ColumnModel(

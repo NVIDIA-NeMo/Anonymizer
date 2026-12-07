@@ -20,9 +20,13 @@ from typing import Any, ClassVar, get_args
 import yaml
 from pydantic import BaseModel, ValidationError, create_model
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, YamlConfigSettingsSource
+from yaml.composer import ComposerError
+from yaml.constructor import ConstructorError
+from yaml.parser import ParserError
+from yaml.scanner import ScannerError
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect
-from anonymizer.config.replace_strategies import HASH_KEY_ENV
+from anonymizer.config.replace_strategies import HASH_KEY_ENV, names_the_key
 from anonymizer.interface.cli.errors import Arguments, _describe, _flag_after_parse
 from anonymizer.interface.cli.params import MODES, RunOptions, env_only
 from anonymizer.interface.errors import InvalidConfigError
@@ -32,11 +36,11 @@ def _given(model: BaseModel | None) -> dict[str, Any]:
     """The fields the user set on the command line (or through the environment), nested models included. cyclopts
     builds each model from only the tokens it was given, so ``model_fields_set`` holds exactly those fields and a
     flag's default never stands in for a value from the config file."""
-    # An after-validator that fills a field also adds it to ``model_fields_set``: Rewrite fills ``privacy_goal``
-    # with ``PrivacyGoal()``. That nested model has no fields set, so it contributes an empty mapping, which the
-    # merge lays over the file's ``privacy_goal`` mapping without changing it; a file value that is not a mapping is
-    # refused by ``_check_file_fields`` before the merge could replace it. A validator that filled a plain value would
-    # replace the file's value; none does today (pinned by a test).
+    # A default (Rewrite's ``privacy_goal`` default factory) is not in ``model_fields_set``. A value given as None
+    # is, because Rewrite's before-validator turns it into ``PrivacyGoal()``; that nested model has no fields set, so
+    # it contributes an empty mapping, which the merge lays over the file's ``privacy_goal`` mapping without changing
+    # it; a file value that is not a mapping is refused by ``_check_file_fields`` before the merge could replace it. A
+    # validator that filled a plain value would replace the file's value; none does today (pinned by a test).
     # cyclopts parses the flags into partial models, and this recovers what was given. If pydantic-settings also read
     # the command line, as one more source over the file, the partial flag models and this function would go.
     if model is None:
@@ -72,11 +76,9 @@ def _drop_replaced(file: dict[str, Any], given: dict[str, Any], model: type[Base
 
 def _check_file_fields(path: Path, data: dict[str, Any], model: type[BaseModel], where: str) -> None:
     """Refuse a key the target model does not have, and a value that is not a mapping where a model is expected,
-    recursing into model-typed fields. The SDK models still ignore unknown keys; a file is checked here so that a
-    misspelt setting is not silently dropped. A model-typed value is checked before the merge because a flag for the
-    model, or the empty mapping ``_given`` reports for a model a validator filled, would replace it unseen."""
-    # extra="forbid" on the settings model reaches only its top-level keys. If the SDK models forbade unknown keys
-    # themselves, validation would refuse them at every depth and this walk would go.
+    recursing into model-typed fields. The SDK models forbid unknown keys too, but checking the file here names the
+    file and the key before the flags are merged in. A model-typed value is checked before the merge because a flag for
+    the model, or the empty mapping ``_given`` reports for a model a validator filled, would replace it unseen."""
     for key, value in data.items():
         info = model.model_fields.get(str(key))
         if info is None:
@@ -130,6 +132,16 @@ def _no_key(value: Any) -> bool:
     return value is None or (isinstance(value, str) and value != "" and set(value) == {"*"})
 
 
+# One fixed phrase per YAML error class: yaml's own problem text quotes tokens from the file (a tag or an alias, which
+# may hold the hash key), in either quote style, so none of it is printed.
+_YAML_PROBLEMS: tuple[tuple[type[yaml.YAMLError], str], ...] = (
+    (ConstructorError, "a tag or value it cannot construct"),
+    (ComposerError, "an alias or anchor it cannot resolve"),
+    (ScannerError, "text it cannot scan"),
+    (ParserError, "a structure it cannot parse"),
+)
+
+
 def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> PydanticBaseSettingsSource:
     """The ``--config`` file as a settings source: an ``AnonymizerConfig`` in YAML or JSON (JSON is YAML) plus an
     optional ``input`` section. The file may set only this subcommand's mode, and never the hash key."""
@@ -142,12 +154,11 @@ def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> P
     except UnicodeDecodeError:
         raise InvalidConfigError(f"{path}: cannot read the config file (not UTF-8 text)") from None
     except yaml.YAMLError as exc:
-        # The problem and its position only: yaml's own message quotes the offending line.
+        # The position and a fixed phrase only: yaml's messages quote the offending line and token.
         mark = getattr(exc, "problem_mark", None)
         where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
-        raise InvalidConfigError(
-            f"{path}: not valid YAML or JSON{where}: {getattr(exc, 'problem', None) or 'parse error'}"
-        ) from None
+        problem = next((phrase for kind, phrase in _YAML_PROBLEMS if isinstance(exc, kind)), "parse error")
+        raise InvalidConfigError(f"{path}: not valid YAML or JSON{where}: {problem}") from None
     except (TypeError, ValueError):  # the file is a list or scalar, which the source cannot read as settings
         raise InvalidConfigError(f"{path}: expected a mapping with {', '.join(_CONFIG_SECTIONS)}") from None
     unknown = sorted(str(key) for key in data if key not in _CONFIG_SECTIONS)
@@ -168,9 +179,9 @@ def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> P
         raise InvalidConfigError(f"{path}: {section}: expected a mapping")
     if section == "replace" and body:
         # A dump writes the key as null (a result's keyless copy) or masked ("**********"); neither is a key.
-        for name in [name for name in body if str(name).lower() == "key" and _no_key(body[name])]:
+        for name in [name for name in body if names_the_key(name) and _no_key(body[name])]:
             del body[name]
-        if any(str(key).lower() == "key" for key in body):
+        if any(names_the_key(name) for name in body):
             raise InvalidConfigError(
                 f"{path}: replace.key is not read from a file; set {HASH_KEY_ENV} instead and remove the key from the "
                 "file"

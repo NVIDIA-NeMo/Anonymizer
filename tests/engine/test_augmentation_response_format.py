@@ -39,7 +39,7 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.augmentation import augment_row, augment_row_async, build_response_format_switch
+from anonymizer.engine.detection.augmentation import augment_row_async, build_response_format_switch
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import load_models_config
@@ -54,10 +54,9 @@ _ALICE = {"value": "Alice", "label": "first_name", "context_before": "Ask ", "co
 _GOOD = json.dumps({"entities": [_ALICE]})
 _UNGROUNDED = json.dumps({"entities": [{**_ALICE, "value": "ALICE"}]})
 _FENCED = f"```json\n{_GOOD}\n```"
-_RESPONSE_FORMAT = {
-    "type": "json_schema",
-    "json_schema": {"name": "AugmentedEntitiesSchema", "schema": AugmentedEntitiesSchema.model_json_schema()},
-}
+_SCHEMA = AugmentedEntitiesSchema.model_json_schema()
+_SCHEMA["$defs"]["AugmentedEntitySchema"]["required"] += ["context_before", "context_after"]
+_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmentedEntitiesSchema", "schema": _SCHEMA}}
 _FENCE_LINE = "* Your JSON response must be returned within a Markdown, ```json code fence.\n"
 _REJECTION = "response_format json_schema is not supported"
 
@@ -95,7 +94,7 @@ class _ScriptedFacade:
         return self.generate(**kwargs)
 
 
-def _augment(facade: _ScriptedFacade, switch: Any, *, use_async: bool = False, text: str = _TEXT) -> dict[str, Any]:
+def _augment(facade: _ScriptedFacade, switch: Any, *, text: str = _TEXT) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "row": {RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
         "prompt_template": "Source: {{ " + COL_TEXT + " }}",
@@ -106,7 +105,7 @@ def _augment(facade: _ScriptedFacade, switch: Any, *, use_async: bool = False, t
         "system_prompt": "Augmentation rules",
         "response_format": switch,
     }
-    return asyncio.run(augment_row_async(**kwargs)) if use_async else augment_row(**kwargs)
+    return asyncio.run(augment_row_async(**kwargs))
 
 
 def _logged(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
@@ -118,11 +117,10 @@ def _openai() -> Any:
     return build_response_format_switch(provider_type="openai", extra_bodies=(None, None))
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_openai_compatible_requests_carry_the_schema_on_both_grounding_attempts(use_async: bool) -> None:
+def test_openai_compatible_requests_carry_the_schema_on_both_grounding_attempts() -> None:
     facade = _ScriptedFacade([_UNGROUNDED, _GOOD])
 
-    row = _augment(facade, _openai(), use_async=use_async)
+    row = _augment(facade, _openai())
 
     assert len(facade.calls) == 2
     assert [call["response_format"] for call in facade.calls] == [_RESPONSE_FORMAT, _RESPONSE_FORMAT]
@@ -130,13 +128,10 @@ def test_openai_compatible_requests_carry_the_schema_on_both_grounding_attempts(
     assert row[COL_AUGMENTED_ENTITIES]["entities"][0]["value"] == "Alice"
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_anthropic_requests_omit_response_format(use_async: bool) -> None:
+def test_anthropic_requests_omit_response_format() -> None:
     facade = _ScriptedFacade([_GOOD])
 
-    row = _augment(
-        facade, build_response_format_switch(provider_type="anthropic", extra_bodies=()), use_async=use_async
-    )
+    row = _augment(facade, build_response_format_switch(provider_type="anthropic", extra_bodies=()))
 
     assert "response_format" not in facade.calls[0]
     assert row[COL_AUGMENTATION_RESPONSE_FORMAT] == "unconstrained"
@@ -167,31 +162,31 @@ def test_user_extra_body_response_format_turns_ours_off(
     assert _ALIAS not in caplog.text and "Alice" not in caplog.text
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_fence_instruction_is_dropped_only_when_the_schema_is_sent(use_async: bool) -> None:
+def test_constrained_request_keeps_the_fence_instruction() -> None:
+    # Dropping the fence line under the schema made gemma-4-31B loop until max_tokens on 23 of 30 calls; with it, 0 of 30.
     plain_recipe = PydanticResponseRecipe(data_type=AugmentedEntitiesSchema)
     today = plain_recipe.apply_recipe_to_user_prompt(f"Source: {_TEXT}")
     assert _FENCE_LINE in today
     sent = _ScriptedFacade([_GOOD])
     not_sent = _ScriptedFacade([_GOOD])
 
-    _augment(sent, _openai(), use_async=use_async)
-    _augment(not_sent, build_response_format_switch(provider_type="anthropic", extra_bodies=()), use_async=use_async)
+    _augment(sent, _openai())
+    _augment(not_sent, build_response_format_switch(provider_type="anthropic", extra_bodies=()))
 
-    assert sent.calls[0]["prompt"] == today.replace(_FENCE_LINE, "")
-    assert not_sent.calls[0]["prompt"] == today
+    assert sent.calls[0]["response_format"] == _RESPONSE_FORMAT
+    assert "response_format" not in not_sent.calls[0]
     for call in (sent.calls[0], not_sent.calls[0]):
+        assert call["prompt"] == today
         assert call["system_prompt"] == plain_recipe.apply_recipe_to_system_prompt("Augmentation rules")
 
 
-@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
     ("status", "message"),
     [(400, _REJECTION), (422, "guided decoding backend failed to compile")],
     ids=["400-response-format", "422-guided"],
 )
 def test_matching_rejection_retries_once_without_the_field_and_switches_off(
-    use_async: bool, status: int, message: str, caplog: pytest.LogCaptureFixture
+    status: int, message: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     error = _dd_error(status, message)
     if status == 422:
@@ -201,9 +196,9 @@ def test_matching_rejection_retries_once_without_the_field_and_switches_off(
     facade = _ScriptedFacade([error, _GOOD])
 
     with caplog.at_level(logging.INFO, logger="anonymizer.detection.augmentation"):
-        first = _augment(facade, switch, use_async=use_async)
+        first = _augment(facade, switch)
         later_facade = _ScriptedFacade([_GOOD])
-        later = _augment(later_facade, switch, use_async=use_async)
+        later = _augment(later_facade, switch)
 
     assert [("response_format" in call) for call in facade.calls] == [True, False]
     assert facade.calls[1]["prompt"].endswith(
@@ -218,15 +213,14 @@ def test_matching_rejection_retries_once_without_the_field_and_switches_off(
         assert private not in caplog.text
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_non_matching_bad_request_raises_unchanged_without_retry(use_async: bool) -> None:
+def test_non_matching_bad_request_raises_unchanged_without_retry() -> None:
     error = _dd_error(400, "temperature out of range")
     assert isinstance(error, ModelBadRequestError)
     switch = _openai()
     facade = _ScriptedFacade([error, _GOOD])
 
     with pytest.raises(ModelBadRequestError) as raised:
-        _augment(facade, switch, use_async=use_async)
+        _augment(facade, switch)
 
     assert raised.value is error
     assert len(facade.calls) == 1
@@ -234,14 +228,13 @@ def test_non_matching_bad_request_raises_unchanged_without_retry(use_async: bool
     assert switch.send
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_rejection_that_persists_on_the_retry_raises_the_original_error(use_async: bool) -> None:
+def test_rejection_that_persists_on_the_retry_raises_the_original_error() -> None:
     original = _dd_error(400, _REJECTION)
     switch = _openai()
     facade = _ScriptedFacade([original, _dd_error(400, "still a bad request")])
 
     with pytest.raises(type(original)) as raised:
-        _augment(facade, switch, use_async=use_async)
+        _augment(facade, switch)
 
     assert raised.value is original
     assert isinstance(raised.value.__context__, ProviderError)
@@ -249,26 +242,22 @@ def test_rejection_that_persists_on_the_retry_raises_the_original_error(use_asyn
     assert switch.send
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_context_window_error_naming_response_format_is_not_retried(use_async: bool) -> None:
+def test_context_window_error_naming_response_format_is_not_retried() -> None:
     error = _dd_error(400, "This model's maximum context length is 8192 tokens (response_format included)")
     assert isinstance(error, ModelContextWindowExceededError)
     facade = _ScriptedFacade([error, _GOOD])
 
     with pytest.raises(ModelContextWindowExceededError):
-        _augment(facade, _openai(), use_async=use_async)
+        _augment(facade, _openai())
 
     assert len(facade.calls) == 1
     assert facade.calls[0]["response_format"] == _RESPONSE_FORMAT
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_fenced_reply_to_a_constrained_request_is_recorded_as_ignored(
-    use_async: bool, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_fenced_reply_to_a_constrained_request_is_recorded_as_ignored(caplog: pytest.LogCaptureFixture) -> None:
     switch = _openai()
     with caplog.at_level(logging.INFO, logger="anonymizer.detection.augmentation"):
-        rows = [_augment(_ScriptedFacade([_FENCED]), switch, use_async=use_async) for _ in range(2)]
+        rows = [_augment(_ScriptedFacade([_FENCED]), switch) for _ in range(2)]
 
     assert [row[COL_AUGMENTATION_RESPONSE_FORMAT] for row in rows] == ["ignored", "ignored"]
     assert switch.send
@@ -356,6 +345,7 @@ def test_side_column_records_the_mode_through_a_real_run(
     assert result.dataframe[COL_AUGMENTED_ENTITIES].iloc[0]["entities"][0]["value"] == "Alice"
     assert len(bodies) == expected_requests
     assert bodies[0]["response_format"] == _RESPONSE_FORMAT
+    assert _FENCE_LINE.strip() in str(bodies[0]["messages"][-1]["content"])
     assert all("response_format" not in body for body in bodies[1:])
 
 
@@ -504,3 +494,14 @@ def test_anonymizer_run_with_five_cut_off_augmenter_replies_trips_the_early_shut
     the CHANGELOG states this limit."""
     with pytest.raises(AnonymizerWorkflowError, match="early shutdown"):
         _run_with_cut_off_augmenter(tmp_path, 5)
+
+
+def test_the_sent_schema_requires_both_context_keys_and_allows_them_empty() -> None:
+    facade = _ScriptedFacade([_GOOD])
+
+    _augment(facade, _openai())
+
+    schema = facade.calls[0]["response_format"]["json_schema"]["schema"]
+    entity = schema["$defs"]["AugmentedEntitySchema"]
+    assert {"context_before", "context_after"} <= set(entity["required"])
+    assert all(entity["properties"][key].get("minLength", 0) == 0 for key in ("context_before", "context_after"))

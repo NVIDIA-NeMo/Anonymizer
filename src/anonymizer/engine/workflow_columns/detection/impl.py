@@ -45,6 +45,7 @@ from anonymizer.engine.detection.regex_detection import (
     calculate_regex_timeout,
     detect_regex_entities,
 )
+from anonymizer.engine.ndd.adapter import effective_max_tokens
 from anonymizer.engine.schemas import EntitiesSchema, SourceTextRef
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
@@ -133,8 +134,9 @@ class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]
 
     @cached_property
     def _max_reply_chars(self) -> int:
-        inference_parameters = self.get_model_config(self.config.model_alias).inference_parameters
-        return reply_char_limit(getattr(inference_parameters, "max_tokens", None))
+        alias = self.config.model_alias
+        provider = self.model_registry.get_model_provider(model_alias=alias)
+        return reply_char_limit(effective_max_tokens(self.get_model_config(alias), provider.extra_body))
 
     async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
         return await augment_row_async(

@@ -36,6 +36,7 @@ from anonymizer.engine.row_partitioning import (
     restore_diagnostic_columns,
 )
 from anonymizer.engine.schemas import EntitiesByValueSchema
+from anonymizer.folds import value_key
 
 logger = logging.getLogger("anonymizer.evaluation.entity_coverage_judge")
 
@@ -396,7 +397,7 @@ def _find_missed_candidates(
 
 def _normalize_literal_text(value: object) -> str:
     """Normalize case and whitespace while preserving the literal token sequence."""
-    return " ".join(str(value).casefold().split())
+    return value_key(str(value))
 
 
 def _filter_out_of_scope_entities(

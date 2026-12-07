@@ -10,7 +10,10 @@ from string import Formatter
 from typing import Annotated, Any, Literal
 
 import cyclopts
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
+
+from anonymizer.config.base import FrozenConfig
+from anonymizer.folds import value_key
 
 
 def _normalize_replace_kind(value: Any) -> Any:
@@ -35,7 +38,7 @@ def _normalize_replace_kind(value: Any) -> Any:
 _KIND_IS_THE_SUBCOMMAND = cyclopts.Parameter(parse=False)
 
 
-class ReplaceMethodBase(BaseModel):
+class ReplaceMethodBase(FrozenConfig):
     """Shared configuration for all replacement methods."""
 
     def _render_template(self, template: str, *, text: str, label: str, **extra: str) -> str:
@@ -186,6 +189,11 @@ _UNENCODABLE_KEY = _RejectedKey("key must be text that encodes as UTF-8")
 _NOT_A_STRING_KEY = _RejectedKey("key must be a string")
 
 
+def names_the_key(name: object) -> bool:
+    """Whether a field name is a spelling of Hash's ``key``: any case, with or without surrounding whitespace."""
+    return isinstance(name, str) and name.strip().casefold() == "key"
+
+
 class Hash(ReplaceMethodBase):
     """Replace each entity with a keyed hash token (HMAC-SHA256 of the case- and whitespace-folded text)."""
 
@@ -218,7 +226,11 @@ class Hash(ReplaceMethodBase):
             return data
         key = data.get("key")
         if key is None:
-            raise ValueError(HASH_KEY_REQUIRED_MESSAGE)
+            # Never raised here: a model-level error carries the whole input, and a mis-cased field holds the key.
+            miscased = [name for name in data if names_the_key(name)]
+            hint = " The field is spelled `key`." if [n for n in miscased if n != "key"] else ""
+            kept = {name: value for name, value in data.items() if name not in miscased}
+            return {**kept, "key": _RejectedKey(HASH_KEY_REQUIRED_MESSAGE + hint)}
         secret = key.get_secret_value() if isinstance(key, SecretStr) else key
         # Swap a rejected key for a marker so the error raised for it carries no key material.
         if isinstance(secret, bytes):
@@ -283,9 +295,8 @@ class Hash(ReplaceMethodBase):
         if self.key is None:
             # Only a result's stored copy has no key (see ``without_key``); it never hashes.
             raise ValueError(HASH_KEY_REQUIRED_MESSAGE)
-        # Same fold as Substitute's value matching ("casefold-whitespace"): casefold, then collapse whitespace.
-        # Changing it changes every token, so keep the two in step.
-        folded = " ".join(text.casefold().split()).encode("utf-8")
+        # The Session's value fold, so a Substitute slot and a Hash token agree on what one value is.
+        folded = value_key(text).encode("utf-8")
         key = self.key.get_secret_value().encode("utf-8")
         digest = hmac.new(key, folded, hashlib.sha256).hexdigest()[: self.digest_length]
         return self._render_template(

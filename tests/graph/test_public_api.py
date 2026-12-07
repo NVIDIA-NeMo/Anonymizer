@@ -53,6 +53,7 @@ ALLOWED_MODULES = {
     "anonymizer.engine",
     "anonymizer.engine.constants",
     "anonymizer.engine.graph_core",
+    "anonymizer.folds",
     "anonymizer.graph",
 }
 
@@ -99,7 +100,7 @@ def test_graph_core_imports_nothing_else_from_anonymizer() -> None:
                 f"{path.name}: {name}"
                 for name in names
                 if name.split(".")[0] == "anonymizer"
-                and name != "anonymizer.engine.graph_core"
+                and name not in {"anonymizer.engine.graph_core", "anonymizer.folds"}
                 and not name.startswith("anonymizer.engine.graph_core.")
             ]
     # The measurement hook is imported lazily, only while a measurement session is loaded.

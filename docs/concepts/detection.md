@@ -22,7 +22,7 @@ Augmenter suggestions must match the source text and their supplied context exac
 
 Unknown fields in augmentation responses are ignored, but required fields and their types are still checked. Passing those checks does not guarantee that a suggestion is grounded in the source or correctly classified.
 
-On OpenAI-compatible providers, the augmenter requests schema-constrained output: each request carries a `response_format` with the response JSON schema, and the prompt no longer asks for a fenced code block. It is not sent to Anthropic providers. Setting `response_format` in an alias's or provider's `extra_body`, even to `null`, turns this off and your setting is sent instead. If the provider rejects the field (an HTTP 400 or 422 that names `response_format`, `json_schema`, `guided`, or `grammar`), Anonymizer retries that request once without it; when the retry succeeds, later augmenter requests in the same run omit it. Any other error is raised as before, and a failed retry raises the original error.
+On OpenAI-compatible providers, the augmenter requests schema-constrained output: each request carries a `response_format` with the response JSON schema, and the prompt still asks for a fenced code block, which a backend that applies the schema cannot write. It is not sent to Anthropic providers. Setting `response_format` in an alias's or provider's `extra_body`, even to `null`, turns this off and your setting is sent instead. Setting it to `{type: text}` in one alias's `extra_body` turns the schema off for that model alone; see [Models](models.md#custom-models). If the provider rejects the field (an HTTP 400 or 422 that names `response_format`, `json_schema`, `guided`, or `grammar`), Anonymizer retries that request once without it; when the retry succeeds, later augmenter requests in the same run omit it. Any other error is raised as before, and a failed retry raises the original error.
 
 The schema is sent without strict mode, and Anonymizer checks every reply against it itself.
 
@@ -111,7 +111,7 @@ fails for it, counted with case and accents folded, and `result.leftovers(row)` 
 partly overlaps a kept span (it crosses a span's edge, as the first "New York" does in "New York University is in New
 York." with spans on "York University" and the second "New York") gets no span: the row fails at the `detect` step with
 `unspanned_value`, as with a custom detector. The added span replaces the whole matched word, so text around a detected
-value, such as `#` in `order #W3916020`, is replaced with it. Rewrite passes a missed repeat to the rewriter in its
+value, such as `#` in `order #W3916020`, is replaced with it. A caller's Replace runner that overrides `run()` receives the detection frame directly and gets no repeat spans. Rewrite passes a missed repeat to the rewriter in its
 replacement view, as before.
 
 Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing seam. A runner that overrides `run()`
@@ -500,11 +500,15 @@ The validator receives the full resolved examples: built-in plus configured exam
 
 From the CLI, pass the mapping as a JSON object: `--entity-label-examples '{"vendor_api_key": ["acme_live_abc123"]}'`, together with `--entity-labels` for a non-default label.
 
-When injecting a custom `detection_workflow` into `Anonymizer`, older methods without
-an `entity_label_examples` keyword continue to work when no examples are configured.
-If examples are configured, `run()`, `preview()`, and the detection export methods raise
-`InvalidConfigError` when the corresponding detector method cannot accept them. Update
-the custom method to accept the keyword or remove `Detect.entity_label_examples`.
+A custom `detection_workflow` injected into `Anonymizer` is called as
+`run(dataframe, *, options, context, latent_goal=None)`. `options` is the call's `DetectionOptions` (from
+`Detect.resolve()`), `context` carries the model configs and selections, the data summary and the preview record
+count, and `latent_goal` is the Rewrite privacy goal or `None`. The types are in `anonymizer.interface.workflows`. A workflow written for the older keyword
+list fails with `TypeError` at its first call.
+
+A workflow must apply `options.builtin_regexes`, `options.regex_rules` and `options.regex_limits`, or raise when it
+cannot. `Anonymizer` no longer inspects an injected workflow's signature, so it no longer refuses a workflow that
+cannot accept explicitly configured regex options; that check went with the keyword list in v1.
 
 ### Excluding entity labels
 

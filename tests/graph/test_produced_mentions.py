@@ -6,6 +6,7 @@ limits fail the whole publication, and the Replace route turns rejected spans in
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pandas as pd
@@ -20,7 +21,7 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.augmentation import augment_row
+from anonymizer.engine.detection.augmentation import augment_row_async
 from anonymizer.engine.detection.detect_step import DetectState, detect_step
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
 from anonymizer.engine.graph_core.authoring import (
@@ -153,16 +154,18 @@ def test_augmenter_value_not_in_source_is_rejected() -> None:
     class _Augmenter:
         replies = [reply, AugmentedEntitiesSchema(entities=[])]  # the repair request gets no correction
 
-        def generate(self, **_kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+        async def agenerate(self, **_kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
             return self.replies.pop(0), []
 
-    row = augment_row(
-        row={RECORD_ID_COLUMN: "r", COL_TEXT: text, COL_SEED_ENTITIES_JSON: "[]"},
-        prompt_template="{{ " + COL_TEXT + " }}",
-        model_alias="augmenter",
-        facade=_Augmenter(),
-        allowed_entity_labels=["first_name"],
-        excluded_entity_labels=[],
+    row = asyncio.run(
+        augment_row_async(
+            row={RECORD_ID_COLUMN: "r", COL_TEXT: text, COL_SEED_ENTITIES_JSON: "[]"},
+            prompt_template="{{ " + COL_TEXT + " }}",
+            model_alias="augmenter",
+            facade=_Augmenter(),
+            allowed_entity_labels=["first_name"],
+            excluded_entity_labels=[],
+        )
     )
     found = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations
     spans = [(o.value, o.start_position, o.end_position) for o in found]

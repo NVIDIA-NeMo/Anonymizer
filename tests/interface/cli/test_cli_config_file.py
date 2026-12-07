@@ -180,6 +180,20 @@ def test_a_malformed_file_is_one_line(
     assert line.startswith(f"Error: {config_path}: ") and message in line
 
 
+@pytest.mark.parametrize("token", ["!made-up-key-41", "!!made-up-key-41", "*made-up-key-41", "!made'up-key-41"])
+def test_a_yaml_error_does_not_print_the_offending_token(
+    csv_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], token: str
+) -> None:
+    monkeypatch.setenv("ANONYMIZER_HASH_KEY", "env-key")
+    config_path = tmp_path / "bad.yaml"
+    config_path.write_text(f"replace:\n  kind: hash\n  key: {token}\n", encoding="utf-8")
+    code, _ = _validated(["hash", "--config", str(config_path), "--source", str(csv_file)])
+    assert code == 2
+    line = _error(capsys)
+    assert line.startswith(f"Error: {config_path}: not valid YAML or JSON at line 3, column ")
+    assert "key-41" not in line
+
+
 def test_a_missing_file_is_one_line(tmp_path: Path, csv_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
     code, _ = _validated(["redact", "--config", str(tmp_path / "nope.yaml"), "--source", str(csv_file)])
     assert code == 2
@@ -305,7 +319,7 @@ def test_a_value_that_is_not_a_mapping_where_the_file_needs_one_is_refused(
     assert line == f"Error: {config_path}: {where}: expected a mapping"
 
 
-@pytest.mark.parametrize("spelling", ["Key", "KEY"])
+@pytest.mark.parametrize("spelling", ["Key", "KEY", "key "])
 def test_a_case_variant_of_the_key_is_the_key(
     csv_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], spelling: str
 ) -> None:
