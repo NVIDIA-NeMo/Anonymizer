@@ -64,26 +64,19 @@ def _original_value_leak_record_fields(
 
 
 def _output_contains_original_value(output_text: str, value: str) -> bool:
-    """Find a literal value only as a standalone Unicode-alphanumeric token."""
-    return _contains_with_alnum_boundaries(output_text, value)
+    """Whether ``value`` occurs in ``output_text`` as a whole word under the matcher's ``MatchMode.FOLDED`` rule.
 
+    The leak count is an audit, so it uses the rule the matching contract (``engine/value_matching.py``) gives to
+    audits and advisories, as ``AnonymizerResult.leftovers()`` does: case, accents and invisible format characters are
+    folded. A value the matcher cannot judge (a one-character key in an unspaced script) counts when it occurs at all.
+    """
+    from anonymizer.engine.value_matching import MatchMode, matcher
 
-def _contains_with_alnum_boundaries(output_text: str, value: str) -> bool:
-    start = 0
-    while True:
-        match_start = output_text.find(value, start)
-        if match_start < 0:
-            return False
-        match_end = match_start + len(value)
-        if _has_alnum_boundaries(output_text, match_start, match_end):
-            return True
-        start = match_start + 1
-
-
-def _has_alnum_boundaries(text: str, start: int, end: int) -> bool:
-    before_is_alnum = start > 0 and text[start - 1].isalnum()
-    after_is_alnum = end < len(text) and text[end].isalnum()
-    return not before_is_alnum and not after_is_alnum
+    rule = matcher(MatchMode.FOLDED)
+    if not rule.judges(value):
+        return bool(value) and value in output_text
+    found = rule.match([value], "", output_text).get(rule.key(value))
+    return found is not None and bool(found.output)
 
 
 def _output_text_column(columns: set[str]) -> str | None:

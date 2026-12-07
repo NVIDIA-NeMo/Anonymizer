@@ -121,15 +121,12 @@ def test_original_value_leak_matching_documents_boundary_policy(value: str, outp
     assert _output_contains_original_value(output, value) is expected
 
 
-_FOLDED_PENDING = pytest.mark.xfail(strict=True, reason="the leak metric matches case- and accent-sensitively")
-
-
 @pytest.mark.parametrize(
     ("value", "output"),
     [
-        pytest.param("Acme", "acme sold it", marks=_FOLDED_PENDING),
-        pytest.param("José", "JOSE arrived", marks=_FOLDED_PENDING),
-        pytest.param("Ana", "An\u00ada arrived", marks=_FOLDED_PENDING),
+        ("Acme", "acme sold it"),
+        ("José", "JOSE arrived"),
+        ("Ana", "An\u00ada arrived"),
     ],
 )
 def test_original_value_leak_counts_folded_variants_as_the_matcher_does(value: str, output: str) -> None:
