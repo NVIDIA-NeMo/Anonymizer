@@ -1172,8 +1172,9 @@ class Anonymizer:
         )
 
         def detect(frame: pd.DataFrame) -> EntityDetectionResult:
+            # The workflow gets a copy: its rows are placed by record id against ``frame``, which it cannot change.
             returned: object = self._detection_workflow.run(
-                frame,
+                frame.copy(),
                 model_configs=self._model_configs,
                 selected_models=self._selected_models.detection,
                 **detection_options,
@@ -1196,8 +1197,9 @@ class Anonymizer:
             detected_df, detection_failures = detection_result.dataframe, list(detection_result.failed_records)
             t0 = time.perf_counter()
             logger.info("🔄 Running replacement")
+            # The runner gets a copy: its rows are placed by record id against ``detected_df``, which it cannot change.
             replace_result = self._replace_runner.run(
-                detected_df,
+                detected_df.copy(),
                 replace_method=config.replace,
                 model_configs=self._model_configs,
                 selected_models=self._selected_models.replace,
@@ -1272,7 +1274,8 @@ class Anonymizer:
                 detection_failures = [*detection_result.failed_records, *crossing]
                 t0 = time.perf_counter()
                 logger.info("✏️ Running rewrite pipeline")
-                rewrite_result = rewrite_runner.run(detected_df, **rewrite_options)
+                # A copy, as for Replace: placement reads ``detected_df`` as detection left it.
+                rewrite_result = rewrite_runner.run(detected_df.copy(), **rewrite_options)
                 placed_df, post_detection_failures = placed_output(
                     detected_df,
                     rewrite_result.dataframe,

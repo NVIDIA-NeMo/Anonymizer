@@ -1539,3 +1539,19 @@ def test_dispatch_rejects_empty_pool() -> None:
                 assigned_aliases=("c1",),
             )
         )
+
+
+def test_queued_chunks_do_not_send_after_a_chunk_fails() -> None:
+    spans = [_lifecycle_observation(f"e{i}", chr(ord("A") + i), "first_name", i * 2, i * 2 + 1) for i in range(13)]
+    row = _build_row(text=" ".join(chr(ord("A") + i) for i in range(13)), observations=spans)
+    facade = AsyncTrackingFacade("v0", raise_on_call=True)
+    params = ChunkedValidationParams(
+        pool=["v0"],
+        max_entities_per_call=1,
+        excerpt_window_chars=50,
+        max_parallel_chunks=1,
+        prompt_template=_MINIMAL_TEMPLATE,
+    )
+    with pytest.raises(Exception):
+        asyncio.run(chunked_validate_row_async(row, params, {"v0": facade}))
+    assert len(facade.calls) == 1

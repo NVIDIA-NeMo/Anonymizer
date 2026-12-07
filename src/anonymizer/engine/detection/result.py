@@ -51,15 +51,19 @@ class DetectedSpan:
     score: float = 1.0
     source: str = "detector"
 
-    def _well_typed(self) -> bool:
-        """``start`` and ``end`` are ints, ``value``, ``label`` and ``source`` are strings and ``score`` is a number
-        (a bool is neither). Whether the span keeps the span contract is the detect step's check, per record."""
-        return (
-            _integer(self.start)
-            and _integer(self.end)
-            and all(isinstance(v, str) for v in (self.value, self.label, self.source))
-            and (_integer(self.score) or isinstance(self.score, float))
-        )
+    def _mistyped_field(self) -> str:
+        """The first field of the wrong type, or "": ``start`` and ``end`` are ints, ``value``, ``label`` and
+        ``source`` are strings and ``score`` is a number (a bool is neither). Whether the span keeps the span contract
+        is the detect step's check, per record."""
+        checks = {
+            "start": _integer(self.start),
+            "end": _integer(self.end),
+            "label": isinstance(self.label, str),
+            "value": isinstance(self.value, str),
+            "score": _integer(self.score) or isinstance(self.score, float),
+            "source": isinstance(self.source, str),
+        }
+        return next((name for name, ok in checks.items() if not ok), "")
 
 
 @dataclass(frozen=True)
@@ -79,13 +83,18 @@ class DetectorRow:
         """The first rule the row breaks, or "": its collections are tuples or lists, it names one of the input
         ``ids``, each span is well typed, each latent entry is a ``LatentEntity`` and each extra value is a non-empty
         ``(value, label)`` pair of strings."""
-        if not all(_sequence(part) for part in (self.spans, self.extra_values, self.latent)):
-            return f"record {self.record_id!r}: spans, extra_values and latent must each be a tuple or a list"
         if problem := _id_problem(self.record_id, ids, "row"):
             return problem
-        for span in self.spans:
-            if not (isinstance(span, DetectedSpan) and span._well_typed()):
-                return f"record {self.record_id!r} has a malformed span: {span!r}"
+        if not all(_sequence(part) for part in (self.spans, self.extra_values, self.latent)):
+            return f"record {self.record_id!r}: spans, extra_values and latent must each be a tuple or a list"
+        for index, span in enumerate(self.spans):  # name the field and its type, never the span's text
+            if not isinstance(span, DetectedSpan):
+                return (
+                    f"record {self.record_id!r} has a malformed span {index}: {type(span).__name__}, not DetectedSpan"
+                )
+            if field := span._mistyped_field():
+                kind = type(getattr(span, field)).__name__
+                return f"record {self.record_id!r} has a malformed span {index}: {field} is {kind}"
         if any(not isinstance(entity, LatentEntitySchema) for entity in self.latent):
             return f"record {self.record_id!r} has a latent entry that is not a LatentEntity"
         if any(not _value_label_pair(pair) for pair in self.extra_values):
@@ -209,7 +218,8 @@ def _input_ids(source: pd.DataFrame) -> list[str]:
 
 def _id_problem(record_id: object, ids: set[str], what: str) -> str:
     if not isinstance(record_id, str) or record_id not in ids:
-        return f"a DetectorResult {what} names {record_id!r}, which is not an input record id"
+        # The id is not echoed: a detector that puts record text in the id field would print it.
+        return f"a DetectorResult {what} names a {type(record_id).__name__} id that is not an input record id"
     return ""
 
 

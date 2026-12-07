@@ -300,10 +300,14 @@ def _cluster_edge(text: str, k: int) -> bool:
 
 
 # A zero-width joiner or a text/emoji variation selector (VS15, VS16) right after a match blocks it only when it joins
-# the character before it in the source: an emoji (a pictograph, a skin-tone modifier, a regional indicator) or a mark
-# such as a virama. After a letter it joins nothing a reader sees, so a name stays matched ("Alice\u200d\U0001f469").
+# the character before it in the source: an emoji (a pictograph, a skin-tone modifier, a regional indicator), a virama
+# or a variation selector. After a letter, or a letter with an accent ("Jose\u0301\u200d"), it joins nothing a reader
+# sees, so a name stays matched ("Alice\u200d\U0001f469").
 _JOINERS = frozenset("\u200d\ufe0e\ufe0f")
-_JOIN_HOST = regex.compile(r"[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{M}]")
+_JOIN_HOST = regex.compile(
+    r"[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}"
+    r"\p{Canonical_Combining_Class=Virama}\p{Variation_Selector}]"
+)
 
 
 def _end_edge(view: _View, k: _ViewIndex) -> bool:

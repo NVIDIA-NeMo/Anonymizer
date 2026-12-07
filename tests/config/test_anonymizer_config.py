@@ -1103,3 +1103,24 @@ def test_replace_json_schema_declares_kind_discriminator() -> None:
     replace_schema = AnonymizerConfig.model_json_schema()["properties"]["replace"]["anyOf"][0]
     assert replace_schema["discriminator"]["propertyName"] == "kind"
     assert set(replace_schema["discriminator"]["mapping"]) == {"annotate", "redact", "hash", "substitute"}
+
+
+@pytest.mark.parametrize("spelling", ["Key", "KEY", "key "])
+def test_a_mis_cased_hash_key_field_is_kept_out_of_the_error(spelling: str) -> None:
+    import pickle
+
+    from pydantic import ValidationError
+
+    from anonymizer.config.replace_strategies import Hash as HashStrategy
+
+    secret = "made-up-hash-key-9134"
+    for validate in (
+        lambda: HashStrategy.model_validate({spelling: secret}),
+        lambda: AnonymizerConfig.model_validate_json('{"replace": {"kind": "hash", "%s": "%s"}}' % (spelling, secret)),
+    ):
+        with pytest.raises(ValidationError) as raised:
+            validate()
+        error = raised.value
+        for shown in (str(error), repr(error), repr(error.errors()), error.json(), repr(pickle.dumps(error))):
+            assert secret not in shown
+        assert "spelled `key`" in str(error)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import secrets
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
@@ -54,7 +54,9 @@ def mention_problem(mentions: Iterable[object], target: Datum | None = None) -> 
             return "invalid_output"
         if target is not None and m.datum != target:
             return "mention_not_on_target"
-        if problem := span_problem(m.datum.text, m.start, m.end, m.label, m.text):
+        # Checked on the target's own text: a copy of the datum is equal to it but may carry other text.
+        text = target.text if target is not None else m.datum.text
+        if problem := span_problem(text, m.start, m.end, m.label, m.text):
             return problem
         by_datum.setdefault(m.datum, []).append(m)
     for ms in by_datum.values():
@@ -62,6 +64,12 @@ def mention_problem(mentions: Iterable[object], target: Datum | None = None) -> 
         if any(b.start < a.end for a, b in zip(ms, ms[1:])):
             return "overlapping_output_ownership"
     return ""
+
+
+def rebound(mentions: tuple[Mention, ...], target: Datum) -> tuple[Mention, ...]:
+    """``mentions`` with each one on an equal copy of ``target`` moved onto ``target`` itself, whose text is the
+    graph's."""
+    return tuple(m if m.datum is target else replace(m, datum=target) for m in mentions)
 
 
 def span_problem(text: str, start: int, end: int, label: str, claimed: str | None = None) -> str:
@@ -299,6 +307,9 @@ class ProtectionGraph:
             if m.datum not in targets:
                 # Context must not supply a mention endpoint or replacement span.
                 raise GraphRejection("mention_not_on_target" if m.datum in declared else "unknown_reference")
+        # Each target keyed by itself: an equal copy of a target looks up the graph's own datum, whose text counts.
+        own = {t: t for t in targets}
+        object.__setattr__(self, "mentions", tuple(rebound((m,), own[m.datum])[0] for m in self.mentions))
         if problem := mention_problem(self.mentions):
             raise GraphRejection(problem)
 

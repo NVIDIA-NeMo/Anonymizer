@@ -146,6 +146,8 @@ def _run(
     *,
     max_tokens: int = 16_384,
     alice_reply: str = _UNGROUNDED,
+    model_extra_body: dict[str, Any] | None = None,
+    provider_extra_body: dict[str, Any] | None = None,
 ) -> WorkflowRunResult:
     """Alice's first reply (``alice_reply``, by default one that needs a repair), then ``repair_replies`` for each
     repair request; Bob's row succeeds."""
@@ -158,6 +160,8 @@ def _run(
 
     df = pd.DataFrame({COL_TEXT: [_TEXT, _BOB_TEXT], COL_ADMITTED_CANDIDATES: [{"candidates": []}] * 2})
     with stub_provider(lambda *_: (200, _GOOD, "stop"), bodies=bodies, body_script=body_script) as provider:
+        if provider_extra_body is not None:
+            provider = provider.model_copy(update={"extra_body": provider_extra_body})
         designer = DataDesigner(
             artifact_path=tmp_path / "artifacts", model_providers=[provider], auto_configure_logging=False
         )
@@ -170,7 +174,9 @@ def _run(
                     model="stub-model",
                     provider="stub",
                     skip_health_check=True,
-                    inference_parameters=ChatCompletionInferenceParams(max_tokens=max_tokens),
+                    inference_parameters=ChatCompletionInferenceParams(
+                        max_tokens=max_tokens, extra_body=model_extra_body
+                    ),
                 )
             ],
             columns=[
@@ -237,3 +243,24 @@ def test_the_reply_limit_follows_the_model_max_tokens(tmp_path: Path, max_tokens
     assert len(result.failed_records) == (0 if parsed else 1)
     if not parsed:
         assert "could not be parsed" in result.failed_records[0].reason
+
+
+@pytest.mark.parametrize("where", ["model", "provider"])
+def test_the_response_limit_follows_max_tokens_set_in_extra_body(tmp_path: Path, where: str) -> None:
+    # The request carries extra_body's max_tokens (2,000) over the top-level one (1,000): the 9,000-character response
+    # fits the limit the model actually had.
+    response = json.dumps({"entities": [{**_ALICE, "reason": "x" * 8_900}]})
+    extra = {f"{where}_extra_body": {"max_tokens": 2_000}}
+    bodies: list[dict[str, Any]] = []
+
+    result = _run(tmp_path, _degenerate, bodies, restarts=0, max_tokens=1_000, alice_reply=response, **extra)
+
+    assert all(body["max_tokens"] == 2_000 for body in bodies)
+    assert result.failed_records == []
+
+
+def test_the_cut_off_reason_names_the_max_tokens_set_in_extra_body(tmp_path: Path) -> None:
+    result = _run(tmp_path, _degenerate, [], max_tokens=1_000, model_extra_body={"max_tokens": 2_000})
+
+    assert len(result.failed_records) == 1
+    assert "max_tokens 2000" in result.failed_records[0].reason
