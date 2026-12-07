@@ -8,7 +8,7 @@ import logging
 import re
 import sys
 from collections import Counter
-from collections.abc import Container
+from collections.abc import Container, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from math import inf
@@ -70,6 +70,23 @@ class LlmReplaceResult:
     placeholder_counts: dict[str, int] = field(default_factory=dict)  # minted this call, by cause
 
 
+def _pending(missing: Sequence[object], preview_num_records: int | None) -> list[int]:
+    """The positions whose map is requested: every row with pairs to replace, or a preview's first such rows."""
+    pending = [position for position, pairs in enumerate(missing) if pairs]
+    return pending if preview_num_records is None else pending[:preview_num_records]
+
+
+def answered_positions(dataframe: pd.DataFrame, preview_num_records: int | None) -> set[int]:
+    """The ``dataframe`` positions ``generate_validated_maps`` answers: rows with nothing to replace, and the rows
+    whose map it requests."""
+    if COL_ENTITIES_BY_VALUE not in dataframe.columns:  # a caller's map workflow may take a frame without it
+        return set(range(len(dataframe)))
+    missing = [entity_pairs(EntitiesByValueSchema.from_raw(raw)) for raw in dataframe[COL_ENTITIES_BY_VALUE]]
+    return {position for position, pairs in enumerate(missing) if not pairs} | set(
+        _pending(missing, preview_num_records)
+    )
+
+
 class LlmReplaceWorkflow:
     """Generate replacement maps via LLM workflow."""
 
@@ -115,9 +132,7 @@ class LlmReplaceWorkflow:
         expected = [EntitiesByValueSchema.from_raw(raw) for raw in source[entities_column]]
         missing = [entity_pairs(entities) for entities in expected]
         accepted: list[dict[str, list[dict[str, str]]]] = [{"replacements": []} for _ in expected]
-        pending = [position for position, pairs in enumerate(missing) if pairs]
-        if preview_num_records is not None:
-            pending = pending[:preview_num_records]
+        pending = _pending(missing, preview_num_records)
         eligible = {position for position, pairs in enumerate(missing) if not pairs} | set(pending)
         failed: list[FailedRecord] = []
         dropped: set[int] = set()

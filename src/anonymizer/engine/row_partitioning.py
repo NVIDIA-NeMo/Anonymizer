@@ -138,7 +138,8 @@ def with_record_ids(frame: pd.DataFrame) -> pd.DataFrame:
     if RECORD_ID_COLUMN in frame.columns:
         return frame
     frame = frame.copy()
-    ids = [NddAdapter.compute_record_id(row) for _, row in frame.iterrows()]
+    # Hashed with the row's position, not its index label: repeated labels would give equal rows one id.
+    ids = [NddAdapter.compute_record_id(row) for _, row in frame.reset_index(drop=True).iterrows()]
     frame[RECORD_ID_COLUMN] = pd.Series(ids, index=frame.index, dtype=object)
     return frame
 

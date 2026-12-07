@@ -209,7 +209,9 @@ def flatten_result(result: object) -> list[DetectedEntity]:
             raise ValueError(f"Unexpected GLiNER2 values for label {label!r}: expected a list.")
         for value in values:
             if not isinstance(value, dict):
-                raise ValueError(f"Unexpected GLiNER2 entity for label {label!r}: {value!r}")
+                raise ValueError(
+                    f"Unexpected GLiNER2 entity for label {label!r}: a {type(value).__name__}, not a mapping"
+                )
             flattened.append(
                 DetectedEntity(
                     span=Span(int(value["start"]), int(value["end"])),

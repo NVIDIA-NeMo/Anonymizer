@@ -178,9 +178,10 @@ comparisons, `repr()` and serialized output are unchanged.
 **The augmenter asks for schema-constrained output.** On OpenAI-compatible providers, augmenter requests send the
 response JSON schema as `response_format`. If the provider rejects the field, the request is retried once without it.
 A malformed augmenter response is retried under the run's restart and correction limits instead of dropping the record.
-- What to do: nothing for most providers. To turn the schema off, set `response_format` in the model's or provider's
-  `extra_body`.
-- Changed in: #319, #422.
+The prompt still asks for a fenced reply; without that line, gemma-4-31B looped until `max_tokens` under the schema.
+- What to do: nothing for most providers. To turn the schema off for one model, for example one that loops or mangles
+  its output under it, set `response_format: {type: text}` in that model's `extra_body`.
+- Changed in: #319, #422, #472.
 
 **A runaway augmenter reply fails its record sooner.** An augmenter reply longer than 8 characters per token of the
 model's `max_tokens` (131,072 characters when `max_tokens` is unset), or one holding a run of more than 4,096 spaces,
@@ -803,4 +804,90 @@ These are additions and break nothing.
 
 ## Pending changes
 
-None.
+**Rewrite no longer releases a replaced value followed by an accent and a joiner.** A value marked for replacement
+that the response kept with a combining accent and then a zero-width joiner after it (for example `Jose`, U+0301,
+U+200D) was not counted as left in the text, so the record was released as protected. It is now counted, and the
+record fails `replacements_applied` like any other value left in place. Replace's advisory leftover count uses the
+same rule.
+- What to do: nothing; records that were released this way now fail and are withheld.
+
+**`assemble_regions` reads an iterator of regions once.** `ProtectionResult.assemble_regions` given a generator or an
+iterator (such as `DataFrame.itertuples()`) returned the source text unchanged, as if protected, and did not reject a
+failed target. It now assembles and rejects as it does for a list.
+- What to do: nothing; check any output assembled from an iterator before this fix.
+
+**Rejected detector results and record inputs no longer print record text.** `InvalidDetectorResultError` names a
+malformed span by its position, field and type (for example `span 0: score is float32`) instead of printing the span,
+and names an unknown record id by its type. Validation errors from `TextRecord`, `TextRecordsInput` and a latent entity,
+and the error for a malformed local GLiNER entity, no longer include the input value.
+- What to do: find the rejected span by its position in the row; scores must still be `int` or `float`.
+
+**A YAML error in a `--config` file no longer prints the offending token.** A value that YAML reads as a tag or an
+alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file) was quoted in the error. The error
+now names the file, line and column and a fixed description of the problem, and prints nothing from the file.
+- What to do: nothing; open the file at the line and column given.
+
+**A custom detector, map workflow or runner can no longer move results between records.** `run()` and `preview()`
+pass a `detection_workflow`, a caller's `LlmReplaceWorkflow.generate_validated_maps` and a caller's Replace or Rewrite
+runner `run()` a copy of their input frame, and place
+what they return by record id against the frame as it was before the call. A workflow that sorted, dropped or
+overwrote rows of the frame in place could put one record's spans or replacement map on another record, or lose a
+record without a failure. A record the workflow does not answer now fails with `dropped_output` at its step
+(`detect` or `substitute-map`; a preview checks only the records it asks a map for), a record answered by more than
+one map row fails the same way, and a record a runner leaves out fails with `unplaced_output` at `replace` or
+`rewrite`.
+- What to do: return results named by record id; do not rely on changes made to the input frame. The copy costs one
+  extra copy of the input frame's columns per call.
+
+**A mention on a copy of a target is checked against the target's text.** `ProtectionGraph` and an operation's returned
+mentions checked a mention's span against the text of the datum it named. A copy of a target (for example from
+`dataclasses.replace`) equals the target but may carry other text, so a span that did not match the target's text
+passed. Spans are now checked against the graph's own target, and accepted mentions name that target.
+- What to do: nothing; mentions that were accepted on a copy with different text now fail with `mention_slice_mismatch`.
+
+**A CSV file with a NUL byte is refused.** pandas' CSV reader ends a field at a NUL byte, so an id could read as
+another row's id and a text cell was silently cut short. `run()`, `preview()` and the CLI now raise
+`InvalidInputError` naming the column and the 1-based row (not the value) when a local CSV file holds a NUL byte.
+Checking a file without one reads it once more as bytes: about 25 ms on a 187 MB clean file, against about 1,070 ms
+to parse it. Remote CSV sources are not checked.
+- What to do: remove the NUL bytes from the file, or supply the data as Parquet.
+
+**A mis-cased Hash key field no longer reaches the validation error.** `Hash` given its key under another spelling
+(`Key`, `KEY`, `key ` with a space) raised a model-level `ValidationError` whose `errors()`, `json()` and pickled form
+held the key. The error is now raised on the `key` field without the input, and says the field is spelled `key`.
+- What to do: name the field `key`; code that read the missing-key error at the model level finds it on `key`.
+
+**Rows with a repeated index label and the same text keep their own record ids.** Without an `id_column`, the
+generated record id hashed each row with its index label, so two equal rows under one label (for example a Parquet
+file saved with a repeated index) shared an id, and a custom replacement runner's result dropped both as
+`unplaced_output`. The id now hashes the row's position; ids on a default `RangeIndex` are unchanged.
+- What to do: nothing; set `id_column` to name records yourself.
+
+**A text column named like an internal column is renamed.** A CSV or Parquet text column named like a column the
+pipeline uses internally, such as `_replacement_application`, made `run()` and `preview()` fail with an
+`AttributeError`. The text column is now renamed with the `__input` suffix, like a column that carries an output
+column's name, and the output columns are named after the renamed column.
+- What to do: read the output columns under `<name>__input`, or rename the text column.
+
+**A Session stays loadable when accepting decisions is interrupted.** A `protect()` call interrupted while the Session
+accepted its decisions (for example by Ctrl-C) left slots newer than the Session's revision, and
+`SessionSnapshot.from_bytes` then rejected every later snapshot with `snapshot_incompatible`. The Session now takes
+the whole call's decisions or none.
+- What to do: nothing; a snapshot saved after such an interrupt can be dropped and taken again.
+
+**The augmenter's response limit follows `max_tokens` set in `extra_body`.** DataDesigner sends a `max_tokens` given
+in the provider's or the model's `extra_body` in place of `inference_parameters.max_tokens`, but detection sized its
+response limit, and named the limit in a cut-off failure, from `inference_parameters.max_tokens` alone. A valid
+response longer than that smaller limit failed as unparseable. Both now use the value the request carries.
+- What to do: nothing.
+
+**Entity validation stops sending a row's queued requests after one fails.** When one validation request for a row
+failed (for example with an invalid API key), the row's other queued requests were still sent before the row was
+dropped. Requests already in flight finish; queued ones are no longer sent.
+- What to do: nothing; a failing provider now receives fewer requests.
+
+**Fewer augmenter requests when a value repeats.** The JSON schema sent to the augmentation model now requires
+`context_before` and `context_after` (empty strings allowed). A model held to the schema left them out, and a value
+that occurs more than once in the text cannot be placed without them, so each such response was sent back for
+correction. Output unchanged on the models measured.
+- What to do: nothing.

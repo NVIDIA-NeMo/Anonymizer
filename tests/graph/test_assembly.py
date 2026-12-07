@@ -81,3 +81,36 @@ def test_assemble_regions_replaces_spans_and_rejects_bad_regions() -> None:
     assert regions.assemble_regions("<" + doc + ">", [(101, 201, tail)]) == "<" + "h" * 100 + "t" * 100 + "x" * 30 + ">"
     assert _code(lambda: regions.assemble_regions(doc, [(0, 101, head), (100, 200, tail)])) == "overlapping_region"
     assert _code(lambda: regions.assemble_regions(doc, [(150, 201, tail)])) == "region_out_of_bounds"
+
+
+@pytest.mark.parametrize("shape", ["list", "iterator", "itertuples"])
+@pytest.mark.parametrize("fails", [False, True], ids=["redacted", "failed"])
+def test_region_assembly_reads_an_iterator_once(shape: str, fails: bool) -> None:
+    import pandas as pd
+
+    import anonymizer.graph as graph
+
+    source = "Referral: QA-000000."
+
+    def step(text: str) -> str:
+        if fails:
+            raise RuntimeError("step failed")
+        return "[MASK]"
+
+    scope = graph.GraphScope()
+    target = scope.datum(source[10:19])
+    result = graph.protect(
+        graph.prepare(graph.ProtectionGraph(scope, (target,)), graph.Workflow("w", (graph.Operation("redact", step),)))
+    )
+    regions = [(10, 19, target)]
+    given: Any = {  # an untyped caller may pass any iterable
+        "list": regions,
+        "iterator": iter(regions),
+        "itertuples": pd.DataFrame({"start": [10], "end": [19], "target": [target]}).itertuples(index=False),
+    }[shape]
+    if fails:
+        with pytest.raises(graph.GraphRejection) as raised:
+            result.assemble_regions(source, given)
+        assert raised.value.code == "unavailable_input"
+    else:
+        assert result.assemble_regions(source, given) == "Referral: [MASK]."

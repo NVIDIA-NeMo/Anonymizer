@@ -54,10 +54,9 @@ _ALICE = {"value": "Alice", "label": "first_name", "context_before": "Ask ", "co
 _GOOD = json.dumps({"entities": [_ALICE]})
 _UNGROUNDED = json.dumps({"entities": [{**_ALICE, "value": "ALICE"}]})
 _FENCED = f"```json\n{_GOOD}\n```"
-_RESPONSE_FORMAT = {
-    "type": "json_schema",
-    "json_schema": {"name": "AugmentedEntitiesSchema", "schema": AugmentedEntitiesSchema.model_json_schema()},
-}
+_SCHEMA = AugmentedEntitiesSchema.model_json_schema()
+_SCHEMA["$defs"]["AugmentedEntitySchema"]["required"] += ["context_before", "context_after"]
+_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmentedEntitiesSchema", "schema": _SCHEMA}}
 _FENCE_LINE = "* Your JSON response must be returned within a Markdown, ```json code fence.\n"
 _REJECTION = "response_format json_schema is not supported"
 
@@ -163,7 +162,8 @@ def test_user_extra_body_response_format_turns_ours_off(
     assert _ALIAS not in caplog.text and "Alice" not in caplog.text
 
 
-def test_fence_instruction_is_dropped_only_when_the_schema_is_sent() -> None:
+def test_constrained_request_keeps_the_fence_instruction() -> None:
+    # Dropping the fence line under the schema made gemma-4-31B loop until max_tokens on 23 of 30 calls; with it, 0 of 30.
     plain_recipe = PydanticResponseRecipe(data_type=AugmentedEntitiesSchema)
     today = plain_recipe.apply_recipe_to_user_prompt(f"Source: {_TEXT}")
     assert _FENCE_LINE in today
@@ -173,9 +173,10 @@ def test_fence_instruction_is_dropped_only_when_the_schema_is_sent() -> None:
     _augment(sent, _openai())
     _augment(not_sent, build_response_format_switch(provider_type="anthropic", extra_bodies=()))
 
-    assert sent.calls[0]["prompt"] == today.replace(_FENCE_LINE, "")
-    assert not_sent.calls[0]["prompt"] == today
+    assert sent.calls[0]["response_format"] == _RESPONSE_FORMAT
+    assert "response_format" not in not_sent.calls[0]
     for call in (sent.calls[0], not_sent.calls[0]):
+        assert call["prompt"] == today
         assert call["system_prompt"] == plain_recipe.apply_recipe_to_system_prompt("Augmentation rules")
 
 
@@ -344,6 +345,7 @@ def test_side_column_records_the_mode_through_a_real_run(
     assert result.dataframe[COL_AUGMENTED_ENTITIES].iloc[0]["entities"][0]["value"] == "Alice"
     assert len(bodies) == expected_requests
     assert bodies[0]["response_format"] == _RESPONSE_FORMAT
+    assert _FENCE_LINE.strip() in str(bodies[0]["messages"][-1]["content"])
     assert all("response_format" not in body for body in bodies[1:])
 
 
@@ -492,3 +494,14 @@ def test_anonymizer_run_with_five_cut_off_augmenter_replies_trips_the_early_shut
     the CHANGELOG states this limit."""
     with pytest.raises(AnonymizerWorkflowError, match="early shutdown"):
         _run_with_cut_off_augmenter(tmp_path, 5)
+
+
+def test_the_sent_schema_requires_both_context_keys_and_allows_them_empty() -> None:
+    facade = _ScriptedFacade([_GOOD])
+
+    _augment(facade, _openai())
+
+    schema = facade.calls[0]["response_format"]["json_schema"]["schema"]
+    entity = schema["$defs"]["AugmentedEntitySchema"]
+    assert {"context_before", "context_after"} <= set(entity["required"])
+    assert all(entity["properties"][key].get("minLength", 0) == 0 for key in ("context_before", "context_after"))

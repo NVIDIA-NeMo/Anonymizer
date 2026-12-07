@@ -303,7 +303,7 @@ def _inputs(plan: Plan, row: Row, node: int) -> dict[str, Any]:
     return values
 
 
-def _outputs(node: Node, raw: Any) -> Mapping[str, Any]:
+def _outputs(node: Node, raw: Any) -> dict[str, Any]:
     ports = list(node.outputs)
     if len(ports) == 1:
         raw = {ports[0]: raw}
@@ -315,11 +315,12 @@ def _outputs(node: Node, raw: Any) -> Mapping[str, Any]:
         if not found.check(value):
             raise TypeError(f"output port {port!r} is not of kind {node.outputs[port]!r}")
         accepted[port] = found.copy(value) if found.copy else value
-    return MappingProxyType(accepted)
+    return accepted
 
 
 # Called with a node index and one publication's (unit, outputs); returns a failure reason for each unit it rejects.
-Review = Callable[[int, list[tuple[int, Mapping[str, Any]]]], Mapping[int, str]]
+# It may replace an accepted unit's port value with an equal one (a mention rebound onto the graph's own datum).
+Review = Callable[[int, list[tuple[int, dict[str, Any]]]], Mapping[int, str]]
 
 
 def _publish(
@@ -328,7 +329,7 @@ def _publish(
     """One event per unit of one publication: every value is checked and ``review`` sees the whole publication
     before any unit completes; a returned value that is not the node's outputs fails as ``invalid_output``."""
     events: dict[int, Event] = {}
-    accepted: list[tuple[int, Mapping[str, Any], int | None]] = []
+    accepted: list[tuple[int, dict[str, Any], int | None]] = []
     for unit, raw, observed in published:
         try:
             accepted.append((unit, _outputs(node, raw), observed))
@@ -338,7 +339,9 @@ def _publish(
     for unit, outputs, observed in accepted:
         reason = rejected.get(unit)
         events[unit] = (
-            Failed(unit, index, reason, None, observed) if reason else Completed(unit, index, outputs, observed)
+            Failed(unit, index, reason, None, observed)
+            if reason
+            else Completed(unit, index, MappingProxyType(outputs), observed)
         )
     return events
 

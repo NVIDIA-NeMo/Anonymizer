@@ -1288,3 +1288,24 @@ def test_custom_rule_label_reaches_the_detection_scope() -> None:
     assert "case_id" in DetectionScope.of(options).effective_labels
     assert DetectionScope.of(options).allowed_labels is None
     assert not options.strict_labels
+
+
+@pytest.mark.parametrize("spelling", ["Key", "KEY", "key "])
+def test_a_mis_cased_hash_key_field_is_kept_out_of_the_error(spelling: str) -> None:
+    import pickle
+
+    from pydantic import ValidationError
+
+    from anonymizer.config.replace_strategies import Hash as HashStrategy
+
+    secret = "made-up-hash-key-9134"
+    for validate in (
+        lambda: HashStrategy.model_validate({spelling: secret}),
+        lambda: AnonymizerConfig.model_validate_json('{"replace": {"kind": "hash", "%s": "%s"}}' % (spelling, secret)),
+    ):
+        with pytest.raises(ValidationError) as raised:
+            validate()
+        error = raised.value
+        for shown in (str(error), repr(error), repr(error.errors()), error.json(), repr(pickle.dumps(error))):
+            assert secret not in shown
+        assert "spelled `key`" in str(error)

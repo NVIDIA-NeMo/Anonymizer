@@ -1,7 +1,27 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The rule for whether a replaced value still occurs in a text, and how often, shared by Rewrite and Replace."""
+"""The rule for whether a replaced value still occurs in a text, and how often, shared by Rewrite and Replace.
+
+Text-matching rules in the package, one place each:
+
+- Value occurrence (this module): ``MatchMode.EXACT`` for checks that edit text or fail a row (the Replace and
+  Rewrite leftover checks, ``unspanned_value``, repeat spans); ``MatchMode.FOLDED`` for advisories and audits
+  (``AnonymizerResult.leftovers()``, ``unspanned_pairs``, detection repeat labels through ``normalized``).
+- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
+  the coverage judge's literal match.
+- Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
+  ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
+- Label identity (``anonymizer.folds.label_key``, stripped and casefolded): label scope, label examples and spans.
+- Short codes (``is_short_code``): a value of at most three uppercase characters keeps its case in ``FOLDED``.
+
+Remaining value-occurrence rules outside this module, not yet routed through it:
+
+- ``engine/detection/augmentation.py:_find_exact_occurrences``: a copy of ``occurrences``.
+- ``measurement/metrics/rewrite.py:_contains_with_alnum_boundaries``: a substring with no letter or digit at
+  either edge.
+- ``interface/display.py:_build_replaced_entities_from_map``: a ``str.find`` loop, for display only.
+"""
 
 from __future__ import annotations
 
@@ -19,9 +39,9 @@ from anonymizer.engine.spans import Span, Spans
 
 class MatchMode(StrEnum):
     """How ``count_values`` matches a value. ``EXACT``: the value as spelled, whole words; for every check that edits
-    text or fails a row, so a common word that folds to a detected name ("may" for ``May``) is left alone. ``FOLDED``:
-    case and accents folded (``normalized``, casefold unless ``_short_code``), whole words; for advisories and audits,
-    where a variant spelling is flagged, never edited.
+    text or fails a row, so a common word that folds to a detected name ("may" for ``May``) is left alone.
+    ``FOLDED``: case and accents folded (``normalized``, casefold unless ``is_short_code``), whole words; for
+    advisories and audits, where a variant spelling is flagged, never edited.
 
     ``EXACT`` does not normalize: spans are sliced from the same text the value came from, so it compares code
     points, keeps whitespace and compatibility forms as spelled ("Mary Jane" does not match "Mary\\nJane", "Alice"
@@ -34,17 +54,23 @@ class MatchMode(StrEnum):
     (``_end_edge``): "Alice" matches before a joiner, an emoji value inside a joined sequence does not. A zero-width
     non-joiner, an emoji modifier or a Prepend character next to a value never blocks it. ``FOLDED`` also drops
     invisible format characters (``_DropIgnorables``), so "An\u00ada" matches "Ana"; a dropped zero-width space or word
-    joiner still separates two words."""
+    joiner still separates two words.
+
+    ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, ``unspanned_pairs`` in the detect step, and the
+    ``normalized`` label keys of detection repeats."""
 
     EXACT = "exact"
     FOLDED = "folded"
 
 
+_Key = NewType("_Key", str)  # a value's identity (``Matcher.key``): what ``count_values`` groups by
+
+
 @dataclass(frozen=True)
 class Leftover:
-    """One detected value of a row, as the leftover checks count it under ``_occurs``.
+    """One detected value of a row, as the leftover checks count it (``count_values``).
 
-    ``value`` is the value counted, as first given. ``position`` is the entity a cause names (``e<position>``): the
+    ``value`` is the value counted, as first given, and ``key`` its identity (``Matcher.key``). ``position`` is the entity a cause names (``e<position>``): the
     value's own detected span; else the first of the spans holding its matches, where a match's holder is the
     containing outermost span that starts last (``Spans.container_of``); else ``None`` (``e-``). ``label`` and
     ``span`` are that entity's, or ``None``. ``in_source`` counts the value's matches in the source,
@@ -54,6 +80,7 @@ class Leftover:
 
     position: int | None
     value: str
+    key: _Key
     label: str | None
     span: Span | None
     in_source: int
@@ -90,7 +117,7 @@ def count_values(
     *,
     mode: MatchMode,
 ) -> tuple[Leftover, ...]:
-    """Count each distinct value (default: the detected spans' source text), keyed by ``value_key`` under ``mode``, in
+    """Count each distinct value (default: the detected spans' source text), keyed by ``matcher(mode).key``, in
     ``source`` and ``output``, ordered by position, values with no position last.
 
     ``entities`` are the row's detected ``(span, label)`` pairs in position order (sorted by start), each span inside
@@ -107,34 +134,26 @@ def count_values(
         own.setdefault(pipeline.key(source[span.slice]), i)
     if values is None:
         values = [source[span.slice] for span in usable.values()]
-    given: dict[_Key, str] = {}  # each key's first given form
-    for value in values:
-        given.setdefault(pipeline.key(value), value)
-    matchers = _matchers(given, pipeline)
-    if not matchers:
-        return ()
-    source_views, output_views = pipeline.views(source), pipeline.views(output)
-    leftovers: list[tuple[_Key, Leftover]] = []
-    for key, matcher in matchers.items():
-        matches = Spans(matcher.spans(matcher.view(source_views)))
-        output_spans = Spans(matcher.spans(matcher.view(output_views)))
+    leftovers: list[Leftover] = []
+    for key, found in pipeline.match(values, source, output).items():
         position = own.get(key)
         if position is None:
-            containers = (detected.container_of(match) for match in matches)
+            containers = (detected.container_of(match) for match in found.source)
             position = min((position_of[c] for c in containers if c is not None), default=None)
         span, label = (None, None) if position is None else entities[position]
         leftover = Leftover(
             position=position,
-            value=given[key],
+            value=found.value,
+            key=key,
             label=label,
             span=span,
-            in_source=len(matches),
-            undetected_spans=detected.uncovered(matches),
-            output_spans=output_spans,
+            in_source=len(found.source),
+            undetected_spans=detected.uncovered(found.source),
+            output_spans=found.output,
         )
-        leftovers.append((key, leftover))
-    leftovers.sort(key=lambda item: (item[1].position is None, item[1].position or 0, item[0]))
-    return tuple(leftover for _, leftover in leftovers)
+        leftovers.append(leftover)
+    leftovers.sort(key=lambda x: (x.position is None, x.position or 0, x.key))
+    return tuple(leftovers)
 
 
 def occurrences(text: str, key: str) -> Iterator[int]:
@@ -144,6 +163,50 @@ def occurrences(text: str, key: str) -> Iterator[int]:
     while start >= 0:
         yield start
         start = text.find(key, start + 1)
+
+
+@dataclass(frozen=True)
+class Found:
+    """One key's matches: ``value`` is the key's first given form, ``source`` and ``output`` its matches there."""
+
+    value: str
+    source: Spans
+    output: Spans
+
+
+class Matcher(Protocol):
+    """A backend for the value-occurrence rule (``matcher`` gives the one for a ``MatchMode``).
+
+    Contract, which every backend keeps and ``test_value_matching`` checks per backend:
+
+    - A backend searches for each value as given: callers pass values and texts unnormalized, never pre-folded.
+    - ``key`` is the identity. Values with equal keys are one value, reported once under the first given form;
+      ``count_values`` groups by this key. In ``FOLDED`` the key is ``normalized`` and keeps case, so "Alice",
+      "alice" and "ALICE" are three values with the same matches.
+    - ``judges(value)``: whether the backend can decide where ``value`` occurs. A blank key and a one-character key
+      in an unspaced script cannot be judged; ``match`` leaves them out and a caller that must fail closed uses
+      ``plain_outside``.
+    - ``match`` returns, per judged key, every match as a span of the original ``source`` or ``output`` text,
+      overlapping matches included; no span ends right before a character that glues to the one before it.
+    """
+
+    def key(self, value: str) -> _Key: ...
+
+    def judges(self, value: str) -> bool: ...
+
+    def match(self, given: Iterable[str], source: str, output: str) -> dict[_Key, Found]: ...
+
+
+def matcher(mode: MatchMode) -> Matcher:
+    """The backend for ``mode``."""
+    return _PIPELINES[mode]
+
+
+def plain_outside(value: str, text: str, detected: Spans) -> Spans:
+    """Every plain occurrence of ``value`` in ``text`` that no span of ``detected`` contains: the fail-closed search
+    for a value the matcher does not judge."""
+    size = len(value)
+    return detected.uncovered(Span(start, start + size) for start in occurrences(text, value)) if value else Spans()
 
 
 def entity_spans(source: str, entities: Iterable[EntitySchema]) -> list[tuple[Span | None, str]]:
@@ -183,7 +246,6 @@ _Chars = list[tuple[str, int]]  # each character with the index of its source ch
 # another is expected; arithmetic gives a plain ``int`` back, so a computed index is wrapped where it is meant.
 _SourceIndex = NewType("_SourceIndex", int)  # an index into the text a ``_View`` was made from
 _ViewIndex = NewType("_ViewIndex", int)  # an index into a ``_View``'s normalized text
-_Key = NewType("_Key", str)  # a value as ``_Pipeline.key`` normalizes it: what ``count_values`` groups by
 
 
 class _Step(Protocol):
@@ -300,10 +362,14 @@ def _cluster_edge(text: str, k: int) -> bool:
 
 
 # A zero-width joiner or a text/emoji variation selector (VS15, VS16) right after a match blocks it only when it joins
-# the character before it in the source: an emoji (a pictograph, a skin-tone modifier, a regional indicator) or a mark
-# such as a virama. After a letter it joins nothing a reader sees, so a name stays matched ("Alice\u200d\U0001f469").
+# the character before it in the source: an emoji (a pictograph, a skin-tone modifier, a regional indicator), a virama
+# or a variation selector. After a letter, or a letter with an accent ("Jose\u0301\u200d"), it joins nothing a reader
+# sees, so a name stays matched ("Alice\u200d\U0001f469").
 _JOINERS = frozenset("\u200d\ufe0e\ufe0f")
-_JOIN_HOST = regex.compile(r"[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{M}]")
+_JOIN_HOST = regex.compile(
+    r"[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}"
+    r"\p{Canonical_Combining_Class=Virama}\p{Variation_Selector}]"
+)
 
 
 def _end_edge(view: _View, k: _ViewIndex) -> bool:
@@ -390,7 +456,7 @@ class _Views(NamedTuple):
 @dataclass(frozen=True)
 class _Pipeline:
     """``normalizers`` applied in order to the text and to each value; ``fold_case`` adds a casefolded view, which a
-    value matches in unless it is a ``_short_code``."""
+    value matches in unless ``is_short_code``."""
 
     normalizers: tuple[_Step, ...]
     fold_case: bool
@@ -401,8 +467,30 @@ class _Pipeline:
         return text
 
     def key(self, value: str) -> _Key:
-        """``value_key``: the value normalized, less surrounding whitespace."""
+        """The identity of ``value`` (``Matcher.key``): the value normalized, less surrounding whitespace."""
         return _Key(self.normalize(value).strip())
+
+    def judges(self, value: str) -> bool:
+        """Whether ``match`` builds a matcher for ``value``'s key."""
+        return bool(_matchers([self.key(value)], self))
+
+    def match(self, given: Iterable[str], source: str, output: str) -> dict[_Key, Found]:
+        """Each judged key's first given form and its matches in ``source`` and ``output`` (``Matcher``)."""
+        first: dict[_Key, str] = {}
+        for value in given:
+            first.setdefault(self.key(value), value)
+        matchers = _matchers(first, self)
+        if not matchers:
+            return {}
+        source_views, output_views = self.views(source), self.views(output)
+        return {
+            key: Found(
+                first[key],
+                Spans(matcher.spans(matcher.view(source_views))),
+                Spans(matcher.spans(matcher.view(output_views))),
+            )
+            for key, matcher in matchers.items()
+        }
 
     def views(self, text: str) -> _Views:
         """``text`` as this pipeline searches it: normalized, cased and casefolded, each character with its source
@@ -500,11 +588,11 @@ def _boundary(needle: str) -> _Boundary | None:
 
 
 @dataclass(frozen=True)
-class _Matcher:
+class _KeyMatcher:
     """One key as the pipeline matches it."""
 
     needle: str  # the key as searched: casefolded unless ``cased``
-    cased: bool  # searched in the cased view: a ``_short_code``, or a pipeline that does not fold case
+    cased: bool  # searched in the cased view: ``is_short_code``, or a pipeline that does not fold case
     boundary: _Boundary
 
     def view(self, views: _Views) -> _View:
@@ -536,23 +624,18 @@ class _Matcher:
                 assert_never(self.boundary)
 
 
-def _matchers(keys: Iterable[_Key], pipeline: _Pipeline) -> dict[_Key, _Matcher]:
+def _matchers(keys: Iterable[_Key], pipeline: _Pipeline) -> dict[_Key, _KeyMatcher]:
     """One matcher per distinct key, each already ``pipeline.key`` (normalizing is not idempotent: a dropped mark can
     leave marks out of canonical order, so a key is normalized once); a blank key and a one-character unspaced key get
     none. The short-code rule picks the cased view; ``_boundary`` picks the word-edge rule."""
-    matchers: dict[_Key, _Matcher] = {}
+    matchers: dict[_Key, _KeyMatcher] = {}
     for key in set(keys) - {""}:
-        cased = not pipeline.fold_case or _short_code(key)
+        cased = not pipeline.fold_case or is_short_code(key)
         needle = key if cased else key.casefold()
         boundary = _boundary(needle)
         if boundary is not None:
-            matchers[key] = _Matcher(needle, cased, boundary)
+            matchers[key] = _KeyMatcher(needle, cased, boundary)
     return matchers
-
-
-def value_key(value: str, mode: MatchMode) -> str:
-    """The key ``count_values`` groups ``value`` under in ``mode``: a ``Leftover.value`` maps back to its key."""
-    return _PIPELINES[mode].key(value)
 
 
 def normalized(text: str) -> str:
@@ -581,38 +664,7 @@ def _unspaced(char: str) -> bool:
     return any(low <= ord(char) <= high for low, high in _UNSPACED)
 
 
-def _short_code(value: str) -> bool:
-    """A value of at most three characters, all uppercase: matched with its case."""
+def is_short_code(value: str) -> bool:
+    """A value of at most three characters, all uppercase (an ID, a state code): ``FOLDED`` matches it with its
+    case, so "ID" does not match "id"."""
     return len(value) <= 3 and value.isupper()
-
-
-def _occurs(value: str, text: str, folded: str) -> bool:
-    """Whether ``value`` occurs in ``text`` (both ``normalized``; ``folded`` is ``text`` casefolded): the reference
-    rule, written as one search rather than as the pipeline.
-
-    Case-insensitive unless ``_short_code``. No match starts on a ``_GLUE_CLASS`` character that does not follow a
-    control, or ends before one, except a ``_JOINERS`` character that does not follow a ``_JOIN_HOST`` character. A
-    value whose first and last characters are in ``_UNSPACED`` matches as a substring when it has two or more
-    characters, and never when it has one; any other value matches where no letter, mark or number directly precedes
-    or follows it.
-    """
-    if not value:
-        return False
-    if not _short_code(value):
-        value, text = value.casefold(), folded
-    glued = {
-        m.start()
-        for m in regex.finditer(_GLUE_CLASS, text)
-        if not (m.start() > 0 and _CONTROL.match(text, m.start() - 1))
-    }
-    loose = {k for k in glued if text[k] in _JOINERS and (k == 0 or _JOIN_HOST.match(text, k - 1) is None)}
-    if _unspaced(value[0]) and _unspaced(value[-1]):
-        if len(value) < 2:
-            return False
-        pattern = regex.compile(regex.escape(value))
-    else:
-        pattern = regex.compile(f"(?<!{_WORD})" + regex.escape(value) + f"(?!{_JOINED_WORD})")
-    return any(
-        m.start() not in glued and (m.end() not in glued or m.end() in loose)
-        for m in pattern.finditer(text, overlapped=True)
-    )

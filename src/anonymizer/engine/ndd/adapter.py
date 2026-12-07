@@ -471,7 +471,9 @@ class NddAdapter:
         source_frame = WorkflowSourceFrame.capture(workflow_input_df)
         logger.debug("NDD workflow starting with %d records", len(workflow_input_df))
         col_names = [c.name for c in columns]
-        column_models = _column_models(columns, model_configs)
+        providers = getattr(self._data_designer, "_model_providers", None) or ()
+        provider_extra_bodies = {getattr(p, "name", ""): getattr(p, "extra_body", None) for p in providers}
+        column_models = _column_models(columns, model_configs, provider_extra_bodies)
         logger.debug("NDD workflow column count: %d", len(col_names))
         available_model_aliases = [m.alias for m in model_configs]
         model_aliases = _extract_workflow_model_aliases(columns) or available_model_aliases
@@ -1056,8 +1058,26 @@ class _ColumnModel:
         return f"{noun} {', '.join(self.aliases)}"
 
 
-def _column_models(columns: list[ColumnConfigT], model_configs: list[ModelConfig]) -> dict[str, _ColumnModel]:
-    """Each model-backed column's aliases and max_tokens; max_tokens is kept only when every alias shares it."""
+def effective_max_tokens(model_config: object, provider_extra_body: object) -> int | None:
+    """The max_tokens a request for ``model_config`` carries: DataDesigner merges ``extra_body`` over the request body,
+    the provider's over the model's, so a ``max_tokens`` there wins over ``inference_parameters.max_tokens``."""
+    parameters = getattr(model_config, "inference_parameters", None)
+    for body in (provider_extra_body, getattr(parameters, "extra_body", None)):
+        if isinstance(body, Mapping) and "max_tokens" in body:
+            value = body["max_tokens"]
+            return value if type(value) is int else None
+    value = getattr(parameters, "max_tokens", None)
+    return value if type(value) is int else None
+
+
+def _column_models(
+    columns: list[ColumnConfigT],
+    model_configs: list[ModelConfig],
+    provider_extra_bodies: Mapping[str, object] | None = None,
+) -> dict[str, _ColumnModel]:
+    """Each model-backed column's aliases and max_tokens (``effective_max_tokens``, given each provider's extra_body
+    by provider name); max_tokens is kept only when every alias shares it."""
+    provider_extra_bodies = provider_extra_bodies or {}
     configs = {config.alias: config for config in model_configs}
     models: dict[str, _ColumnModel] = {}
     for column in columns:
@@ -1065,7 +1085,10 @@ def _column_models(columns: list[ColumnConfigT], model_configs: list[ModelConfig
         if not aliases:
             continue
         limits = {
-            getattr(getattr(configs.get(alias), "inference_parameters", None), "max_tokens", None) for alias in aliases
+            effective_max_tokens(
+                configs.get(alias), provider_extra_bodies.get(getattr(configs.get(alias), "provider", None) or "")
+            )
+            for alias in aliases
         }
         shared = next(iter(limits)) if len(limits) == 1 else None
         models[column.name] = _ColumnModel(
