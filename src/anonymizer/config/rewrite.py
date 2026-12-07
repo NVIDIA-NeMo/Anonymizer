@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from anonymizer.config.base import FrozenConfig
+
 
 class RiskTolerance(StrEnum):
     """Risk tolerance presets for leakage mass thresholds.
@@ -102,7 +104,7 @@ _RISK_TOLERANCE_BUNDLES: dict[RiskTolerance, _RiskToleranceBundle] = {
 }
 
 
-class PrivacyGoal(BaseModel):
+class PrivacyGoal(FrozenConfig):
     """Structured privacy and utility goal for rewrite mode."""
 
     protect: str = Field(

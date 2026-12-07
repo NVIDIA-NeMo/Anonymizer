@@ -11,6 +11,24 @@ v1.0.0 may break compatibility with v0.6.0. Each entry says what changed, where 
 
 ### Configuration
 
+**Config models are immutable.** `AnonymizerConfig`, `Detect`, `Rewrite`, `PrivacyGoal`, `Substitute`, `Redact`,
+`Annotate`, `Hash`, `RegexLimits`, `BuiltinRegex` and `RegexRule` are frozen: assigning a field raises a
+`ValidationError`, and the error does not repeat the assigned value. v0.6.0 accepted the assignment. The models still
+pickle.
+- What to do: build a new model, or use `model_copy(update={...})`.
+- Changed in: #407, #474.
+
+**Unknown config keys are rejected.** `AnonymizerConfig` and every model inside it, `AnonymizerInput`,
+`TextRecordsInput` and `EvaluateConfig` raise a `ValidationError` that names a misspelled or removed key. v0.6.0
+ignored it everywhere except in `RegexLimits`, `BuiltinRegex` and `RegexRule`. `TextRecord` still ignores extra keys, so records can carry other fields.
+- What to do: remove or correct the key the error names.
+- Changed in: #407, #474.
+
+**Reserved labels are rejected when `Detect` is built.** A label such as `nagroup_g1` in `entity_labels`,
+`entity_label_examples` or a regex rule raises a `ValidationError` at construction. v0.6.0 raised during the run.
+- What to do: rename the label.
+- Changed in: #407, #474.
+
 **An empty Redact template is rejected.** `Redact(format_template="")`, or a template that renders empty, raises a
 validation error when the strategy is built. v0.6.0 accepted it and left the original detected value in the output.
 - What to do: give a template that renders to at least one character.
@@ -215,6 +233,17 @@ and a response that adds the example to a real answer has its real answer applie
 - Changed in: #467.
 
 ### Detection contract
+
+**A custom `detection_workflow` is called with `options`, `context` and `latent_goal`.** `run(dataframe, *,
+options, context, latent_goal=None)` replaces the keyword list: `options` is the call's `DetectionOptions` from
+`Detect.resolve()`, `context` is a `RunContext` with the model configs and selections, the data summary and the
+preview record count, and `latent_goal` is the Rewrite privacy goal or `None`. A workflow written for the keyword list
+fails with `TypeError` at its first call. `Anonymizer` no longer inspects the workflow's signature, so the workflow
+must apply `options.builtin_regexes`, `options.regex_rules` and `options.regex_limits` itself or raise. The export
+methods take `options` and `context` the same way.
+- What to do: change the workflow's `run` (and `build_detection_config` / `build_detection_builder_for_seed` if it
+  exports) to the new signature; the types are in `anonymizer.interface.workflows`.
+- Changed in: #407, #474.
 
 **A custom `detection_workflow` returns a `DetectorResult`.** This replaces the frame with `final_entities` and
 `_entities_by_value` columns, and it applies to every detector other than the built-in `EntityDetectionWorkflow`
@@ -769,6 +798,9 @@ These are additions and break nothing.
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
+- `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
+  `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
+  `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
 
 ## Pending changes
 

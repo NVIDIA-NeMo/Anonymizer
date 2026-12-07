@@ -10,8 +10,9 @@ from string import Formatter
 from typing import Annotated, Any, Literal
 
 import cyclopts
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
 
+from anonymizer.config.base import FrozenConfig
 from anonymizer.folds import value_key
 
 
@@ -37,7 +38,7 @@ def _normalize_replace_kind(value: Any) -> Any:
 _KIND_IS_THE_SUBCOMMAND = cyclopts.Parameter(parse=False)
 
 
-class ReplaceMethodBase(BaseModel):
+class ReplaceMethodBase(FrozenConfig):
     """Shared configuration for all replacement methods."""
 
     def _render_template(self, template: str, *, text: str, label: str, **extra: str) -> str:
