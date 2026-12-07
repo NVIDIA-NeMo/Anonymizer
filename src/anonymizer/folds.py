@@ -9,8 +9,8 @@ from __future__ import annotations
 
 def value_key(value: str) -> str:
     """The identity of a value (``casefold-whitespace-v1``): casefolded, each run of whitespace one space, none at the
-    edges. Session slots, the Hash digest, the coverage judge's literal match and the detector-span text check use it.
-    Changing it changes every Hash token."""
+    edges. Session slots, the Hash digest and the coverage judge's literal match use it. Changing it changes every Hash
+    token."""
     return " ".join(value.casefold().split())
 
 
