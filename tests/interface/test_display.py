@@ -449,6 +449,26 @@ def test_build_original_entities_from_map_case_insensitive() -> None:
     assert result[0].start_position == 13
 
 
+_WHOLE_WORD_PENDING = pytest.mark.xfail(strict=True, reason="the display fallback matches inside words")
+
+
+@_WHOLE_WORD_PENDING
+def test_build_original_entities_from_map_matches_whole_words_only() -> None:
+    from anonymizer.interface.display import _build_original_entities_from_map
+
+    result = _build_original_entities_from_map([{"original": "Al", "label": "first_name"}], "Also, al came.")
+    assert [(e.value, e.start_position) for e in result] == [("al", 6)]
+
+
+@_WHOLE_WORD_PENDING
+def test_build_replaced_entities_from_map_matches_whole_words_only() -> None:
+    from anonymizer.interface.display import _build_replaced_entities_from_map
+
+    replacement_map = [{"original": "Bob", "label": "first_name", "synthetic": "Tom"}]
+    result = _build_replaced_entities_from_map(replacement_map, "Tomorrow Tom left, tom too.")
+    assert [(e.value, e.start_position) for e in result] == [("Tom", 9)]
+
+
 def test_display_record_cycles_on_repeated_calls() -> None:
     preview = _make_preview(rows=2)
     assert preview._display_cycle_index == 0
