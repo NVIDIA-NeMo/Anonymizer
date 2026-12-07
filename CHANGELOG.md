@@ -802,6 +802,10 @@ These are additions and break nothing.
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
+- `Branch` in `anonymizer.graph`: a per-target choice between workflows made by a selector operation, and
+  `ProtectionResult.producer(target, port)` and `ProtectionResult.selections(target)`. Each target waits only for the
+  operations on its own path, an arm it did not take is `skipped` in the ledger, and its final candidate and the
+  verifiers that count for it come from that path. A workflow without a `Branch` runs as before (#TBD).
 
 ## Pending changes
 

@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from itertools import islice
+from types import MappingProxyType
 from typing import Any, Literal, SupportsIndex, cast
 
 from anonymizer.engine.graph_core import kernel as k
@@ -30,6 +31,7 @@ from anonymizer.engine.graph_core.authoring import (
     TEXT,
     Assessment,
     Assessor,
+    Branch,
     ContextSource,
     ContextView,
     Datum,
@@ -87,6 +89,8 @@ class PreparedProtection:
     covering_verifiers: frozenset[int]
     capabilities: frozenset[str] = frozenset()
     final_text: int | None = None
+    # Per final candidate a target's path can end on (-1: the source text), the verifiers about that candidate.
+    covering_by_final: Mapping[int, frozenset[int]] = field(default_factory=lambda: MappingProxyType({}), repr=False)
     seal: str = field(default="", repr=False)
     session_mode: SessionMode = SessionMode()
     partial_release: bool = False
@@ -139,11 +143,18 @@ def _prepare(
 ) -> PreparedProtection:
     limits = limits or Limits()
 
+    def nested(w: Workflow) -> tuple[Workflow, ...]:
+        return tuple(
+            x
+            for s in w.steps
+            for x in ((s,) if isinstance(s, Workflow) else (a for _, a in _arms(s)) if isinstance(s, Branch) else ())
+        )
+
     def requirements(w: Workflow) -> tuple[str, ...]:
-        return (*w.requires, *(c for s in w.steps if isinstance(s, Workflow) for c in requirements(s)))
+        return (*w.requires, *(c for s in nested(w) for c in requirements(s)))
 
     def annotates(w: Workflow) -> bool:
-        return any(isinstance(s, Workflow) and (s.release != "protected" or annotates(s)) for s in w.steps)
+        return any(s.release != "protected" or annotates(s) for s in nested(w))
 
     # A nested annotation keeps source text; releasing it as protected would drop that restriction. Any nested
     # release other than "protected" is refused, so a misspelled one cannot slip through.
@@ -164,16 +175,22 @@ def _prepare(
         raise k.GraphRejection("hard_budget_without_visibility")  # never downgraded to soft
     if request_budget is not None and planned.value is not None and planned.value > request_budget:
         raise k.GraphRejection("over_request_budget")
-    nodes = tuple(k.Node(name, op.inputs, op.outputs, op.fn, op.scope) for name, op in ops)
-    plan = k.compile_sequence(nodes, {**SEEDS, "context": _context_kind(graph)})
-    final_text = max((i for i, n in enumerate(nodes) if "text" in n.outputs), default=None)
-    if final_text is not None and nodes[final_text].outputs["text"] != TEXT:
-        raise k.GraphRejection("final_text_not_text", nodes[final_text].name)
-    covering = _covering(ops, plan, -1 if final_text is None else final_text)
-    answered = {c for i in covering for c in ops[i][1].checks}
-    if unanswered := [c for c in workflow.requires if c not in answered]:
+    plan = k.compile_sequence(_lower(workflow.steps, ""), {**SEEDS, "context": _context_kind(graph)})
+    nodes = plan.nodes
+    finals = sorted(_versions(plan.exits["text"]))
+    for i in finals:
+        if i >= 0 and nodes[i].outputs["text"] != TEXT:
+            raise k.GraphRejection("final_text_not_text", nodes[i].name)
+    final_text = max(finals) if finals[-1] >= 0 else None
+    by_final = _covering(ops, plan, frozenset(finals))
+    covering = frozenset().union(*by_final.values())
+    # Every path's final candidate must be able to answer every requirement.
+    answered = [{c for i in by_final[f] for c in ops[i][1].checks} for f in finals]
+    if unanswered := [c for c in workflow.requires if any(c not in a for a in answered)]:
         # Evidence on earlier text is a diagnostic; a requirement only it answers could never be met.
         raise k.GraphRejection("required_check_not_final", ", ".join(unanswered))
+    if planned.value is not None and any(n.choices for n in nodes):  # every arm counted: a worst case
+        planned = Count(planned.value, "upper")
     if planned.bound == "opaque":
         planned = Count(None, "unknown")
     names = tuple(n for n, _ in ops)
@@ -187,30 +204,68 @@ def _prepare(
         covering,
         admitted,
         final_text,
+        covering_by_final=MappingProxyType(by_final),
         session_mode=mode,
         partial_release=partial_release,
     )
     return replace(prepared, seal=_seal(prepared))
 
 
-def _covering(ops: tuple[tuple[str, Operation], ...], plan: k.Plan, final: int) -> frozenset[int]:
-    """The verifiers whose every declared subject derives from the final candidate, from declared ports only.
+def _arms(b: Branch) -> tuple[tuple[str, Workflow], ...]:
+    return cast(tuple[tuple[str, Workflow], ...], b.arms)
+
+
+def _lower(steps: tuple[Operation | Workflow | Branch, ...], prefix: str) -> tuple[k.Node | k.Branch, ...]:
+    """Kernel items in the order and with the names of ``Workflow.flatten``."""
+    out: list[k.Node | k.Branch] = []
+    for step in steps:
+        if isinstance(step, Workflow):
+            out.extend(_lower(step.steps, f"{prefix}{step.name}/"))
+        elif isinstance(step, Branch):
+            sel = step.select
+            select = k.Node(f"{prefix}{step.name}/{sel.name}", sel.inputs, sel.outputs, sel.fn, sel.scope)
+            arms = tuple((key, _lower(arm.steps, f"{prefix}{step.name}/{key}/")) for key, arm in _arms(step))
+            out.append(k.Branch(select, arms, step.outputs))
+        else:
+            out.append(k.Node(f"{prefix}{step.name}", step.inputs, step.outputs, step.fn, step.scope))
+    return tuple(out)
+
+
+def _versions(source: k.Source | k.Choice) -> frozenset[int]:
+    """The nodes a bound port can read on some path (-1: a seed)."""
+    if isinstance(source, k.Choice):
+        return frozenset().union(*(_versions(alt) for _, _, alt in source.alternatives))
+    return frozenset({-1 if source.node is None else source.node})
+
+
+def _covering(
+    ops: tuple[tuple[str, Operation], ...], plan: k.Plan, finals: frozenset[int]
+) -> dict[int, frozenset[int]]:
+    """Per final candidate, the verifiers whose every declared subject derives from it, from declared ports only.
 
     A candidate version is the index of the operation whose ``text`` output it is, or -1 for the source text. The
     seeds ``text``, ``source``, ``mentions`` and ``target`` derive from the source text; ``context``, ``session``,
-    ``identities``, ``record`` and ``assess`` from none.
+    ``identities``, ``record`` and ``assess`` from none. A port after a branch derives from what each arm passes on;
+    a verifier counts for a target only when it ran on that target's path.
     Interim rule: every output of a text-producing operation derives from the version it emits, so evidence it
     returns beside its text counts as about that text. Any other operation's outputs derive from all its inputs.
     """
     outputs: list[dict[str, frozenset[int]]] = []
-    covering = set()
+    covering: dict[int, set[int]] = {f: set() for f in finals}
+
+    def derived(source: k.Source | k.Choice) -> frozenset[int]:
+        if isinstance(source, k.Choice):
+            return frozenset().union(*(derived(alt) for _, _, alt in source.alternatives))
+        if source.node is None:
+            return (
+                frozenset()
+                if source.port in ("context", "session", "identities", "record", "assess")
+                else frozenset({-1})
+            )
+        return outputs[source.node][source.port]
+
     for i, (name, op) in enumerate(ops):
-        read = {
-            port: (frozenset() if port in ("context", "session", "identities", "record", "assess") else frozenset({-1}))
-            if source.node is None
-            else outputs[source.node][source.port]
-            for port, source in plan.sources[i].items()
-        }
+        read = {port: derived(source) for port, source in plan.sources[i].items()}
         if op.subject and not op.is_verifier:
             raise k.GraphRejection("verifier_subject_invalid", f"{name}: not a verifier")
         if op.is_verifier and op.checks and not op.subject:
@@ -220,11 +275,12 @@ def _covering(ops: tuple[tuple[str, Operation], ...], plan: k.Plan, final: int) 
                 raise k.GraphRejection("verifier_subject_invalid", f"{name}.{port}: not an input")
             if not read[port]:
                 raise k.GraphRejection("verifier_subject_invalid", f"{name}.{port}: about no candidate")
-        if op.subject and all(final in read[port] for port in op.subject):
-            covering.add(i)
-        derived = frozenset({i}) if "text" in op.outputs else frozenset().union(*read.values())
-        outputs.append(dict.fromkeys(op.outputs, derived))
-    return frozenset(covering)
+        for f in finals:
+            if op.subject and all(f in read[port] for port in op.subject):
+                covering[f].add(i)
+        made = frozenset({i}) if "text" in op.outputs else frozenset().union(*read.values())
+        outputs.append(dict.fromkeys(op.outputs, made))
+    return {f: frozenset(v) for f, v in covering.items()}
 
 
 def _seal(p: PreparedProtection) -> str:
@@ -496,9 +552,24 @@ class ProtectionResult:
     @property
     def protected(self) -> dict[Datum, str]:
         """Only qualified, releasable output."""
-        # With no text-producing operation, the verified text is the source text.
-        verified = (lambda d: d.text) if self.prepared.final_text is None else self._final
-        return {d: verified(d) for d, o in zip(self.targets, self.outcomes) if o.protected}
+        # With no text-producing operation on the target's path, the verified text is the source text.
+        return {
+            d: d.text if _final_node(self.prepared, row) == -1 else self._final(d)
+            for d, o, row in zip(self.targets, self.outcomes, self.state.rows)
+            if o.protected
+        }
+
+    def producer(self, target: Datum, port: str = "text") -> str | None:
+        """The operation whose ``port`` output a later reader of ``port`` gets for ``target`` after the last
+        operation, following the arms its branches selected; None for a seed value or an unselected path."""
+        bound = self.prepared.plan.exits.get(port)
+        source = None if bound is None else k.resolve(self.state.rows[self._index(target)], bound)
+        return None if source is None or source.node is None else self.prepared.names[source.node]
+
+    def selections(self, target: Datum) -> dict[str, str]:
+        """The arm each branch selector chose for ``target``, by the selector's operation name."""
+        row = self.state.rows[self._index(target)]
+        return {self.prepared.names[i]: key for i, key in sorted(row.selected.items())}
 
     @property
     def attempts(self) -> tuple[Attempt, ...]:
@@ -581,9 +652,11 @@ class ProtectionResult:
         return (Count(total, "lower") if reported else Count(None, "unknown")), total
 
     def _final(self, target: Datum) -> Any:
-        """The final candidate: the last text operation's own output; earlier text is never substituted."""
-        final = self.prepared.final_text
-        return None if final is None else self.state.rows[self._index(target)].outputs.get(final, {}).get("text")
+        """The final candidate: the own output of the last text operation on the target's path; earlier text is never
+        substituted."""
+        row = self.state.rows[self._index(target)]
+        final = _final_node(self.prepared, row)
+        return None if final is None or final < 0 else row.outputs.get(final, {}).get("text")
 
     @cached_property
     def _positions(self) -> dict[Datum, int]:
@@ -641,6 +714,12 @@ def _measure(stage: str, **fields: Any) -> contextlib.AbstractContextManager[dic
 def _counts(p: PreparedProtection) -> dict[str, int]:
     """The content-free sizes a boundary measurement carries."""
     return {"operation_count": len(p.names), "target_count": len(p.graph.targets)}
+
+
+def _final_node(p: PreparedProtection, row: k.Row) -> int | None:
+    """The node whose ``text`` is ``row``'s final candidate, -1 for the source text, None on an unselected path."""
+    source = k.resolve(row, p.plan.exits["text"])
+    return None if source is None else -1 if source.node is None else source.node
 
 
 def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
@@ -857,8 +936,10 @@ def _reconcile(
         # Unattributed, foreign or swapped evidence from any verifier destroys attribution.
         assessments = [v for out in row.outputs.values() for v in out.values() if isinstance(v, Assessment)]
         consistent = consistent and all(a.target == d for a in assessments)
+        final = _final_node(p, row)
+        verifiers = sorted(p.covering_by_final.get(final, ())) if final is not None else []
         found: list[Advisory] = []
-        for i in sorted(p.covering_verifiers):
+        for i in verifiers:
             a = row.outputs.get(i, {}).get("assessment")
             if a is None or not advisory_of[i]:
                 continue
@@ -875,7 +956,7 @@ def _reconcile(
             qual = "not_assessed"
         else:
             covered: set[str] = set()
-            for i in sorted(p.covering_verifiers):
+            for i in verifiers:
                 a: Assessment | None = row.outputs.get(i, {}).get("assessment")
                 if a is None:
                     continue
@@ -926,7 +1007,8 @@ def _reconcile(
         shared.update((m, causes) for m in members if m not in cause_set)
     outcomes = []
     for u, (d, (terminal, qual, reasons)) in enumerate(zip(g.targets, verdicts)):
-        available = "text" in state.rows[u].outputs.get(p.final_text, {})
+        final = _final_node(p, state.rows[u])
+        available = final is not None and "text" in state.rows[u].outputs.get(final, {})
         if qual == "met" and d not in released and not reasons:
             reasons.append(Reason("withheld" if p.workflow.release == "protected" else "annotation"))
         failed = failures.get(u)

@@ -15,6 +15,7 @@ PUBLIC_NAMES = {
     "Advisory",
     "Assessment",
     "Assessor",
+    "Branch",
     "CancelToken",
     "ContextScope",
     "ContextSource",

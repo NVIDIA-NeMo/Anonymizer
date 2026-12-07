@@ -16,6 +16,7 @@ from __future__ import annotations
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
+    Branch,
     ContextScope,
     ContextSource,
     ContextView,
@@ -56,6 +57,7 @@ __all__ = [
     "Advisory",
     "Assessment",
     "Assessor",
+    "Branch",
     "CancelToken",
     "ContextScope",
     "ContextSource",
