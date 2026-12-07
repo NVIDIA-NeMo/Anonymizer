@@ -66,7 +66,10 @@ def _map_model(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResul
 def test_a_repeat_span_that_absorbs_a_kept_span_keeps_its_value_in_the_map_request() -> None:
     data = TextRecordsInput(records=[TextRecord(id="r", text=TEXT)])
     # The default built-in detector, with its run scripted (an explicit detector was "custom" on older trees).
-    with patch.object(NddAdapter, "run_workflow", _map_model), patch.object(EntityDetectionWorkflow, "run", _detect):
+    with (
+        patch.object(NddAdapter, "run_workflow", _map_model),
+        patch.object(EntityDetectionWorkflow, "detect_frame", _detect),
+    ):
         result = Anonymizer().run(config=AnonymizerConfig(replace=Substitute()), data=data)
     assert result.failed_records == []
     released = result.dataframe["text_replaced"].iloc[0]
@@ -95,7 +98,7 @@ def test_a_nested_value_seen_only_inside_a_missed_repeat_stays_in_the_map_reques
     data = TextRecordsInput(records=[TextRecord(id="r", text=TEXT)])
     with (
         patch.object(NddAdapter, "run_workflow", _map_model),
-        patch.object(EntityDetectionWorkflow, "run", _detect_nested),
+        patch.object(EntityDetectionWorkflow, "detect_frame", _detect_nested),
     ):
         result = Anonymizer().run(config=AnonymizerConfig(replace=Substitute()), data=data)
     assert result.failed_records == []

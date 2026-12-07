@@ -3,17 +3,17 @@
 
 """What a detector returns, and the one conversion from it to the frame later steps read.
 
-A custom ``detection_workflow`` returns a ``DetectorResult``: one ``DetectorRow`` per answered input record, named by
-the input's ``_anonymizer_record_id``, plus the records it failed. The built-in ``EntityDetectionWorkflow`` returns
-its own frame, which ``place_detection_frame`` places by source position. Either way the seam hands the later steps an
-``EntityDetectionResult`` whose rows are input rows, in input order, carrying their input record id.
+Every detector returns a ``DetectorResult``: one ``DetectorRow`` per answered input record, named by the input's
+``_anonymizer_record_id``, plus the records it failed. The built-in ``EntityDetectionWorkflow`` returns the private
+subtype ``_BuiltinDetectorResult``, which also carries its own frame for the diagnostic columns. The seam validates and
+renders every result the same way and hands the later steps an ``EntityDetectionResult`` whose rows are input rows, in
+input order, carrying their input record id.
 """
 
 from __future__ import annotations
 
-import dataclasses
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pandas as pd
 
@@ -26,15 +26,24 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
 from anonymizer.engine.detection.postprocess import EntitySpan, build_tagged_text, get_tag_notation
-from anonymizer.engine.errors import AnonymizerWorkflowError, InvalidDetectorResultError
+from anonymizer.engine.errors import InvalidDetectorResultError
 from anonymizer.engine.graph_core.authoring import span_problem
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.protection_policy import FailureReason, FailureStep
-from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
+from anonymizer.engine.row_partitioning import cell_text
 from anonymizer.engine.schemas import EntitiesByValueSchema, LatentEntitySchema
 from anonymizer.engine.schemas.detection import EntityByValueSchema
+
+
+@dataclass(frozen=True)
+class EntityDetectionResult:
+    """The detection frame later steps read, the records detection failed, and each row's input position."""
+
+    dataframe: pd.DataFrame
+    failed_records: list[FailedRecord]
+    source_positions: tuple[int, ...] = ()
+
 
 # The three types stay plain frozen dataclasses, like ``FailedRecord``: constructing one never raises, and the seam
 # (``validate_detector_result``) is the one place that checks them. Each type carries its own rules.
@@ -135,6 +144,15 @@ class DetectorResult:
         return ""
 
 
+@dataclass(frozen=True)
+class _BuiltinDetectorResult(DetectorResult):
+    """The built-in detector's result: its rows, and its own ``frame`` (one row per answered record, with the record id
+    column), whose diagnostic columns the render joins back by record id for traces, storage and per-record
+    measurement."""
+
+    frame: pd.DataFrame = field(default_factory=pd.DataFrame, compare=False, repr=False)
+
+
 def validate_detector_result(source: pd.DataFrame, result: object) -> DetectorResult:
     """``result`` when it can be placed against ``source``; else ``InvalidDetectorResultError`` with the first rule it
     breaks (``DetectorResult._problem``).
@@ -183,20 +201,25 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Enti
         for record_id in ids
         if record_id not in named
     ]
+    if isinstance(result, _BuiltinDetectorResult):
+        frame = _with_diagnostics(frame, result.frame)
     return EntityDetectionResult(frame, [*result.failed, *dropped], positions)
 
 
-def place_detection_frame(source: pd.DataFrame, result: object) -> EntityDetectionResult:
-    """The built-in detector's ``result``, with every returned row placed at one distinct input position.
+def _with_diagnostics(rendered: pd.DataFrame, builtin: pd.DataFrame) -> pd.DataFrame:
+    """The built-in detector's own rows, in ``rendered``'s order, with the detection columns taken from ``rendered``.
 
-    The built-in workflow returns the adapter's frame, which carries the input record ids. Anything else, or a frame
-    that cannot be placed, is a wiring fault, not a user's detector: it raises ``AnonymizerWorkflowError``, as for any
-    other workflow result.
-    """
-    if not isinstance(result, EntityDetectionResult):
-        raise AnonymizerWorkflowError(f"EntityDetectionWorkflow.run returned {type(result).__name__}")
-    positions = resolve_source_positions(source, result.dataframe, result.source_positions or None)
-    return dataclasses.replace(result, source_positions=positions)
+    The built-in frame keeps its column order, its diagnostic columns and its ``_tag_notation`` (the same
+    ``get_tag_notation`` of the same text). Its latent column is replaced when it has one; Replace's frame has none and
+    gains none."""
+    by_id = builtin.set_index(builtin[RECORD_ID_COLUMN].astype(str), drop=False)
+    joined = by_id.loc[[str(i) for i in rendered[RECORD_ID_COLUMN]]].reset_index(drop=True)
+    for column in (COL_TAGGED_TEXT, COL_LATENT_ENTITIES, COL_FINAL_ENTITIES, COL_ENTITIES_BY_VALUE):
+        if column in joined.columns or column != COL_LATENT_ENTITIES:
+            joined[column] = rendered[column].to_list()
+    if COL_TAG_NOTATION not in joined.columns:
+        joined[COL_TAG_NOTATION] = rendered[COL_TAG_NOTATION].to_list()
+    return joined
 
 
 def _sequence(value: object) -> bool:

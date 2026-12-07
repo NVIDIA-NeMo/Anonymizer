@@ -104,14 +104,19 @@ def test_an_explicitly_passed_built_in_workflow_returns_its_frame() -> None:
     assert list(result.dataframe["text_replaced"]) == list(TEXTS.values())
 
 
-def test_a_built_in_workflow_returning_something_else_is_a_workflow_error_not_a_detector_error() -> None:
-    """Only a wiring fault can make the built-in class return anything but its frame: no user detector is at fault."""
-    with patch.object(NddAdapter, "run_workflow", side_effect=AssertionError("no model call")):
-        with pytest.raises(AnonymizerWorkflowError, match="EntityDetectionWorkflow.run returned DataFrame") as raised:
-            Anonymizer(detection_workflow=builtin_stub(lambda frame, **_: frame)).run(
-                config=AnonymizerConfig(replace=Redact()), data=DATA
-            )
-    assert not isinstance(raised.value, InvalidDetectorResultError)
+def test_a_built_in_subclass_that_inherits_run_completes() -> None:
+    """A subclass of the built-in workflow that changes only its pipeline inherits ``run``, which returns the result
+    every detector returns: its records are detected and released."""
+
+    class Scripted(EntityDetectionWorkflow):
+        def detect_frame(self, dataframe: pd.DataFrame, **_: object) -> EntityDetectionResult:
+            return _frame_of(dataframe)
+
+    result = Anonymizer(detection_workflow=Scripted(adapter=Mock())).run(
+        config=AnonymizerConfig(replace=Redact()), data=DATA
+    )
+    assert result.failed_records == []
+    assert list(result.dataframe["text_replaced"]) == list(TEXTS.values())
 
 
 @pytest.mark.parametrize("make", [_Subclass, _spec_mock], ids=["subclass", "spec-mock"])
@@ -483,7 +488,7 @@ def test_a_built_in_repeat_that_crosses_a_kept_span_fails_the_row() -> None:
     row with ``unspanned_value`` rather than release it."""
     data = TextRecordsInput(records=[TextRecord(id="r", text="New York University is in New York.")])
     detector = _builtin_spans(("York University", "organization", 0), ("New York", "city", 0))
-    detector.run.side_effect = _shift_new_york(detector.run.side_effect)
+    detector.detect_frame.side_effect = _shift_new_york(detector.detect_frame.side_effect)
     result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
     assert result.failed_records == [FailedRecord("r", "detect", "unspanned_value")]
     assert type(result.failed_records[0].reason) is str  # a plain string, not an enum member

@@ -37,6 +37,7 @@ from anonymizer.engine.constants import (
     COL_SEED_ENTITIES_JSON,
     COL_SEED_VALIDATION_CANDIDATES,
     COL_VALIDATION_DECISIONS,
+    RECORD_ID_COLUMN,
     SEED_DETECTION_RESULT_ID,
     _jinja,
 )
@@ -55,6 +56,13 @@ from anonymizer.engine.detection.regex_detection import (
     resolve_regex_rules,
     validate_exportable_regex_rules,
 )
+from anonymizer.engine.detection.result import (
+    DetectedSpan,
+    DetectorRow,
+    EntityDetectionResult,
+    _BuiltinDetectorResult,
+)
+from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.stages import run_stages
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import raise_if_cancelled
@@ -64,6 +72,7 @@ from anonymizer.engine.schemas import (
     EntitiesByValueSchema,
     EntitiesSchema,
     LatentEntitiesSchema,
+    LatentEntitySchema,
 )
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
@@ -75,13 +84,6 @@ from anonymizer.engine.workflow_columns.detection.config import (
 from anonymizer.measurement import stage_timer
 
 logger = logging.getLogger("anonymizer.detection")
-
-
-@dataclass(frozen=True)
-class EntityDetectionResult:
-    dataframe: pd.DataFrame
-    failed_records: list[FailedRecord]
-    source_positions: tuple[int, ...] = ()
 
 
 @dataclass
@@ -260,8 +262,21 @@ class EntityDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
         latent_goal: PrivacyGoal | None = None,
+    ) -> _BuiltinDetectorResult:
+        """Detect entities in ``dataframe`` (``detect_frame``) and return them as a ``DetectorResult`` for its records
+        (``builtin_detector_result``), which every detector returns."""
+        detected = self.detect_frame(dataframe, options=options, context=context, latent_goal=latent_goal)
+        return builtin_detector_result(dataframe, detected)
+
+    def detect_frame(
+        self,
+        dataframe: pd.DataFrame,
+        *,
+        options: DetectionOptions,
+        context: RunContext,
+        latent_goal: PrivacyGoal | None = None,
     ) -> EntityDetectionResult:
-        """Run the full detection pipeline, optionally including latent entity detection.
+        """Run the full detection pipeline, optionally including latent entity detection, and return its frame.
 
         Calls ``detect_and_validate_entities`` first, then ``identify_latent_entities`` when
         ``latent_goal`` is set (rewrite mode). Merges failures from both stages.
@@ -594,3 +609,54 @@ def _build_entities_by_value(final_entities_raw: object) -> dict:
         for e in parsed.entities
     ]
     return EntitiesByValueSchema(entities_by_value=group_entities_by_value(entities=spans)).model_dump(mode="json")
+
+
+def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult) -> _BuiltinDetectorResult:
+    """The built-in detector's frame ``result`` as a ``DetectorResult`` for ``source``'s records.
+
+    Each returned row is placed at its input position and named by that record's id. Its spans are its final
+    entities, its extra values the by-value pairs no span reports, and its latent entries its latent entities. The
+    frame itself is kept, with the record id column, for its diagnostic columns. A frame that cannot be placed is a
+    wiring fault and raises ``AnonymizerWorkflowError``, as does a frame whose record ids disagree with its positions.
+    """
+    positions = resolve_source_positions(source, result.dataframe, result.source_positions or None)
+    ids = [str(i) for i in source[RECORD_ID_COLUMN]]
+    record_ids = [ids[position] for position in positions]
+    carried = result.dataframe.get(RECORD_ID_COLUMN)
+    if carried is not None and [str(i) for i in carried] != record_ids:
+        raise AnonymizerWorkflowError("The detection result's record ids disagree with the rows it is placed at")
+    frame = result.dataframe.reset_index(drop=True).assign(**{RECORD_ID_COLUMN: record_ids})
+    rows = tuple(_builtin_row(record_id, cells) for record_id, (_, cells) in zip(record_ids, frame.iterrows()))
+    return _BuiltinDetectorResult(rows=rows, failed=tuple(result.failed_records), frame=frame)
+
+
+def _builtin_row(record_id: str, cells: pd.Series) -> DetectorRow:
+    entities = EntitiesSchema.from_raw(cells.get(COL_FINAL_ENTITIES)).entities
+    spans = tuple(
+        DetectedSpan(
+            start=e.start_position, end=e.end_position, label=e.label, value=e.value, score=e.score, source=e.source
+        )
+        for e in entities
+    )
+    spanned = {(s.value, s.label) for s in spans}
+    listed = cells.get(COL_ENTITIES_BY_VALUE)
+    extra = tuple(
+        (item.value, label)
+        for item in (EntitiesByValueSchema.from_raw(listed).entities_by_value if _present(listed) else [])
+        for label in item.labels
+        if item.value and label and (item.value, label) not in spanned
+    )
+    latent_cell = cells.get(COL_LATENT_ENTITIES)
+    latent = tuple(_latent_entities(latent_cell)) if _present(latent_cell) else ()
+    return DetectorRow(record_id=record_id, spans=spans, extra_values=extra, latent=latent)
+
+
+def _latent_entities(cell: object) -> list[LatentEntitySchema]:
+    if isinstance(cell, LatentEntitiesSchema):
+        return cell.latent_entities
+    payload = json.loads(cell) if isinstance(cell, str) else cell
+    return LatentEntitiesSchema.model_validate(payload).latent_entities
+
+
+def _present(cell: object) -> bool:
+    return cell is not None and not (isinstance(cell, float) and cell != cell)

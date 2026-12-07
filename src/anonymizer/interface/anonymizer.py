@@ -74,7 +74,7 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
-from anonymizer.engine.detection.result import place_detection_frame, render_detector_result, validate_detector_result
+from anonymizer.engine.detection.result import render_detector_result, validate_detector_result
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
@@ -509,8 +509,8 @@ class Anonymizer:
         self._detection_workflow: DetectionWorkflow | EntityDetectionWorkflow = (
             detection_workflow or EntityDetectionWorkflow(adapter=self._adapter)
         )
-        # Decided once: only the built-in class itself returns a detection frame; any other detector, its subclasses
-        # and spec mocks included, returns a ``DetectorResult``.
+        # Decided once, and read only for the missed-repeat rule: the built-in class itself, or any other detector
+        # (its subclasses and spec mocks included).
         self._detector_kind: Literal["builtin", "custom"] = (
             "builtin" if detection_workflow is None or type(detection_workflow) is EntityDetectionWorkflow else "custom"
         )
@@ -1107,8 +1107,6 @@ class Anonymizer:
             returned: object = self._detection_workflow.run(
                 frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
             )
-            if self._detector_kind == "builtin":
-                return place_detection_frame(frame, returned)
             return render_detector_result(frame, validate_detector_result(frame, returned))
 
         def detect_then_announce(frame: pd.DataFrame) -> EntityDetectionResult:

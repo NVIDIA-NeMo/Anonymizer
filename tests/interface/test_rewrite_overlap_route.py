@@ -215,7 +215,7 @@ def _run(tmp_path: Path, mode: str, override: bool = True) -> Any:
     """Run ``_TEXT`` in ``mode``, through a forwarding ``run()`` override or, with ``override`` False, the stock
     runner (``run_with_detection``)."""
     detector = EntityDetectionWorkflow(adapter=Mock())
-    detector.run = Mock(side_effect=_detect)
+    detector.detect_frame = Mock(side_effect=_detect)
     anonymizer = Anonymizer(
         model_providers=_PROVIDERS, artifact_path=tmp_path / "artifacts", detection_workflow=detector
     )

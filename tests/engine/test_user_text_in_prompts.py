@@ -289,7 +289,7 @@ class _RecordingRunner(RewriteWorkflow):
 
 def test_anonymizer_passes_rewrite_instructions_to_the_runner(tmp_path: Path) -> None:
     detector = EntityDetectionWorkflow(adapter=Mock())
-    detector.run = Mock(
+    detector.detect_frame = Mock(
         side_effect=lambda frame, **_: EntityDetectionResult(
             dataframe=frame, failed_records=[], source_positions=tuple(range(len(frame)))
         )

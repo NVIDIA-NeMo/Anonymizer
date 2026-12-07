@@ -50,8 +50,10 @@ from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_generation import _prepare_rewrite_tagged_text
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
+from anonymizer.engine.row_partitioning import resolve_source_positions
 from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans
+from anonymizer.interface import anonymizer as facade
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import InvalidConfigError
 from tests.detector_results import as_detector_result, builtin_stub, input_record_ids
@@ -118,10 +120,43 @@ def _rid(source: Path, row: int) -> str:
     return input_record_ids(AnonymizerInput(source=str(source)))[row]
 
 
+class _FrameSeam:
+    """A detector whose ``run`` returns ``detector``'s frame as is, for the frame rules below (encodings, payloads
+    that do not parse, a missing by-value column). Every detector now returns a ``DetectorResult``, which has no
+    encodings or payloads to get wrong, so these rules are reached only through a runner's ``detect`` callable,
+    which may return any frame. ``_frame_seam`` hands such a frame to the detect step unrendered, as that callable
+    would."""
+
+    def __init__(self, detector: _FrameDetector) -> None:
+        self.detector = detector
+
+    def run(self, dataframe: pd.DataFrame, **_: object) -> EntityDetectionResult:
+        return self.detector.frame(dataframe)
+
+
 def _as_builtin(detector: _FrameDetector) -> EntityDetectionWorkflow:
-    """``detector``'s frame returned by the built-in workflow: the frame-encoding and payload-parse rules below apply
-    to the built-in detector's frame only, since a ``DetectorResult`` has no encodings or payloads to get wrong."""
-    return builtin_stub(lambda dataframe, **_: detector.frame(dataframe))
+    return cast(EntityDetectionWorkflow, _FrameSeam(detector))
+
+
+@pytest.fixture(autouse=True)
+def _frame_seam() -> Any:
+    """Pass a ``_FrameSeam`` frame through the facade's seam unrendered, placed at its reported positions."""
+    validate, render = facade.validate_detector_result, facade.render_detector_result
+
+    def validated(source: pd.DataFrame, result: object) -> Any:
+        return result if isinstance(result, EntityDetectionResult) else validate(source, result)
+
+    def rendered(source: pd.DataFrame, result: Any) -> EntityDetectionResult:
+        if not isinstance(result, EntityDetectionResult):
+            return render(source, result)
+        positions = resolve_source_positions(source, result.dataframe, result.source_positions or None)
+        return EntityDetectionResult(result.dataframe, result.failed_records, positions)
+
+    with (
+        patch.object(facade, "validate_detector_result", validated),
+        patch.object(facade, "render_detector_result", rendered),
+    ):
+        yield
 
 
 class _FrameDetector:

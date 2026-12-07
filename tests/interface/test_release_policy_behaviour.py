@@ -37,9 +37,10 @@ from anonymizer.interface.anonymizer import Anonymizer
 
 
 def builtin_stub(run: Any) -> EntityDetectionWorkflow:
-    """The built-in workflow class with its ``run`` replaced (a local copy: older trees lack the shared helper)."""
+    """The built-in workflow class with its detection pipeline (``detect_frame``) replaced (a local copy: older trees
+    lack the shared helper)."""
     detector = EntityDetectionWorkflow(adapter=Mock())
-    detector.run = Mock(side_effect=run)
+    detector.detect_frame = Mock(side_effect=run)
     return detector
 
 
