@@ -47,6 +47,7 @@ from anonymizer.engine.schemas import LatentEntitySchema
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from tests.detector_results import builtin_stub
+from tests.parity.harness import RECORDS, Case, scripted
 
 TEXTS = {"a": "Alice lives in Paris.", "b": "Bob met Alice."}
 DATA = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in TEXTS.items()])
@@ -105,18 +106,22 @@ def test_an_explicitly_passed_built_in_workflow_returns_its_frame() -> None:
 
 
 def test_a_built_in_subclass_that_inherits_run_completes() -> None:
-    """A subclass of the built-in workflow that changes only its pipeline inherits ``run``, which returns the result
-    every detector returns: its records are detected and released."""
+    """A subclass of the built-in workflow that changes nothing inherits ``run``, which returns the result every
+    detector returns: with the models scripted, it releases what the built-in class itself releases."""
 
-    class Scripted(EntityDetectionWorkflow):
-        def detect_frame(self, dataframe: pd.DataFrame, **_: object) -> EntityDetectionResult:
-            return _frame_of(dataframe)
+    class Sub(EntityDetectionWorkflow):
+        pass
 
-    result = Anonymizer(detection_workflow=Scripted(adapter=Mock())).run(
-        config=AnonymizerConfig(replace=Redact()), data=DATA
-    )
-    assert result.failed_records == []
-    assert list(result.dataframe["text_replaced"]) == list(TEXTS.values())
+    data = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in RECORDS])
+    with scripted(Case("subclass", lambda: AnonymizerConfig(replace=Redact()))):
+        base = Anonymizer()
+        expected = base.run(config=AnonymizerConfig(replace=Redact()), data=data)
+        result = Anonymizer(detection_workflow=Sub(adapter=base._adapter)).run(
+            config=AnonymizerConfig(replace=Redact()), data=data
+        )
+    assert result.failed_records == expected.failed_records
+    assert list(result.dataframe["text_replaced"]) == list(expected.dataframe["text_replaced"])
+    assert list(result.dataframe["text_replaced"]) != list(result.dataframe["text"])
 
 
 @pytest.mark.parametrize("make", [_Subclass, _spec_mock], ids=["subclass", "spec-mock"])
