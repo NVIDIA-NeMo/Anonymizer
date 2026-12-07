@@ -3,8 +3,9 @@
 
 """The release decisions Replace and Rewrite share, named once.
 
-``missed_repeat`` is the one situation whose answer depends on the mode; it returns a ``RepeatHandling``. The others have a fixed answer: a record fails with one of the ``FailureReason`` members, a
-Rewrite row is flagged for review by one of the ``ReviewFlag`` members and stays met, and Rewrite withholds a final
+``missed_repeat`` is the one situation whose answer depends on the mode; it returns a ``RepeatHandling``. The
+others have a fixed answer: a record fails with one of the ``FailureReason`` members, a Rewrite row is flagged for
+review by one of the ``ReviewFlag`` members and stays met, and Rewrite withholds a final
 candidate that fails a privacy check, whose privacy evaluation had no usable response, or whose privacy evaluation
 left a question unanswered. The fact checks that feed these decisions stay with their verifiers. The enums are
 ``StrEnum``: a member equals, hashes and serialises as its string, so reasons and flags stay plain codes wherever they

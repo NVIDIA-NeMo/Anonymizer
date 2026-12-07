@@ -258,7 +258,9 @@ detector.
   failed twice. Before, each case went differently: v0.6.0 worked over a returned frame as it was, without these
   checks; a return value that is not a frame, such as a dict, raised
   `AttributeError`; and a span with a null label failed its record at `replace`.
-- A record the result neither answers nor fails fails at `detect` with `dropped_output`.
+- A record the result neither answers nor fails fails at `detect` with `dropped_output`. This applies to built-in
+  detection too: a row the built-in detector drops without recording a `FailedRecord` now fails with
+  `detect/dropped_output`; before, it vanished silently.
 - The engine renders `final_entities`, `_entities_by_value`, `tagged_text` and `_latent_entities` from the result. A
   detector-supplied text column, `tagged_text` or `source_positions` is no longer read. Each `final_entities` entry
   carries an `id` (`"{label}_{start}_{end}"`), and `_entities_by_value` is sorted by value with sorted labels, as for
@@ -297,19 +299,20 @@ detector.
   Jane" split across two lines, "Alice" none on fullwidth "Ａlice", and "Le" none on a decomposed "Lê". A repeat that
   crosses a kept span's edge gets no span, and its row fails at `detect` with `unspanned_value`; such a row was released
   before. `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span like any other span,
-  and a row's `record_metrics` count it: `final_entity_count` and `final_entity_label_counts` include repeat spans,
-  and in a combined-graph Rewrite so do `replacement_missing_final_entity_count` and its label counts, so a row whose
-  rewrite keeps a repeated value counts it once per occurrence. Known limit: an occurrence spelled exactly like the detected value is still replaced
-  when it is a different word or entity, such as the month in "May said she may come back in May." or the country in
+  and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row with one repeat,
+  `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph Rewrite
+  `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
+  Known limit: an occurrence spelled exactly like the detected value is still replaced when it is a different word or
+  entity, such as the month in "May said she may come back in May." or the country in
   "Jordan flew to Jordan." with the name detected, because each repeat is not yet judged in its context.
-- A `replace_runner` that overrides `run_with_detection` is called with the keywords it had in v0.6.0 (plus `session`
-  for a stable Session). With a custom detector such an override raised `TypeError` on an `unspanned_check` keyword
-  before.
+- A `replace_runner` that overrides `run_with_detection` is called without a detector-kind keyword again, as before
+  #432 (plus `session` for a stable Session). With a custom detector such an override raised `TypeError` on an
+  `unspanned_check` keyword before.
 - Substitute rows gain a `placeholder_in_text` column, `True` when the replaced text keeps a placeholder substitute
   (`[SUBSTITUTE_<LABEL>_<n>]`) of the row's own replacement map. The row is not failed and stays `met`, as in Rewrite,
   where the same situation flags the row for review.
-- What to do: update log parsers that read the entity count, and make a `run_with_detection` override accept
-  `detector`. Expect more replaced text, and some failed records, with built-in detection in the Replace modes.
+- What to do: update log parsers that read the entity count, and drop `detector` from a `run_with_detection`
+  override. Expect more replaced text, and some failed records, with built-in detection in the Replace modes.
 - Changed in: #445, #451.
 
 **Five places that rebuild a text from replacement spans now follow one rule**: local replacement, tagged text for
