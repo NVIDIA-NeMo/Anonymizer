@@ -166,8 +166,7 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Enti
     frame = source.iloc[list(positions)].reset_index(drop=True)
     texts = [cell_text(t) for t in frame[COL_TEXT]] if COL_TEXT in frame.columns else [""] * len(rows)
     notations = [get_tag_notation(text) for text in texts]
-    frame[COL_FINAL_ENTITIES] = [{"entities": [_entity(s) for s in row.spans]} for row in rows]
-    frame[COL_ENTITIES_BY_VALUE] = [_by_value(row) for row in rows]
+    # The columns are written in the order the built-in detector writes them.
     frame[COL_TAG_NOTATION] = notations
     frame[COL_TAGGED_TEXT] = [
         build_tagged_text(text, _tag_spans(text, row.spans), notation=notation)
@@ -176,6 +175,8 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Enti
     frame[COL_LATENT_ENTITIES] = [
         {"latent_entities": [entity.model_dump(mode="json") for entity in row.latent]} for row in rows
     ]
+    frame[COL_FINAL_ENTITIES] = [{"entities": [_entity(s) for s in row.spans]} for row in rows]
+    frame[COL_ENTITIES_BY_VALUE] = [_by_value(row) for row in rows]
     named = {row.record_id for row in rows} | {failure.record_id for failure in result.failed}
     dropped = [
         FailedRecord(record_id, FailureStep.DETECT, FailureReason.DROPPED_OUTPUT)
@@ -224,7 +225,9 @@ def _id_problem(record_id: object, ids: set[str], what: str) -> str:
 
 
 def _entity(span: DetectedSpan) -> dict[str, object]:
+    """The span as a ``final_entities`` entry, with the keys and the ``id`` the built-in detector writes."""
     return {
+        "id": f"{span.label}_{span.start}_{span.end}",
         "value": span.value,
         "label": span.label,
         "start_position": span.start,
@@ -248,11 +251,13 @@ def _tag_spans(text: str, spans: tuple[DetectedSpan, ...]) -> list[EntitySpan]:
 
 
 def _by_value(row: DetectorRow) -> dict[str, object]:
-    labels: dict[str, list[str]] = {}
+    """Each value of the row's spans and extra values with its labels, sorted by value and then label, as the
+    built-in detector sorts them."""
+    labels: dict[str, set[str]] = {}
     for value, label in [*((s.value, s.label) for s in row.spans), *row.extra_values]:
         if value:
-            listed = labels.setdefault(value, [])
-            if label and label not in listed:
-                listed.append(label)
-    items = [EntityByValueSchema(value=v, labels=ls) for v, ls in labels.items()]
+            listed = labels.setdefault(value, set())
+            if label:
+                listed.add(label)
+    items = [EntityByValueSchema(value=v, labels=sorted(ls)) for v, ls in sorted(labels.items())]
     return EntitiesByValueSchema(entities_by_value=items).model_dump(mode="json")

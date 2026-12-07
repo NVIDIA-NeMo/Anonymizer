@@ -209,6 +209,33 @@ def test_the_rendered_frame_has_every_column_later_steps_read() -> None:
     assert cells[COL_FINAL_ENTITIES]["entities"][0]["value"] == "Alice"
 
 
+def test_the_rendered_frame_writes_entities_and_by_value_as_the_built_in_does() -> None:
+    """Every detector's frame has the built-in's shape: each entity carries ``id`` ("{label}_{start}_{end}") first,
+    the by-value view is sorted by value with sorted labels, and the detection columns follow the built-in's order."""
+    text = TEXTS["a"]
+    row = DetectorRow(
+        "a",
+        spans=(_span(text, "Paris", "city"), _span(text, "Alice", "first_name")),
+        extra_values=(("Alice", "alias"),),
+    )
+    frame = render_detector_result(_source(), DetectorResult(rows=(row,), failed=(FailedRecord("b", "detect", "x"),)))
+    cells = frame.dataframe.iloc[0]
+    assert [list(e)[0] for e in cells[COL_FINAL_ENTITIES]["entities"]] == ["id", "id"]
+    assert [e["id"] for e in cells[COL_FINAL_ENTITIES]["entities"]] == ["city_15_20", "first_name_0_5"]
+    assert cells[COL_ENTITIES_BY_VALUE]["entities_by_value"] == [
+        {"value": "Alice", "labels": ["alias", "first_name"]},
+        {"value": "Paris", "labels": ["city"]},
+    ]
+    detection = [c for c in frame.dataframe.columns if c not in _source().columns]
+    assert detection == [
+        COL_TAG_NOTATION,
+        COL_TAGGED_TEXT,
+        COL_LATENT_ENTITIES,
+        COL_FINAL_ENTITIES,
+        COL_ENTITIES_BY_VALUE,
+    ]
+
+
 # --- a spans-only custom detector through Substitute and both Rewrite routes ------------------------------------------
 
 
