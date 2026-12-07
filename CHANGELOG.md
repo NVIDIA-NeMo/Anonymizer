@@ -549,8 +549,7 @@ and the number of rows, never the message. v0.6.0 logged these at DEBUG.
 attribute fidelity judges read every pair in the replacement map, including a pair whose entity is nested in another
 (Replace replaces the outer span) or whose original is at no entity span. Those pairs were never applied, so the judges
 scored text the output does not contain. Now each judge reads only the pairs Replace applied to the row; a row left
-with none (fewer than two for relational consistency) passes without a judge call. A row with no entity spans
-(an older or hand-built trace) still reads the whole map.
+with none (fewer than two for relational consistency) passes without a judge call.
 - What to do: nothing. Expect judge scores to change only for rows whose map holds such pairs.
 - Changed in: #TBD.
 

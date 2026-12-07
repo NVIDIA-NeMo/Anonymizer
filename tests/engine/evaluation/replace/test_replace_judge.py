@@ -64,11 +64,3 @@ def test_a_row_whose_pairs_were_not_applied_passes_through() -> None:
         pd.DataFrame({COL_TEXT: [_TEXT], COL_FINAL_ENTITIES: [entities], COL_REPLACEMENT_MAP: [unapplied]})
     )
     assert judge._passthrough_mask(frame).tolist() == [True]
-
-
-def test_a_row_without_entity_spans_keeps_every_pair() -> None:
-    judge = _judge(TypeFidelityJudgeWorkflow)
-    frame = judge.prepare(
-        pd.DataFrame({COL_TEXT: [_TEXT], COL_FINAL_ENTITIES: [{"entities": []}], COL_REPLACEMENT_MAP: [_MAP]})
-    )
-    assert len(frame[TypeFidelityJudgeWorkflow.PAIRS_COL].iloc[0]) == 5
