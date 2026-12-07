@@ -271,3 +271,15 @@ def test_cancel_before_next_iteration() -> None:
     result = run_in_frame(protect, prepare(g, loop(calls, 2, rule=rule)), token=token)
     assert calls.count("redact") == 0
     assert result.outcome(a).terminal == "cancelled"
+
+
+def test_evaluate_ports_other_than_findings_stay_inside_the_loop() -> None:
+    """Only ``text`` and ``findings`` leave a Repair: a reader of another evaluate output after the loop would get
+    the first candidate's value on a repaired target, so it is unbound."""
+    calls = Calls()
+    score = Operation("score", lambda text: f"score-of:{text}", outputs={"score": "text"})
+    reader = Operation("reader", lambda score: score, inputs={"score": "text"}, outputs={"seen": "text"})
+    ev = Workflow("ev", (find(calls), score, clean(calls)))
+    r = Repair("fix", Workflow("body", (redact_one(calls),)), ev, decide(calls), 2)
+    g, _ = graph("Alice")
+    assert rejected(lambda: prepare(g, Workflow("w", (r, reader), requires=("clean",)))) == "unbound_port"
