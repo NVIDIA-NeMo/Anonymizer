@@ -116,12 +116,16 @@ class AnonymizerInput(BaseModel):
 class TextRecord(BaseModel):
     """One in-memory text record to anonymize."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)  # errors never print record text
+
     id: str = Field(min_length=1, description="Caller-defined record identifier.")
     text: str = Field(description="Text to anonymize.")
 
 
 class TextRecordsInput(BaseModel):
     """Ordered in-memory text records and their dataset context."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     records: list[TextRecord] = Field(min_length=1, description="Text records to anonymize in order.")
     data_summary: str | None = Field(

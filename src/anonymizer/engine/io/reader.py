@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Hashable
 from dataclasses import replace
+from pathlib import Path
 
 import pandas as pd
 import pyarrow as pa
@@ -152,6 +153,9 @@ def _resolve_output_column_collisions(
 
         candidate_outputs: set[str] = {f"{resolved_text_column}{suffix}" for suffix in _OUTPUT_COLUMN_SUFFIXES}
         candidate_outputs.update(_STATIC_OUTPUT_COLUMNS)
+        # A text column named like an internal column (other than the internal text name) would come back beside it.
+        if resolved_text_column != COL_TEXT and is_reserved_column(resolved_text_column):
+            candidate_outputs.add(resolved_text_column)
 
         new_collisions = sorted(name for name in candidate_outputs if name in effective_columns)
         if not new_collisions:
@@ -222,6 +226,27 @@ def _read_parquet_partial(source: str, *, nrows: int | None = None) -> pd.DataFr
     return table.slice(0, nrows).to_pandas()
 
 
+def _reject_nul_bytes(source: str, converters: dict[Hashable, Callable[[str], str]] | None) -> None:
+    """Refuse a local CSV file holding a NUL byte, naming its column and 1-based row but never the value: pandas' C
+    reader ends a field at a NUL, so an id could equal another row's and a text cell would be cut short. A file
+    without one is scanned once, in blocks; only a file with one is read again, by the slower python reader, to find
+    the cell. A remote source is not scanned."""
+    path = Path(source)
+    if not path.is_file():
+        return
+    with path.open("rb") as handle:
+        if not any(b"\0" in block for block in iter(lambda: handle.read(1 << 20), b"")):
+            return
+    where = "a column name"
+    frame = pd.read_csv(source, engine="python", converters=converters, dtype=str, keep_default_na=False)
+    for column in frame.columns:
+        rows = [row for row, value in enumerate(frame[column], start=1) if "\0" in str(value)]
+        if rows:
+            where = f"column {str(column).replace(chr(0), '')!r}, row {rows[0]}"
+            break
+    raise InvalidInputError(f"Input CSV has a NUL byte in {where}; remove the NUL bytes or supply the data as Parquet.")
+
+
 def _load_dataframe(input_data: AnonymizerInput, *, nrows: int | None = None) -> pd.DataFrame:
     source_str = str(input_data.source)
     suffix = infer_input_source_suffix(source_str)
@@ -237,6 +262,7 @@ def _load_dataframe(input_data: AnonymizerInput, *, nrows: int | None = None) ->
             # "", which _read_record_ids refuses.
             id_column = input_data.id_column
             converters: dict[Hashable, Callable[[str], str]] | None = None if id_column is None else {id_column: str}
+            _reject_nul_bytes(source_str, converters)
             df = pd.read_csv(source_str, nrows=nrows, converters=converters)
         else:
             df = _read_parquet_partial(source_str, nrows=nrows)

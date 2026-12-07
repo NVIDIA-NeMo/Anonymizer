@@ -160,6 +160,18 @@ Reasoning models need a larger `max_tokens` than non-reasoning ones because hidd
 
 Schema-constrained output has not been measured on reasoning models with thinking enabled. Anonymizer sends the augmenter's constraint the same way; the `_augmentation_response_format` trace column records, per row, whether the constraint was sent, fell back, or appears to have been ignored. See [Detection](detection.md#how-it-works).
 
+To turn the augmenter's schema off for one model, set `response_format: {type: text}` in that alias's `inference_parameters.extra_body`. The augmenter then sends that setting instead of the schema and asks for a fenced JSON reply, for that model alone; other aliases keep the schema. Use it when a model loops until `max_tokens` or mangles its output under the constrained format: for example, when the augmenter's `failed_records` reasons name `max_tokens`, or its responses are malformed, and the same model does not fail that way without the schema.
+
+```yaml
+  - alias: my-model
+    model: my-org/my-model
+    provider: my-provider
+    inference_parameters:
+      max_tokens: 16384
+      extra_body:
+        response_format: {type: text}
+```
+
 Roles you don't override keep their default alias selections, but those aliases must still exist in your `model_configs` pool.
 
 The rewrite role `entity_classifier` is an exception: when omitted, it uses your effective

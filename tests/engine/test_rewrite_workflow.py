@@ -2578,3 +2578,49 @@ def test_row_without_a_disposition_response_is_kept_without_text_and_flagged(
         "Rows kept without a usable model response after their retries, by step: sensitivity disposition=1. "
         "If most rows are listed, check that step's model."
     ]
+
+
+@pytest.mark.parametrize("combined", [False, True], ids=["staged", "combined"])
+def test_replaced_name_with_an_accent_then_a_joiner_is_not_released(
+    combined: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from anonymizer import Anonymizer
+    from anonymizer.engine.constants import COL_REPLACEMENT_MAP, COL_REWRITTEN_TEXT, COL_SENSITIVITY_DISPOSITION
+    from tests.parity import harness
+
+    disposition = {
+        "sensitivity_disposition": [
+            {
+                "id": 1,
+                "sensitivity": "high",
+                "protection_method_suggestion": "replace",
+                "source": "tagged",
+                "category": "direct_identifier",
+                "entity_label": "first_name",
+                "entity_value": "José",
+            }
+        ]
+    }
+    mapping = {"replacements": [{"original": "José", "label": "first_name", "synthetic": "Mateo"}]}
+
+    class Script(harness.Script):
+        def _canned(self, workflow: str, rows: list[dict[str, Any]]) -> dict[str, list[Any]]:
+            if workflow == "replace-map-generation":
+                return {COL_REPLACEMENT_MAP: [mapping] * len(rows)}
+            values = super()._canned(workflow, rows)
+            if workflow in ("rewrite-pipeline", "rewrite-combined"):
+                values[COL_SENSITIVITY_DISPOSITION] = [disposition] * len(rows)
+                values[COL_REWRITTEN_TEXT] = ["José‍ calibrated a sensor."] * len(rows)
+            return values
+
+    monkeypatch.setattr(harness, "Script", Script)
+    rewrite = Rewrite(use_combined_graph=True) if combined else Rewrite(max_repair_iterations=1)
+    config = AnonymizerConfig(rewrite=rewrite)
+    case = harness.Case("accent-zwj", lambda: config, lexicon={"José": "first_name"})
+    data = TextRecordsInput(records=[TextRecord(id="j", text="José calibrated a sensor.")])
+    with harness.scripted(case):
+        result = Anonymizer(artifact_path=tmp_path).run(config=config, data=data)
+
+    outcome = result.outcome(0)
+    assert not outcome.protected
+    assert "replacements_applied" in {reason.check for reason in outcome.reasons}
