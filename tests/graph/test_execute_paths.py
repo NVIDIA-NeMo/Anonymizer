@@ -268,3 +268,57 @@ def test_verifier_inside_arm_counts_only_for_its_candidate() -> None:
     result = protect(prepare(g, w))
     assert result.outcome(a).protected and result.outcome(b).protected
     assert result.protected == {a: "plain", b: "[NAME]"}
+
+
+def _check(text: str, assess: Assessor) -> Any:
+    return assess(NAME not in text)
+
+
+def test_evidence_on_a_nested_arm_candidate_does_not_cover_the_source() -> None:
+    """A verifier that saw the inner arm's redacted text does not qualify the source text the outer branch passes
+    on (``outputs=()``)."""
+    g, (a,) = graph(f"{NAME} wrote this")
+    redact = Operation("redact", lambda text: text.replace(NAME, "[NAME]"))
+    v = Operation.verifier("v", _check, checks=("v",), subject=("text",))
+    inner = Branch(
+        "inner",
+        Operation("ipick", lambda text: "i1", outputs={"arm": "arm"}),
+        {"i1": Workflow("i1", (redact,)), "i2": Workflow("i2", ())},
+    )
+    outer = Branch(
+        "outer",
+        Operation("opick", lambda text: "a1", outputs={"arm": "arm"}),
+        {"a1": Workflow("a1", (inner, v)), "a2": Workflow("a2", ())},
+        outputs=(),
+    )
+    result = protect(prepare(g, Workflow("w", (outer,), requires=("v",))))
+    assert result.protected == {}
+    assert [r.code for r in result.outcome(a).reasons] == ["missing"]
+
+
+def test_multiport_subject_resolves_each_port_on_the_path() -> None:
+    """A second subject port that derives from an arm-local candidate does not make the verdict about the source."""
+    g, (a,) = graph(f"{NAME} wrote this")
+    redact = Operation("redact", lambda text: text.replace(NAME, "[NAME]"))
+    n1 = Operation("n1", lambda text: text, outputs={"note": "text"})
+    n2 = Operation("n2", lambda text: text, outputs={"note": "text"})
+
+    def check(text: str, note: str, assess: Assessor) -> Any:
+        return assess(NAME not in note)
+
+    v = Operation.verifier(
+        "v",
+        check,
+        inputs={"text": "text", "note": "text", "assess": "assessor"},
+        checks=("v",),
+        subject=("text", "note"),
+    )
+    b = Branch(
+        "b",
+        Operation("pick", lambda text: "a1", outputs={"arm": "arm"}),
+        {"a1": Workflow("a1", (redact, n1)), "a2": Workflow("a2", (n2,))},
+        outputs=("note",),
+    )
+    result = protect(prepare(g, Workflow("w", (b, v), requires=("v",))))
+    assert result.protected == {}
+    assert [r.code for r in result.outcome(a).reasons] == ["missing"]
