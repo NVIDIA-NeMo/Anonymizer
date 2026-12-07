@@ -201,46 +201,74 @@ def test_evidence_at_iteration_zero_does_not_cover_a_skipped_bound() -> None:
     assert calls.count("clean") == 1
 
 
+def _requests(result: Any) -> dict[tuple[str, int], int | None]:
+    """Observed requests per (operation, iteration) entry."""
+    names = result.prepared.names
+    return {(names[e.node], result.prepared._iterations[e.node]): e.observed_requests for e in result.state.entries}
+
+
 def test_changing_only_decide_changes_routing() -> None:
-    """Swap the eligibility rule and hold the evaluator fixed: routing changes, the evaluator's requests and
-    findings at the first evaluation are identical."""
+    """Swap the eligibility rule and hold the evaluator fixed: routing changes, and the shared evaluation's
+    per-operation requests and findings are identical."""
     runs = []
     for rule in (None, lambda f: "pass"):
         calls = Calls()
         g, (a,) = graph("Alice")
         result = protect(prepare(g, loop(calls, 2, rule=rule)))
-        first = [x for x in result.attempts if x.operation == "fix/0/find"]
-        runs.append((result, a, calls, first, result.value(a, "findings", producer="fix/0/find")))
-    (r1, a1, c1, f1, v1), (r2, a2, c2, f2, v2) = runs
+        runs.append((result, a, calls))
+    (r1, a1, c1), (r2, a2, c2) = runs
     assert r1.iterations(a1) == {"fix": 1} and r2.iterations(a2) == {"fix": 0}
-    assert [(x.operation, x.status, x.iteration) for x in f1] == [(x.operation, x.status, x.iteration) for x in f2]
-    assert v1 == v2 == ("Alice",)
-    assert [c for c in c1.log if c[0] == "find"][:1] == [c for c in c2.log if c[0] == "find"][:1]
-    assert r1.summary().observed[-1][1].value != r2.summary().observed[-1][1].value  # the repair's own work
+    shared = [("fix/0/find", 0), ("fix/0/clean", 0)]
+    q1, q2 = _requests(r1), _requests(r2)
+    assert [q1[k] for k in shared] == [q2[k] for k in shared] == [1, None]
+    assert r1.value(a1, "findings", producer="fix/0/find") == r2.value(a2, "findings", producer="fix/0/find")
+    assert r1.value(a1, "findings", producer="fix/0/find") == ("Alice",)
+    assert ("fix/1/find", 1) in q1 and ("fix/1/find", 1) not in q2
 
 
 def test_replacing_one_evaluate_operation_keeps_the_others() -> None:
-    """Inside a nested evaluate, replace one operation and hold the rest: the others' attempts and requests are
-    identical."""
+    """Inside a nested evaluate, replace the scorer and hold the rest: its value reaches the operation that reads
+    it, and the other operations' attempts, requests and findings are identical."""
+    merged: list[list[str]] = []
 
     def scorer(name: str, out: str) -> Operation:
-        return Operation(name, lambda text: out, outputs={"score": "text"})
+        def fn(text: str) -> str:
+            report_requests(3)
+            return out
+
+        return Operation(name, fn, outputs={"score": "text"}, requests=Requests.exact(3))
+
+    def merge(log: list[str]) -> Operation:
+        def fn(hits: tuple[str, ...], score: str) -> tuple[str, ...]:
+            log.append(score)
+            report_requests(1)
+            return hits
+
+        return Operation(
+            "merge",
+            fn,
+            inputs={"hits": FINDINGS, "score": "text"},
+            outputs={"findings": FINDINGS},
+            requests=Requests.exact(1),
+        )
+
+    def hits(calls: Calls) -> Operation:
+        op = find(calls)
+        return Operation("hits", op.fn, outputs={"hits": FINDINGS}, requests=op.requests)
 
     runs = []
     for score in (scorer("score", "a"), scorer("score2", "b")):
         calls = Calls()
+        log: list[str] = []
+        merged.append(log)
         g, (a,) = graph("Alice")
-        ev = Workflow("ev", (find(calls), score, clean(calls)))
+        ev = Workflow("ev", (hits(calls), score, merge(log), clean(calls)))
         result = protect(prepare(g, loop(calls, 2, evaluate=ev)))
-        kept = [
-            (x.operation, x.status, x.iteration)
-            for x in result.attempts
-            if not x.operation.endswith(("score", "score2"))
-        ]
-        runs.append((kept, calls.log, tuple(result.protected.values())))
-    assert runs[0][0] == runs[1][0]
-    assert runs[0][1] == runs[1][1]
-    assert runs[0][2] == runs[1][2]
+        others = {k: v for k, v in _requests(result).items() if "score" not in k[0]}
+        attempts = [(x.operation, x.status, x.iteration) for x in result.attempts if "score" not in x.operation]
+        runs.append((others, attempts, calls.log, tuple(result.protected.values())))
+    assert merged == [["a", "a"], ["b", "b"]]  # the replaced operation's output is read
+    assert runs[0] == runs[1]
 
 
 def test_phase_scoped_body_runs_once_per_iteration_over_reaching_targets() -> None:
@@ -283,3 +311,18 @@ def test_evaluate_ports_other_than_findings_stay_inside_the_loop() -> None:
     r = Repair("fix", Workflow("body", (redact_one(calls),)), ev, decide(calls), 2)
     g, _ = graph("Alice")
     assert rejected(lambda: prepare(g, Workflow("w", (r, reader), requires=("clean",)))) == "unbound_port"
+
+
+def test_body_must_output_text() -> None:
+    calls = Calls()
+    note = Operation("note", lambda text: "n", outputs={"note": "text"})
+    assert rejected(lambda: Repair("r", Workflow("b", (note,)), find(calls), decide(calls), 1)) == "invalid_repair"
+
+
+def test_bound_nodes_need_no_capability() -> None:
+    calls = Calls()
+    g, (a,) = graph("Alice")
+    w = loop(calls, 1)
+    named = tuple(n for n in prepare(g, w).names if not n.endswith("/bound"))
+    result = protect(prepare(g, w, capabilities=named))
+    assert result.protected == {a: "[X]"}

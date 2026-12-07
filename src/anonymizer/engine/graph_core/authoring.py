@@ -707,11 +707,19 @@ class Repair:
             raise GraphRejection("invalid_repair", f"{self.name}: decide outputs must be {{'arm': {ARM!r}}}")
         if not isinstance(self.findings, str) or not self.findings:
             raise GraphRejection("invalid_repair", f"{self.name}: findings must name a port")
+        # Without a new candidate every round would evaluate the same one, and earlier verdicts would count for it.
+        if not any("text" in op.outputs for _, op in self.body.flatten()):
+            raise GraphRejection("invalid_repair", f"{self.name}: body must output 'text'")
 
     def bound(self, iteration: int) -> Operation:
         """The node of ``iteration`` that supplies ``remaining``."""
         left = self.max_iterations - iteration
-        return Operation("bound", lambda: left, inputs={}, outputs={"remaining": COUNT})
+
+        def remaining() -> int:
+            return left
+
+        setattr(remaining, "_repair_bound", True)  # admitted without being named in capabilities
+        return Operation("bound", remaining, inputs={}, outputs={"remaining": COUNT})
 
     def flatten(self, prefix: str = "") -> tuple[tuple[str, Operation], ...]:
         out: list[tuple[str, Operation]] = []

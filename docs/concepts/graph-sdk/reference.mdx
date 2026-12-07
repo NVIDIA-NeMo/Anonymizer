@@ -140,7 +140,8 @@ each target's candidate and repairs it until `decide` passes it or the bound is 
   (kind `count`: the repairs left after this one), and its new `text` is evaluated again.
 - `evaluate` runs at most `max_iterations + 1` times (once at a limit of 0); `body` and `decide` at most
   `max_iterations` times. No decision is asked after the last evaluation.
-- After the loop, `text` and `findings` are the last evaluated candidate's. A verifier counts only for the candidate
+- After the loop, `text` and `findings` are the last evaluated candidate's, and nothing else any round produces is
+  bound (a later reader of another `evaluate` output is `unbound_port`). A verifier counts only for the candidate
   it read, so that candidate qualifies on its own iteration's evidence; a verdict returned from another iteration is
   `stale_assessment`. Reaching the bound never withholds anything by itself: release comes from the required checks.
 - The loop is expanded before anything runs, one round per iteration on `Branch`: operation names are
@@ -148,7 +149,10 @@ each target's candidate and repairs it until `decide` passes it or the bound is 
   `capabilities` and `request_budget` see the worst case at `prepare`: `max_iterations` bodies and decisions and
   `max_iterations + 1` evaluations per target. A phase-scoped operation in `body` or `evaluate` is called once per
   iteration over the targets that reach it, in target order.
-- `invalid_repair`: `max_iterations` not an `int` of at least 0, `body` not a `Workflow`, `evaluate` neither an
+- `body` and `evaluate` operations share the names `<repair>/<i>/<operation>`, so two with one name, or one named
+  `bound`, are rejected (`duplicate_operation_name`). `capabilities=` must list every expanded name except the
+  `bound` nodes, which run no caller code and are always admitted.
+- `invalid_repair`: `max_iterations` not an `int` of at least 0, `body` not a `Workflow` or without an operation that outputs `text`, `evaluate` neither an
   operation nor a `Workflow`, `decide` without outputs `{"arm": "arm"}`, or an empty `findings`.
 
 **`Operation.verifier(name, fn, inputs=None, requests=Requests(), checks=(), subject=())`**: an operation with
