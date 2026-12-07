@@ -17,7 +17,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from itertools import islice
-from types import MappingProxyType
 from typing import Any, Literal, SupportsIndex, cast
 
 from anonymizer.engine.graph_core import kernel as k
@@ -89,8 +88,6 @@ class PreparedProtection:
     covering_verifiers: frozenset[int]
     capabilities: frozenset[str] = frozenset()
     final_text: int | None = None
-    # Per final candidate a target's path can end on (-1: the source text), the verifiers about that candidate.
-    covering_by_final: Mapping[int, frozenset[int]] = field(default_factory=lambda: MappingProxyType({}), repr=False)
     seal: str = field(default="", repr=False)
     session_mode: SessionMode = SessionMode()
     partial_release: bool = False
@@ -204,7 +201,6 @@ def _prepare(
         covering,
         admitted,
         final_text,
-        covering_by_final=MappingProxyType(by_final),
         session_mode=mode,
         partial_release=partial_release,
     )
@@ -245,8 +241,8 @@ def _covering(
 
     A candidate version is the index of the operation whose ``text`` output it is, or -1 for the source text. The
     seeds ``text``, ``source``, ``mentions`` and ``target`` derive from the source text; ``context``, ``session``,
-    ``identities``, ``record`` and ``assess`` from none. A port after a branch derives from what each arm passes on;
-    a verifier counts for a target only when it ran on that target's path.
+    ``identities``, ``record`` and ``assess`` from none. A port after a branch derives from what any arm passes on:
+    this is admission's view over every path, and ``_covers`` decides for the path a target took.
     Interim rule: every output of a text-producing operation derives from the version it emits, so evidence it
     returns beside its text counts as about that text. Any other operation's outputs derive from all its inputs.
     """
@@ -722,6 +718,30 @@ def _final_node(p: PreparedProtection, row: k.Row) -> int | None:
     return None if source is None else -1 if source.node is None else source.node
 
 
+_NO_CANDIDATE_SEEDS = frozenset({"context", "session", "identities", "record", "assess"})
+
+
+def _derives(p: PreparedProtection, row: k.Row, source: k.Source | k.Choice) -> frozenset[int]:
+    """The candidate versions ``source`` derives from on ``row``'s own path (the rule of ``_covering``)."""
+    found = k.resolve(row, source)
+    if found is None:
+        return frozenset()
+    if found.node is None:
+        return frozenset() if found.port in _NO_CANDIDATE_SEEDS else frozenset({-1})
+    if "text" in p.plan.nodes[found.node].outputs:
+        return frozenset({found.node})
+    return frozenset().union(*(_derives(p, row, s) for s in p.plan.sources[found.node].values()))
+
+
+def _covers(p: PreparedProtection, row: k.Row, verifier: int, final: int, subject: tuple[str, ...]) -> bool:
+    """Whether every subject port of ``verifier``, resolved on the arms ``row`` took, derives from ``final``.
+
+    Admission's coverage is a union over every path; this is the check for the path the target actually took.
+    """
+    sources = p.plan.sources[verifier]
+    return bool(subject) and all(final in _derives(p, row, sources[port]) for port in subject)
+
+
 def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
     token = k.current_token()
     cancelled = (lambda: token.cancelled) if token is not None else (lambda: False)
@@ -918,6 +938,7 @@ def _reconcile(
     requires = p.workflow.requires
     checks_of = [[c for c in op.checks if c in requires] for _, op in p.workflow.flatten()]
     advisory_of = [[c for c in op.checks if c not in requires] for _, op in p.workflow.flatten()]
+    subject_of = [op.subject for _, op in p.workflow.flatten()]
     advice: list[tuple[Advisory, ...]] = []
     consistent = True
     verdicts: list[tuple[Terminal, Qualification, list[Reason]]] = []
@@ -937,7 +958,9 @@ def _reconcile(
         assessments = [v for out in row.outputs.values() for v in out.values() if isinstance(v, Assessment)]
         consistent = consistent and all(a.target == d for a in assessments)
         final = _final_node(p, row)
-        verifiers = sorted(p.covering_by_final.get(final, ())) if final is not None else []
+        verifiers = [
+            i for i in sorted(p.covering_verifiers) if final is not None and _covers(p, row, i, final, subject_of[i])
+        ]
         found: list[Advisory] = []
         for i in verifiers:
             a = row.outputs.get(i, {}).get("assessment")
