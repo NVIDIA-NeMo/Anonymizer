@@ -43,7 +43,6 @@ def _judge(cls: type[_ReplaceJudgeWorkflow]) -> _ReplaceJudgeWorkflow:
     return cls(adapter=cast(_JudgeAdapter, object()))
 
 
-@pytest.mark.xfail(strict=True, reason="judges read the whole map, applied or not")
 @pytest.mark.parametrize("cls", _JUDGES)
 def test_judges_read_only_the_pairs_replace_applied(cls: type[_ReplaceJudgeWorkflow]) -> None:
     frame = pd.DataFrame({COL_TEXT: [_TEXT], COL_FINAL_ENTITIES: [_ENTITIES], COL_REPLACEMENT_MAP: [_MAP]})
@@ -57,7 +56,6 @@ def test_judges_read_every_pair_without_text_and_entities(cls: type[_ReplaceJudg
     assert len(pairs) == 5
 
 
-@pytest.mark.xfail(strict=True, reason="judges read the whole map, applied or not")
 def test_a_row_whose_pairs_were_not_applied_passes_through() -> None:
     entities = {"entities": [{"value": "Bob", "label": "first_name", "start_position": 16, "end_position": 19}]}
     unapplied = {"replacements": [{"original": "Carol", "label": "first_name", "synthetic": "Dana"}]}
