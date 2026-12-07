@@ -549,16 +549,17 @@ and the number of rows, never the message. v0.6.0 logged these at DEBUG.
 attribute fidelity judges read every pair in the replacement map, including a pair whose entity is nested in another
 (Replace replaces the outer span) or whose original is at no entity span. Those pairs were never applied, so the judges
 scored text the output does not contain. Now each judge reads only the pairs Replace applied to the row; a row left
-with none (fewer than two for relational consistency) passes without a judge call.
+with none (fewer than two for relational consistency) passes without a judge call. A row with no entity spans
+(an older or hand-built trace) still reads the whole map.
 - What to do: nothing. Expect judge scores to change only for rows whose map holds such pairs.
-- Changed in: M5.
+- Changed in: #TBD.
 
 **The record display highlights whole words only in its map fallback.** When a Replace row's entities do not place
 the substitutes, `display_record()` finds the map's values in the texts. It matched by substring, so "Al" was
 highlighted inside "Also" and "Tom" inside "Tomorrow". Now originals are found as whole words with case and accents
 folded, and substitutes as whole words spelled as inserted, by the package's matching rule.
 - What to do: nothing. Display only; results and scores do not change.
-- Changed in: M5.
+- Changed in: #TBD.
 
 ### Results
 
@@ -781,7 +782,7 @@ variant of the value now counts ("acme" for `Acme`), and a value followed by a c
 no longer counts ("राम" inside "रामायण").
 - What to do: expect different leak counts in measurement records; compare runs from before and after this change
   with care.
-- Changed in: M5.
+- Changed in: #TBD.
 
 **The CLI shows a traceback for a graph rejection.** A `GraphRejection` raised during a CLI command is not turned into
 an `Error: ...` line. It ends the command with its traceback, as a wiring fault.
