@@ -7,18 +7,15 @@ import logging
 from datetime import datetime
 from typing import ClassVar, cast
 
-import pandas as pd
 from pydantic import BaseModel, Field, model_validator
 
 from anonymizer.engine.constants import (
     COL_ATTRIBUTE_FIDELITY_INVALID_ENTITIES,
     COL_ATTRIBUTE_FIDELITY_JUDGE,
     COL_ATTRIBUTE_FIDELITY_VALID,
-    COL_REPLACEMENT_MAP,
 )
-from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
+from anonymizer.engine.evaluation.replace.replace_judge import _ReplaceJudgeWorkflow
 from anonymizer.engine.prompt_utils import substitute_placeholders
-from anonymizer.engine.schemas import EntityReplacementMapSchema
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeKind
 
 logger = logging.getLogger("anonymizer.evaluation.replace.attribute_fidelity_judge")
@@ -192,24 +189,11 @@ outside the JSON object. Your entire response must be a single valid JSON object
 
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _replacements_for_judge(raw_map: object) -> list[dict[str, str]]:
-    """Flatten COL_REPLACEMENT_MAP into Jinja-friendly dicts."""
-    return [
-        {"original": r.original, "label": r.label, "synthetic": r.synthetic}
-        for r in EntityReplacementMapSchema.from_raw(raw_map, on_invalid="drop")
-    ]
-
-
-# ---------------------------------------------------------------------------
 # Workflow
 # ---------------------------------------------------------------------------
 
 
-class AttributeFidelityJudgeWorkflow(_BaseJudgeWorkflow):
+class AttributeFidelityJudgeWorkflow(_ReplaceJudgeWorkflow):
     """LLM-as-judge evaluator that checks per-entity attribute preservation.
 
     Runs after Substitute generates the replacement map. Output columns:
@@ -227,15 +211,8 @@ class AttributeFidelityJudgeWorkflow(_BaseJudgeWorkflow):
     VERDICT_FIELD: ClassVar[str] = "all_valid"
     DEFAULT_PAYLOAD: ClassVar[dict] = {"all_valid": True, "entities": []}
     MODEL_ROLE: ClassVar[str] = "replace_attribute_fidelity_judge"
+    PAIRS_COL: ClassVar[str] = _REPLACEMENTS_FOR_JUDGE_COL
     WORKFLOW_NAME: ClassVar[str] = "replace-attribute-fidelity-judge"
-
-    def prepare(self, dataframe: pd.DataFrame) -> pd.DataFrame:
-        working_df = dataframe.copy()
-        working_df[_REPLACEMENTS_FOR_JUDGE_COL] = working_df[COL_REPLACEMENT_MAP].apply(_replacements_for_judge)
-        return working_df
-
-    def _passthrough_mask(self, dataframe: pd.DataFrame) -> pd.Series:
-        return dataframe[_REPLACEMENTS_FOR_JUDGE_COL].apply(lambda items: items is None or len(items) == 0)
 
     @classmethod
     def _build_prompt(cls) -> str:

@@ -11,15 +11,13 @@ import pandas as pd
 from pydantic import BaseModel, Field, model_validator
 
 from anonymizer.engine.constants import (
-    COL_REPLACEMENT_MAP,
     COL_TYPE_FIDELITY_INVALID_REPLACEMENTS,
     COL_TYPE_FIDELITY_JUDGE,
     COL_TYPE_FIDELITY_VALID,
     ENTITY_LABEL_EXAMPLES,
 )
-from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
+from anonymizer.engine.evaluation.replace.replace_judge import _ReplaceJudgeWorkflow
 from anonymizer.engine.prompt_utils import substitute_placeholders
-from anonymizer.engine.schemas import EntityReplacementMapSchema
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeKind
 
 logger = logging.getLogger("anonymizer.evaluation.replace.type_fidelity_judge")
@@ -245,19 +243,6 @@ _EXAMPLE_LOOKUP: dict[str, str] = {
 }
 
 
-def _replacements_for_judge(raw_map: object) -> list[dict[str, str]]:
-    """Flatten COL_REPLACEMENT_MAP into Jinja-friendly dicts.
-
-    Accepts the dict-wrapper form ``{"replacements": [...]}``, an
-    ``EntityReplacementMapSchema`` instance, or a JSON string. Returns an
-    empty list for anything malformed.
-    """
-    return [
-        {"original": r.original, "label": r.label, "synthetic": r.synthetic}
-        for r in EntityReplacementMapSchema.from_raw(raw_map, on_invalid="drop")
-    ]
-
-
 def _label_examples_for_judge(replacements: list[dict[str, str]]) -> str:
     """Build a JSON map of {label: example_hint} for labels present in this row."""
     labels = {entry["label"] for entry in replacements if entry.get("label")}
@@ -272,7 +257,7 @@ def _label_examples_for_judge(replacements: list[dict[str, str]]) -> str:
 # ---------------------------------------------------------------------------
 
 
-class TypeFidelityJudgeWorkflow(_BaseJudgeWorkflow):
+class TypeFidelityJudgeWorkflow(_ReplaceJudgeWorkflow):
     """LLM-as-judge evaluator that flags replacements failing type fidelity.
 
     Runs after Substitute generates the replacement map. Output columns:
@@ -289,17 +274,13 @@ class TypeFidelityJudgeWorkflow(_BaseJudgeWorkflow):
     VERDICT_FIELD: ClassVar[str] = "all_valid"
     DEFAULT_PAYLOAD: ClassVar[dict] = {"all_valid": True, "invalid_replacements": []}
     MODEL_ROLE: ClassVar[str] = "replace_type_fidelity_judge"
+    PAIRS_COL: ClassVar[str] = _REPLACEMENTS_FOR_JUDGE_COL
     WORKFLOW_NAME: ClassVar[str] = "replace-type-fidelity-judge"
 
     def prepare(self, dataframe: pd.DataFrame) -> pd.DataFrame:
-        working_df = dataframe.copy()
-        replacements_per_row = working_df[COL_REPLACEMENT_MAP].apply(_replacements_for_judge)
-        working_df[_REPLACEMENTS_FOR_JUDGE_COL] = replacements_per_row
-        working_df[_EXAMPLES_FOR_JUDGE_COL] = replacements_per_row.apply(_label_examples_for_judge)
+        working_df = super().prepare(dataframe)
+        working_df[_EXAMPLES_FOR_JUDGE_COL] = working_df[_REPLACEMENTS_FOR_JUDGE_COL].apply(_label_examples_for_judge)
         return working_df
-
-    def _passthrough_mask(self, dataframe: pd.DataFrame) -> pd.Series:
-        return dataframe[_REPLACEMENTS_FOR_JUDGE_COL].apply(lambda items: items is None or len(items) == 0)
 
     @classmethod
     def _build_prompt(cls) -> str:
