@@ -160,9 +160,10 @@ comparisons, `repr()` and serialized output are unchanged.
 **The augmenter asks for schema-constrained output.** On OpenAI-compatible providers, augmenter requests send the
 response JSON schema as `response_format`. If the provider rejects the field, the request is retried once without it.
 A malformed augmenter response is retried under the run's restart and correction limits instead of dropping the record.
-- What to do: nothing for most providers. To turn the schema off, set `response_format` in the model's or provider's
-  `extra_body`.
-- Changed in: #319, #422.
+The prompt still asks for a fenced reply; without that line, gemma-4-31B looped until `max_tokens` under the schema.
+- What to do: nothing for most providers. To turn the schema off for one model, for example one that loops or mangles
+  its output under it, set `response_format: {type: text}` in that model's `extra_body`.
+- Changed in: #319, #422, #472.
 
 **A runaway augmenter reply fails its record sooner.** An augmenter reply longer than 8 characters per token of the
 model's `max_tokens` (131,072 characters when `max_tokens` is unset), or one holding a run of more than 4,096 spaces,

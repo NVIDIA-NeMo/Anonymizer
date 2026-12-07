@@ -99,21 +99,11 @@ def _sent_schema() -> dict[str, Any]:
 
 
 _RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmentedEntitiesSchema", "schema": _sent_schema()}}
-_FENCE_INSTRUCTION = "* Your JSON response must be returned within a Markdown, ```json code fence.\n"
 _REJECTION_ERRORS = (ModelBadRequestError, ModelUnsupportedParamsError, ModelUnprocessableEntityError)
 _REJECTION_MARKERS = ("response_format", "json_schema", "guided", "grammar")
-
-
-class _ConstrainedRecipe(PydanticResponseRecipe):
-    """The augmenter recipe without the fence instruction, for schema-constrained requests."""
-
-    @property
-    def task_instructions(self) -> str:
-        return super().task_instructions.replace(_FENCE_INSTRUCTION, "", 1)
-
-
-_PLAIN_RECIPE = PydanticResponseRecipe(data_type=AugmentedEntitiesSchema)
-_CONSTRAINED_RECIPE = _ConstrainedRecipe(data_type=AugmentedEntitiesSchema)
+# Constrained requests keep DataDesigner's fence instruction. A grammar cannot emit the fence, and without the
+# instruction gemma-4-31B wrote compact JSON and looped until max_tokens on 23 of 30 calls (0 of 30 with it).
+_RECIPE = PydanticResponseRecipe(data_type=AugmentedEntitiesSchema)
 
 
 @dataclass
@@ -133,6 +123,8 @@ class _ResponseFormatSwitch:
         self.fell_back = True
 
     def mode_for_reply(self, trace: Any) -> ResponseFormatMode:
+        """``ignored`` when the reply is fenced: the prompt asks for a fence, but a backend that applies the schema
+        cannot emit one, so only a backend that ignores ``response_format`` follows that instruction."""
         if not _reply_is_fenced(trace):
             return "sent"
         if not self.warned_ignored:
@@ -281,12 +273,12 @@ async def _agenerate(facade: Any, request: dict[str, Any]) -> tuple[Any, Any]:
 def _call(
     facade: Any, switch: _ResponseFormatSwitch | None, *, prompt: str, system_prompt: str | None, **kwargs: Any
 ) -> tuple[AugmentedEntitiesSchema, ResponseFormatMode]:
-    plain = _request(recipe=_PLAIN_RECIPE, prompt=prompt, system_prompt=system_prompt, **kwargs)
+    plain = _request(recipe=_RECIPE, prompt=prompt, system_prompt=system_prompt, **kwargs)
     if switch is None or not switch.send:
         output, _trace = _generate(facade, plain)
         return output, "fallback" if switch is not None and switch.fell_back else "unconstrained"
     constrained = _request(
-        recipe=_CONSTRAINED_RECIPE,
+        recipe=_RECIPE,
         prompt=prompt,
         system_prompt=system_prompt,
         response_format=_RESPONSE_FORMAT,
@@ -313,12 +305,12 @@ def _call(
 async def _call_async(
     facade: Any, switch: _ResponseFormatSwitch | None, *, prompt: str, system_prompt: str | None, **kwargs: Any
 ) -> tuple[AugmentedEntitiesSchema, ResponseFormatMode]:
-    plain = _request(recipe=_PLAIN_RECIPE, prompt=prompt, system_prompt=system_prompt, **kwargs)
+    plain = _request(recipe=_RECIPE, prompt=prompt, system_prompt=system_prompt, **kwargs)
     if switch is None or not switch.send:
         output, _trace = await _agenerate(facade, plain)
         return output, "fallback" if switch is not None and switch.fell_back else "unconstrained"
     constrained = _request(
-        recipe=_CONSTRAINED_RECIPE,
+        recipe=_RECIPE,
         prompt=prompt,
         system_prompt=system_prompt,
         response_format=_RESPONSE_FORMAT,

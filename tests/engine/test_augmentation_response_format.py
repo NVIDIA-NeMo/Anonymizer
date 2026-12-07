@@ -167,7 +167,8 @@ def test_user_extra_body_response_format_turns_ours_off(
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_fence_instruction_is_dropped_only_when_the_schema_is_sent(use_async: bool) -> None:
+def test_constrained_request_keeps_the_fence_instruction(use_async: bool) -> None:
+    # Dropping the fence line under the schema made gemma-4-31B loop until max_tokens on 23 of 30 calls; with it, 0 of 30.
     plain_recipe = PydanticResponseRecipe(data_type=AugmentedEntitiesSchema)
     today = plain_recipe.apply_recipe_to_user_prompt(f"Source: {_TEXT}")
     assert _FENCE_LINE in today
@@ -177,9 +178,10 @@ def test_fence_instruction_is_dropped_only_when_the_schema_is_sent(use_async: bo
     _augment(sent, _openai(), use_async=use_async)
     _augment(not_sent, build_response_format_switch(provider_type="anthropic", extra_bodies=()), use_async=use_async)
 
-    assert sent.calls[0]["prompt"] == today.replace(_FENCE_LINE, "")
-    assert not_sent.calls[0]["prompt"] == today
+    assert sent.calls[0]["response_format"] == _RESPONSE_FORMAT
+    assert "response_format" not in not_sent.calls[0]
     for call in (sent.calls[0], not_sent.calls[0]):
+        assert call["prompt"] == today
         assert call["system_prompt"] == plain_recipe.apply_recipe_to_system_prompt("Augmentation rules")
 
 
@@ -355,6 +357,7 @@ def test_side_column_records_the_mode_through_a_real_run(
     assert result.dataframe[COL_AUGMENTED_ENTITIES].iloc[0]["entities"][0]["value"] == "Alice"
     assert len(bodies) == expected_requests
     assert bodies[0]["response_format"] == _RESPONSE_FORMAT
+    assert _FENCE_LINE.strip() in str(bodies[0]["messages"][-1]["content"])
     assert all("response_format" not in body for body in bodies[1:])
 
 
