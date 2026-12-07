@@ -15,5 +15,5 @@ def value_key(value: str) -> str:
 
 
 def label_key(label: str) -> str:
-    """The identity of an entity label: stripped and casefolded."""
+    """The identity of an entity label or a config field name: stripped and casefolded."""
     return label.strip().casefold()

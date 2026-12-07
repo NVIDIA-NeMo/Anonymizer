@@ -17,10 +17,8 @@ from anonymizer.config.replace_strategies import Hash
 _SRC = Path(anonymizer.__file__).parent
 
 # ``.casefold()`` calls allowed outside ``folds.py``, per file: the matching pipeline's casefolded view and needle,
-# the coverage judge's tokenizer, the placeholder parser, the detector-span check, and Hash's check for a mis-cased
-# ``key`` field name, which folds a field name rather than a value or a label.
+# the coverage judge's tokenizer, the placeholder parser and the detector-span check.
 _ALLOWED_CASEFOLDS = {
-    "config/replace_strategies.py": 1,
     "engine/value_matching.py": 2,
     "engine/evaluation/entity_coverage_judge.py": 1,
     "engine/replace/llm_replace_workflow.py": 4,
