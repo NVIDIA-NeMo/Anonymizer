@@ -639,7 +639,8 @@ class Branch:
     that target; their operations are ``skipped``. Each arm reads what was bound before the branch. What an arm
     produces stays inside it, except the ports named in ``outputs``: after the branch they read the selected arm's
     latest value, or the value from before the branch when that arm does not produce one (an empty arm keeps it).
-    Operation names are ``<branch>/<select>`` and ``<branch>/<arm key>/<operation>``.
+    Operation names are ``<branch>/<select>`` and ``<branch>/<arm key>/<operation>``. ``arms`` is a mapping, or a
+    tuple of ``(key, workflow)`` pairs; keys are non-empty, distinct and contain no ``/`` (``invalid_branch``).
     """
 
     name: str
@@ -650,8 +651,12 @@ class Branch:
     def __post_init__(self) -> None:
         _reject_bare_string("outputs", self.outputs, "port names")
         arms = tuple(self.arms.items()) if isinstance(self.arms, Mapping) else tuple(self.arms)
-        if not arms or not all(isinstance(k, str) and isinstance(w, Workflow) for k, w in arms):
-            raise GraphRejection("invalid_branch", f"{self.name}: arms must map keys to workflows")
+        if not arms or not all(isinstance(k, str) and k and "/" not in k and isinstance(w, Workflow) for k, w in arms):
+            raise GraphRejection(
+                "invalid_branch", f"{self.name}: arms must map non-empty keys without '/' to workflows"
+            )
+        if len({k for k, _ in arms}) != len(arms):
+            raise GraphRejection("invalid_branch", f"{self.name}: duplicate arm key")
         if dict(self.select.outputs) != {"arm": ARM}:
             raise GraphRejection("invalid_branch", f"{self.name}: select outputs must be {{'arm': {ARM!r}}}")
         object.__setattr__(self, "arms", arms)

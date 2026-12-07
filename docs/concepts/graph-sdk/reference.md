@@ -107,16 +107,22 @@ delivered.
 **`Branch(name, select, arms, outputs=("text",))`**: a step of a `Workflow` that sends each target down one arm.
 
 - `select` is an operation with outputs `{"arm": "arm"}`. It returns the key of the arm the target takes; a value that
-  is not one of the keys fails the target as `no_eligible_path`.
-- `arms` maps each key to a `Workflow` (it may be empty). The other arms' operations are `skipped` for that target.
+  is not one of the keys, including one that is not a string, fails the target as `no_eligible_path`.
+- `arms` maps each key to a `Workflow` (it may be empty); a tuple of `(key, workflow)` pairs is accepted too. Keys
+  are non-empty, distinct and contain no `/`. The other arms' operations are `skipped` for that target.
 - An arm reads what was bound before the branch. What it produces stays inside it, except the ports in `outputs`:
   after the branch they read the selected arm's latest value, or the value from before the branch when the arm does
   not produce one.
-- Operation names are `<branch>/<select>` and `<branch>/<key>/<operation>`. A target waits only for the operations
-  on its own path; a phase-scoped operation is called once over every target that reaches it.
+- Operation names are `<branch>/<select>` and `<branch>/<key>/<operation>`. A target becomes ready for an operation
+  once the operations on its own path before it have settled. `protect` still dispatches in declared operation order
+  (each operation over every target ready for it), so a target does not run ahead of the others; a target-major
+  schedule is not offered yet. A phase-scoped operation is called once over every target that reaches it.
+- A verifier counts for a target only when each of its `subject` ports, read on the arms that target took, derives
+  from that target's final candidate.
 - Each requirement must be answerable on every path's final candidate (`required_check_not_final`). The planned
   request count adds every arm and becomes an upper bound.
-- `invalid_branch`: no arms, an arm that is not a `Workflow`, or `select` outputs other than `{"arm": "arm"}`.
+- `invalid_branch`: no arms; an arm that is not a `Workflow`; an empty, repeated or `/`-containing key; or `select`
+  outputs other than `{"arm": "arm"}`.
   `branch_output_unbound`: a port in `outputs` that some arm leaves unbound, or that arms give different kinds.
 
 **`Operation.verifier(name, fn, inputs=None, requests=Requests(), checks=(), subject=())`**: an operation with
@@ -297,7 +303,7 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 | `consistent` | `False` when a verifier returned an assessment for another target or none |
 | `protected` | `dict[Datum, str]` of released targets to final candidates; the original text when no step outputs `text` |
 | `content()` | `((target, final candidate or None), ...)`; `None` when the last step on the target's path that outputs `text` produced nothing for the target, and an earlier candidate is never substituted; no protection claim |
-| `value(target, port="text", producer=None)` | The latest value of `port`, or the value from the step named `producer`; `None` if never produced or when no step is named `producer`. A raw read: an `assessment` read this way may be one that did not count |
+| `value(target, port="text", producer=None)` | The latest value of `port`, or the value from the step named `producer`; `None` if never produced or when no step is named `producer`. A raw read: an `assessment` read this way may be one that did not count, and without `producer` the latest `text` can differ from the final candidate `producer()` names (for example a branch that does not pass `text` on) |
 | `compose(parts)` | Final candidates of `parts` joined in the given order |
 | `reconstruct(parts, source)` | Final candidates joined in the order of the positions `source` maps them to |
 | `assemble_regions(source, regions)` | `source` with each `(start, end, target)` range replaced by that target's final candidate |
@@ -329,7 +335,7 @@ is the verifier's stated reason for `failed` and `could_not_assess`, and empty o
 | `stale_assessment` | A required check's assessment was not made by the `assess` the call that returned it received (kept from an earlier run, made by another verifier or for another check, or built directly). |
 | `raised` | A step raised, or a phase-scoped step returned an exception for this target. |
 | `missing_output` | A phase-scoped step returned `None` for this target. |
-| `no_eligible_path` | A branch selector returned a value that names none of its arms. |
+| `no_eligible_path` | A branch selector returned a value that names none of its arms (or is not a string). |
 | `invalid_output` | A step returned a value of the wrong kind or port names, or a detector returned an entry that is not a `Mention`. |
 | `mention_not_on_target`, `mention_out_of_range`, `mention_slice_mismatch`, `mention_unlabelled`, `overlapping_output_ownership` | Mentions a step returned broke a mention rule. |
 | `over_limit` | Mentions returned in one call passed `Limits.max_mentions`. |
@@ -456,7 +462,7 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `final_text_not_text` | The last `text` output has a kind other than `text`. |
 | `verifier_subject_invalid` | A verifier with `checks` but no `subject`; a subject port that is not an input or traces to no text; or `subject` on a non-verifier. |
 | `required_check_not_final` | A required check with no verifier of the final candidate on some path. `detail` names it. |
-| `invalid_branch` | A `Branch` with no arms, an arm that is not a `Workflow`, or a selector without outputs `{"arm": "arm"}`. |
+| `invalid_branch` | A `Branch` with no arms, an arm that is not a `Workflow`, an empty, repeated or `/`-containing arm key, or a selector without outputs `{"arm": "arm"}`. |
 | `branch_output_unbound` | A port in `Branch.outputs` that some arm leaves unbound or that arms give different kinds. |
 | `not_a_session` | `session=` is not a `Session` (also at `protect`). |
 | `session_without_resolution` | A stable Session with no `decisions` output in the workflow. |

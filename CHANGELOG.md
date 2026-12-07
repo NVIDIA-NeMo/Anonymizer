@@ -803,9 +803,10 @@ These are additions and break nothing.
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
 - `Branch` in `anonymizer.graph`: a per-target choice between workflows made by a selector operation, and
-  `ProtectionResult.producer(target, port)` and `ProtectionResult.selections(target)`. Each target waits only for the
-  operations on its own path, an arm it did not take is `skipped` in the ledger, and its final candidate and the
-  verifiers that count for it come from that path. A workflow without a `Branch` runs as before (#TBD).
+  `ProtectionResult.producer(target, port)` and `ProtectionResult.selections(target)`. A target becomes ready once the
+  operations on its own path have settled, but `protect` still dispatches in declared operation order. An arm a target
+  did not take is `skipped` in its ledger, and its final candidate and the verifiers that count for it come from the
+  path it took. A workflow without a `Branch` runs as before (#TBD).
 
 ## Pending changes
 

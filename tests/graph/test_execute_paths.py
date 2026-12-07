@@ -322,3 +322,19 @@ def test_multiport_subject_resolves_each_port_on_the_path() -> None:
     result = protect(prepare(g, Workflow("w", (b, v), requires=("v",))))
     assert result.protected == {}
     assert [r.code for r in result.outcome(a).reasons] == ["missing"]
+
+
+def test_arm_keys_are_checked_at_declaration() -> None:
+    rec = Recorder()
+    empty = Workflow("e", ())
+    assert rejected(lambda: Branch("b", _select(rec), (("k", empty), ("k", empty)))) == "invalid_branch"
+    assert rejected(lambda: Branch("b", _select(rec), {"a/b": empty})) == "invalid_branch"
+    assert rejected(lambda: Branch("b", _select(rec), {"": empty})) == "invalid_branch"
+    assert Branch("b", _select(rec), (("k", empty),)).flatten() == Branch("b", _select(rec), {"k": empty}).flatten()
+
+
+def test_non_string_selection_has_no_eligible_path() -> None:
+    g, (a,) = graph("x")
+    pick = Operation("pick", lambda text: 1, outputs={"arm": "arm"})
+    result = protect(prepare(g, Workflow("w", (Branch("b", pick, {"k": Workflow("k", ())}),))))
+    assert result.outcome(a).reason == "no_eligible_path"
