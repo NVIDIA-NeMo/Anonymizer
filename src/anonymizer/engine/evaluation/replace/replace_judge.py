@@ -38,7 +38,7 @@ def applied_pairs(raw_map: object, text: object, raw_entities: object) -> list[d
     """``replacement_pairs(raw_map)`` less the pairs Replace did not apply to ``text`` at ``raw_entities``' spans.
 
     Replace's own rule decides (``replacement_edits``, with the value-only fallback Replace allows): a pair is
-    applied when some edit replaced its original with its synthetic.
+    applied when some edit replaced its original with its synthetic. A row with no entity spans keeps every pair.
     """
     pairs = replacement_pairs(raw_map)
     if not pairs:
@@ -46,6 +46,9 @@ def applied_pairs(raw_map: object, text: object, raw_entities: object) -> list[d
     source = cell_text(text)
     entities = EntitiesSchema.from_raw(raw_entities).entities
     spans = tuple((e.start_position, e.end_position, e.value, e.label) for e in entities)
+    if not spans:
+        # No entity spans to decide by (an older or hand-built trace): keep every pair, as before.
+        return pairs
     edits, _ = replacement_edits(source, spans, _parse_replacements(raw_map), allow_value_fallback=True)
     applied = {(source[edit.span.slice], edit.replacement) for edit in edits}
     return [pair for pair in pairs if (pair["original"], pair["synthetic"]) in applied]
