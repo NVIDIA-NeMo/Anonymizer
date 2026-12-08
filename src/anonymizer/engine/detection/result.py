@@ -12,7 +12,6 @@ input order, carrying their input record id.
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -106,26 +105,28 @@ class DetectorRow:
     extra_values: tuple[tuple[str, str], ...] = ()
     latent: tuple[LatentEntitySchema, ...] = ()
 
-    def _problem(self, ids: set[str]) -> str:
-        """The first rule the row breaks, or "": its collections are tuples or lists, it names one of the input
-        ``ids``, each span is well typed, each latent entry is a ``LatentEntity`` and each extra value is a non-empty
-        ``(value, label)`` pair of strings."""
+    def _problem(self, ids: set[str], position: int = 0) -> str:
+        """The first rule the row breaks, or "", naming the row by its ``position`` in ``DetectorResult.rows``.
+
+        The rules: its collections are tuples or lists, it names one of the input ``ids``, each span is well typed, each
+        latent entry is a ``LatentEntity`` and each extra value is a non-empty ``(value, label)`` pair of strings. The
+        record id is not echoed: a detector may put record text in it.
+        """
+        row = f"DetectorResult.rows[{position}]"
         if problem := _id_problem(self.record_id, ids, "row"):
             return problem
         if not all(_sequence(part) for part in (self.spans, self.extra_values, self.latent)):
-            return f"record {self.record_id!r}: spans, extra_values and latent must each be a tuple or a list"
+            return f"{row}: spans, extra_values and latent must each be a tuple or a list"
         for index, span in enumerate(self.spans):  # name the field and its type, never the span's text
             if not isinstance(span, DetectedSpan):
-                return (
-                    f"record {self.record_id!r} has a malformed span {index}: {type(span).__name__}, not DetectedSpan"
-                )
+                return f"{row} has a malformed span {index}: {type(span).__name__}, not DetectedSpan"
             if field := span._mistyped_field():
                 kind = type(getattr(span, field)).__name__
-                return f"record {self.record_id!r} has a malformed span {index}: {field} is {kind}"
+                return f"{row} has a malformed span {index}: {field} is {kind}"
         if any(not isinstance(entity, LatentEntitySchema) for entity in self.latent):
-            return f"record {self.record_id!r} has a latent entry that is not a LatentEntity"
+            return f"{row} has a latent entry that is not a LatentEntity"
         if any(not _value_label_pair(pair) for pair in self.extra_values):
-            return f"record {self.record_id!r} has an extra value that is not a non-empty (value, label) pair"
+            return f"{row} has an extra value that is not a non-empty (value, label) pair"
         return ""
 
 
@@ -146,23 +147,25 @@ class DetectorResult:
         id is answered twice or both answered and failed."""
         if not _sequence(self.rows) or not _sequence(self.failed):
             return "DetectorResult.rows and .failed must each be a tuple or a list"
-        seen: Counter[str] = Counter()
-        for row in self.rows:
+        seen: set[str] = set()
+        for position, row in enumerate(self.rows):
             if not isinstance(row, DetectorRow):
                 return f"DetectorResult.rows holds a {type(row).__name__}, not a DetectorRow"
-            if problem := row._problem(ids):
+            if problem := row._problem(ids, position):
                 return problem
-            seen[row.record_id] += 1
-        for failure in self.failed:
+            if row.record_id in seen:
+                return f"DetectorResult.rows[{position}] answers a record id that an earlier row answered"
+            seen.add(row.record_id)
+        for position, failure in enumerate(self.failed):
             if not isinstance(failure, FailedRecord) or not all(
                 isinstance(v, str) for v in (failure.step, failure.reason)
             ):
                 return "DetectorResult.failed holds an entry that is not a FailedRecord"
             if problem := _id_problem(failure.record_id, ids, "failure"):
                 return problem
-            seen[failure.record_id] += 1
-        if repeated := next((i for i, n in seen.items() if n > 1), None):
-            return f"record id {repeated!r} is answered or failed more than once"
+            if failure.record_id in seen:
+                return f"DetectorResult.failed[{position}] names a record id that a row or an earlier failure names"
+            seen.add(failure.record_id)
         return ""
 
 

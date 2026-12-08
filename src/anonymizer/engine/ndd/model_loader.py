@@ -9,8 +9,7 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from data_designer.config.models import ModelConfig, ModelProvider, load_model_configs
-from data_designer.config.utils.io_helpers import load_config_file
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from anonymizer.config.models import (
     DetectionModelSelection,
@@ -65,7 +64,14 @@ def parse_model_configs(raw: str | Path | None) -> ParsedModelConfigs:
 
     user_selections = parsed.pop("selected_models", None)
     _validate_raw_model_configs_have_provider(parsed)
-    model_configs = load_model_configs(parsed)  # ty: ignore[invalid-argument-type]
+    # Raised outside the handler so the error has no __context__ either: pydantic's error holds the entries' values.
+    problem = ""
+    try:
+        model_configs = load_model_configs(parsed)  # ty: ignore[invalid-argument-type]
+    except ValidationError as exc:
+        problem = _describe_validation_error(exc)
+    if problem:
+        raise ValueError(f"Invalid model config: {problem}")
     return ParsedModelConfigs(
         model_configs=model_configs,
         selected_models=_merge_selections(user_selections),
@@ -112,13 +118,19 @@ def parse_model_providers(raw: list[ModelProvider] | str | Path | None) -> list[
             if not candidate.is_file():
                 raise FileNotFoundError(f"Providers config file not found: {candidate}")
             raw = candidate
-    config_dict = load_config_file(raw)  # ty: ignore[invalid-argument-type]
+    config_dict = _load_yaml_dict(raw) if isinstance(raw, Path) else _parse_yaml_string(raw, "model_providers")
     raw_providers = config_dict.get("providers")
     if not isinstance(raw_providers, list):
         raise ValueError("model_providers YAML must contain a top-level 'providers' list.")
     if not raw_providers:
         raise ValueError("model_providers must contain at least one provider.")
-    return [ModelProvider.model_validate(provider) for provider in raw_providers]
+    # Raised outside the handler so the error has no __context__ either: pydantic's error holds the entries' values.
+    problem = ""
+    try:
+        return [ModelProvider.model_validate(provider) for provider in raw_providers]
+    except ValidationError as exc:
+        problem = _describe_validation_error(exc)
+    raise ValueError(f"Invalid model provider: {problem}")
 
 
 def load_models_config(config_dir: Path | None = None) -> dict[str, Any]:
@@ -416,10 +428,38 @@ def _validate_raw_model_configs_have_provider(parsed: dict[str, Any]) -> None:
         )
 
 
-def _parse_yaml_string(raw: str) -> dict[str, Any]:
+def _describe_validation_error(exc: ValidationError) -> str:
+    """Each error's field path and problem, never the input: an entry can hold an API key."""
+    parts = []
+    for item in exc.errors(include_input=False, include_url=False, include_context=False):
+        where = ".".join(str(part) for part in item["loc"]) or "value"
+        # A validator's own message may quote the value; pydantic's built-in messages do not.
+        problem = item["type"] if item["type"] in ("value_error", "assertion_error") else item["msg"]
+        parts.append(f"{where}: {problem}")
+    return "; ".join(parts)
+
+
+def _safe_load_yaml(text: str, source: str) -> object:
+    """``text`` read as YAML; an error names ``source``, the position and the error class only.
+
+    yaml's message quotes the offending line or token (a tag or an alias), which may hold an API key, so none of it is
+    printed, and the error is raised outside the handler so it has no ``__context__`` either. The position is where
+    the problem starts (``context_mark``) when yaml gives one, else where it was found (``problem_mark``).
+    """
     import yaml
 
-    parsed = yaml.safe_load(raw)
+    problem = ""
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "context_mark", None) or getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        problem = f"{source} is not valid YAML{where}: {type(exc).__name__}"
+    raise ValueError(problem)
+
+
+def _parse_yaml_string(raw: str, source: str = "Model config") -> dict[str, Any]:
+    parsed = _safe_load_yaml(raw, source)
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected YAML mapping, got {type(parsed).__name__}")
     return parsed
@@ -428,7 +468,9 @@ def _parse_yaml_string(raw: str) -> dict[str, Any]:
 def _load_yaml_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"Config file not found: {path}")
-    data = load_config_file(path)
+    data = _safe_load_yaml(path.read_text(encoding="utf-8"), f"Config file {path.name}")
+    if data is None:
+        raise ValueError(f"Configuration file is empty: {path}")
     if not isinstance(data, dict):
         raise ValueError(f"Expected mapping in {path}, got {type(data).__name__}")
     return data

@@ -929,6 +929,37 @@ and names an unknown record id by its type. Validation errors from `TextRecord`,
 and the error for a malformed local GLiNER entity, no longer include the input value.
 - What to do: find the rejected span by its position in the row; scores must still be `int` or `float`.
 
+**DataDesigner warnings no longer print the rejected model reply.** A DataDesigner warning about a reply that failed
+validation, shown on the library's stderr handler, quoted pydantic's `input_value=...`, which holds entity values and
+labels from the reply. The warning is still shown once per failure, with that input replaced by `input_value=<omitted>`;
+the same applies to a traceback logged with it.
+- What to do: nothing; read the record's reason in `failed_records`.
+
+**Model config errors no longer print the entry or the line.** A `model_configs` YAML string that YAML could not
+read raised PyYAML's error, which quotes the offending line (for example an `api_key` line); a `model_configs` file
+raised DataDesigner's `InvalidFileFormatError`, which quotes a tag or alias token from the file; and an entry that did
+not validate raised pydantic's `ValidationError`, which quotes the entry's values. All now raise a `ValueError` (an
+`InvalidConfigError` from `Anonymizer()`) that gives the file name for a file, the line and column where the problem
+starts and the YAML error class, or each field path and its problem, for example
+`Invalid model config: model: Field required; api_key: Extra inputs are not permitted`. None of these errors carries
+the original as its cause or context. `model_providers`, as a YAML string or file, follows the same rules: a YAML
+error gives the position and error class, and an invalid provider entry raises `Invalid model provider: ...` with
+field paths only. A `model_providers` string that is not a file path is now read as YAML, including a one-line flow
+mapping; every such string raised an `AttributeError` before. An empty `model_configs` or `model_providers` file
+raises a `ValueError` (an `InvalidConfigError` from `Anonymizer()`) instead of DataDesigner's `InvalidConfigError`,
+which `Anonymizer()` did not wrap. A `model_providers` path that does not exist raises
+`FileNotFoundError("Config file not found: ...")` instead of DataDesigner's `InvalidFilePathError`.
+- What to do: code that caught `yaml.YAMLError`, or DataDesigner's `InvalidFileFormatError`, `InvalidConfigError` or
+  `InvalidFilePathError`, or pydantic's `ValidationError` from these calls should catch `ValueError` or
+  `FileNotFoundError` (or `InvalidConfigError` from `Anonymizer()`).
+
+**`InvalidDetectorResultError` names a row by position, not by record id.** A malformed row was named as
+`record '<id>'`, and an id answered or failed twice was quoted, although a detector may put record text in the id.
+The error now names `DetectorResult.rows[i]` or `DetectorResult.failed[i]`, for example
+`DetectorResult.rows[0] has a malformed span 0: start is float`, and an id answered or failed twice is reported at the
+later entry's position.
+- What to do: find the row or failure by its position in the result.
+
 **A YAML error in a `--config` file no longer prints the offending token.** A value that YAML reads as a tag or an
 alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file) was quoted in the error. The error
 now names the file, line and column and a fixed description of the problem, and prints nothing from the file.
