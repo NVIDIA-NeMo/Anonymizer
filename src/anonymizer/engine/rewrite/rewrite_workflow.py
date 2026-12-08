@@ -741,9 +741,12 @@ class RewriteWorkflow:
 
         def split(keep: set[Datum]) -> tuple[pd.DataFrame, pd.DataFrame]:
             if not parts:  # only rows whose target reached ``rewrite``: a target that failed ``detect`` is dropped
-                halves = _split_rewrite_rows(state.detected[0].dataframe)
+                halves = _split_rewrite_rows(state.detection.frame.dataframe)
                 parts.append(
-                    tuple(f[f[ROW_ORDER_COL].map(lambda o: state.owners[o] in keep).astype(bool)] for f in halves)
+                    tuple(
+                        f[f[ROW_ORDER_COL].map(lambda o: state.detection.owners[o] in keep).astype(bool)]
+                        for f in halves
+                    )
                 )
                 rows.frame = parts[0][0]
             return parts[0]
@@ -751,17 +754,17 @@ class RewriteWorkflow:
         def rewrite(target: tuple[Datum, ...]) -> list[dict[str, object] | RewriteUnavailable | None]:
             entity_rows, passthrough_rows = split(set(target))
             produce = None if entity_rows.empty else self._produce(rows, **options)
-            entries = _rewrite_entries(rows, produce, state.owners.__getitem__, passthrough_rows)
+            entries = _rewrite_entries(rows, produce, state.detection.owners.__getitem__, passthrough_rows)
             return [entries.get(datum) for datum in target]
 
         result = _protect_rewrite(graph, rewrite, evaluation, detect_op)
         call_on_empty_input(graph, detect_op)
-        detection, detection_elapsed = state.detected[0], state.elapsed[0]
+        detection, detection_elapsed = state.detection.frame, state.elapsed[0]
         entity_rows, passthrough_rows = split(set())  # empty only if ``rewrite`` never ran
         rejected = {a.target: a.reason for a in result.attempts if a.operation == "detect" and a.status == "failed"}
         rows.failed.extend(
-            FailedRecord(state.rows[datum].record_id, FailureStep.DETECT, rejected[datum])
-            for datum in state.owners
+            FailedRecord(state.detection.row(datum).record_id, FailureStep.DETECT, rejected[datum])
+            for datum in state.detection.owners
             if datum in rejected and rejected[datum] != FailureReason.MISSING_OUTPUT
         )
         _apply_passthrough_defaults(passthrough_rows)
@@ -769,7 +772,7 @@ class RewriteWorkflow:
         if entity_rows.empty:
             output = merge_and_reorder(passthrough_rows)
         else:
-            target_of = dict(enumerate(state.owners))
+            target_of = dict(enumerate(state.detection.owners))
             _finish_rows(frame, result, target_of, evaluation)
             output = merge_and_reorder(frame, passthrough_rows)
         record_stage(
@@ -784,7 +787,8 @@ class RewriteWorkflow:
         positions = tuple(sorted([*frame[ROW_ORDER_COL], *passthrough_rows[ROW_ORDER_COL]]))
         withheld = set() if entity_rows.empty else set(frame.loc[frame[COL_REWRITTEN_TEXT].isna(), ROW_ORDER_COL])
         outcomes = tuple(
-            _unavailable_if(_named_step(result.outcome(state.owners[order])), order in withheld) for order in positions
+            _unavailable_if(_named_step(result.outcome(state.detection.owners[order])), order in withheld)
+            for order in positions
         )
         failed = [*state.failures, *rows.failed]
         return RewriteResult(output, failed, positions, detection, detection_elapsed, outcomes)

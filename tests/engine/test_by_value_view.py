@@ -40,7 +40,7 @@ def _detect(repeats: RepeatHandling) -> tuple[str, object]:
     result = protect(
         prepare(ProtectionGraph(scope, targets), Workflow("w", (detect_step(frame, detect, state, repeats=repeats),)))
     )
-    return result.outcome(targets[0]).terminal, state.detected[0].dataframe[COL_ENTITIES_BY_VALUE][0]
+    return result.outcome(targets[0]).terminal, state.detection.frame.dataframe[COL_ENTITIES_BY_VALUE][0]
 
 
 def test_rewrite_row_keeps_the_empty_label_of_a_collapsed_unlabelled_span() -> None:

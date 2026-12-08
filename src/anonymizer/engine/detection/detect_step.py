@@ -20,7 +20,13 @@ from typing import Any, NewType, cast
 import pandas as pd
 
 from anonymizer.engine.cells import to_python
-from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.constants import (
+    COL_ENTITIES_BY_VALUE,
+    COL_FINAL_ENTITIES,
+    COL_LATENT_ENTITIES,
+    COL_TEXT,
+    RECORD_ID_COLUMN,
+)
 from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
@@ -38,7 +44,7 @@ from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
-from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema
+from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, LatentEntitiesSchema, LatentEntitySchema
 from anonymizer.engine.spans import Spans
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, plain_outside
 
@@ -47,51 +53,73 @@ RecordId = NewType("RecordId", str)
 
 
 @dataclass(frozen=True)
-class RowDetections:
-    """One input record's detections: its record id and the kept (collapsed) entities."""
+class RowNormalization:
+    """One returned row as the detect step reads it: its record id, its kept (collapsed) entities and the facts about
+    it. It holds facts, never failure reasons: each route names its own failure from them.
+
+    ``extra_values`` are the reported values the view lists beside the kept spans, as ``(value, labels)``: the
+    detector's own pairs and the values of spans the collapse dropped, where they occur outside every kept span; for
+    Rewrite, also the value of every span the collapse dropped, even when it occurs only inside a kept span.
+    """
 
     record_id: RecordId
-    entities: EntitiesSchema
-    # Reported values the view lists beside the kept spans, as ``(value, labels)``: the detector's own pairs and the
-    # values of spans the collapse dropped, where they occur outside every kept span; for Rewrite, also the value of
-    # every span the collapse dropped, even when it occurs only inside a kept span.
-    extras: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    entities: EntitiesSchema = field(default_factory=EntitiesSchema)
+    extra_values: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    covered: frozenset[int] = frozenset()  # the positions of the returned entities the collapse drops
+    latent: tuple[LatentEntitySchema, ...] = ()  # a missing or malformed latent cell has none
+    malformed: bool = False  # its entities payload does not parse
+    unspanned: bool = False  # a reported value lies outside every kept span (checked only when ``repeats`` fails)
+    crossing: bool = False  # two of its sound kept spans still overlap
+
+    @property
+    def rebuilt(self) -> bool:
+        """Its entities and by-value cells are rewritten: it lost entities or keeps spans. A row without spans keeps
+        the detector's view."""
+        return bool(self.covered) or bool(self.entities.entities)
+
+
+@dataclass(frozen=True)
+class NormalizedDetection:
+    """The detection frame later steps read, each returned row's normalization and the target that owns it."""
+
+    frame: DetectionFrame
+    rows: tuple[RowNormalization, ...]
+    owners: tuple[Datum, ...]
+
+    def row(self, owner: Datum) -> RowNormalization:
+        return self.rows[self.owners.index(owner)]
 
 
 @dataclass
 class DetectState:
-    """What the ``detect`` step recorded: the result, the target that owns each returned row, and its timing."""
+    """What the ``detect`` step recorded: the normalized detection, its timing and the detector's failures."""
 
-    detected: list[DetectionFrame] = field(default_factory=list)
-    owners: list[Datum] = field(default_factory=list)
+    normalized: NormalizedDetection | None = None
     elapsed: list[float] = field(default_factory=list)
-    rows: dict[Datum, RowDetections] = field(default_factory=dict)
     failures: list[FailedRecord] = field(default_factory=list)
 
-
-@dataclass(frozen=True)
-class _RowCheck:
-    """What the detect step found for one returned row, beside its ``RowDetections``."""
-
-    detections: RowDetections
-    malformed: bool = False  # its entities payload does not parse: the record fails
-    unspanned: bool = False  # a reported value lies outside every kept span: the record fails ``unspanned_value``
-    covered: frozenset[int] = frozenset()  # the positions of the returned entities the collapse drops
-    rebuilt: bool = False  # its entities and by-value cells are rewritten (it lost entities or keeps spans)
+    @property
+    def detection(self) -> NormalizedDetection:
+        if self.normalized is None:
+            raise AnonymizerWorkflowError("The detect step has not run")
+        return self.normalized
 
 
-def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, repeats: RepeatHandling) -> _RowCheck:
-    """Parse one returned row (``raw`` entities, ``listed`` by-value view), collapse its spans, check the span
-    contract and compute its view's extra pairs.
+def normalize_row(
+    datum: Datum, record_id: RecordId, raw: object, listed: object, latent: object, repeats: RepeatHandling
+) -> RowNormalization:
+    """Parse one returned row (``raw`` entities, ``listed`` by-value view, ``latent`` cell), collapse its spans, check
+    the span contract and compute its view's extra pairs. The one builder of ``RowNormalization``.
 
     Every value the detector reported (its spans' values, collapsed spans included, and its pairs) must lie inside a
     kept span wherever it occurs, unless ``repeats`` is ``"release"``. A span that breaks the contract fails the row
     with its own reason first, so a row is checked for missed repeats only when its spans are sound.
     """
+    found = _latent(latent)
     try:  # the parse Replace applies, so a malformed payload fails its record in every mode
         entities = EntitiesSchema.from_raw(raw, strict=True)
     except ValueError:
-        return _RowCheck(RowDetections(record_id, EntitiesSchema()), malformed=True)
+        return RowNormalization(record_id, latent=found, malformed=True)
     returned = list(entities.entities)  # before the collapse: a dropped span's value counts too
     covered = covered_spans(datum, entities)
     # For Rewrite (``"release"``) a dropped span's value stays in the view, so the disposition and the replacement
@@ -104,7 +132,9 @@ def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, r
     )
     if covered:
         entities = EntitiesSchema(entities=[e for i, e in enumerate(entities.entities) if i not in covered])
-    sound = not mention_problem(accepted_mentions(datum, entities))
+    accepted = accepted_mentions(datum, entities)
+    sound = not mention_problem(accepted)
+    crossing = bool(mention_problem(m for m in accepted if not mention_problem((m,))))
     pairs = _listed_pairs(listed)
     values = [e.value for e in returned] + [value for value, _ in pairs]
     # A returned span that a repeat span (``source="repeat"``, the built-in's missed repeat) contains keeps its value
@@ -126,14 +156,43 @@ def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, r
         and sound
         and bool(values_outside_spans(datum.text, entities, values, MatchMode.EXACT))
     )
-    return _RowCheck(
-        RowDetections(record_id, entities, extras),
+    return RowNormalization(
+        record_id,
+        entities,
+        extras,
+        frozenset(covered),
+        found,
         unspanned=unspanned,
-        covered=frozenset(covered),
-        # A row with spans gets the view of its kept spans plus its extras (see ``_with_entities``); a row without
-        # spans keeps the detector's view.
-        rebuilt=bool(covered) or bool(entities.entities),
+        crossing=crossing,
     )
+
+
+def normalize_rows(
+    frame: pd.DataFrame, datums: Iterable[Datum], record_ids: Iterable[RecordId], repeats: RepeatHandling
+) -> list[RowNormalization]:
+    """``normalize_row`` over each row of a returned detection ``frame``, owned by ``datums`` and named by
+    ``record_ids``."""
+    n = len(frame)
+    raw_entities = frame.get(COL_FINAL_ENTITIES, repeat({}, n))
+    by_value = frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n))
+    latent = frame.get(COL_LATENT_ENTITIES, repeat(None, n))
+    return [
+        normalize_row(datum, record_id, raw, listed, cell, repeats)
+        for datum, record_id, raw, listed, cell in zip(datums, record_ids, raw_entities, by_value, latent)
+    ]
+
+
+def _latent(cell: object) -> tuple[LatentEntitySchema, ...]:
+    """The latent entries of a latent cell, leniently: a missing or malformed cell has none."""
+    if isinstance(cell, LatentEntitiesSchema):
+        return tuple(cell.latent_entities)
+    if _absent(cell):
+        return ()
+    try:
+        payload = to_python(json.loads(cell) if isinstance(cell, str) else cell)
+        return tuple(LatentEntitiesSchema.model_validate(payload).latent_entities)
+    except (ValueError, TypeError):
+        return ()
 
 
 def detect_step(
@@ -155,7 +214,7 @@ def detect_step(
 
     def run_detection(target: tuple[Datum, ...]) -> list[tuple[object, ...] | None]:
         started = time.perf_counter()
-        state.detected.append(result := detect(dataframe))
+        result = detect(dataframe)
         state.elapsed.append(time.perf_counter() - started)
         state.failures.extend(result.failed_records)
         positions = resolve_positions(dataframe, result)
@@ -163,16 +222,9 @@ def detect_step(
         record_ids = [ids[position] for position in positions]
         _check_carried_ids(result.dataframe, record_ids)
         surviving = [target[position] for position in positions]
-        state.owners.extend(surviving)
-        raw_entities = result.dataframe.get(COL_FINAL_ENTITIES, repeat({}, len(positions)))
-        by_value = result.dataframe.get(COL_ENTITIES_BY_VALUE, repeat(None, len(positions)))
-        found = [
-            _check_row(datum, record_id, raw, listed, repeats)
-            for datum, record_id, raw, listed in zip(surviving, record_ids, raw_entities, by_value)
-        ]
-        state.rows.update((datum, row.detections) for datum, row in zip(surviving, found))
+        found = normalize_rows(result.dataframe, surviving, record_ids, repeats)
         rebuilt = {i: set(row.covered) for i, row in enumerate(found) if row.rebuilt}  # row -> the entities it loses
-        extras = {i: row.detections.extras for i, row in enumerate(found)}
+        extras = {i: row.extra_values for i, row in enumerate(found)}
         # Later steps read the by-value column for every returned row, so it is added even when no row is rebuilt.
         frame = result.dataframe
         if rebuilt or COL_ENTITIES_BY_VALUE not in frame.columns:
@@ -181,14 +233,15 @@ def detect_step(
         if RECORD_ID_COLUMN not in frame.columns:
             frame = frame.assign(**{RECORD_ID_COLUMN: pd.Series(record_ids, index=frame.index, dtype=object)})
         if frame is not result.dataframe:
-            state.detected[-1] = dataclasses.replace(result, dataframe=frame)
+            result = dataclasses.replace(result, dataframe=frame)
+        state.normalized = NormalizedDetection(result, tuple(found), tuple(surviving))
         # A non-mention entry fails the record with ``invalid_output``; a ``Refusal`` with its own reason.
         mentions: list[tuple[object, ...]] = [
             ("malformed",)
             if row.malformed
             else (Refusal(FailureReason.UNSPANNED_VALUE.value),)
             if row.unspanned
-            else tuple(accepted_mentions(d, row.detections.entities))
+            else tuple(accepted_mentions(d, row.entities))
             for d, row in zip(surviving, found)
         ]
         return per_target(mentions, positions, len(target))
@@ -264,23 +317,13 @@ def fold_detection_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[Failed
     is."""
     scope = GraphScope()
     texts = frame[COL_TEXT] if COL_TEXT in frame.columns else repeat("", len(frame))
-    raw_entities = frame[COL_FINAL_ENTITIES] if COL_FINAL_ENTITIES in frame.columns else repeat({}, len(frame))
-    by_value = frame[COL_ENTITIES_BY_VALUE] if COL_ENTITIES_BY_VALUE in frame.columns else repeat(None, len(frame))
     ids = [RecordId(str(i)) for i in frame[RECORD_ID_COLUMN]]
     datums = [scope.datum(cell_text(text)) for text in texts]
-    found = [
-        _check_row(datum, record_id, raw, listed, RepeatHandling.RELEASE)
-        for datum, record_id, raw, listed in zip(datums, ids, raw_entities, by_value)
-    ]
-    crossing = {
-        row
-        for row, (datum, check) in enumerate(zip(datums, found))
-        if not check.malformed
-        and mention_problem(m for m in accepted_mentions(datum, check.detections.entities) if not mention_problem((m,)))
-    }
+    found = normalize_rows(frame, datums, ids, RepeatHandling.RELEASE)
+    crossing = {row for row, check in enumerate(found) if check.crossing}
     covered = {row: set(check.covered) for row, check in enumerate(found) if check.covered and row not in crossing}
     if covered:
-        extras = {row: found[row].detections.extras for row in covered}
+        extras = {row: found[row].extra_values for row in covered}
         frame = _with_entities(frame, covered, extras=extras)
     failed = [
         FailedRecord(ids[row], FailureStep.DETECT.value, FailureReason.OVERLAPPING_OUTPUT_OWNERSHIP.value)
@@ -302,7 +345,7 @@ def _with_entities(
     The invariant: for each row, every value the detector reports, from a span or a by-value pair, that occurs in the
     row's text is either in the replacement view or fails the row. Nothing reported is dropped silently, and released
     text never holds such a value unflagged. So a rebuilt view is the view of the kept spans plus the row's ``extras``
-    (``RowDetections.extras``, computed once by the detect step); this function only renders them.
+    (``RowNormalization.extra_values``, computed once by the detect step); this function only renders them.
 
     A rewritten entities cell keeps its own encoding (a JSON string stays a string) and its own keys. A rebuilt
     by-value cell takes the encoding of the column's first present cell, else of its row's entities cell, so a
@@ -349,7 +392,7 @@ def _extra_pairs(
 
 
 def _union(derived: dict[str, Any], extras: tuple[tuple[str, tuple[str, ...]], ...]) -> dict[str, Any]:
-    """``derived`` plus the row's ``extras`` (``RowDetections.extras``), each label once per value."""
+    """``derived`` plus the row's ``extras`` (``RowNormalization.extra_values``), each label once per value."""
     items = {item["value"]: list(item["labels"]) for item in derived["entities_by_value"]}
     for value, labels in extras:
         merged = items.setdefault(value, [])
