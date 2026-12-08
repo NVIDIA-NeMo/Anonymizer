@@ -875,7 +875,7 @@ These are additions and break nothing.
   separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and
   is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
   keyword, so the field's position (third, after `value`) breaks no caller (#478).
-- `AugmenterValues` (`protect`, `validate`) and `Detect.augmenter_values` (MA).
+- `AugmenterValues` (`protect`, `validate`) and `Detect.augmenter_values` (#486).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
@@ -916,7 +916,7 @@ response.
 - What to do: nothing. Under the default `Detect.augmenter_values="protect"` (below), names the validator would drop
   stay protected, and an ordinary word the augmenter proposes is redacted wherever it occurs; set `"validate"` to let
   the validator decide every augmenter value.
-- Changed in: MA (values-only augmenter).
+- Changed in: #486.
 
 **`Detect.augmenter_values` chooses what a validator drop does to an augmenter value.** `"protect"` (the default)
 keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
@@ -925,7 +925,7 @@ validator drops it; a relabel still applies, and a relabel to an out-of-scope la
 normalization, and labels the augmenter made up, are validated under both. The setting is reported in
 `result.detection_scope` and is `--augmenter-values` on the CLI. Any other value is rejected when `Detect` is built.
 - What to do: nothing to keep the default; pass `Detect(augmenter_values="validate")` for fewer redacted common words.
-- Changed in: MA.
+- Changed in: #486.
 
 **An augmenter value that cannot be found in the text is reported, not dropped silently.** A row from the built-in
 detector whose augmenter proposed a value that no locating rule found (and that is not a detector value) keeps its
@@ -934,13 +934,13 @@ same advisory (Rewrite, passthrough rows included). The cause gives the count an
 label the model made up as "other" without naming it, and never the values. A custom `rewrite_runner` that overrides
 `run()` gets only the review flag, no advisory.
 - What to do: review flagged rows; the value may remain in the output.
-- Changed in: MA.
+- Changed in: #486.
 
 **Augmenter trace columns removed.** `_augmentation_attempts`, `_augmentation_admission_results` and
 `_augmented_candidates` are gone from `result.trace_dataframe`. `_augmented_entities` now lists each proposed pair
 with its placement (`located`, `known`, `unlocated`), locating rule and occurrence count, and counts dropped items.
 - What to do: read `_augmented_entities` and `_admission_results` instead.
-- Changed in: MA.
+- Changed in: #486.
 
 **Rewrite no longer releases a replaced value followed by an accent and a joiner.** A value marked for replacement
 that the response kept with a combining accent and then a zero-width joiner after it (for example `Jose`, U+0301,
