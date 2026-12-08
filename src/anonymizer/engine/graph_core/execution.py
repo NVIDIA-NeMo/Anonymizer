@@ -109,7 +109,7 @@ class PreparedProtection:
     seal: str = field(default="", repr=False)
     session_mode: SessionMode = SessionMode()
     partial_release: bool = False
-    # Per node its iteration (0 outside a Repair); per Repair its name, bound and the node of each iteration's bound.
+    # Per node its iteration (0 outside a Repair); per Repair its record (_RepairRecord: name, bound, bound nodes, start).
     _iterations: tuple[int, ...] = field(default=(), repr=False)
     _repairs: tuple[_RepairRecord, ...] = field(default=(), repr=False)
 
@@ -531,7 +531,8 @@ class TargetOutcome:
         return self.reasons[-1].code if self.reasons else ""
 
 
-# The count shapes on InspectionSummary: plain tuples of (key, value) pairs sorted by key; the aliases name the key.
+# The count shapes on InspectionSummary: plain tuples of (key, value) pairs, sorted by key except ObservedCounts,
+# which keeps its fixed line order; the aliases name the key.
 TerminalCounts: TypeAlias = tuple[tuple[str, int], ...]
 """Targets per terminal (``success``, ``failed``, ``cancelled``, ``blocked``)."""
 QualificationCounts: TypeAlias = tuple[tuple[str, int], ...]
