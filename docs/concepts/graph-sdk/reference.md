@@ -330,7 +330,7 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 | `outcome(target)` | The target's `TargetOutcome`; a foreign target raises `unknown_reference` |
 | `consistent` | `False` when a verifier returned an assessment for another target or none |
 | `protected` | `dict[Datum, str]` of released targets to final candidates; the original text when no step outputs `text` |
-| `content()` | `((target, final candidate or None), ...)`; `None` when the last step on the target's path that outputs `text` produced nothing for the target, and an earlier candidate is never substituted; no protection claim |
+| `content()` | `((target, final candidate or None), ...)`; `None` when the last step on the target's path that outputs `text` produced nothing for the target, and an earlier candidate is never substituted; a released target with no step that outputs `text` gives its source text; no protection claim |
 | `value(target, port="text", producer=None)` | The latest value of `port`, or the value from the step named `producer`; `None` if never produced or when no step is named `producer`. A raw read: an `assessment` read this way may be one that did not count, and without `producer` the latest `text` can differ from the final candidate `producer()` names (for example a branch that does not pass `text` on) |
 | `compose(parts)` | Final candidates of `parts` joined in the given order |
 | `reconstruct(parts, source)` | Final candidates joined in the order of the positions `source` maps them to |
@@ -351,7 +351,7 @@ always refer to positions in the original `source`, whatever the replacement len
 available candidate is refused (`unavailable_input`); it is never filled with source text.
 
 **`TargetOutcome`**: `terminal` (`success`, `failed`, `cancelled`, `blocked`); `qualification` (`met`, `not_met`,
-`not_assessed`); `available` (has a final candidate); `protected`; `reasons`; `reason` (last code or `""`);
+`not_assessed`); `available` (has a final candidate, or is released with its source text as final); `protected`; `reasons`; `reason` (last code or `""`);
 `withheld_by`; `advisories`; `error` (never rendered).
 
 **`Reason(code, check="", verifier="", cause="")`**: `check` and `verifier` name the check a code concerns; `cause`

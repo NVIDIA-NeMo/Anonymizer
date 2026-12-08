@@ -832,7 +832,7 @@ failed target. It now assembles and rejects as it does for a list.
 path outputs `text` (a verifier-only workflow, or an empty `Branch` arm), `protected` released the source text but
 `available` was false, so `compose`, `reconstruct` and `assemble_regions` refused the target as `unavailable_input`
 and `content()` gave `None`. Such a target is now available, and every read returns its source text, once it is
-released. A target that did not qualify stays unavailable, so its source text is never returned (#477).
+released. A target that is not released stays unavailable, so its source text is never returned (#477).
 - What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
 
 **Rejected detector results and record inputs no longer print record text.** `InvalidDetectorResultError` names a
