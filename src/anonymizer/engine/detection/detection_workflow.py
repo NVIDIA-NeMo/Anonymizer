@@ -60,9 +60,9 @@ from anonymizer.engine.detection.regex_detection import (
 from anonymizer.engine.detection.repeat_spans import first_labels, repeat_spans
 from anonymizer.engine.detection.result import (
     DetectedSpan,
+    DetectorResult,
     DetectorRow,
     EntityDetectionResult,
-    _BuiltinDetectorResult,
 )
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.stages import run_stages
@@ -264,7 +264,7 @@ class EntityDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
         latent_goal: PrivacyGoal | None = None,
-    ) -> _BuiltinDetectorResult:
+    ) -> DetectorResult:
         """Detect entities in ``dataframe`` (``detect_frame``) and return them as a ``DetectorResult`` for its records
         (``builtin_detector_result``), which every detector returns."""
         detected = self.detect_frame(dataframe, options=options, context=context, latent_goal=latent_goal)
@@ -613,7 +613,7 @@ def _build_entities_by_value(final_entities_raw: object) -> dict:
     return EntitiesByValueSchema(entities_by_value=group_entities_by_value(entities=spans)).model_dump(mode="json")
 
 
-def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult) -> _BuiltinDetectorResult:
+def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult) -> DetectorResult:
     """The built-in detector's frame ``result`` as a ``DetectorResult`` for ``source``'s records.
 
     Each returned row is placed at its input position and named by that record's id. Its spans are its final
@@ -634,7 +634,9 @@ def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult)
         _builtin_row(record_id, cells, texts[row] if texts else "")
         for row, (record_id, (_, cells)) in enumerate(zip(record_ids, frame.iterrows()))
     )
-    return _BuiltinDetectorResult(rows=rows, failed=tuple(result.failed_records), frame=frame)
+    built = DetectorResult(rows=rows, failed=tuple(result.failed_records))
+    object.__setattr__(built, "_diagnostics", frame)  # private and not a constructor argument
+    return built
 
 
 def _builtin_row(record_id: str, cells: pd.Series, text: str) -> DetectorRow:

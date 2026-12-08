@@ -4,8 +4,8 @@
 """What a detector returns, and the one conversion from it to the frame later steps read.
 
 Every detector returns a ``DetectorResult``: one ``DetectorRow`` per answered input record, named by the input's
-``_anonymizer_record_id``, plus the records it failed. The built-in ``EntityDetectionWorkflow`` returns the private
-subtype ``_BuiltinDetectorResult``, which also carries its own frame for the diagnostic columns. The seam validates and
+``_anonymizer_record_id``, plus the records it failed. The built-in ``EntityDetectionWorkflow`` also sets the result's
+private ``_diagnostics`` to its own frame, whose diagnostic columns the render joins back. The seam validates and
 renders every result the same way and hands the later steps an ``EntityDetectionResult`` whose rows are input rows, in
 input order, carrying their input record id.
 """
@@ -117,6 +117,10 @@ class DetectorResult:
 
     rows: tuple[DetectorRow, ...] = ()
     failed: tuple[FailedRecord, ...] = ()
+    # The built-in detector's own frame (one row per answered record, with the record id column), whose diagnostic
+    # columns the render joins back by record id for traces, storage and per-record measurement. Not a constructor
+    # argument: only the built-in detector sets it.
+    _diagnostics: pd.DataFrame | None = field(default=None, init=False, compare=False, repr=False)
 
     def _problem(self, ids: set[str]) -> str:
         """The first rule the result breaks, or "": its collections are tuples or lists, each row keeps the row rules,
@@ -142,15 +146,6 @@ class DetectorResult:
         if repeated := next((i for i, n in seen.items() if n > 1), None):
             return f"record id {repeated!r} is answered or failed more than once"
         return ""
-
-
-@dataclass(frozen=True)
-class _BuiltinDetectorResult(DetectorResult):
-    """The built-in detector's result: its rows, and its own ``frame`` (one row per answered record, with the record id
-    column), whose diagnostic columns the render joins back by record id for traces, storage and per-record
-    measurement."""
-
-    frame: pd.DataFrame = field(default_factory=pd.DataFrame, compare=False, repr=False)
 
 
 def validate_detector_result(source: pd.DataFrame, result: object) -> DetectorResult:
@@ -201,8 +196,8 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Enti
         for record_id in ids
         if record_id not in named
     ]
-    if isinstance(result, _BuiltinDetectorResult):
-        frame = _with_diagnostics(frame, result.frame)
+    if isinstance(result._diagnostics, pd.DataFrame):
+        frame = _with_diagnostics(frame, result._diagnostics)
     return EntityDetectionResult(frame, [*result.failed, *dropped], positions)
 
 

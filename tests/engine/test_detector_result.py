@@ -750,3 +750,9 @@ def test_a_runner_that_drops_a_row_in_place_fails_that_record(mode: str) -> None
     result = anonymizer.run(config=config, data=data)
     assert _failures(result) == {("private", mode, "unplaced_output")}
     assert result.dataframe["id"].tolist() == ["public"]
+
+
+def test_detector_result_constructor_takes_only_rows_and_failed() -> None:
+    import inspect
+
+    assert list(inspect.signature(DetectorResult).parameters) == ["rows", "failed"]

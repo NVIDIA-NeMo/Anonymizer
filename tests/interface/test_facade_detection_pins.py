@@ -165,7 +165,7 @@ class _OverridingDetector(EntityDetectionWorkflow):
         super().__init__(adapter=Mock())
         self.calls: list[int] = []
 
-    def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:  # ty: ignore[invalid-method-override]
+    def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
         self.calls.append(len(dataframe))
         return _detected(dataframe)
 
