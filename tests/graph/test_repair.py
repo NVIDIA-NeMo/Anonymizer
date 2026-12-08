@@ -348,9 +348,9 @@ def test_a_mock_operation_is_not_admitted() -> None:
     assert rejected(lambda: prepare(g, w, capabilities=("nothing",))) == "capability_not_admitted"
 
 
-def test_evidence_check_is_linear_in_a_chain_of_two_port_operations(monkeypatch: Any) -> None:
+def test_evidence_check_is_linear_in_a_chain_of_two_input_operations(monkeypatch: Any) -> None:
     """Each resolved source is derived once per target: a chain of non-text operations that each read and replace
-    two ports does not re-walk its predecessors per input."""
+    two inputs does not re-walk its predecessors per input."""
     from anonymizer.engine.graph_core import kernel as k
     from anonymizer.engine.graph_core.authoring import Limits
 
