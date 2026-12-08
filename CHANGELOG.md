@@ -270,7 +270,7 @@ detector.
 - What to do: build one `DetectorRow` per input row from `dataframe["_anonymizer_record_id"]`, move each span from
   the `final_entities` dict into `DetectedSpan(start, end, label, value)`, and move any value listed only in
   `_entities_by_value` into `extra_values`. See "Custom detection workflows".
-- Changed in: #445.
+- Changed in: #445, #476.
 
 **A custom runner's `run()` must keep `_anonymizer_record_id` on every row it returns.** This applies to a
 `replace_runner` or `rewrite_runner` that overrides `run()`.
@@ -313,7 +313,7 @@ detector.
   where the same situation flags the row for review.
 - What to do: update log parsers that read the entity count, and drop `detector` from a `run_with_detection`
   override. Expect more replaced text, and some failed records, with built-in detection in the Replace modes.
-- Changed in: #445, #451.
+- Changed in: #445, #451, #476.
 
 **Five places that rebuild a text from replacement spans now follow one rule**: local replacement, tagged text for
 prompts, the `verify-patches` check and Rewrite's baseline use `anonymizer.engine.edits`, and `assemble_regions` keeps
