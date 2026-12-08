@@ -657,13 +657,7 @@ def _literal(value: str, text: str) -> bool:
 @pytest.mark.parametrize(
     ("value", "text", "literal"),
     [
-        pytest.param(
-            "Ann",
-            "Joanne called",
-            False,
-            id="inside-a-word",
-            marks=pytest.mark.xfail(strict=True, reason="the literal filter matches inside words"),
-        ),
+        pytest.param("Ann", "Joanne called", False, id="inside-a-word"),
         pytest.param("Jose", "José called", False, id="accent-not-folded"),
         pytest.param("田中", "田中さんは東京に住んでいます", True, id="japanese-unspaced"),
         pytest.param("สมชาย", "สมชายบอกให้มา", True, id="thai-unspaced"),

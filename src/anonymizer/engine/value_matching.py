@@ -10,8 +10,8 @@ Text-matching rules in the package, one place each:
   (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
   measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
   ``normalized``).
-- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
-  the coverage judge's literal match.
+- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
+  ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
   ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
 - Label identity (``anonymizer.folds.label_key``, stripped and casefolded): label scope, label examples and spans.
@@ -55,6 +55,11 @@ class MatchMode(StrEnum):
     invisible format characters (``_DropIgnorables``), so "An\u00ada" matches "Ana"; a dropped zero-width space or word
     joiner still separates two words.
 
+    ``CASELESS``: case folded and whitespace collapsed, whole words, nothing else normalized (no NFKD, no mark
+    stripping, no ignorable dropping), so "Jose" does not match "José"; short codes keep their case as in ``FOLDED``.
+    Its normalization is ``anonymizer.folds.value_key`` up to case (``test_folds`` checks it); it is the literal test
+    for the coverage judge's candidates.
+
     ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, the measured leak count
     (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
     step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
@@ -62,6 +67,7 @@ class MatchMode(StrEnum):
 
     EXACT = "exact"
     FOLDED = "folded"
+    CASELESS = "caseless"
 
 
 _Key = NewType("_Key", str)  # a value's identity (``Matcher.key``): what ``count_values`` groups by
@@ -540,6 +546,8 @@ def _pipeline(mode: MatchMode) -> _Pipeline:
         case MatchMode.FOLDED:
             steps = (_Nfkd(), _DropIgnorables(), _StripMarks(), _CollapseWhitespace())
             return _Pipeline(normalizers=steps, fold_case=True)
+        case MatchMode.CASELESS:
+            return _Pipeline(normalizers=(_CollapseWhitespace(),), fold_case=True)
         case _:
             assert_never(mode)
 

@@ -560,6 +560,15 @@ folded, and substitutes as whole words spelled as inserted, by the package's mat
 - What to do: nothing. Display only; results and scores do not change.
 - Changed in: #TBD.
 
+**The coverage judge counts only whole-word literals.** Entity coverage drops a judge-reported value that is not
+literally in the original text. It tested a case- and whitespace-folded substring, so "Ann" in "Joanne called" was
+kept and then counted as missed. Now the value must occur as a whole word, with case folded and whitespace collapsed
+and nothing else normalized (a new internal matching mode, `CASELESS`). Values in scripts written without spaces
+("田中", Thai names) still match inside a line. Repeated candidates are now merged by that mode's key, which keeps
+case, so "Alice" and "alice" from one judge answer count as two candidates.
+- What to do: nothing. Expect `entity_coverage` to rise for rows where the judge reported a fragment of a word.
+- Changed in: #TBD.
+
 ### Results
 
 **Input columns named like combined Rewrite's round columns are refused.** An input column named after an internal
