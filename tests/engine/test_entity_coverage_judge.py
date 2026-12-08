@@ -641,3 +641,36 @@ def test_run_non_critical_warning_shortens_backend_exception_class(
     for forbidden in ("Data Designer", "DataDesigner", "data_designer", "DD"):
         assert forbidden not in caplog.text
     assert "SENTINEL-RECORD-TEXT" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Literal filter: a judge candidate counts only when it is a whole-word literal of the original text
+# ---------------------------------------------------------------------------
+
+
+def _literal(value: str, text: str) -> bool:
+    from anonymizer.engine.evaluation.entity_coverage_judge import _filter_nonliteral_entities
+
+    return bool(_filter_nonliteral_entities([{"value": value, "label": "first_name"}], text))
+
+
+@pytest.mark.parametrize(
+    ("value", "text", "literal"),
+    [
+        pytest.param(
+            "Ann",
+            "Joanne called",
+            False,
+            id="inside-a-word",
+            marks=pytest.mark.xfail(strict=True, reason="the literal filter matches inside words"),
+        ),
+        pytest.param("Jose", "José called", False, id="accent-not-folded"),
+        pytest.param("田中", "田中さんは東京に住んでいます", True, id="japanese-unspaced"),
+        pytest.param("สมชาย", "สมชายบอกให้มา", True, id="thai-unspaced"),
+        pytest.param("Mary Jane", "Mary\nJane called", True, id="newline-split"),
+        pytest.param("Mary Jane", "Mary  Jane called", True, id="doubled-space"),
+        pytest.param("alice", "Alice called", True, id="case-folded"),
+    ],
+)
+def test_literal_filter_keeps_whole_word_literals(value: str, text: str, literal: bool) -> None:
+    assert _literal(value, text) is literal
