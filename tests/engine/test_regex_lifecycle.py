@@ -18,6 +18,7 @@ from anonymizer.engine.constants import (
     COL_ADMITTED_CANDIDATES,
     COL_AUGMENTATION_ADMISSION_RESULTS,
     COL_AUGMENTED_CANDIDATES,
+    COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_FINAL_ENTITIES,
     COL_RAW_DETECTED,
@@ -427,7 +428,7 @@ class _Augmenter:
 
 
 @pytest.mark.parametrize("validate_matches", [False, True])
-def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(validate_matches: bool) -> None:
+def test_augmentation_cannot_bypass_regex_only_scope(validate_matches: bool) -> None:
     row = _row(
         "allow:ABC deny:ABC",
         [
@@ -456,9 +457,9 @@ def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(valid
         "regex_constrained_entity_labels": ["token"],
     }
     asyncio.run(augment_row_async(**kwargs))
-    admissions = AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS]).results
-    assert [result.status for result in admissions] == [AdmissionStatus.accepted, AdmissionStatus.rejected]
-    assert admissions[1].reason is AdmissionReason.missing_regex_evidence
+    # A regex-only label is dropped when the reply is parsed: no augmenter observation reaches admission.
+    assert AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS]).results == ()
+    assert row[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
     assert [(entity["start_position"], entity["end_position"]) for entity in _finalize(row)] == [(6, 9)]
     assert model.calls == 1
 

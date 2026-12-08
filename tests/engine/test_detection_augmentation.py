@@ -30,9 +30,9 @@ from anonymizer.engine.constants import (
     SEED_DETECTION_RESULT_ID,
 )
 from anonymizer.engine.detection.augmentation import (
-    _find_exact_occurrences,
-    _ground_augmentation_items,
     augment_row_async,
+    parse_response,
+    place_proposals,
 )
 from anonymizer.engine.detection.custom_columns import finalize_entities, merge_and_build_candidates
 from anonymizer.engine.detection.detection_prompts import _get_augment_prompt
@@ -45,16 +45,24 @@ from anonymizer.engine.schemas import (
     AdmittedCandidate,
     AdmittedCandidates,
     AugmentationAttemptOutcome,
-    AugmentationAttempts,
     AugmentationAttemptTrace,
     AugmentationGroundingFailure,
     AugmentationGroundingFailureCategory,
     AugmenterResponse,
     DetectionResult,
+    EffectiveLabelPolicy,
     ObservationRef,
+    Placement,
     SourceTextRef,
     SourceView,
 )
+
+
+def _ground_augmentation_items(*, canonical_text: str, source_view: SourceView, output: AugmenterResponse) -> Any:
+    """Parse ``output`` with no label scope and place it in ``canonical_text``, with no seeds."""
+    policy = EffectiveLabelPolicy.from_labels(allowed_labels=None, excluded_labels=[])
+    parsed = parse_response(output, policy=policy)
+    return place_proposals(canonical_text=canonical_text, source_view=source_view, parsed=parsed, seed_values=())
 
 
 @pytest.mark.parametrize("category", list(AugmentationGroundingFailureCategory))
@@ -188,10 +196,6 @@ def test_plain_prompt_ignores_seed_spans_and_preserves_literal_source(
     assert "NAGROUP_g99" in prompt  # Literal source content is still present, but does not enable the rule.
 
 
-def test_exact_occurrences_include_overlapping_matches() -> None:
-    assert _find_exact_occurrences("aaa", "aa") == (0, 1)
-
-
 @pytest.mark.parametrize("value", [" Alice", "Alice ", " Alice ", "\tAlice\n"])
 def test_value_edge_whitespace_is_not_part_of_the_span(value: str) -> None:
     text = f"Ask {value} now"
@@ -241,8 +245,8 @@ def test_augmentation_publishes_its_detection_result_and_admissions(excluded: li
     assert result.detection_result_id == AUGMENTATION_DETECTION_RESULT_ID
     assert AUGMENTATION_DETECTION_RESULT_ID != SEED_DETECTION_RESULT_ID
     admissions = AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS])
-    expected = AdmissionStatus.rejected if excluded else AdmissionStatus.accepted
-    assert admissions.results[0].status is expected
+    # An excluded label is dropped when the reply is parsed, so it never becomes an observation.
+    assert [item.status for item in admissions.results] == ([] if excluded else [AdmissionStatus.accepted])
 
 
 def test_grounding_materializes_every_exact_occurrence() -> None:
@@ -262,130 +266,29 @@ def test_grounding_materializes_every_exact_occurrence() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    ("entity", "category"),
-    [
-        (
-            {"value": "MAY", "label": "first_name"},
-            "non_verbatim_value",
-        ),
-    ],
-)
-def test_grounding_rejects_nonverbatim_output(entity: dict[str, str], category: str) -> None:
+def test_a_value_no_tier_finds_is_unlocated_and_a_seed_value_known() -> None:
     text = "Ask May now"
-    result = _ground_augmentation_items(canonical_text=text, source_view=_view(text), output=_output(entity))
+    output = _output({"value": "MAY", "label": "first_name"}, {"value": "Ask now", "label": "city"})
+    policy = EffectiveLabelPolicy.from_labels(allowed_labels=None, excluded_labels=[])
+    result = place_proposals(
+        canonical_text=text, source_view=_view(text), parsed=parse_response(output, policy=policy), seed_values={"MAY"}
+    )
     assert result.occurrences == ()
-    assert result.grounded_entities.entities == []
-    assert [failure.category for failure in result.failures] == [category]
-
-
-def test_augmentation_retries_failed_items_once_and_publishes_lifecycle_state() -> None:
-    bad = _output({"value": "MAY", "label": "first_name"})
-    good = _output({"value": "May", "label": "first_name"})
-    facade = _FakeFacade([bad, good])
-    row: dict[str, Any] = {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"}
-
-    result = _run_augmentation(row, facade)
-
-    assert len(facade.calls) == 2
-    repair_prompt = facade.calls[1]["prompt"]
-    correction = repair_prompt[repair_prompt.index("Correction required.") :]
-    assert "non_verbatim_value" in correction
-    assert "MAY" in correction
-    assert result[COL_AUGMENTED_ENTITIES] == good.model_dump(mode="json")
-    assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations[0].value == "May"
-    admissions = AdmissionResults.model_validate(result[COL_AUGMENTATION_ADMISSION_RESULTS])
-    assert admissions.results[0].status is AdmissionStatus.accepted
-    assert len(AdmittedCandidates.model_validate(result[COL_AUGMENTED_CANDIDATES]).candidates) == 1
-    attempts = AugmentationAttempts.model_validate(result[COL_AUGMENTATION_ATTEMPTS])
-    assert [
-        (item.outcome.value, tuple(failure.category for failure in item.failures)) for item in attempts.attempts
-    ] == [
-        ("grounding_failure", ("non_verbatim_value",)),
-        ("success", ()),
+    assert result.failures == ()
+    assert [(item.value, item.placement) for item in result.grounded_entities.entities] == [
+        ("MAY", Placement.known),
+        ("Ask now", Placement.unlocated),
     ]
 
 
-@pytest.mark.parametrize("retry_result", ["corrected", "invalid", "omitted", "partial"])
-def test_targeted_retry_preserves_grounded_items_and_records_only_safe_diagnostics(
-    retry_result: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    text = "Ask Alice now. Ask Bob later. Ask Carol soon."
-    alice = {"value": "Alice", "label": "first_name"}
-    bob = {"value": "Bob", "label": "first_name"}
-    carol = {"value": "Carol", "label": "first_name"}
-    bad_bob = {**bob, "value": "BOB"}
-    bad_carol = {**carol, "value": "CAROL"}
-    corrections = {
-        "corrected": _output(bob, carol),
-        "invalid": _output(bad_carol, bad_bob),
-        "omitted": _output(),
-        "partial": _output(carol, bad_bob),
-    }
-    facade = _FakeFacade([_output(alice, bad_bob, bad_carol), corrections[retry_result]])
-    seed_state = {"entities": [{"value": "Ask", "label": "organization", "start_position": 0, "end_position": 3}]}
-    row: dict[str, Any] = {
-        RECORD_ID_COLUMN: "record-1",
-        COL_TEXT: text,
-        COL_SEED_ENTITIES_JSON: json.dumps(seed_state["entities"]),
-    }
-    result = _run_augmentation(row, facade)
-    assert json.loads(result[COL_SEED_ENTITIES_JSON]) == seed_state["entities"]
-    assert len(facade.calls) == 2
-    repair_prompt = facade.calls[1]["prompt"]
-    correction = repair_prompt[repair_prompt.index("Correction required.") :]
-    # Inspect only repair data: the original prompt necessarily contains the source text.
-    repair_items, _ = json.JSONDecoder().raw_decode(correction.split("\n", 1)[1])
-    assert repair_items == [
-        {**bad_bob, "failure_categories": ["non_verbatim_value"]},
-        {**bad_carol, "failure_categories": ["non_verbatim_value"]},
-    ]
-    expected = {"corrected": [alice, bob, carol], "invalid": [alice], "omitted": [alice], "partial": [alice, carol]}
-    assert result[COL_AUGMENTED_ENTITIES] == _output(*expected[retry_result]).model_dump(mode="json")
-    detection = DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT])
-    assert [item.value for item in detection.observations] == [item["value"] for item in expected[retry_result]]
-    assert [item.observation_id for item in detection.observations] == [
-        f"o{i}" for i in range(1, len(expected[retry_result]) + 1)
-    ]
-    assert all(
-        item.status is AdmissionStatus.accepted
-        for item in AdmissionResults.model_validate(result[COL_AUGMENTATION_ADMISSION_RESULTS]).results
-    )
-    trace = result[COL_AUGMENTATION_ATTEMPTS]
-    assert trace["attempts"][0]["outcome"] == "partial_grounding"
-    assert trace["attempts"][0]["failures"] == [
-        {"item_index": 2, "category": "non_verbatim_value"},
-        {"item_index": 3, "category": "non_verbatim_value"},
-    ]
-    if retry_result in {"invalid", "partial"}:
-        assert trace["attempts"][1]["outcome"] == (
-            "partial_grounding" if retry_result == "partial" else "grounding_failure"
-        )
-        assert trace["attempts"][1]["failures"] == [
-            {"item_index": index, "category": "non_verbatim_value"}
-            for index in ([1, 2] if retry_result == "invalid" else [2])
-        ]
-    else:
-        assert trace["attempts"][1]["outcome"] == "success"
-        assert trace["attempts"][1]["failures"] == []
-    for value in ("Alice", "Bob", "Carol", "BOB", "CAROL"):
-        assert value not in json.dumps(trace)
-        assert value not in caplog.text
-    assert "augmenter-model" not in caplog.text
-
-
-def test_all_grounding_failures_return_empty_augmentation() -> None:
+def test_an_unlocated_reply_makes_one_call_and_no_observation() -> None:
     invalid = _output({"value": "MAY", "label": "first_name"})
-    result = _run_augmentation(
-        {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"},
-        _FakeFacade([invalid, invalid]),
-    )
-    assert result[COL_AUGMENTED_ENTITIES] == {"entities": []}
+    facade = _FakeFacade([invalid, invalid])
+    result = _run_augmentation({RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"}, facade)
+    assert len(facade.calls) == 1
+    assert [item["placement"] for item in result[COL_AUGMENTED_ENTITIES]["entities"]] == ["unlocated"]
     assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
-    assert [attempt["outcome"] for attempt in result[COL_AUGMENTATION_ATTEMPTS]["attempts"]] == [
-        "grounding_failure",
-        "grounding_failure",
-    ]
+    assert [attempt["outcome"] for attempt in result[COL_AUGMENTATION_ATTEMPTS]["attempts"]] == ["success"]
 
 
 def test_ungroundable_augmentation_preserves_admitted_gliner_candidates_through_merge() -> None:
@@ -422,38 +325,19 @@ def test_ungroundable_augmentation_preserves_admitted_gliner_candidates_through_
     ] == [("May", 4, 7)]
 
 
-def test_corrections_receive_ids_after_merging_in_source_order() -> None:
-    text = "Ask Alice now. Ask Bob later."
-    alice = {"value": "Alice", "label": "first_name"}
-    bob = {"value": "Bob", "label": "first_name"}
-    row = _run_augmentation(
-        {RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
-        _FakeFacade([_output(bob, {**alice, "value": "ALICE"}), _output(alice)]),
-    )
-    observations = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations
-    assert [(item.observation_id, item.value) for item in observations] == [("o1", "Alice"), ("o2", "Bob")]
-
-
 @pytest.mark.parametrize("failure_kind", ["transport", "schema"])
-@pytest.mark.parametrize("on_retry", [False, True])
-def test_real_augmentation_failures_still_raise(failure_kind: str, on_retry: bool) -> None:
+def test_real_augmentation_failures_still_raise(failure_kind: str) -> None:
     class FailingFacade(_FakeFacade):
         def generate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
-            if self.responses:
-                return super().generate(**kwargs)
             if failure_kind == "transport":
                 raise ConnectionError("transport unavailable")
             return AugmenterResponse.model_validate({"entities": [{"value": 123, "label": "first_name"}]}), []
 
-    invalid = _output({"value": "MAY", "label": "first_name"})
     with pytest.raises(ConnectionError if failure_kind == "transport" else ValidationError):
-        _run_augmentation(
-            {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"},
-            FailingFacade([invalid] if on_retry else []),
-        )
+        _run_augmentation({RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"}, FailingFacade([]))
 
 
-def test_out_of_scope_augmentation_label_is_rejected_without_retry() -> None:
+def test_out_of_scope_augmentation_label_is_dropped_at_parse_without_retry() -> None:
     output = _output({"value": "May", "label": "month"})
     facade = _FakeFacade([output])
     row: dict[str, Any] = {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"}
@@ -461,8 +345,8 @@ def test_out_of_scope_augmentation_label_is_rejected_without_retry() -> None:
     result = _run_augmentation(row, facade)
 
     assert len(facade.calls) == 1
-    admissions = AdmissionResults.model_validate(result[COL_AUGMENTATION_ADMISSION_RESULTS])
-    assert admissions.results[0].status is AdmissionStatus.rejected
+    assert result[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
+    assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
     assert AdmittedCandidates.model_validate(result[COL_AUGMENTED_CANDIDATES]).candidates == ()
 
 

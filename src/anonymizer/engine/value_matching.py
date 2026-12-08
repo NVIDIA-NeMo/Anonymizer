@@ -33,7 +33,7 @@ from typing import NamedTuple, NewType, Protocol, assert_never, cast
 
 import regex
 
-from anonymizer.engine.schemas import EntitySchema
+from anonymizer.engine.schemas import EntitySchema, LocateTier
 from anonymizer.engine.spans import Span, Spans
 
 
@@ -219,6 +219,75 @@ class Matcher(Protocol):
 def matcher(mode: MatchMode) -> Matcher:
     """The backend for ``mode``."""
     return _PIPELINES[mode]
+
+
+@dataclass(frozen=True)
+class Location:
+    """Where ``locate`` found a value: the tier that hit and every span it found there, never empty."""
+
+    tier: LocateTier
+    spans: Spans
+
+
+def locate(text: str, value: str) -> Location | None:
+    """Every occurrence of an augmenter ``value`` (stripped, non-empty) in ``text``, by the first tier that finds one;
+    ``None`` when none does.
+
+    1. ``exact``: ``MatchMode.EXACT``, overlaps included; a one-character value in an unspaced script by plain search,
+       kept where both ends are cluster edges.
+    2. ``word``: a value of two or more clusters, not in an unspaced script, that starts a word and ends on a cluster
+       edge inside it, the rest of the word being one to three clusters and fewer than the value's; the span is the
+       whole word ("Ann" in "Anna", not "Jon" in "Jonathan").
+    3. ``narrow``: ``MatchMode.NARROW`` (case kept; NFC and whitespace runs folded).
+
+    Every span starts and ends on a cluster edge.
+    """
+    exact = _exact_spans(text, value)
+    if exact:
+        return Location(LocateTier.exact, exact)
+    word = _word_snap_spans(text, value)
+    if word:
+        return Location(LocateTier.word, word)
+    narrow = Spans(s for f in matcher(MatchMode.NARROW).match([value], text, "").values() for s in f.source)
+    return Location(LocateTier.narrow, narrow) if narrow else None
+
+
+def _exact_spans(text: str, value: str) -> Spans:
+    if len(value) == 1 and _unspaced(value):
+        return Spans(
+            Span(s, s + 1) for s in occurrences(text, value) if _cluster_edge(text, s) and _cluster_edge(text, s + 1)
+        )
+    return Spans(s for f in matcher(MatchMode.EXACT).match([value], text, "").values() for s in f.source)
+
+
+def _clusters(text: str, start: int, end: int) -> int:
+    """The cluster edges in ``(start, end]``: the number of clusters ``text[start:end]`` holds when ``start`` is an
+    edge."""
+    return sum(1 for k in range(start + 1, end + 1) if _cluster_edge(text, k))
+
+
+def _word_snap_spans(text: str, value: str) -> Spans:
+    if _unspaced(value[0]) and _unspaced(value[-1]):
+        return Spans()
+    size = _clusters(value, 0, len(value))
+    if size < 2:
+        return Spans()
+    spans: list[Span] = []
+    for start in occurrences(text, value):
+        end = start + len(value)
+        if start > 0 and _is_word_char(text, start - 1):
+            continue
+        if not (_cluster_edge(text, start) and _cluster_edge(text, end)):
+            continue
+        word_end = end
+        while word_end < len(text) and not _word_edges(text, start, word_end):
+            word_end += 1
+        if not (_word_edges(text, start, word_end) and _cluster_edge(text, word_end)):
+            continue
+        rest = _clusters(text, end, word_end)
+        if 1 <= rest <= 3 and rest < size:
+            spans.append(Span(start, word_end))
+    return Spans(spans)
 
 
 def plain_outside(value: str, text: str, detected: Spans) -> Spans:

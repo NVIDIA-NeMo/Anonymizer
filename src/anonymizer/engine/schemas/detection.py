@@ -42,6 +42,16 @@ class SourceView(Positioned, FrozenStrictModel):
         return self
 
 
+class LocateTier(StrEnum):
+    """The tier that located an augmenter value (``value_matching.locate``): the value as spelled, whole words
+    (``exact``); the start of a longer word, snapped to the word (``word``); or the value up to normalization form and
+    kind of space (``narrow``)."""
+
+    exact = auto()
+    word = auto()
+    narrow = auto()
+
+
 class AdmissionRoute(StrEnum):
     llm_validation = auto()
     direct_acceptance = auto()
@@ -492,6 +502,34 @@ class AugmenterResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     entities: list[AugmenterItem] = Field(default_factory=list)
+
+
+class Placement(StrEnum):
+    """Where an augmenter pair landed: found in the text (``located``), not found but equal to a seed observation's
+    text (``known``), or neither (``unlocated``)."""
+
+    located = auto()
+    known = auto()
+    unlocated = auto()
+
+
+class PlacedProposal(BaseModel):
+    """One distinct augmenter pair as the engine placed it: the tier that located it and how many occurrences."""
+
+    value: str
+    label: str
+    placement: Placement
+    tier: LocateTier | None = None
+    occurrences: int = 0
+
+
+class PlacedProposals(BaseModel):
+    """The augmenter trace for one row: each distinct pair placed, and the items dropped at parse."""
+
+    entities: list[PlacedProposal] = Field(default_factory=list)
+    items: int = 0
+    blank: int = 0
+    ineligible: int = 0
 
 
 class AugmentationAttemptOutcome(StrEnum):

@@ -6,10 +6,11 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import regex
 from data_designer.engine.models.clients.errors import ProviderError
 from data_designer.engine.models.errors import (
     ModelBadRequestError,
@@ -23,7 +24,12 @@ from data_designer.engine.models.recipes.response_recipes import PydanticRespons
 from data_designer.engine.models.utils import GenerationTruncationReason
 from jinja2 import BaseLoader, Environment, StrictUndefined
 
-from anonymizer.config.entity_labels import normalize_entity_label
+from anonymizer.config.entity_labels import (
+    in_label_scope,
+    is_reserved_entity_label,
+    label_keys,
+    normalize_entity_label,
+)
 from anonymizer.engine.constants import (
     AUGMENTATION_DETECTION_RESULT_ID,
     COL_ADMITTED_CANDIDATES,
@@ -33,11 +39,13 @@ from anonymizer.engine.constants import (
     COL_AUGMENTATION_RESPONSE_FORMAT,
     COL_AUGMENTED_CANDIDATES,
     COL_AUGMENTED_ENTITIES,
+    COL_SEED_DETECTION_RESULT,
     COL_TEXT,
     RECORD_ID_COLUMN,
     SOURCE_KIND_AUGMENTER,
 )
 from anonymizer.engine.detection.admission import apply_validation_admission
+from anonymizer.engine.detection.backend import load_seed_detection_results
 from anonymizer.engine.detection.candidates import (
     coalesce_exact_candidates,
     materialize_admitted_candidates,
@@ -50,16 +58,20 @@ from anonymizer.engine.schemas import (
     AugmentationAttempts,
     AugmentationAttemptTrace,
     AugmentationGroundingFailure,
-    AugmentationGroundingFailureCategory,
     AugmenterResponse,
     DetectionResult,
     EffectiveLabelPolicy,
+    LocateTier,
     Observation,
+    PlacedProposal,
+    PlacedProposals,
+    Placement,
     SourceTextRef,
     SourceView,
     ValidationRequestDecisionSets,
 )
 from anonymizer.engine.spans import Span
+from anonymizer.engine.value_matching import locate
 
 logger = logging.getLogger("anonymizer.detection.augmentation")
 
@@ -289,6 +301,7 @@ class _GroundedOccurrence:
     span: Span
     label: str
     item_index: int
+    tier: LocateTier = LocateTier.exact
 
 
 @dataclass(frozen=True)
@@ -305,40 +318,98 @@ class _PreparedAugmentation:
 class _GroundedAugmentationItems:
     """Grounded suggestions and value-free failures, before IDs are assigned."""
 
-    grounded_entities: AugmenterResponse
+    grounded_entities: PlacedProposals
     occurrences: tuple[_GroundedOccurrence, ...]
     failures: tuple[AugmentationGroundingFailure, ...]
 
 
-def _ground_augmentation_items(
-    *, canonical_text: str, source_view: SourceView, output: AugmenterResponse
+_LABEL_SHAPE = regex.compile(r"[\p{L}\p{N}_]+")
+
+
+@dataclass(frozen=True)
+class Proposal:
+    """One distinct augmenter pair after parsing: a stripped, non-empty value and an eligible label key."""
+
+    value: str
+    label: str
+
+
+@dataclass(frozen=True)
+class ParsedResponse:
+    """The distinct eligible pairs of one reply, in first-seen order, and what was dropped: ``items`` in the reply,
+    ``blank`` items (an empty value or label) and ``ineligible`` items (a label that is malformed, reserved, excluded,
+    regex-only, or outside the allowed set in strict mode)."""
+
+    proposals: tuple[Proposal, ...]
+    items: int
+    blank: int
+    ineligible: int
+
+
+def parse_response(
+    output: AugmenterResponse, *, policy: EffectiveLabelPolicy, regex_constrained_labels: Iterable[str] = ()
+) -> ParsedResponse:
+    """The reply's pairs, each once (``(value.strip(), label key)``); blank and ineligible items are dropped and
+    counted, never located and never a reason to correct the reply."""
+    excluded = label_keys(policy.excluded_labels) | label_keys(regex_constrained_labels)
+    allowed = None if policy.allowed_labels is None else label_keys(policy.allowed_labels)
+    proposals: dict[tuple[str, str], Proposal] = {}
+    blank = ineligible = 0
+    for item in output.entities:
+        value, label = item.value.strip(), normalize_entity_label(item.label)
+        if not value or not label:
+            blank += 1
+        elif (
+            _LABEL_SHAPE.fullmatch(label) is None
+            or is_reserved_entity_label(label)
+            or not in_label_scope(label, excluded=excluded, allowed=allowed)
+        ):
+            ineligible += 1
+        else:
+            proposals.setdefault((value, label), Proposal(value, label))
+    return ParsedResponse(tuple(proposals.values()), len(output.entities), blank, ineligible)
+
+
+def place_proposals(
+    *, canonical_text: str, source_view: SourceView, parsed: ParsedResponse, seed_values: Collection[str]
 ) -> _GroundedAugmentationItems:
-    """Keep independently grounded items without allocating observation IDs."""
+    """Locate each proposal in the source view (``locate``): located, else ``known`` when its value is a seed
+    observation's text, else ``unlocated``."""
     if source_view.end_position > len(canonical_text):
         raise ValueError("augmentation source view exceeds canonical text")
     view_text = canonical_text[source_view.span.slice]
+    placed: list[PlacedProposal] = []
     occurrences: list[_GroundedOccurrence] = []
-    failures: list[AugmentationGroundingFailure] = []
-    grounded_entities = AugmenterResponse()
-
-    for item_index, item in enumerate(output.entities, start=1):
-        value = item.value.strip()
-        if not value or not item.label.strip():
-            continue  # a blank item is dropped, not a reason to correct the reply
-        item_failures, matches = _ground_item(view_text=view_text, value=value)
-        failures.extend(
-            AugmentationGroundingFailure(item_index=item_index, category=category) for category in item_failures
+    for index, proposal in enumerate(parsed.proposals, start=1):
+        location = locate(view_text, proposal.value)
+        if location is None:
+            placement = Placement.known if proposal.value in seed_values else Placement.unlocated
+            placed.append(PlacedProposal(value=proposal.value, label=proposal.label, placement=placement))
+            continue
+        placed.append(
+            PlacedProposal(
+                value=proposal.value,
+                label=proposal.label,
+                placement=Placement.located,
+                tier=location.tier,
+                occurrences=len(location.spans),
+            )
         )
-        if not item_failures:
-            grounded_entities.entities.append(item.model_copy(update={"value": value}))
-        for view_relative_start in matches:
-            span = Span(view_relative_start, view_relative_start + len(value)).shifted(source_view.start_position)
-            occurrences.append(_GroundedOccurrence(span=span, label=item.label, item_index=item_index))
-
+        occurrences.extend(
+            _GroundedOccurrence(
+                span=span.shifted(source_view.start_position),
+                label=proposal.label,
+                item_index=index,
+                tier=location.tier,
+            )
+            for span in location.spans
+        )
     return _GroundedAugmentationItems(
-        grounded_entities=grounded_entities,
+        grounded_entities=PlacedProposals(
+            entities=placed, items=parsed.items, blank=parsed.blank, ineligible=parsed.ineligible
+        ),
         occurrences=tuple(occurrences),
-        failures=tuple(failures),
+        failures=(),
     )
 
 
@@ -351,8 +422,9 @@ def _to_detection_result(
     source_instance: str,
 ) -> DetectionResult:
     """Assign source-ordered observation IDs after grounding and retry finish."""
+    unique = {(o.span, normalize_entity_label(o.label)): o for o in reversed(occurrences)}  # first one wins
     ordered_occurrences = sorted(
-        occurrences,
+        unique.values(),
         key=lambda occurrence: (occurrence.span, normalize_entity_label(occurrence.label), occurrence.item_index),
     )
     observations = tuple(
@@ -439,6 +511,9 @@ async def augment_row_async(
         max_conversation_restarts=max_conversation_restarts,
         max_correction_steps=max_correction_steps,
         max_reply_chars=max_reply_chars,
+        policy=prepared.label_policy,
+        regex_constrained_labels=regex_constrained_entity_labels or (),
+        seed_values=_seed_values(row),
     )
     return _store_augmentation_lifecycle(
         row=row,
@@ -452,13 +527,21 @@ async def augment_row_async(
     )
 
 
+def _seed_values(row: dict[str, Any]) -> frozenset[str]:
+    """The text of every seed observation (detector and regex) in ``row``, for ``known``; none before the detector
+    has run."""
+    if COL_SEED_DETECTION_RESULT not in row:
+        return frozenset()
+    return frozenset(o.value for o in load_seed_detection_results(row).observations)
+
+
 def _store_disabled_augmentation(
     *, row: dict[str, Any], prepared: _PreparedAugmentation, model_alias: str
 ) -> dict[str, Any]:
     """Publish an empty lifecycle when every configured label is regex-only."""
     return _store_augmentation_lifecycle(
         row=row,
-        grounded_entities=AugmenterResponse(),
+        grounded_entities=PlacedProposals(),
         detection_result=_to_detection_result(
             canonical_text=prepared.canonical_text,
             source_view=prepared.source_view,
@@ -470,27 +553,6 @@ def _store_disabled_augmentation(
         policy=prepared.label_policy,
         attempts=AugmentationAttempts(),
     )
-
-
-def _ground_item(
-    *, view_text: str, value: str
-) -> tuple[tuple[AugmentationGroundingFailureCategory, ...], tuple[int, ...]]:
-    """Every exact occurrence of ``value``; a value with none fails as non-verbatim."""
-    starts = _find_exact_occurrences(view_text, value)
-    if not starts:
-        return (AugmentationGroundingFailureCategory.non_verbatim_value,), ()
-    return (), starts
-
-
-def _find_exact_occurrences(text: str, value: str) -> tuple[int, ...]:
-    starts: list[int] = []
-    cursor = 0
-    while True:
-        start = text.find(value, cursor)
-        if start < 0:
-            return tuple(starts)
-        starts.append(start)
-        cursor = start + 1
 
 
 async def _generate_and_ground_async(
@@ -505,7 +567,10 @@ async def _generate_and_ground_async(
     max_conversation_restarts: int,
     max_correction_steps: int,
     max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
-) -> tuple[AugmenterResponse, DetectionResult, AugmentationAttempts, ResponseFormatMode]:
+    policy: EffectiveLabelPolicy | None = None,
+    regex_constrained_labels: Iterable[str] = (),
+    seed_values: Collection[str] = (),
+) -> tuple[PlacedProposals, DetectionResult, AugmentationAttempts, ResponseFormatMode]:
     repair_message = ""
     attempts: list[AugmentationAttemptTrace] = []
     grounded_attempts: list[_GroundedAugmentationItems] = []
@@ -522,7 +587,14 @@ async def _generate_and_ground_async(
             max_reply_chars=max_reply_chars,
         )
         mode = max(mode, attempt_mode, key=_MODE_PRECEDENCE.__getitem__)
-        grounded = _ground_augmentation_items(canonical_text=canonical_text, source_view=source_view, output=output)
+        parsed = parse_response(
+            output,
+            policy=policy or EffectiveLabelPolicy.from_labels(allowed_labels=None, excluded_labels=[]),
+            regex_constrained_labels=regex_constrained_labels,
+        )
+        grounded = place_proposals(
+            canonical_text=canonical_text, source_view=source_view, parsed=parsed, seed_values=seed_values
+        )
         grounded_attempts.append(grounded)
         attempts.append(
             _trace_grounding_attempt(grounded=grounded, attempt_index=attempt_index, model_alias=model_alias)
@@ -573,9 +645,12 @@ def _combine_grounded_attempts(
     canonical_text: str,
     source_view: SourceView,
     model_alias: str,
-) -> tuple[AugmenterResponse, DetectionResult, AugmentationAttempts]:
-    grounded_entities = AugmenterResponse(
-        entities=[item for attempt in grounded_attempts for item in attempt.grounded_entities.entities]
+) -> tuple[PlacedProposals, DetectionResult, AugmentationAttempts]:
+    grounded_entities = PlacedProposals(
+        entities=[item for attempt in grounded_attempts for item in attempt.grounded_entities.entities],
+        items=sum(attempt.grounded_entities.items for attempt in grounded_attempts),
+        blank=sum(attempt.grounded_entities.blank for attempt in grounded_attempts),
+        ineligible=sum(attempt.grounded_entities.ineligible for attempt in grounded_attempts),
     )
     result = _to_detection_result(
         canonical_text=canonical_text,
@@ -590,7 +665,7 @@ def _combine_grounded_attempts(
 def _store_augmentation_lifecycle(
     *,
     row: dict[str, Any],
-    grounded_entities: AugmenterResponse,
+    grounded_entities: PlacedProposals,
     detection_result: DetectionResult,
     canonical_text: str,
     policy: EffectiveLabelPolicy,

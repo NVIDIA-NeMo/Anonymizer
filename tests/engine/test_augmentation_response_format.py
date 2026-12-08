@@ -116,15 +116,15 @@ def _openai() -> Any:
     return build_response_format_switch(provider_type="openai", extra_bodies=(None, None))
 
 
-def test_openai_compatible_requests_carry_the_schema_on_both_grounding_attempts() -> None:
+def test_openai_compatible_requests_carry_the_schema_and_make_no_correction_call() -> None:
     facade = _ScriptedFacade([_UNGROUNDED, _GOOD])
 
     row = _augment(facade, _openai())
 
-    assert len(facade.calls) == 2
-    assert [call["response_format"] for call in facade.calls] == [_RESPONSE_FORMAT, _RESPONSE_FORMAT]
+    assert len(facade.calls) == 1  # an unlocated value is not a reason to ask again
+    assert facade.calls[0]["response_format"] == _RESPONSE_FORMAT
     assert row[COL_AUGMENTATION_RESPONSE_FORMAT] == "sent"
-    assert row[COL_AUGMENTED_ENTITIES]["entities"][0]["value"] == "Alice"
+    assert row[COL_AUGMENTED_ENTITIES]["entities"][0]["placement"] == "unlocated"
 
 
 def test_anthropic_requests_omit_response_format() -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pandas as pd
@@ -45,7 +45,7 @@ from anonymizer.engine.constants import (
     ENTITY_LABEL_EXAMPLES,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.augmentation import _ground_augmentation_items
+from anonymizer.engine.detection.augmentation import parse_response, place_proposals
 from anonymizer.engine.detection.chunked_validation import VALIDATION_EXCERPT_VAR
 from anonymizer.engine.detection.detection_prompts import (
     _format_label_examples,
@@ -72,6 +72,7 @@ from anonymizer.engine.ndd.model_loader import (
 from anonymizer.engine.prompt_utils import jinja_literal
 from anonymizer.engine.schemas import (
     AugmenterResponse,
+    EffectiveLabelPolicy,
     EntitiesSchema,
     SourceTextRef,
     SourceView,
@@ -85,6 +86,13 @@ from anonymizer.engine.workflow_columns.detection.config import (
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from anonymizer.measurement import MeasurementCollector, measurement_session
 from tests.conftest import detection_context, positional_run_result
+
+
+def _ground_augmentation_items(*, canonical_text: str, source_view: SourceView, output: AugmenterResponse) -> Any:
+    """Parse ``output`` with no label scope and place it in ``canonical_text``, with no seeds."""
+    policy = EffectiveLabelPolicy.from_labels(allowed_labels=None, excluded_labels=[])
+    parsed = parse_response(output, policy=policy)
+    return place_proposals(canonical_text=canonical_text, source_view=source_view, parsed=parsed, seed_values=())
 
 
 @pytest.fixture
