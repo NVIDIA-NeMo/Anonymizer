@@ -316,6 +316,7 @@ class _GroundedAugmentationItems:
     failures: tuple[AugmentationGroundingFailure, ...]
 
 
+_TIER_RANK = {LocateTier.exact: 0, LocateTier.word: 1, LocateTier.narrow: 2}
 _LABEL_SHAPE = regex.compile(r"[\p{L}\p{N}_]+")
 
 
@@ -415,7 +416,11 @@ def _to_detection_result(
     source_instance: str,
 ) -> DetectionResult:
     """Assign source-ordered observation IDs after grounding and retry finish."""
-    unique = {(o.span, normalize_entity_label(o.label)): o for o in reversed(occurrences)}  # first one wins
+    # One observation per (span, label key); on a collision the lowest tier wins, so the protect rule does not depend
+    # on the order the model wrote its items in.
+    unique: dict[tuple[Span, str], _GroundedOccurrence] = {}
+    for occurrence in sorted(occurrences, key=lambda o: (_TIER_RANK[o.tier], o.item_index)):
+        unique.setdefault((occurrence.span, normalize_entity_label(occurrence.label)), occurrence)
     ordered_occurrences = sorted(
         unique.values(),
         key=lambda occurrence: (occurrence.span, normalize_entity_label(occurrence.label), occurrence.item_index),

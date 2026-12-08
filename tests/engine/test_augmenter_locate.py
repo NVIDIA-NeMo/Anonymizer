@@ -9,8 +9,8 @@ import unicodedata
 
 import pytest
 
-from anonymizer.engine.detection.augmentation import Proposal, parse_response
-from anonymizer.engine.schemas import AugmenterResponse, EffectiveLabelPolicy, LocateTier
+from anonymizer.engine.detection.augmentation import Proposal, _to_detection_result, parse_response, place_proposals
+from anonymizer.engine.schemas import AugmenterResponse, EffectiveLabelPolicy, LocateTier, SourceTextRef, SourceView
 from anonymizer.engine.value_matching import _cluster_edge, locate
 
 
@@ -92,3 +92,38 @@ def test_strict_parse_drops_labels_outside_the_allowed_set() -> None:
     parsed = parse_response(reply, policy=_policy(allowed=["first_name"]))
     assert parsed.proposals == (Proposal("Alice", "first_name"),)
     assert parsed.ineligible == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "items"),
+    [
+        pytest.param("Call Anna today", [("Ann", "first_name"), ("Anna", "first_name")], id="Ann-then-Anna"),
+        pytest.param(
+            unicodedata.normalize("NFC", "Gặp Lê nhé"),
+            [(unicodedata.normalize("NFD", "Lê"), "first_name"), (unicodedata.normalize("NFC", "Lê"), "first_name")],
+            id="narrow-vs-exact",
+        ),
+    ],
+)
+def test_the_lowest_tier_wins_whatever_the_item_order(text: str, items: list[tuple[str, str]]) -> None:
+    """Two proposals that land on the same span and label give one observation, located by the lowest tier, so the
+    protect rule does not depend on the order the model wrote them in."""
+    view = SourceView(
+        source_text_ref=SourceTextRef(record_id="r", field_id="text"), start_position=0, end_position=len(text)
+    )
+    seen = []
+    for order in (items, items[::-1]):
+        reply = AugmenterResponse.model_validate({"entities": [{"value": v, "label": label} for v, label in order]})
+        placed = place_proposals(
+            canonical_text=text, source_view=view, parsed=parse_response(reply, policy=_policy()), seed_values=()
+        )
+        result = _to_detection_result(
+            canonical_text=text,
+            source_view=view,
+            occurrences=placed.occurrences,
+            detection_result_id="augmentation",
+            source_instance="m",
+        )
+        seen.append([(o.span, o.label, o.locate_tier) for o in result.observations])
+    assert seen[0] == seen[1]
+    assert [tier for _, _, tier in seen[0]] == [LocateTier.exact]

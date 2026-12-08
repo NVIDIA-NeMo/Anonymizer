@@ -17,10 +17,6 @@ Text-matching rules in the package, one place each:
   ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
 - Label identity (``anonymizer.folds.label_key``, stripped and casefolded): label scope, label examples and spans.
 - Short codes (``is_short_code``): a value of at most three uppercase characters keeps its case in ``FOLDED``.
-
-Remaining value-occurrence rules outside this module, not yet routed through it:
-
-- ``engine/detection/augmentation.py:_find_exact_occurrences``: a copy of ``occurrences``.
 """
 
 from __future__ import annotations
@@ -48,7 +44,7 @@ class MatchMode(StrEnum):
     does not match fullwidth "Ａlice"), and never matches a word that continues with a combining mark ("Le" in NFD
     "Lê"). The folded audit still counts mixed normalization forms.
 
-    Both modes are configurations of one pipeline (``_PIPELINES``). In both, a match never starts on, or ends
+    Every mode is a configuration of one pipeline (``_PIPELINES``). In each, a match never starts on, or ends
     before, a mark that survives the mode's normalization or a spacing mark (``_GLUE_CLASS``). A zero-width joiner or a
     variation selector right after a value blocks it only when it joins an emoji or a mark in the source
     (``_end_edge``): "Alice" matches before a joiner, an emoji value inside a joined sequence does not. A zero-width
