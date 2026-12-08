@@ -37,7 +37,7 @@ When rewrite is configured, an additional step identifies **latent entities** --
 
 ### Occurrences and boundaries
 
-Each detection refers to a specific source span. Accepting one occurrence does not automatically accept every occurrence of the same text: in `May visited in May`, the two occurrences can have different meanings. Accepting `John Smith` also does not synthesize separate `first_name` and `last_name` detections.
+Each detection refers to a specific source span. Accepting one occurrence does not automatically accept every occurrence of the same text: in `May visited in May`, the two occurrences can have different meanings. After detection, the built-in detector separately adds a span at each exact repeat of a detected value that has none, labeled like the first detected span of that value (see [Custom detection workflows](#custom-detection-workflows)); this protects repeats downstream and is not a detection of them. Accepting `John Smith` also does not synthesize separate `first_name` and `last_name` detections.
 
 An augmenter suggestion can identify multiple occurrences when its exact value and surrounding context match at multiple positions. This is contextual matching, not propagation of an accepted value throughout the document. Other occurrences need their own detector observation or grounded augmentation suggestion; the augmenter is not guaranteed to recover them.
 

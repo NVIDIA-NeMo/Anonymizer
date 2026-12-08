@@ -455,8 +455,8 @@ class Anonymizer:
                 ``buffer_size`` and ``max_in_flight_tasks``.
             detection_workflow: Custom detection workflow (advanced/testing), called as
                 ``run(dataframe, *, options, context, latent_goal)``; see
-                ``anonymizer.interface.workflows``. Its ``run`` returns a ``DetectorResult`` (only the built-in
-                ``EntityDetectionWorkflow`` class itself returns a frame); a result that
+                ``anonymizer.interface.workflows``. Every detector's ``run`` returns a ``DetectorResult``,
+                the built-in ``EntityDetectionWorkflow`` and its subclasses included; a result that
                 cannot be placed against the input raises ``InvalidDetectorResultError``
                 before any model call. The span rules and the failures a record can get
                 are in "Custom detection workflows" on the detection concepts page.
