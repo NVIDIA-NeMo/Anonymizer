@@ -79,8 +79,8 @@ value a flag's model refuses names the flag the user typed (`--protect`, not `pr
 print the value given: `Error: --protect: String should have at least 10 characters`. Other errors may name no flag,
 and print the path, column name or output suffix they are about: `Error: --source: Input path is not a file: ...`,
 `Error: Input text column 'body2' not found.`, `Error: Unsupported output format: '.xyz'. ...`. A missing key prints
-one line naming the variable. Words left over after a flag, most often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
-quote values that contain spaces`. An unknown command is not printed either. Exit codes:
+one line naming the variable. Words left over after a flag, most often an unquoted value with spaces, are counted
+and not printed: `Error: 4 unexpected arguments after --instructions; quote values that contain spaces`. An unknown command is not printed either. Exit codes:
 - 2: a usage or config error, such as an unknown flag, a value a model refuses, an unsupported `--output` format, a
   missing `--source`, or a source path that does not exist or is not a file. It used to be 1. A missing hash key, new
   with the keyed `Hash`, also exits 2.
@@ -614,7 +614,7 @@ check reports `could_not_assess` with cause `stale_assessment`. The next entry s
 `"assess": "assessor"` (the default inputs of `Operation.verifier` are `{"text": "text", "assess": "assessor"}`)
 and returns `assess(satisfied, reason)`. A verifier without that input is rejected when its `Operation` is built,
 with `verifier_ports`; so is any other operation that reads `assess`, and an output named `assess` raises
-`seed_output_reserved`. The `target` seed is no longer issued per run: it is the graph's datum again.
+`seed_output_reserved`. The `target` seed is the graph's datum.
 
 A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` means the verdict was
 not made by that `assess`: kept from an earlier run, made by another verifier, returned for another check on the same
@@ -622,7 +622,7 @@ candidate, or built directly with `Assessment(...)`. A verdict made by the call'
 counts after a copy, a pickle round trip or a trip through a process-pool worker. `assess`
 holds a reference to its target, not the target's text.
 
-`Anonymizer.evaluate()` reports the same advisories as before; the graph run now decides whether each judge's verdict
+`Anonymizer.evaluate()` reports the same advisories as before; the graph run decides whether each judge's verdict
 counts.
 
 `assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
