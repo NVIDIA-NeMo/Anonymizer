@@ -346,3 +346,38 @@ def test_a_mock_operation_is_not_admitted() -> None:
     g, _ = graph("x")
     w = Workflow("w", (Operation("op", MagicMock(return_value="x")),))
     assert rejected(lambda: prepare(g, w, capabilities=("nothing",))) == "capability_not_admitted"
+
+
+def test_evidence_check_is_linear_in_a_chain_of_two_port_operations(monkeypatch: Any) -> None:
+    """Each resolved source is derived once per target: a chain of non-text operations that each read and replace
+    two ports does not re-walk its predecessors per input."""
+    from anonymizer.engine.graph_core import kernel as k
+    from anonymizer.engine.graph_core.authoring import Limits
+
+    first = Operation("first", lambda text: {"a": text, "b": text}, outputs={"a": "text", "b": "text"})
+    chain = [
+        Operation(
+            f"op{i}",
+            lambda a, b: {"a": a, "b": b},
+            inputs={"a": "text", "b": "text"},
+            outputs={"a": "text", "b": "text"},
+        )
+        for i in range(16)
+    ]
+    v = Operation.verifier(
+        "v", lambda a, assess: assess(True), inputs={"a": "text", "assess": "assessor"}, checks=("v",), subject=("a",)
+    )
+    g, (t,) = graph("x")
+    p = prepare(g, Workflow("w", (first, *chain, v), requires=("v",)), limits=Limits(max_operations=64))
+    calls = 0
+    real = k.resolve
+
+    def counting(row: Any, source: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real(row, source)
+
+    monkeypatch.setattr(k, "resolve", counting)
+    result = protect(p)
+    assert result.outcome(t).protected
+    assert calls < 200  # unmemoized: about 2**17

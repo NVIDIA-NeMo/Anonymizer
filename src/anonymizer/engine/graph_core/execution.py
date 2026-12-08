@@ -826,25 +826,41 @@ def _final_node(p: PreparedProtection, row: k.Row) -> int | None:
 _NO_CANDIDATE_SEEDS = frozenset({"context", "session", "identities", "record", "assess"})
 
 
-def _derives(p: PreparedProtection, row: k.Row, source: k.Source | k.Choice) -> frozenset[int]:
-    """The candidate versions ``source`` derives from on ``row``'s own path (the rule of ``_covering``)."""
+def _derives(
+    p: PreparedProtection, row: k.Row, source: k.Source | k.Choice, memo: dict[int, frozenset[int]]
+) -> frozenset[int]:
+    """The candidate versions ``source`` derives from on ``row``'s own path (the rule of ``_covering``).
+
+    ``memo`` holds, per node already walked for ``row``, what its outputs derive from, so each node is walked once.
+    """
     found = k.resolve(row, source)
     if found is None:
         return frozenset()
     if found.node is None:
         return frozenset() if found.port in _NO_CANDIDATE_SEEDS else frozenset({-1})
-    if "text" in p.plan.nodes[found.node].outputs:
-        return frozenset({found.node})
-    return frozenset().union(*(_derives(p, row, s) for s in p.plan.sources[found.node].values()))
+    node = found.node
+    if node not in memo:
+        if "text" in p.plan.nodes[node].outputs:
+            memo[node] = frozenset({node})
+        else:
+            memo[node] = frozenset().union(*(_derives(p, row, s, memo) for s in p.plan.sources[node].values()))
+    return memo[node]
 
 
-def _covers(p: PreparedProtection, row: k.Row, verifier: int, final: int, subject: tuple[str, ...]) -> bool:
+def _covers(
+    p: PreparedProtection,
+    row: k.Row,
+    verifier: int,
+    final: int,
+    subject: tuple[str, ...],
+    memo: dict[int, frozenset[int]],
+) -> bool:
     """Whether every subject port of ``verifier``, resolved on the arms ``row`` took, derives from ``final``.
 
     Admission's coverage is a union over every path; this is the check for the path the target actually took.
     """
     sources = p.plan.sources[verifier]
-    return bool(subject) and all(final in _derives(p, row, sources[port]) for port in subject)
+    return bool(subject) and all(final in _derives(p, row, sources[port], memo) for port in subject)
 
 
 def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
@@ -1066,8 +1082,11 @@ def _reconcile(
         assessments = [v for out in row.outputs.values() for v in out.values() if isinstance(v, Assessment)]
         consistent = consistent and all(a.target == d for a in assessments)
         final = _final_node(p, row)
+        memo: dict[int, frozenset[int]] = {}
         verifiers = [
-            i for i in sorted(p.covering_verifiers) if final is not None and _covers(p, row, i, final, subject_of[i])
+            i
+            for i in sorted(p.covering_verifiers)
+            if final is not None and _covers(p, row, i, final, subject_of[i], memo)
         ]
         found: list[Advisory] = []
         for i in verifiers:
