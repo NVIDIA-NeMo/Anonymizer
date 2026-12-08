@@ -640,7 +640,7 @@ cause `stale_assessment`. The next entry states which verdicts count.
 **A graph SDK verifier reads `assess` and returns what it makes.** Every verifier declares the input
 `"assess": "assessor"` (the default inputs of `Operation.verifier` are now `{"text": "text", "assess": "assessor"}`)
 and returns `assess(satisfied, reason)`. A verifier without that input is rejected when its `Operation` is built,
-with `verifier_ports`; so is any other operation that reads `assess`, and an output named `assess` raises
+with `verifier_io`; so is any other operation that reads `assess`, and an output named `assess` raises
 `seed_output_reserved`. The `target` seed is no longer issued per run: it is the graph's datum again.
 
 A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` now means the verdict was
@@ -795,7 +795,8 @@ These are additions and break nothing.
 - `anonymizer.graph`, the graph SDK (#319). It is provisional, and its names may change. `prepare` rejects two
   operations with the same flattened name (`duplicate_operation_name`), an operation input that no earlier output or
   seed fills (`unbound_input`), and an input whose kind differs from the value it would receive
-  (`input_kind_mismatch`). `ProtectionResult.value(target, io)` reads an operation input/output by name
+  (`input_kind_mismatch`). `Operation` rejects a verifier whose inputs or outputs break the verifier shape
+  (`verifier_io`). `ProtectionResult.value(target, io)` reads an operation input/output by name
   (changed in #TBD).
 - `result.leftovers(row)` on `run()` and `preview()` results. It returns the counted values of a row as `Leftover`
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an

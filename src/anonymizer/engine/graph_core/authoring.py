@@ -519,7 +519,7 @@ class Operation:
     (required with ``checks``; there is no default). A verifier's outputs are exactly
     ``{"assessment": "assessment"}`` and its inputs include ``{"assess": "assessor"}``; any other layout with an
     ``assessment`` kind or output name, or an ``assess`` input on any other operation, is rejected with
-    ``GraphRejection("verifier_ports")``.
+    ``GraphRejection("verifier_io")``.
     """
 
     name: str
@@ -544,7 +544,7 @@ class Operation:
         # Reconciliation reads the output named "assessment" as an Assessment, so a verifier declares only that output.
         standard = {"assessment": ASSESSMENT}
         if (ASSESSMENT in self.outputs.values() or "assessment" in self.outputs) and self.outputs != standard:
-            raise GraphRejection("verifier_ports", f"{self.name}: outputs must be {standard}; got {dict(self.outputs)}")
+            raise GraphRejection("verifier_io", f"{self.name}: outputs must be {standard}; got {dict(self.outputs)}")
         # These seeds carry caller declarations, Session state and the verifier's ``assess``; an output of the same
         # name would replace them.
         if reserved := [p for p in _RESERVED_SEED_OUTPUTS if p in self.outputs]:
@@ -552,9 +552,9 @@ class Operation:
         # A verdict counts only if the verifier's own ``assess`` made it, so every verifier reads that seed, and
         # nothing else does.
         if self.is_verifier and self.inputs.get("assess") != ASSESSOR:
-            raise GraphRejection("verifier_ports", f"{self.name}: inputs must include 'assess': {ASSESSOR!r}")
+            raise GraphRejection("verifier_io", f"{self.name}: inputs must include 'assess': {ASSESSOR!r}")
         if not self.is_verifier and "assess" in self.inputs:
-            raise GraphRejection("verifier_ports", f"{self.name}: only a verifier reads 'assess'")
+            raise GraphRejection("verifier_io", f"{self.name}: only a verifier reads 'assess'")
 
     @classmethod
     def verifier(

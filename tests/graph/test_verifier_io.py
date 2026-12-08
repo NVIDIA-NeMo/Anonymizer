@@ -43,7 +43,7 @@ def _operation(outputs: dict[str, str], fn: Any = lambda text: {}) -> Operation:
 def test_nonstandard_verifier_layout_is_rejected_at_construction(outputs: dict[str, str]) -> None:
     with pytest.raises(GraphRejection) as info:
         _operation(outputs)
-    assert info.value.code == "verifier_ports"
+    assert info.value.code == "verifier_io"
     assert not isinstance(info.value, TypeError)
     assert "odd" in info.value.detail and all(output in info.value.detail for output in outputs)
 
@@ -60,7 +60,7 @@ def test_nonstandard_verifier_layout_is_rejected_at_construction(outputs: dict[s
 def test_assess_is_read_by_verifiers_only(inputs: dict[str, str], outputs: dict[str, str]) -> None:
     with pytest.raises(GraphRejection) as info:
         Operation("odd", lambda **_: None, inputs, outputs)
-    assert info.value.code == "verifier_ports"
+    assert info.value.code == "verifier_io"
     assert "odd" in info.value.detail and "assess" in info.value.detail
 
 
