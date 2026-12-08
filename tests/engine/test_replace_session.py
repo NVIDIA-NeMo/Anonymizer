@@ -37,12 +37,8 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import (
-    DetectionFrame,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
-from anonymizer.engine.detection.result import DetectorResult, DetectorRow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, DetectorRow, _build_entities_by_value
 from anonymizer.engine.graph_core.session import FALLBACK, Session, SessionChanges, SessionView, normalize
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import (

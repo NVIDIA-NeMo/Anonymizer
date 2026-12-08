@@ -10,7 +10,7 @@ import pytest
 
 from anonymizer.engine.constants import COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detect_step import resolve_positions
-from anonymizer.engine.detection.detection_workflow import DetectionFrame
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.row_partitioning import resolve_source_positions
 from anonymizer.interface.errors import AnonymizerWorkflowError
 

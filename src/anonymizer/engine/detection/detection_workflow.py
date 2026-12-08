@@ -47,10 +47,6 @@ from anonymizer.engine.detection.detection_prompts import (
     _get_latent_prompt,
     _get_validation_prompt,
 )
-from anonymizer.engine.detection.postprocess import (
-    EntitySpan,
-    group_entities_by_value,
-)
 from anonymizer.engine.detection.regex_detection import (
     ResolvedRegexRule,
     resolve_regex_constrained_labels,
@@ -63,6 +59,7 @@ from anonymizer.engine.detection.result import (
     DetectionFrame,
     DetectorResult,
     DetectorRow,
+    _build_entities_by_value,
 )
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.stages import run_stages
@@ -593,24 +590,6 @@ def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[s
         ]
 
     return raw
-
-
-def _build_entities_by_value(final_entities_raw: object) -> dict:
-    """Derive COL_ENTITIES_BY_VALUE from COL_FINAL_ENTITIES."""
-    parsed = EntitiesSchema.from_raw(final_entities_raw)
-    spans = [
-        EntitySpan(
-            entity_id=e.id,
-            value=e.value,
-            label=e.label,
-            start_position=e.start_position,
-            end_position=e.end_position,
-            score=e.score,
-            source=e.source,
-        )
-        for e in parsed.entities
-    ]
-    return EntitiesByValueSchema(entities_by_value=group_entities_by_value(entities=spans)).model_dump(mode="json")
 
 
 def builtin_detector_result(source: pd.DataFrame, result: DetectionFrame) -> DetectorResult:

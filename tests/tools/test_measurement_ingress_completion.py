@@ -1193,7 +1193,8 @@ def _measured_redact_run(tmp_path: Path, *, also: Callable[[], None] = lambda: N
     from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
     from anonymizer.config.replace_strategies import Redact
     from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_SEED_VALIDATION_CANDIDATES, COL_TEXT
-    from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
+    from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+    from anonymizer.engine.detection.result import DetectionFrame
     from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
     from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
     from anonymizer.interface.anonymizer import Anonymizer

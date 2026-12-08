@@ -13,7 +13,9 @@ input order, carrying their input record id.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 import pandas as pd
 
@@ -32,7 +34,7 @@ from anonymizer.engine.graph_core.authoring import span_problem
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.protection_policy import FailureReason, FailureStep
 from anonymizer.engine.row_partitioning import cell_text
-from anonymizer.engine.schemas import EntitiesByValueSchema, LatentEntitySchema
+from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, LatentEntitySchema
 from anonymizer.engine.schemas.detection import EntityByValueSchema
 
 
@@ -268,14 +270,29 @@ def _tag_spans(text: str, spans: tuple[DetectedSpan, ...]) -> list[EntitySpan]:
     return [EntitySpan(f"e{i}", s.value, s.label, s.start, s.end, s.score, s.source) for i, s in enumerate(taken)]
 
 
-def _by_value(row: DetectorRow) -> dict[str, object]:
-    """Each value of the row's spans and extra values with its labels, sorted by value and then label, as the
-    built-in detector sorts them."""
+def _by_value(row: DetectorRow) -> dict[str, Any]:
+    """The row's spans' values and its extra values with their labels (``by_value_cell``), empty labels skipped."""
+    return by_value_cell([*((s.value, s.label) for s in row.spans), *row.extra_values])
+
+
+def _build_entities_by_value(final_entities_raw: object) -> dict[str, Any]:
+    """The by-value view of a ``final_entities`` cell (``by_value_cell``), every value and label kept."""
+    parsed = EntitiesSchema.from_raw(final_entities_raw)
+    return by_value_cell(((e.value, e.label) for e in parsed.entities), keep_empty=True)
+
+
+def by_value_cell(pairs: Iterable[tuple[str, str]], *, keep_empty: bool = False) -> dict[str, Any]:
+    """The ``_entities_by_value`` cell for ``(value, label)`` pairs: each value with its labels, sorted by value and
+    then label.
+
+    The render skips an empty value and an empty label (keeping the value). A view derived from a frame's
+    ``final_entities`` (``keep_empty=True``) keeps both, as it always has; the two differ only on empty values and
+    labels."""
     labels: dict[str, set[str]] = {}
-    for value, label in [*((s.value, s.label) for s in row.spans), *row.extra_values]:
-        if value:
+    for value, label in pairs:
+        if value or keep_empty:
             listed = labels.setdefault(value, set())
-            if label:
+            if label or keep_empty:
                 listed.add(label)
     items = [EntityByValueSchema(value=v, labels=sorted(ls)) for v, ls in sorted(labels.items())]
     return EntitiesByValueSchema(entities_by_value=items).model_dump(mode="json")

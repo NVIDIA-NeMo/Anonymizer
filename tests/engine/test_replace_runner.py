@@ -35,7 +35,8 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_VALID,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow

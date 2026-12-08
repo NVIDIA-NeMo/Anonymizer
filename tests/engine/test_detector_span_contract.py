@@ -37,12 +37,8 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
 )
 from anonymizer.engine.detection.detect_step import _with_entities, accepted_mentions, covered_spans
-from anonymizer.engine.detection.detection_workflow import (
-    DetectionFrame,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
-from anonymizer.engine.detection.result import DetectorResult
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _build_entities_by_value
 from anonymizer.engine.graph_core.authoring import GraphScope
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.engine.ndd.workflow_utils import select_seed_cols

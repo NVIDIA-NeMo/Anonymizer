@@ -42,7 +42,8 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     COL_UTILITY_SCORE,
 )
-from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.prompt_utils import jinja_literal
 from anonymizer.engine.replace.llm_replace_workflow import _get_replacement_mapping_prompt

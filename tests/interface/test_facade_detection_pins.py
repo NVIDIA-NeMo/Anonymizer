@@ -32,12 +32,8 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
-from anonymizer.engine.detection.detection_workflow import (
-    DetectionFrame,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
-from anonymizer.engine.detection.result import DetectorResult, DetectorRow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, DetectorRow, _build_entities_by_value
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
 from anonymizer.interface.cli._output import write_result
 from anonymizer.interface.errors import InvalidDetectorResultError

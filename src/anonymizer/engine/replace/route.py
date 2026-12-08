@@ -40,7 +40,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
-from anonymizer.engine.detection.detection_workflow import DetectionFrame
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.authoring import (
     ASSESSOR,

@@ -18,11 +18,8 @@ import pandas as pd
 from anonymizer.config.anonymizer_config import AnonymizerConfig, TextRecord, TextRecordsInput
 from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP
-from anonymizer.engine.detection.detection_workflow import (
-    DetectionFrame,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.schemas import EntitiesByValueSchema
 from anonymizer.interface.anonymizer import Anonymizer

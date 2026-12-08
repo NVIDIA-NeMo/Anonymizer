@@ -27,7 +27,7 @@ from anonymizer.config.models import (
 from anonymizer.config.options import RunContext
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_TEXT
-from anonymizer.engine.detection.detection_workflow import DetectionFrame
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import load_default_model_selection
 from anonymizer.engine.replace.replace_runner import ReplacementResult

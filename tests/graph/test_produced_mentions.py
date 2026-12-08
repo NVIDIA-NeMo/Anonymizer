@@ -23,7 +23,7 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.augmentation import augment_row_async
 from anonymizer.engine.detection.detect_step import DetectState, detect_step
-from anonymizer.engine.detection.detection_workflow import DetectionFrame
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.graph_core.authoring import (
     DATUM,
     MENTIONS,

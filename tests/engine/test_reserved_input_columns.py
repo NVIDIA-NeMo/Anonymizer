@@ -26,7 +26,8 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_VALID,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.ndd.adapter import WorkflowRunResult
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow

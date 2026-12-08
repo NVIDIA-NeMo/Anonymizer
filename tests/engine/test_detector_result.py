@@ -32,12 +32,13 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import (
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import (
     DetectionFrame,
-    EntityDetectionWorkflow,
     _build_entities_by_value,
+    render_detector_result,
+    validate_detector_result,
 )
-from anonymizer.engine.detection.result import render_detector_result, validate_detector_result
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import load_default_model_selection
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow

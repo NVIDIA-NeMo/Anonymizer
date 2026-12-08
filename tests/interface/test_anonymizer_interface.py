@@ -54,12 +54,8 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
     RESERVED_INPUT_COLUMNS,
 )
-from anonymizer.engine.detection.detection_workflow import (
-    DetectionFrame,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
-from anonymizer.engine.detection.result import DetectorResult
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _build_entities_by_value
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.graph_core.execution import Advisory, Reason, TargetOutcome
 from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame

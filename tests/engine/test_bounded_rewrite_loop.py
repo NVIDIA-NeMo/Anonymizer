@@ -32,7 +32,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import resolve_positions
-from anonymizer.engine.detection.detection_workflow import DetectionFrame
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.graph_core.authoring import Assessment, Assessor, Operation, Requests
 from anonymizer.engine.graph_core.observe import report_requests
 from anonymizer.engine.ndd.failed_record import FailedRecord

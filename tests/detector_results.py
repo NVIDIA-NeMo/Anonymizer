@@ -19,8 +19,8 @@ from unittest.mock import Mock
 import pandas as pd
 
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_LATENT_ENTITIES, COL_TEXT
-from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
-from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectedSpan, DetectionFrame, DetectorResult, DetectorRow
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, FailedRecord
 from anonymizer.engine.schemas import EntitiesByValueSchema, LatentEntitiesSchema
 

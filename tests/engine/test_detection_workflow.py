@@ -54,12 +54,12 @@ from anonymizer.engine.detection.detection_prompts import (
     _get_validation_prompt,
 )
 from anonymizer.engine.detection.detection_workflow import (
-    DetectionFrame,
     EntityDetectionWorkflow,
     _filter_excluded_latent_entities,
     _materialize_final_entities,
 )
 from anonymizer.engine.detection.postprocess import TagNotation
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
 from anonymizer.engine.ndd.adapter import FailedRecord, WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import (

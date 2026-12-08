@@ -9,12 +9,12 @@ import pandas as pd
 
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detect_step import DetectState, detect_step
-from anonymizer.engine.detection.detection_workflow import _build_entities_by_value
 from anonymizer.engine.detection.result import (
     DetectedSpan,
     DetectionFrame,
     DetectorResult,
     DetectorRow,
+    _build_entities_by_value,
     render_detector_result,
 )
 from anonymizer.engine.graph_core.authoring import GraphScope, ProtectionGraph, Workflow

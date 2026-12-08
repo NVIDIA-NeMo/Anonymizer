@@ -12,7 +12,8 @@ import pandas as pd
 from anonymizer.config.anonymizer_config import AnonymizerConfig, TextRecord, TextRecordsInput
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_TEXT, DEFAULT_ENTITY_LABELS
-from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.detector_results import returns_detector_result
 

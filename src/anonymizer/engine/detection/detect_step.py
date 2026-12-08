@@ -21,7 +21,7 @@ import pandas as pd
 
 from anonymizer.engine.cells import to_python
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
-from anonymizer.engine.detection.detection_workflow import DetectionFrame, _build_entities_by_value
+from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
     DATUM,

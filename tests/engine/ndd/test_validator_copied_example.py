@@ -25,7 +25,8 @@ from anonymizer.engine.constants import (
     COL_SEED_DETECTION_RESULT,
     COL_TEXT,
 )
-from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.schemas import (
     AdmissionReason,
