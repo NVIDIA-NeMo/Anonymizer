@@ -40,7 +40,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
+from anonymizer.engine.detection.detection_workflow import DetectionFrame
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.authoring import (
     ASSESSOR,
@@ -245,7 +245,7 @@ def _substitute_map_step(
 def run_replace_pipeline(
     dataframe: pd.DataFrame,
     *,
-    detect: Callable[[pd.DataFrame], EntityDetectionResult],
+    detect: Callable[[pd.DataFrame], DetectionFrame],
     replace_method: LocalReplaceMethod | Substitute,
     llm_workflow: LlmReplaceWorkflow | None,
     map_arguments: dict[str, Any],
@@ -264,7 +264,7 @@ def run_replace_pipeline(
     malformed: list[FailedRecord] = []
     placeholders: Counter[str] = Counter()
 
-    def detect_replaceable(frame: pd.DataFrame) -> EntityDetectionResult:
+    def detect_replaceable(frame: pd.DataFrame) -> DetectionFrame:
         """``detect``, less the rows whose entity payload is malformed; those fail at ``replace``."""
         result = detect(frame)
         kept, failed = _drop_malformed_entities(result.dataframe.reset_index(drop=True))

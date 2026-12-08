@@ -17,7 +17,7 @@ from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInpu
 from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, COL_TEXT
 from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
+    DetectionFrame,
     EntityDetectionWorkflow,
     _build_entities_by_value,
 )
@@ -41,7 +41,7 @@ class _Detector:
     def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
         return as_detector_result(dataframe, self.frame(dataframe))
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         frame = dataframe.copy()
         rows = []
         for text in frame[COL_TEXT]:
@@ -64,7 +64,7 @@ class _Detector:
         positions = tuple(range(len(frame)))
         if self.reverse_rows:
             frame, positions = frame.iloc[::-1].reset_index(drop=True), positions[::-1]
-        return EntityDetectionResult(frame, [], positions)
+        return DetectionFrame(frame, [], positions)
 
 
 def _run(

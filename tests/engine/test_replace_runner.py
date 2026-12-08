@@ -35,7 +35,7 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_VALID,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
@@ -134,7 +134,7 @@ def test_substitute_shares_values_across_records_only_under_a_stable_session(
     )
     result = ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter=adapter)).run_with_detection(
         _ids(frame),
-        detect=lambda df: EntityDetectionResult(df, [], tuple(range(len(df)))),
+        detect=lambda df: DetectionFrame(df, [], tuple(range(len(df)))),
         replace_method=Substitute(),
         model_configs=stub_model_configs,
         selected_models=stub_replace_model_selection,
@@ -212,7 +212,7 @@ def test_malformed_entities_row_fails_while_others_are_replaced(
     detected = dataframe.assign(**{COL_FINAL_ENTITIES: [{"entities": stub_entities[:1]}, malformed]})
     result = ReplacementWorkflow(llm_workflow=llm_workflow).run_with_detection(
         dataframe,
-        detect=lambda _frame: EntityDetectionResult(dataframe=detected, failed_records=[]),
+        detect=lambda _frame: DetectionFrame(dataframe=detected, failed_records=[]),
         replace_method=replace_method,
         model_configs=stub_model_configs,
         selected_models=stub_replace_model_selection,
@@ -733,7 +733,7 @@ def test_run_reports_each_rows_protection_outcome(omit_bob: bool, tmp_path: Path
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(**{COL_FINAL_ENTITIES: [{"entities": stub_entities}, {"entities": bob}]}),
             failed_records=[],
             source_positions=(0, 1),
@@ -942,7 +942,7 @@ def test_leftovers_explain_a_substitute_that_brings_a_value_back(tmp_path: Path)
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(**{COL_FINAL_ENTITIES: [{"entities": entities}]}),
             failed_records=[],
             source_positions=(0,),
@@ -985,7 +985,7 @@ def test_a_redact_template_that_brings_back_a_name_with_reordered_marks_fails_th
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(**{COL_FINAL_ENTITIES: [{"entities": [_ent(name, 0)]}]}),
             failed_records=[],
             source_positions=(0,),
@@ -1045,7 +1045,7 @@ def test_leftovers_are_what_the_replace_advisory_counted(
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(**{COL_FINAL_ENTITIES: [{"entities": e} for e in entities]}),
             failed_records=[],
             source_positions=tuple(range(len(entities))),
@@ -1078,7 +1078,7 @@ def test_leftovers_name_a_value_by_its_own_span(tmp_path: Path) -> None:
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(**{COL_FINAL_ENTITIES: [{"entities": entities}]}),
             failed_records=[],
             source_positions=(0,),

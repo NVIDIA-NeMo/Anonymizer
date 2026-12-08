@@ -10,7 +10,7 @@ import pytest
 
 from anonymizer.engine.constants import COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detect_step import resolve_positions
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
+from anonymizer.engine.detection.detection_workflow import DetectionFrame
 from anonymizer.engine.row_partitioning import resolve_source_positions
 from anonymizer.interface.errors import AnonymizerWorkflowError
 
@@ -20,7 +20,7 @@ def test_swapped_identical_text_is_not_placed() -> None:
     # Row 1's detection first, then row 0's: equal text, no reported positions.
     returned = pd.DataFrame({COL_TEXT: ["Call Ann", "Call Ann"], "who": ["row 1", "row 0"]})
     with pytest.raises(AnonymizerWorkflowError):
-        resolve_positions(source, EntityDetectionResult(returned, []))
+        resolve_positions(source, DetectionFrame(returned, []))
     with pytest.raises(AnonymizerWorkflowError, match="uncorrelated_output"):
         resolve_source_positions(source, returned, None)
 

@@ -33,7 +33,7 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
 )
 from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
+    DetectionFrame,
     EntityDetectionWorkflow,
     _build_entities_by_value,
 )
@@ -143,7 +143,7 @@ def test_a_result_that_cannot_be_placed_raises_before_any_model_call(mode: str, 
         def run(self, dataframe: pd.DataFrame, **_: object) -> object:
             if shape == "frame":
                 out = dataframe.drop(columns=[c for c in dataframe.columns if c != COL_TEXT]).iloc[:0:-1]
-                return EntityDetectionResult(out.reset_index(drop=True), [])
+                return DetectionFrame(out.reset_index(drop=True), [])
             rows = _detected(dataframe).rows
             if shape == "unknown-id":
                 return DetectorResult(rows=(*rows[1:], DetectorRow(record_id="not-an-input-id")))

@@ -15,7 +15,7 @@ from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInpu
 from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, COL_TEXT
 from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
+    DetectionFrame,
     EntityDetectionWorkflow,
     _build_entities_by_value,
 )
@@ -55,12 +55,12 @@ class _OverlappingDetector:
     def run(self, dataframe: pd.DataFrame, **kwargs: object) -> DetectorResult:
         return as_detector_result(dataframe, self.frame(dataframe))
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         frame = dataframe.copy()
         entities = [_entities(str(text)) for text in frame[COL_TEXT]]
         frame[COL_FINAL_ENTITIES] = entities
         frame[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-        return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
 
 
 def _run(tmp_path: Path, consistency: Literal["record", "session"]) -> tuple[list[str], AnonymizerResult]:

@@ -21,7 +21,7 @@ import pandas as pd
 
 from anonymizer.engine.cells import to_python
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, _build_entities_by_value
+from anonymizer.engine.detection.detection_workflow import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
     DATUM,
@@ -62,7 +62,7 @@ class RowDetections:
 class DetectState:
     """What the ``detect`` step recorded: the result, the target that owns each returned row, and its timing."""
 
-    detected: list[EntityDetectionResult] = field(default_factory=list)
+    detected: list[DetectionFrame] = field(default_factory=list)
     owners: list[Datum] = field(default_factory=list)
     elapsed: list[float] = field(default_factory=list)
     rows: dict[Datum, RowDetections] = field(default_factory=dict)
@@ -138,7 +138,7 @@ def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, r
 
 def detect_step(
     dataframe: pd.DataFrame,
-    detect: Callable[[pd.DataFrame], EntityDetectionResult],
+    detect: Callable[[pd.DataFrame], DetectionFrame],
     state: DetectState,
     *,
     repeats: RepeatHandling = RepeatHandling.RELEASE,
@@ -213,7 +213,7 @@ def missing(text: object) -> bool:
     return not isinstance(text, str) and bool(pd.isna(text))
 
 
-def resolve_positions(dataframe: pd.DataFrame, result: EntityDetectionResult) -> tuple[int, ...]:
+def resolve_positions(dataframe: pd.DataFrame, result: DetectionFrame) -> tuple[int, ...]:
     """One distinct input position per returned row: the reported positions, else unique record ids; a result that
     cannot be placed raises ``AnonymizerWorkflowError``."""
     return resolve_source_positions(dataframe, result.dataframe, result.source_positions or None)

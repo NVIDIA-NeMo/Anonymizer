@@ -72,7 +72,7 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
 )
 from anonymizer.engine.detection.detect_step import fold_detection_frame
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
 from anonymizer.engine.detection.result import render_detector_result, validate_detector_result
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
@@ -1094,14 +1094,14 @@ class Anonymizer:
         run_context = self._run_context(data_summary=data.data_summary, preview_num_records=preview_num_records)
         latent_goal = config.rewrite.privacy_goal if config.rewrite is not None else None
 
-        def detect(frame: pd.DataFrame) -> EntityDetectionResult:
+        def detect(frame: pd.DataFrame) -> DetectionFrame:
             # The workflow gets a copy: its rows are placed by record id against ``frame``, which it cannot change.
             returned: object = self._detection_workflow.run(
                 frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
             )
             return render_detector_result(frame, validate_detector_result(frame, returned))
 
-        def detect_then_announce(frame: pd.DataFrame) -> EntityDetectionResult:
+        def detect_then_announce(frame: pd.DataFrame) -> DetectionFrame:
             result = detect(frame)
             logger.info("🔄 Running replacement" if config.replace is not None else "✏️ Running rewrite pipeline")
             return result

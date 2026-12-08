@@ -60,9 +60,9 @@ from anonymizer.engine.detection.regex_detection import (
 from anonymizer.engine.detection.repeat_spans import first_labels, repeat_spans
 from anonymizer.engine.detection.result import (
     DetectedSpan,
+    DetectionFrame,
     DetectorResult,
     DetectorRow,
-    EntityDetectionResult,
 )
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.stages import run_stages
@@ -109,7 +109,7 @@ class EntityDetectionWorkflow:
         *,
         options: DetectionOptions,
         context: RunContext,
-    ) -> EntityDetectionResult:
+    ) -> DetectionFrame:
         """Run the core detection pipeline: GLiNER NER, LLM validation, LLM augmentation, and finalization.
 
         This is the primary detection workflow. It detects entities via GLiNER,
@@ -127,7 +127,7 @@ class EntityDetectionWorkflow:
             preview_num_records=context.preview_num_records,
         )
         detected_df = detection_result.dataframe.copy()
-        return EntityDetectionResult(
+        return DetectionFrame(
             dataframe=detected_df,
             failed_records=detection_result.failed_records,
             source_positions=resolve_source_positions(dataframe, detected_df, detection_result.source_positions),
@@ -213,7 +213,7 @@ class EntityDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
         latent_goal: PrivacyGoal,
-    ) -> EntityDetectionResult:
+    ) -> DetectionFrame:
         """Detect latent/inferred entities that could enable re-identification.
 
         Runs after ``detect_and_validate_entities`` when rewrite mode is
@@ -251,7 +251,7 @@ class EntityDetectionWorkflow:
             latent_df[COL_LATENT_ENTITIES] = latent_df[COL_LATENT_ENTITIES].apply(
                 lambda raw: _filter_excluded_latent_entities(raw, excluded)
             )
-        return EntityDetectionResult(
+        return DetectionFrame(
             dataframe=latent_df,
             failed_records=latent_result.failed_records,
             source_positions=resolve_source_positions(dataframe, latent_df, latent_result.source_positions),
@@ -277,7 +277,7 @@ class EntityDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
         latent_goal: PrivacyGoal | None = None,
-    ) -> EntityDetectionResult:
+    ) -> DetectionFrame:
         """Run the full detection pipeline, optionally including latent entity detection, and return its frame.
 
         Calls ``detect_and_validate_entities`` first, then ``identify_latent_entities`` when
@@ -340,7 +340,7 @@ class EntityDetectionWorkflow:
                     ],
                 )
             )
-            result = EntityDetectionResult(
+            result = DetectionFrame(
                 dataframe=rows.frame,
                 failed_records=rows.failed,
                 source_positions=rows.positions,
@@ -613,7 +613,7 @@ def _build_entities_by_value(final_entities_raw: object) -> dict:
     return EntitiesByValueSchema(entities_by_value=group_entities_by_value(entities=spans)).model_dump(mode="json")
 
 
-def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult) -> DetectorResult:
+def builtin_detector_result(source: pd.DataFrame, result: DetectionFrame) -> DetectorResult:
     """The built-in detector's frame ``result`` as a ``DetectorResult`` for ``source``'s records.
 
     Each returned row is placed at its input position and named by that record's id. Its spans are its final

@@ -38,7 +38,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
+    DetectionFrame,
     EntityDetectionWorkflow,
     _build_entities_by_value,
 )
@@ -73,13 +73,13 @@ class _Detector:
     def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
         return as_detector_result(dataframe, self.frame(dataframe))
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         type(self).calls += 1
         frame = dataframe.copy()
         entities = [_entities(str(text)) for text in frame[COL_TEXT]]
         frame[COL_FINAL_ENTITIES] = entities
         frame[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-        return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
 
 
 def _entities(text: str) -> dict[str, Any]:

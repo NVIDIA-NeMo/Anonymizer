@@ -27,7 +27,7 @@ from anonymizer.config.models import (
 from anonymizer.config.options import RunContext
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_TEXT
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
+from anonymizer.engine.detection.detection_workflow import DetectionFrame
 from anonymizer.engine.ndd.adapter import WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import load_default_model_selection
 from anonymizer.engine.replace.replace_runner import ReplacementResult
@@ -48,7 +48,7 @@ def stub_run_with_detection(runner: Mock) -> None:
     """
 
     def run_with_detection(
-        dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], EntityDetectionResult], **_: object
+        dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], DetectionFrame], **_: object
     ) -> ReplacementResult | RewriteResult:
         detection = detect(dataframe)
         result = runner.run.return_value

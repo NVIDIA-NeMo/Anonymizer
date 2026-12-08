@@ -26,7 +26,7 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_VALID,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.ndd.adapter import WorkflowRunResult
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
@@ -43,7 +43,7 @@ def test_input_column_named_like_the_rewritten_text_is_rejected(method: str, tmp
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(**{RECORD_ID_COLUMN: ["rec"], COL_ENTITIES_BY_VALUE: [entities]}),
             failed_records=[],
             source_positions=(0,),
@@ -77,7 +77,7 @@ def _detector() -> Mock:
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(
                 **{
                     RECORD_ID_COLUMN: ["rec"],

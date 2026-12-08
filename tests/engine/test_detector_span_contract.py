@@ -38,7 +38,7 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.detect_step import _with_entities, accepted_mentions, covered_spans
 from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
+    DetectionFrame,
     EntityDetectionWorkflow,
     _build_entities_by_value,
 )
@@ -129,7 +129,7 @@ class _FrameSeam:
     def __init__(self, detector: _FrameDetector) -> None:
         self.detector = detector
 
-    def run(self, dataframe: pd.DataFrame, **_: object) -> EntityDetectionResult:
+    def run(self, dataframe: pd.DataFrame, **_: object) -> DetectionFrame:
         return self.detector.frame(dataframe)
 
 
@@ -143,13 +143,13 @@ def _frame_seam() -> Any:
     validate, render = facade.validate_detector_result, facade.render_detector_result
 
     def validated(source: pd.DataFrame, result: object) -> Any:
-        return result if isinstance(result, EntityDetectionResult) else validate(source, result)
+        return result if isinstance(result, DetectionFrame) else validate(source, result)
 
-    def rendered(source: pd.DataFrame, result: Any) -> EntityDetectionResult:
-        if not isinstance(result, EntityDetectionResult):
+    def rendered(source: pd.DataFrame, result: Any) -> DetectionFrame:
+        if not isinstance(result, DetectionFrame):
             return render(source, result)
         positions = resolve_source_positions(source, result.dataframe, result.source_positions or None)
-        return EntityDetectionResult(result.dataframe, result.failed_records, positions)
+        return DetectionFrame(result.dataframe, result.failed_records, positions)
 
     with (
         patch.object(facade, "validate_detector_result", validated),
@@ -162,7 +162,7 @@ class _FrameDetector:
     """A custom detector described by the frame it would have returned: ``run`` returns that frame's spans and
     by-value pairs as a ``DetectorResult``."""
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         raise NotImplementedError
 
     def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
@@ -173,12 +173,12 @@ class _Detector(_FrameDetector):
     def __init__(self, entities: list[dict[str, Any]]) -> None:
         self.by_text = {TEXT: entities, CONTROL: CONTROL_ENTITIES}
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         frame = dataframe.copy()
         entities = [{"entities": self.by_text[str(text)]} for text in frame[COL_TEXT]]
         frame[COL_FINAL_ENTITIES] = entities
         frame[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-        return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
 
 
 @pytest.mark.parametrize("shape", list(SHAPES))
@@ -323,7 +323,7 @@ def test_rewrite_sees_the_collapsed_spans_and_applies_its_replacements(shape: st
 class _StringDetector(_Detector):
     """A detector that returns its entity payloads as JSON strings, with a key of its own on every entity."""
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         result = super().frame(dataframe)
         frame = result.dataframe
         tagged = [{"entities": [{**e, "note": "own"} for e in self.by_text[str(t)]]} for t in frame[COL_TEXT]]
@@ -432,7 +432,7 @@ class _NoByValueDetector(_Detector):
         super().__init__(entities)
         self.drop_column = drop_column
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         result = super().frame(dataframe)
         if self.drop_column:
             result.dataframe.drop(columns=[COL_ENTITIES_BY_VALUE], inplace=True)
@@ -505,7 +505,7 @@ class _StaleByValueDetector(_Detector):
         super().__init__([NAME, CITY])
         self.cell = cell
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         result = super().frame(dataframe)
         result.dataframe[COL_ENTITIES_BY_VALUE] = [self.cell, *result.dataframe[COL_ENTITIES_BY_VALUE].iloc[1:]]
         return result
@@ -596,7 +596,7 @@ class _MixedByValueDetector(_Detector):
         super().__init__([NAME, CITY])
         self.missing = missing
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         result = super().frame(dataframe)
         cells: list[object] = [json.dumps(cell) for cell in result.dataframe[COL_ENTITIES_BY_VALUE]]
         cells[self.missing] = None
@@ -659,7 +659,7 @@ class _MixedEncodingDetector(_Detector):
         super().__init__(first)
         self.by_text[THIRD] = THIRD_ENTITIES
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         frame = dataframe.copy()
         entities = [{"entities": self.by_text[str(text)]} for text in frame[COL_TEXT]]
         frame[COL_FINAL_ENTITIES] = pd.Series(
@@ -670,7 +670,7 @@ class _MixedEncodingDetector(_Detector):
             index=frame.index,
             dtype=object,
         )
-        return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
 
 
 @pytest.mark.parametrize("mode", ["rewrite", "combined"])
@@ -720,16 +720,16 @@ class _ShapeWithoutByValueDetector(_FrameDetector):
     def __init__(self, shape: str) -> None:
         self.shape = NO_BY_VALUE_SHAPES[shape]
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         frame = dataframe.copy()
         if self.shape == "every_row_failed":
             failed = [FailedRecord(str(i), "entity-detection", "detector_error") for i in range(len(frame))]
-            return EntityDetectionResult(frame.iloc[0:0], failed, ())
+            return DetectionFrame(frame.iloc[0:0], failed, ())
         if self.shape != "no_entities_column":
             frame[COL_FINAL_ENTITIES] = pd.Series(
                 [{"entities": self.shape[str(t)]} for t in frame[COL_TEXT]], index=frame.index, dtype=object
             )
-        return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
 
 
 def _expected_without_by_value(shape: str, mode: str, ids: list[str]) -> tuple[list[str], list[FailedRecord]]:
@@ -793,7 +793,7 @@ def test_a_by_value_view_keeps_the_extra_pairs_that_occur_in_the_text(shape: str
     view = {**view, "entities_by_value": [*view["entities_by_value"], {"value": pair[0], "labels": [pair[1]]}]}
 
     class ExtraPairDetector(_Detector):
-        def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+        def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
             result = super().frame(dataframe)
             result.dataframe[COL_ENTITIES_BY_VALUE] = [view, *result.dataframe[COL_ENTITIES_BY_VALUE].iloc[1:]]
             return result
@@ -860,7 +860,7 @@ def test_the_trace_of_a_rebuilt_by_value_cell_writes_to_parquet(mode: str, tmp_p
 @pytest.mark.parametrize("mode", ["rewrite", "combined"])
 def test_a_missing_by_value_cell_on_a_malformed_row_fails_only_that_row(mode: str, tmp_path: Path) -> None:
     class NaByValueDetector(_Detector):
-        def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+        def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
             result = super().frame(dataframe)
             result.dataframe[COL_ENTITIES_BY_VALUE] = pd.Series(
                 [pd.NA, *result.dataframe[COL_ENTITIES_BY_VALUE].iloc[1:]], index=result.dataframe.index, dtype=object
@@ -891,11 +891,11 @@ def test_a_spans_row_and_a_spans_free_row_in_one_batch_both_keep_their_reported_
     control_view = _build_entities_by_value({"entities": CONTROL_ENTITIES})
 
     class BothShapesDetector(_Detector):
-        def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+        def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
             frame = dataframe.copy()
             frame[COL_FINAL_ENTITIES] = [{"entities": [NAME, CITY]}, {"entities": []}]
             frame[COL_ENTITIES_BY_VALUE] = [with_extra, control_view]
-            return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+            return DetectionFrame(frame, [], tuple(range(len(frame))))
 
     source = tmp_path / "in.csv"
     pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
@@ -932,7 +932,7 @@ class _UnspannedDetector(_Detector):
         super().__init__([])
         self.spans, self.view = UNSPANNED[shape]
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         frame = dataframe.copy()
         texts = [str(t) for t in frame[COL_TEXT]]
         if self.spans is not None:
@@ -940,7 +940,7 @@ class _UnspannedDetector(_Detector):
         frame[COL_ENTITIES_BY_VALUE] = [
             self.view if t == TEXT else _build_entities_by_value({"entities": CONTROL_ENTITIES}) for t in texts
         ]
-        return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
 
 
 @pytest.mark.parametrize("strategy", ["redact", "hash", "substitute"])
@@ -982,12 +982,12 @@ def _one_row_run(
     pd.DataFrame({"text": [text]}).to_csv(source, index=False)
 
     class Detector(_FrameDetector):
-        def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+        def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
             frame = dataframe.copy()
             if spans is not None:
                 frame[COL_FINAL_ENTITIES] = [{"entities": spans}]
             frame[COL_ENTITIES_BY_VALUE] = pd.Series([view], index=frame.index, dtype=object)
-            return EntityDetectionResult(frame, [], (0,))
+            return DetectionFrame(frame, [], (0,))
 
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
@@ -1278,7 +1278,7 @@ def test_a_rewrite_runner_override_receives_no_detector_keyword(tmp_path: Path) 
     pd.DataFrame({"text": [text]}).to_csv(source, index=False)
     anonymizer = Anonymizer(
         detection_workflow=builtin_stub(
-            lambda df, **_: EntityDetectionResult(
+            lambda df, **_: DetectionFrame(
                 df.assign(**{COL_FINAL_ENTITIES: [{"entities": []}] * len(df)}), [], tuple(range(len(df)))
             )
         ),

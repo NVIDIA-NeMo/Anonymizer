@@ -33,7 +33,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
+    DetectionFrame,
     EntityDetectionWorkflow,
     _build_entities_by_value,
 )
@@ -75,11 +75,11 @@ class _SpansOnly:
         return _result(dataframe)
 
 
-def _frame_of(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _frame_of(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     out = frame.copy()
     out[COL_FINAL_ENTITIES] = [{"entities": []} for _ in range(len(out))]
     out[COL_ENTITIES_BY_VALUE] = [{"entities_by_value": []} for _ in range(len(out))]
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 class _Subclass(EntityDetectionWorkflow):
@@ -336,7 +336,7 @@ def test_a_record_left_out_of_a_reordered_partial_result_fails_once_as_dropped_o
 # --- identity: every row and failure carries its input record id ---------------------------------------------------
 
 
-def _frame_without_ids(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _frame_without_ids(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     return _frame_of(frame.drop(columns=[RECORD_ID_COLUMN]))
 
 
@@ -358,7 +358,7 @@ def test_a_built_in_frame_without_ids_gets_the_input_id_at_each_placed_row(mode:
 
 
 def test_a_built_in_frame_whose_ids_disagree_with_its_positions_raises() -> None:
-    def swapped(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+    def swapped(frame: pd.DataFrame, **_: object) -> DetectionFrame:
         result = _frame_of(frame)
         result.dataframe[RECORD_ID_COLUMN] = list(reversed(list(frame[RECORD_ID_COLUMN])))
         return result
@@ -380,7 +380,7 @@ def test_the_substitute_map_step_needs_the_record_id_column() -> None:
 # --- values: a built-in detector's missed repeat in Replace -------------------------------------------------------
 
 
-def _builtin_first_only(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _builtin_first_only(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     """The built-in detector spanning only the first occurrence of "Bob" and "Alice"."""
     out = frame.copy()
     entities = []
@@ -395,7 +395,7 @@ def _builtin_first_only(frame: pd.DataFrame, **_: object) -> EntityDetectionResu
         entities.append({"entities": spans})
     out[COL_FINAL_ENTITIES] = entities
     out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 REPEATS = TextRecordsInput(records=[TextRecord(id="r", text="Bob met Alice, then Bob and Alice left.")])
@@ -467,7 +467,7 @@ def test_a_malformed_span_raises_before_any_model_call() -> None:
 def _builtin_spans(*spans: tuple[str, str, int]) -> Any:
     """A built-in detector returning ``(value, label, nth occurrence)`` spans for every row."""
 
-    def run(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+    def run(frame: pd.DataFrame, **_: object) -> DetectionFrame:
         out = frame.copy()
         entities = []
         for text in out[COL_TEXT]:
@@ -483,7 +483,7 @@ def _builtin_spans(*spans: tuple[str, str, int]) -> Any:
             entities.append({"entities": found})
         out[COL_FINAL_ENTITIES] = entities
         out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-        return EntityDetectionResult(out, [], tuple(range(len(out))))
+        return DetectionFrame(out, [], tuple(range(len(out))))
 
     return builtin_stub(run)
 
@@ -503,7 +503,7 @@ def test_a_built_in_repeat_that_crosses_a_kept_span_fails_the_row() -> None:
 def _shift_new_york(run: Any) -> Any:
     """Move the "New York" span to the second occurrence (the first is inside "New York University")."""
 
-    def shifted(frame: pd.DataFrame, **kwargs: object) -> EntityDetectionResult:
+    def shifted(frame: pd.DataFrame, **kwargs: object) -> DetectionFrame:
         result = run(frame, **kwargs)
         for cell in result.dataframe[COL_FINAL_ENTITIES]:
             for entity in cell["entities"]:

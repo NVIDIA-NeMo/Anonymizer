@@ -109,7 +109,7 @@ def test_workflows_module_reexports_the_types_a_workflow_needs() -> None:
     assert workflows.DetectorResult is detection_result.DetectorResult
     assert workflows.DetectorRow is detection_result.DetectorRow
     assert workflows.DetectedSpan is detection_result.DetectedSpan
-    assert not hasattr(workflows, "EntityDetectionResult")
+    assert not hasattr(workflows, "DetectionFrame")
 
 
 def test_a_workflow_written_to_the_protocol_runs() -> None:

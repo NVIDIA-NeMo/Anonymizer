@@ -28,7 +28,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import accepted_mentions
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
+from anonymizer.engine.detection.detection_workflow import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
@@ -56,7 +56,7 @@ class ReplacementResult:
 
     dataframe: pd.DataFrame
     failed_records: list[FailedRecord]
-    detection: EntityDetectionResult | None = None  # set when detection ran in the same invocation
+    detection: DetectionFrame | None = None  # set when detection ran in the same invocation
     detection_elapsed: float = 0.0
     outcomes: tuple[TargetOutcome, ...] | None = None  # one per output row, when the rows ran as one invocation
     session_changes: SessionChanges = SessionChanges()
@@ -185,7 +185,7 @@ class ReplacementWorkflow:
         self,
         dataframe: pd.DataFrame,
         *,
-        detect: Callable[[pd.DataFrame], EntityDetectionResult],
+        detect: Callable[[pd.DataFrame], DetectionFrame],
         replace_method: ReplaceMethod,
         model_configs: list[ModelConfig],
         selected_models: ReplaceModelSelection,

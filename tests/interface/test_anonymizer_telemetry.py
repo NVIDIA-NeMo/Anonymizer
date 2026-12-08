@@ -15,7 +15,7 @@ import pytest
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Rewrite, TextRecord, TextRecordsInput
 from anonymizer.config.replace_strategies import Annotate, Hash, Redact, Substitute
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_REPLACED_TEXT, COL_REWRITTEN_TEXT, COL_TEXT
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
@@ -38,12 +38,12 @@ def stub_input(tmp_path: Path) -> AnonymizerInput:
 
 
 def _make_anonymizer(
-    detection_return: EntityDetectionResult | None = None,
+    detection_return: DetectionFrame | None = None,
     replace_return: ReplacementResult | None = None,
     rewrite_return: RewriteResult | None = None,
 ) -> tuple[Anonymizer, Mock, Mock, Mock]:
     detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detection_workflow.run.return_value = detection_return or EntityDetectionResult(
+    detection_workflow.run.return_value = detection_return or DetectionFrame(
         dataframe=pd.DataFrame({COL_TEXT: ["Alice works at Acme"], COL_FINAL_ENTITIES: [{"entities": []}]}),
         failed_records=[],
     )
@@ -372,7 +372,7 @@ class TestFailureAggregation:
             FailedRecord(record_id="r1", step="entity-detection", reason="x"),
             FailedRecord(record_id="r2", step="entity-detection", reason="y"),
         ]
-        detection_return = EntityDetectionResult(
+        detection_return = DetectionFrame(
             dataframe=pd.DataFrame({COL_TEXT: [], COL_FINAL_ENTITIES: []}),
             failed_records=detection_failures,
         )
@@ -434,7 +434,7 @@ class TestFailureAggregation:
         stub_input: AnonymizerInput,
     ) -> None:
         unknown_failures = [FailedRecord(record_id="r1", step="some-future-step", reason="x")]
-        detection_return = EntityDetectionResult(
+        detection_return = DetectionFrame(
             dataframe=pd.DataFrame({COL_TEXT: ["a"], COL_FINAL_ENTITIES: [{"entities": []}]}),
             failed_records=unknown_failures,
         )

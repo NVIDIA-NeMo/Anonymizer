@@ -32,7 +32,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import resolve_positions
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
+from anonymizer.engine.detection.detection_workflow import DetectionFrame
 from anonymizer.engine.graph_core.authoring import Assessment, Assessor, Operation, Requests
 from anonymizer.engine.graph_core.observe import report_requests
 from anonymizer.engine.ndd.failed_record import FailedRecord
@@ -150,14 +150,14 @@ def _detection(
     entity_rows: tuple[int, ...],
     positions: tuple[int, ...] = (),
     failures: tuple[FailedRecord, ...] = (),
-) -> EntityDetectionResult:
+) -> DetectionFrame:
     """A detector result over ``texts``; the rows listed in ``entity_rows`` carry one detected entity."""
     has = [
         {"entities_by_value": [{"value": "x"}]} if i in entity_rows else {"entities_by_value": []}
         for i in range(len(texts))
     ]
     frame = pd.DataFrame({COL_TEXT: texts, COL_ENTITIES_BY_VALUE: has, COL_FINAL_ENTITIES: [{}] * len(texts)})
-    return EntityDetectionResult(frame, list(failures), positions)
+    return DetectionFrame(frame, list(failures), positions)
 
 
 def _stubbed(
@@ -324,7 +324,7 @@ def test_unplaceable_detection_result_raises_before_rewrite() -> None:
         workflow.run_with_detection(frame, detect=lambda _: detection, **_OPTIONS)
 
 
-def _missing_text_detection() -> EntityDetectionResult:
+def _missing_text_detection() -> DetectionFrame:
     missing = _detection(["a", "b"], entity_rows=())
     missing.dataframe[COL_TEXT] = pd.Series(["a", np.nan], dtype=object)
     return missing

@@ -23,7 +23,7 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
 )
 from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
+    DetectionFrame,
     EntityDetectionWorkflow,
     _build_entities_by_value,
 )
@@ -57,12 +57,12 @@ def test_rewrite_reports_rows_that_fail_detection(
         def run(self, dataframe: pd.DataFrame, **kwargs: object) -> DetectorResult:
             return as_detector_result(dataframe, self.frame(dataframe))
 
-        def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+        def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
             frame = dataframe.copy()
             ents = [entities(row) for row in range(len(frame))]
             frame[COL_FINAL_ENTITIES] = ents
             frame[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in ents]
-            return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+            return DetectionFrame(frame, [], tuple(range(len(frame))))
 
     seen: list[list[str]] = []
 

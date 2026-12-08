@@ -54,7 +54,7 @@ from anonymizer.engine.detection.detection_prompts import (
     _get_validation_prompt,
 )
 from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
+    DetectionFrame,
     EntityDetectionWorkflow,
     _filter_excluded_latent_entities,
     _materialize_final_entities,
@@ -183,10 +183,10 @@ def test_run_with_latent_detection_accepts_a_result_without_positions(
     without IDs the run still returns its rows, reporting no positions either."""
 
     class OlderResult(EntityDetectionWorkflow):
-        def detect_and_validate_entities(self, dataframe: pd.DataFrame, **_: object) -> EntityDetectionResult:
+        def detect_and_validate_entities(self, dataframe: pd.DataFrame, **_: object) -> DetectionFrame:
             out = dataframe.iloc[::-1].reset_index(drop=True)
             out[COL_DETECTED_ENTITIES] = [{"entities": []} for _ in range(len(out))]
-            return EntityDetectionResult(out, [])
+            return DetectionFrame(out, [])
 
     def latent(dataframe: pd.DataFrame, **_: object) -> WorkflowRunResult:
         return positional_run_result(
@@ -978,9 +978,9 @@ def test_run_marks_labels_strict_only_when_entity_labels_are_given(
     frame = pd.DataFrame({COL_TEXT: ["Alice"]})
     received: list[bool] = []
 
-    def detect(dataframe: pd.DataFrame, **kwargs: object) -> EntityDetectionResult:
+    def detect(dataframe: pd.DataFrame, **kwargs: object) -> DetectionFrame:
         received.append(cast(DetectionOptions, kwargs["options"]).strict_labels)
-        return EntityDetectionResult(dataframe=dataframe, failed_records=[], source_positions=(0,))
+        return DetectionFrame(dataframe=dataframe, failed_records=[], source_positions=(0,))
 
     workflow = EntityDetectionWorkflow(adapter=Mock())
     with patch.object(workflow, "detect_and_validate_entities", side_effect=detect):

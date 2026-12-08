@@ -19,7 +19,7 @@ from unittest.mock import Mock
 import pandas as pd
 
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_LATENT_ENTITIES, COL_TEXT
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, FailedRecord
 from anonymizer.engine.schemas import EntitiesByValueSchema, LatentEntitiesSchema
@@ -75,14 +75,14 @@ def _latent(raw: object) -> tuple:
 
 def as_detector_result(
     frame: pd.DataFrame,
-    returned: pd.DataFrame | EntityDetectionResult,
+    returned: pd.DataFrame | DetectionFrame,
     positions: Sequence[int] | None = None,
     failed: Sequence[FailedRecord] = (),
 ) -> DetectorResult:
     """A ``DetectorResult`` answering ``frame``'s rows at ``positions`` (default: every row, in order) with the
     detection columns of ``returned``'s rows, one per position. A failure named by a row index is renamed to the
     input record id at that index."""
-    if isinstance(returned, EntityDetectionResult):
+    if isinstance(returned, DetectionFrame):
         failed = [*failed, *returned.failed_records]
         positions = positions if positions is not None else (returned.source_positions or None)
         returned = returned.dataframe
@@ -151,9 +151,9 @@ def builtin_stub(run: object) -> EntityDetectionWorkflow:
     calls."""
     inner = run if isinstance(run, Mock) else Mock(side_effect=run)
 
-    def frame_result(frame: pd.DataFrame, *args: object, **kwargs: object) -> EntityDetectionResult:
+    def frame_result(frame: pd.DataFrame, *args: object, **kwargs: object) -> DetectionFrame:
         returned = inner(frame, *args, **kwargs)
-        return EntityDetectionResult(returned, []) if isinstance(returned, pd.DataFrame) else returned
+        return DetectionFrame(returned, []) if isinstance(returned, pd.DataFrame) else returned
 
     detector = EntityDetectionWorkflow(adapter=Mock())
     detector.detect_frame = Mock(side_effect=frame_result)

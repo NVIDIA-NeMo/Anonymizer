@@ -68,7 +68,7 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_loader import load_default_model_selection
 from anonymizer.engine.rewrite import combined_rewrite_workflow as combined
@@ -865,7 +865,7 @@ def _seeded_rows(
 
 def _repair_run(tmp_path: Path, workflow: type[RewriteWorkflow], max_repair_iterations: int) -> Any:
     frame = _seeded_rows()
-    detected = EntityDetectionResult(dataframe=frame, failed_records=[], source_positions=(0, 1))
+    detected = DetectionFrame(dataframe=frame, failed_records=[], source_positions=(0, 1))
     return workflow(adapter=_adapter(tmp_path)).run_with_detection(
         _ids(frame[[COL_TEXT]]),
         detect=lambda _: detected,
@@ -890,7 +890,7 @@ def _anonymizer_run(
     # The built-in detector, stubbed: its frame carries the seeded stage columns into the rewrite.
     detector = EntityDetectionWorkflow(adapter=Mock())
     detector.detect_frame = Mock(
-        side_effect=lambda frame, **_: EntityDetectionResult(
+        side_effect=lambda frame, **_: DetectionFrame(
             dataframe=frame.assign(**{column: seeded[column].tolist() for column in seeded.columns}),
             failed_records=[],
             source_positions=tuple(range(len(frame))),

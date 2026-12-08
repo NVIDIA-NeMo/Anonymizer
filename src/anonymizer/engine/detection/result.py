@@ -6,7 +6,7 @@
 Every detector returns a ``DetectorResult``: one ``DetectorRow`` per answered input record, named by the input's
 ``_anonymizer_record_id``, plus the records it failed. The built-in ``EntityDetectionWorkflow`` also sets the result's
 private ``_diagnostics`` to its own frame, whose diagnostic columns the render joins back. The seam validates and
-renders every result the same way and hands the later steps an ``EntityDetectionResult`` whose rows are input rows, in
+renders every result the same way and hands the later steps an ``DetectionFrame`` whose rows are input rows, in
 input order, carrying their input record id.
 """
 
@@ -37,7 +37,7 @@ from anonymizer.engine.schemas.detection import EntityByValueSchema
 
 
 @dataclass(frozen=True)
-class EntityDetectionResult:
+class DetectionFrame:
     """The detection frame later steps read, the records detection failed, and each row's input position."""
 
     dataframe: pd.DataFrame
@@ -165,7 +165,7 @@ def validate_detector_result(source: pd.DataFrame, result: object) -> DetectorRe
     return result
 
 
-def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> EntityDetectionResult:
+def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> DetectionFrame:
     """The frame later steps read for a validated ``result``: one row per answered input record, in input order.
 
     Each row keeps its input columns and gains ``final_entities`` (its spans), ``_entities_by_value`` (its spans'
@@ -198,7 +198,7 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Enti
     ]
     if isinstance(result._diagnostics, pd.DataFrame):
         frame = _with_diagnostics(frame, result._diagnostics)
-    return EntityDetectionResult(frame, [*result.failed, *dropped], positions)
+    return DetectionFrame(frame, [*result.failed, *dropped], positions)
 
 
 def _with_diagnostics(rendered: pd.DataFrame, builtin: pd.DataFrame) -> pd.DataFrame:

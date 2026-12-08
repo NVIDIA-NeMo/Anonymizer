@@ -25,7 +25,7 @@ from anonymizer.engine.constants import (
     COL_SEED_DETECTION_RESULT,
     COL_TEXT,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import DetectionFrame, EntityDetectionWorkflow
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.schemas import (
     AdmissionReason,
@@ -64,7 +64,7 @@ def _worked_example_answer(prompt: str) -> dict[str, list[dict[str, str]]]:
     return answer
 
 
-def _detect(tmp_path: Path, *, real_answer: list[dict[str, str]]) -> tuple[EntityDetectionResult, list[str]]:
+def _detect(tmp_path: Path, *, real_answer: list[dict[str, str]]) -> tuple[DetectionFrame, list[str]]:
     """Run detection; the validator's response holds the worked example's decisions followed by ``real_answer``."""
     validator_replies: list[str] = []
 
@@ -106,7 +106,7 @@ def _detect(tmp_path: Path, *, real_answer: list[dict[str, str]]) -> tuple[Entit
     return result, validator_replies
 
 
-def _final_values(result: EntityDetectionResult) -> list[str]:
+def _final_values(result: DetectionFrame) -> list[str]:
     frame = result.dataframe
     entities = frame.loc[frame[COL_TEXT] == _TEXT, COL_DETECTED_ENTITIES].item()
     if isinstance(entities, str):
@@ -114,7 +114,7 @@ def _final_values(result: EntityDetectionResult) -> list[str]:
     return sorted(entity["value"] for entity in entities["entities"])
 
 
-def _admissions_by_value(result: EntityDetectionResult) -> dict[str, AdmissionResult]:
+def _admissions_by_value(result: DetectionFrame) -> dict[str, AdmissionResult]:
     frame = result.dataframe
     row = frame.loc[frame[COL_TEXT] == _TEXT].iloc[0]
     detection = row[COL_SEED_DETECTION_RESULT]

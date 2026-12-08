@@ -41,7 +41,7 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
 )
 from anonymizer.engine.detection.detect_step import DetectState, detect_step
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
+from anonymizer.engine.detection.detection_workflow import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
     ASSESSOR,
@@ -269,7 +269,7 @@ class RewriteResult:
     dataframe: pd.DataFrame
     failed_records: list[FailedRecord]
     source_positions: tuple[int, ...] | None = None
-    detection: EntityDetectionResult | None = None  # set when detection ran in the same invocation
+    detection: DetectionFrame | None = None  # set when detection ran in the same invocation
     detection_elapsed: float = 0.0
     outcomes: tuple[TargetOutcome, ...] | None = None  # one per output row, when the rows ran as one invocation
 
@@ -712,7 +712,7 @@ class RewriteWorkflow:
             return result
 
     def run_with_detection(
-        self, dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], EntityDetectionResult], **options: Any
+        self, dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], DetectionFrame], **options: Any
     ) -> RewriteResult:
         """Detect entities with ``detect`` and rewrite as one graph invocation; ``options`` are ``run``'s keywords."""
         return self._run_detected(dataframe, detect, self._stage, options)
@@ -720,7 +720,7 @@ class RewriteWorkflow:
     def _run_detected(
         self,
         dataframe: pd.DataFrame,
-        detect: Callable[[pd.DataFrame], EntityDetectionResult],
+        detect: Callable[[pd.DataFrame], DetectionFrame],
         stage: str,
         options: dict[str, Any],
     ) -> RewriteResult:
