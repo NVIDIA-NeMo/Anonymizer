@@ -78,9 +78,15 @@ def _shaped(column: object) -> bool:
 
 def _nested_cells(series: pd.Series) -> list[Any] | None:
     """The cells of a column that can hold nested values, as Python values (an Arrow null is ``pd.NA``), or None for a
-    column of scalars, which keeps its dtype."""
+    column of scalars, which keeps its dtype.
+
+    A column with no value in any row, such as a structured response no row could use, arrives with the Arrow null
+    type. It has no scalar dtype to keep, so its cells are shaped and become None like any other missing nested value.
+    """
     dtype = series.dtype
     if isinstance(dtype, pd.ArrowDtype):
+        if pa.types.is_null(dtype.pyarrow_dtype):
+            return series.tolist()
         if not pa.types.is_nested(dtype.pyarrow_dtype):
             return None
         if pa.types.is_map(dtype.pyarrow_dtype):  # a map cell arrives as a list of (key, value) pairs

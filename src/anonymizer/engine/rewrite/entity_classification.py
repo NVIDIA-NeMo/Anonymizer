@@ -195,11 +195,15 @@ def _merge_entity_classifications(row: dict[str, Any]) -> dict[str, Any]:
     merged = dict(local)
     requested_labels = set(normalize_payload(row.get(COL_ENTITY_CLASSIFICATION_UNMAPPED_LABELS)) or [])
     _validate_classifications(llm_result, requested_labels - set(local) - DEFAULT_ENTITY_LABEL_CATEGORY.keys())
+    ignored = 0
     for item in llm_result.classifications:
         if item.label in local or item.label in DEFAULT_ENTITY_LABEL_CATEGORY or item.label not in requested_labels:
-            logger.warning("Ignoring classification for unrequested or locally resolved label %r.", item.label)
+            ignored += 1
             continue
         merged[item.label] = item.category
+    if ignored:
+        # Count only: an unrequested label is model-written text and may hold an entity value.
+        logger.warning("Ignored %d classification(s) for unrequested or locally resolved labels.", ignored)
     row[COL_ENTITY_CLASSIFICATION] = merged
     return row
 
