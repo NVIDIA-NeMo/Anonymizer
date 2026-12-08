@@ -61,7 +61,8 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult, _extract_workflow_model_aliases
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
@@ -469,7 +470,7 @@ def test_anonymizer_records_per_record_measurement_without_raw_pii(tmp_path: Pat
         ]
     }
     detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detection_workflow.run.return_value = EntityDetectionResult(
+    detection_workflow.run.return_value = DetectionFrame(
         dataframe=pd.DataFrame(
             {
                 COL_TEXT: ["Alice works at Acme"],
@@ -626,7 +627,7 @@ def test_anonymizer_measurement_config_writes_jsonl(tmp_path: Path) -> None:
         ]
     }
     detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detection_workflow.run.return_value = EntityDetectionResult(
+    detection_workflow.run.return_value = DetectionFrame(
         dataframe=pd.DataFrame(
             {
                 COL_TEXT: ["Alice works at Acme"],

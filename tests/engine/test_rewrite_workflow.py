@@ -54,7 +54,8 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
@@ -1891,7 +1892,7 @@ def test_run_reports_each_rows_protection_outcome(tmp_path: Path) -> None:
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(**{RECORD_ID_COLUMN: ["clean", "leaky"], COL_ENTITIES_BY_VALUE: [entities] * 2}),
             failed_records=[],
             source_positions=(0, 1),
@@ -1945,7 +1946,7 @@ def _run_result(
         columns[COL_FINAL_ENTITIES] = [{"entities": spans}]
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
-        frame, EntityDetectionResult(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
+        frame, DetectionFrame(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
     )
     csv_path = tmp_path / "input.csv"
     pd.DataFrame({"text": [text]}).to_csv(csv_path, index=False)
@@ -2071,7 +2072,7 @@ def _combined_run_result(text: str, tmp_path: Path, replacement_map: dict = _PLA
     }
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
-        frame, EntityDetectionResult(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
+        frame, DetectionFrame(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
     )
     csv_path = tmp_path / "input.csv"
     pd.DataFrame({"text": [source]}).to_csv(csv_path, index=False)

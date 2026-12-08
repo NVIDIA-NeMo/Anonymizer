@@ -35,8 +35,8 @@ def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dic
     Occurrences are ``count_values``' undetected spans in ``MatchMode.EXACT`` (the reported spelling, so "may" gains
     no span from a reported ``May``), and for a value it cannot match (a one-character key in an unspaced script)
     each plain match outside the kept spans. An occurrence that partly overlaps a kept or an earlier added span is
-    left out, so the row still fails ``unspanned_value``; one that contains a kept span is added, and the collapse
-    keeps it as the outer span. ``labels`` stay keyed by the folded ``normalized`` value (``first_labels``), so an
+    left out, so the row still fails ``unspanned_value``; one that contains, or lies inside, a kept or an earlier
+    added span is added, and the collapse keeps the outer span. ``labels`` stay keyed by the folded ``normalized`` value (``first_labels``), so an
     exact repeat can take the label of a case or accent variant the detector returned first."""
     distinct = [v for v in dict.fromkeys(values) if v]
     spans = entity_spans(text, kept.entities)
@@ -52,7 +52,9 @@ def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dic
     added: list[EntitySchema] = []
     for start, end, value in sorted(set(found)):
         label = labels.get(normalized(value))
-        crosses = any(s < end and start < e and not (start <= s and e <= end) for s, e in taken)
+        crosses = any(
+            s < end and start < e and not (start <= s and e <= end) and not (s <= start and end <= e) for s, e in taken
+        )
         if label and not crosses:
             taken.append((start, end))
             added.append(

@@ -40,8 +40,8 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
-from anonymizer.engine.detection.detect_step import DetectState, detect_step
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
+from anonymizer.engine.detection.detect_step import DetectState, NormalizedDetection, detect_step
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
     ASSESSOR,
@@ -179,6 +179,17 @@ def routes_to_rewrite(entities_by_value: object, latent: object = None) -> bool:
 _ROUTE_COL = "_anonymizer_routes_to_rewrite"
 
 
+def _split_detection(normalized: NormalizedDetection, keep: set[Datum]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The (model-route, passthrough) rows of ``normalized`` whose owner is in ``keep``.
+
+    The route still reads the frame's cells (``routes_to_rewrite``), not the normalized rows: a row with no spans
+    keeps the detector's own view, which can list pairs its ``extra_values`` do not, so routing on the normalization
+    would move rows."""
+    halves = _split_rewrite_rows(normalized.frame.dataframe)
+    owned = [f[f[ROW_ORDER_COL].map(lambda o: normalized.owners[o] in keep).astype(bool)] for f in halves]
+    return owned[0], owned[1]
+
+
 def _split_rewrite_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split ``df`` into (model-route, passthrough) rows by ``routes_to_rewrite``, with row-order tracking."""
     latent = df[COL_LATENT_ENTITIES] if COL_LATENT_ENTITIES in df.columns else [None] * len(df)
@@ -269,7 +280,7 @@ class RewriteResult:
     dataframe: pd.DataFrame
     failed_records: list[FailedRecord]
     source_positions: tuple[int, ...] | None = None
-    detection: EntityDetectionResult | None = None  # set when detection ran in the same invocation
+    detection: DetectionFrame | None = None  # set when detection ran in the same invocation
     detection_elapsed: float = 0.0
     outcomes: tuple[TargetOutcome, ...] | None = None  # one per output row, when the rows ran as one invocation
 
@@ -712,7 +723,7 @@ class RewriteWorkflow:
             return result
 
     def run_with_detection(
-        self, dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], EntityDetectionResult], **options: Any
+        self, dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], DetectionFrame], **options: Any
     ) -> RewriteResult:
         """Detect entities with ``detect`` and rewrite as one graph invocation; ``options`` are ``run``'s keywords."""
         return self._run_detected(dataframe, detect, self._stage, options)
@@ -720,7 +731,7 @@ class RewriteWorkflow:
     def _run_detected(
         self,
         dataframe: pd.DataFrame,
-        detect: Callable[[pd.DataFrame], EntityDetectionResult],
+        detect: Callable[[pd.DataFrame], DetectionFrame],
         stage: str,
         options: dict[str, Any],
     ) -> RewriteResult:
@@ -741,27 +752,25 @@ class RewriteWorkflow:
 
         def split(keep: set[Datum]) -> tuple[pd.DataFrame, pd.DataFrame]:
             if not parts:  # only rows whose target reached ``rewrite``: a target that failed ``detect`` is dropped
-                halves = _split_rewrite_rows(state.detected[0].dataframe)
-                parts.append(
-                    tuple(f[f[ROW_ORDER_COL].map(lambda o: state.owners[o] in keep).astype(bool)] for f in halves)
-                )
+                parts.append(_split_detection(state.detection, keep))
                 rows.frame = parts[0][0]
             return parts[0]
 
         def rewrite(target: tuple[Datum, ...]) -> list[dict[str, object] | RewriteUnavailable | None]:
             entity_rows, passthrough_rows = split(set(target))
             produce = None if entity_rows.empty else self._produce(rows, **options)
-            entries = _rewrite_entries(rows, produce, state.owners.__getitem__, passthrough_rows)
+            entries = _rewrite_entries(rows, produce, state.detection.owners.__getitem__, passthrough_rows)
             return [entries.get(datum) for datum in target]
 
         result = _protect_rewrite(graph, rewrite, evaluation, detect_op)
         call_on_empty_input(graph, detect_op)
-        detection, detection_elapsed = state.detected[0], state.elapsed[0]
+        normalized, detection_elapsed = state.detection, state.elapsed[0]
+        detection = normalized.frame
         entity_rows, passthrough_rows = split(set())  # empty only if ``rewrite`` never ran
         rejected = {a.target: a.reason for a in result.attempts if a.operation == "detect" and a.status == "failed"}
         rows.failed.extend(
-            FailedRecord(state.rows[datum].record_id, FailureStep.DETECT, rejected[datum])
-            for datum in state.owners
+            FailedRecord(row.record_id, FailureStep.DETECT, rejected[datum])
+            for datum, row in zip(normalized.owners, normalized.rows)
             if datum in rejected and rejected[datum] != FailureReason.MISSING_OUTPUT
         )
         _apply_passthrough_defaults(passthrough_rows)
@@ -769,7 +778,7 @@ class RewriteWorkflow:
         if entity_rows.empty:
             output = merge_and_reorder(passthrough_rows)
         else:
-            target_of = dict(enumerate(state.owners))
+            target_of = dict(enumerate(normalized.owners))
             _finish_rows(frame, result, target_of, evaluation)
             output = merge_and_reorder(frame, passthrough_rows)
         record_stage(
@@ -784,7 +793,8 @@ class RewriteWorkflow:
         positions = tuple(sorted([*frame[ROW_ORDER_COL], *passthrough_rows[ROW_ORDER_COL]]))
         withheld = set() if entity_rows.empty else set(frame.loc[frame[COL_REWRITTEN_TEXT].isna(), ROW_ORDER_COL])
         outcomes = tuple(
-            _unavailable_if(_named_step(result.outcome(state.owners[order])), order in withheld) for order in positions
+            _unavailable_if(_named_step(result.outcome(normalized.owners[order])), order in withheld)
+            for order in positions
         )
         failed = [*state.failures, *rows.failed]
         return RewriteResult(output, failed, positions, detection, detection_elapsed, outcomes)

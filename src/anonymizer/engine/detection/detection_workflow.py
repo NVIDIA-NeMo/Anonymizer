@@ -47,10 +47,6 @@ from anonymizer.engine.detection.detection_prompts import (
     _get_latent_prompt,
     _get_validation_prompt,
 )
-from anonymizer.engine.detection.postprocess import (
-    EntitySpan,
-    group_entities_by_value,
-)
 from anonymizer.engine.detection.regex_detection import (
     ResolvedRegexRule,
     resolve_regex_constrained_labels,
@@ -60,9 +56,10 @@ from anonymizer.engine.detection.regex_detection import (
 from anonymizer.engine.detection.repeat_spans import first_labels, repeat_spans
 from anonymizer.engine.detection.result import (
     DetectedSpan,
+    DetectionFrame,
+    DetectorResult,
     DetectorRow,
-    EntityDetectionResult,
-    _BuiltinDetectorResult,
+    _build_entities_by_value,
 )
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.stages import run_stages
@@ -109,7 +106,7 @@ class EntityDetectionWorkflow:
         *,
         options: DetectionOptions,
         context: RunContext,
-    ) -> EntityDetectionResult:
+    ) -> DetectionFrame:
         """Run the core detection pipeline: GLiNER NER, LLM validation, LLM augmentation, and finalization.
 
         This is the primary detection workflow. It detects entities via GLiNER,
@@ -127,7 +124,7 @@ class EntityDetectionWorkflow:
             preview_num_records=context.preview_num_records,
         )
         detected_df = detection_result.dataframe.copy()
-        return EntityDetectionResult(
+        return DetectionFrame(
             dataframe=detected_df,
             failed_records=detection_result.failed_records,
             source_positions=resolve_source_positions(dataframe, detected_df, detection_result.source_positions),
@@ -213,7 +210,7 @@ class EntityDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
         latent_goal: PrivacyGoal,
-    ) -> EntityDetectionResult:
+    ) -> DetectionFrame:
         """Detect latent/inferred entities that could enable re-identification.
 
         Runs after ``detect_and_validate_entities`` when rewrite mode is
@@ -251,7 +248,7 @@ class EntityDetectionWorkflow:
             latent_df[COL_LATENT_ENTITIES] = latent_df[COL_LATENT_ENTITIES].apply(
                 lambda raw: _filter_excluded_latent_entities(raw, excluded)
             )
-        return EntityDetectionResult(
+        return DetectionFrame(
             dataframe=latent_df,
             failed_records=latent_result.failed_records,
             source_positions=resolve_source_positions(dataframe, latent_df, latent_result.source_positions),
@@ -264,7 +261,7 @@ class EntityDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
         latent_goal: PrivacyGoal | None = None,
-    ) -> _BuiltinDetectorResult:
+    ) -> DetectorResult:
         """Detect entities in ``dataframe`` (``detect_frame``) and return them as a ``DetectorResult`` for its records
         (``builtin_detector_result``), which every detector returns."""
         detected = self.detect_frame(dataframe, options=options, context=context, latent_goal=latent_goal)
@@ -277,7 +274,7 @@ class EntityDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
         latent_goal: PrivacyGoal | None = None,
-    ) -> EntityDetectionResult:
+    ) -> DetectionFrame:
         """Run the full detection pipeline, optionally including latent entity detection, and return its frame.
 
         Calls ``detect_and_validate_entities`` first, then ``identify_latent_entities`` when
@@ -340,7 +337,7 @@ class EntityDetectionWorkflow:
                     ],
                 )
             )
-            result = EntityDetectionResult(
+            result = DetectionFrame(
                 dataframe=rows.frame,
                 failed_records=rows.failed,
                 source_positions=rows.positions,
@@ -595,25 +592,7 @@ def _filter_excluded_latent_entities(raw: object, excluded_entity_labels: list[s
     return raw
 
 
-def _build_entities_by_value(final_entities_raw: object) -> dict:
-    """Derive COL_ENTITIES_BY_VALUE from COL_FINAL_ENTITIES."""
-    parsed = EntitiesSchema.from_raw(final_entities_raw)
-    spans = [
-        EntitySpan(
-            entity_id=e.id,
-            value=e.value,
-            label=e.label,
-            start_position=e.start_position,
-            end_position=e.end_position,
-            score=e.score,
-            source=e.source,
-        )
-        for e in parsed.entities
-    ]
-    return EntitiesByValueSchema(entities_by_value=group_entities_by_value(entities=spans)).model_dump(mode="json")
-
-
-def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult) -> _BuiltinDetectorResult:
+def builtin_detector_result(source: pd.DataFrame, result: DetectionFrame) -> DetectorResult:
     """The built-in detector's frame ``result`` as a ``DetectorResult`` for ``source``'s records.
 
     Each returned row is placed at its input position and named by that record's id. Its spans are its final
@@ -634,7 +613,9 @@ def builtin_detector_result(source: pd.DataFrame, result: EntityDetectionResult)
         _builtin_row(record_id, cells, texts[row] if texts else "")
         for row, (record_id, (_, cells)) in enumerate(zip(record_ids, frame.iterrows()))
     )
-    return _BuiltinDetectorResult(rows=rows, failed=tuple(result.failed_records), frame=frame)
+    built = DetectorResult(rows=rows, failed=tuple(result.failed_records))
+    object.__setattr__(built, "_diagnostics", frame)  # private and not a constructor argument
+    return built
 
 
 def _builtin_row(record_id: str, cells: pd.Series, text: str) -> DetectorRow:

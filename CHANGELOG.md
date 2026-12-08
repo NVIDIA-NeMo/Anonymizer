@@ -237,6 +237,15 @@ and a response that adds the example to a real answer has its real answer applie
 - What to do: nothing.
 - Changed in: #467.
 
+**A missed repeat inside another missed repeat is spanned.** When the built-in detector spans the repeats it
+missed, a repeat that lies inside an earlier added repeat span (`Lee` inside a repeated `Ana Lee`) gets its own span,
+as one that contains a kept span already did. The outer span still protects the text, so the built-in Replace and
+Rewrite routes release the same output. A runner that overrides `run()` sees a different detection frame. A Replace
+override sees the inner span. A Rewrite override gets a rebuilt by-value view for a row that gained an inner span: a
+listed pair loses the labels it has only for values inside kept spans, and labels can change order (`Bo` with
+`['city', 'first_name']` becomes `['first_name']`). That view is the one the built-in Rewrite route already reads.
+- What to do: nothing.
+
 ### Detection contract
 
 **A custom `detection_workflow` is called with `options`, `context` and `latent_goal`.** `run(dataframe, *,
@@ -829,6 +838,9 @@ These change no public name and no behaviour for supported input.
 - **Character ranges have one type.** Detection, replacement and the leftover checks carry character ranges as `Span`
   and `Spans` (`anonymizer.engine.spans`) instead of raw offset pairs. No behaviour changes for any reachable input
   (#430).
+- **The detect step publishes detection evidence.** Beside each target's `mentions`, the detect step publishes an
+  internal `evidence` output: the values the detector reported without an accepted span, its latent entries and
+  whether it answered with anything. Nothing public reads it yet, and failures are unchanged.
 
 ### New public names
 

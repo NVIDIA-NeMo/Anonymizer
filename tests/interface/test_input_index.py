@@ -14,11 +14,8 @@ import pytest
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, EvaluateConfig, Rewrite
 from anonymizer.config.replace_strategies import Redact, Substitute
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, RECORD_ID_COLUMN
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.detector_results import builtin_stub
@@ -40,7 +37,7 @@ def _detector(*, entities: bool, fail_middle: bool) -> EntityDetectionWorkflow:
     """The built-in detector with its pipeline (``detect_frame``) returning a fresh 0..n-1 index, as DataDesigner's
     output does; the built-in ``run`` turns it into the ``DetectorResult`` every detector returns."""
 
-    def detect(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+    def detect(frame: pd.DataFrame, **_: object) -> DetectionFrame:
         positions = [0, 2] if fail_middle else [0, 1, 2]
         failed = [FailedRecord(str(frame[RECORD_ID_COLUMN].iloc[1]), "detect", "test")] if fail_middle else []
         out = frame.iloc[positions].copy()
@@ -48,7 +45,7 @@ def _detector(*, entities: bool, fail_middle: bool) -> EntityDetectionWorkflow:
         out[COL_FINAL_ENTITIES] = [{"entities": spans} for _ in positions]
         out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value({"entities": spans}) for _ in positions]
         out = out.reset_index(drop=True)
-        return EntityDetectionResult(dataframe=out, failed_records=failed, source_positions=tuple(positions))
+        return DetectionFrame(dataframe=out, failed_records=failed, source_positions=tuple(positions))
 
     return builtin_stub(detect)
 

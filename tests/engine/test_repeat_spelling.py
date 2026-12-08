@@ -233,3 +233,16 @@ def test_an_unspaced_or_marked_script_repeat_keeps_its_span(text: str, value: st
     assert [(a.start_position, a.end_position) for a in added] == [
         (text.rindex(value), text.rindex(value) + len(value))
     ]
+
+
+def test_a_repeat_inside_an_added_repeat_span_is_spanned_too() -> None:
+    """Containment is symmetric: a repeat inside an earlier added span does not cross it, as one containing a kept
+    span does not, so the inner repeat is spanned too and the collapse keeps the outer one."""
+    text = "Ana Lee met Bo. Ana Lee left."
+    kept = EntitiesSchema(entities=[EntitySchema(value="Ana Lee", label="full_name", start_position=0, end_position=7)])
+    labels = {normalized("Ana Lee"): "full_name", normalized("Lee"): "last_name"}
+    added = repeat_spans(text, kept, ["Ana Lee", "Lee"], labels)
+    assert [(e.start_position, e.end_position, e.label) for e in added] == [
+        (16, 23, "full_name"),
+        (20, 23, "last_name"),
+    ]
