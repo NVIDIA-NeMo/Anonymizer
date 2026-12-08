@@ -44,6 +44,8 @@ class FailureReason(StrEnum):
     MENTION_UNLABELLED = "mention_unlabelled"
     MISSING_OUTPUT = "missing_output"
     """An invocation operation returned ``None`` for the record."""
+    NO_ELIGIBLE_PATH = "no_eligible_path"
+    """A graph branch selector returned a key that names none of its arms."""
     OVER_LIMIT = "over_limit"
     OVERLAPPING_OUTPUT_OWNERSHIP = "overlapping_output_ownership"
     RAISED = "raised"

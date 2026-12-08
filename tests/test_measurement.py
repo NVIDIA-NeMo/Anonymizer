@@ -116,11 +116,52 @@ def test_original_value_leak_matching_accepts_standalone_and_punctuation(output:
         ("New York", "Near New York.", True),
         ("José", "José\u2003arrived", True),
         ("key", "key_suffix", True),
-        ("Acme", "acme", False),
     ],
 )
 def test_original_value_leak_matching_documents_boundary_policy(value: str, output: str, expected: bool) -> None:
     assert _output_contains_original_value(output, value) is expected
+
+
+@pytest.mark.parametrize(
+    ("value", "output"),
+    [
+        ("Acme", "acme sold it"),
+        ("José", "JOSE arrived"),
+        ("Ana", "An\u00ada arrived"),
+    ],
+)
+def test_original_value_leak_counts_folded_variants_as_the_matcher_does(value: str, output: str) -> None:
+    """The leak metric is an audit, so it uses the matcher's ``MatchMode.FOLDED`` rule, as ``leftovers()`` does."""
+    assert _output_contains_original_value(output, value)
+
+
+def test_original_value_leak_folds_the_output_once_per_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The leak count normalizes a row's output once, however many entities it checks."""
+    from anonymizer.engine import value_matching
+    from anonymizer.engine.constants import COL_REWRITTEN_TEXT
+    from anonymizer.measurement.metrics.rewrite import _original_value_leak_record_fields
+
+    output = "Alice met Bob and Carol in Paris; José stayed."
+    calls: list[str] = []
+    views = value_matching._Pipeline.views
+
+    def counted(self: Any, text: str) -> Any:
+        calls.append(text)
+        return views(self, text)
+
+    monkeypatch.setattr(value_matching._Pipeline, "views", counted)
+    entities = [{"value": v, "label": "first_name"} for v in ("Alice", "Bob", "Carol", "Dana", "Jose", "alice")]
+    record = _original_value_leak_record_fields(
+        {COL_REWRITTEN_TEXT: output}, columns={COL_REWRITTEN_TEXT}, final_entities=entities
+    )
+    assert calls.count(output) == 1
+    assert record["original_value_leak_source_entity_occurrence_count"] == 5
+
+
+def test_original_value_leak_ignores_a_value_continued_by_a_combining_mark() -> None:
+    """A vowel sign after "राम" continues the word "रामायण", so the name is not in the output."""
+    assert not _output_contains_original_value("ने रामायण पढ़ी।", "राम")
+    assert _output_contains_original_value("राम ने पढ़ी।", "राम")
 
 
 @pytest.fixture
@@ -2240,3 +2281,42 @@ def test_a_non_ascii_custom_label_matches_ground_truth_under_the_detection_fold(
     metrics = _entity_relaxed_ground_truth_metrics(detected, ground_truth)
 
     assert metrics["entity_relaxed_label_compatible_gt_found_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "Alice met ALICE and alice; José, Jose and An­a left. राम ने रामायण पढ़ी। 田中さん and 李.",
+        "Midwestern lawyers, (Midwest), key_suffix, New York.",
+        "",
+    ],
+)
+def test_original_value_leak_batch_equals_one_value_at_a_time(output: str) -> None:
+    """Matching every value in one call gives the same answer per value as matching each value on its own."""
+    from anonymizer.engine.value_matching import MatchMode, matcher
+    from anonymizer.measurement.metrics.rewrite import _values_in_output
+
+    values = {
+        "Alice",
+        "alice",
+        "Jose",
+        "José",
+        "Ana",
+        "राम",
+        "田中",
+        "李",
+        "Midwest",
+        "lawyer",
+        "key",
+        "New York",
+        "Zed",
+    }
+    rule = matcher(MatchMode.FOLDED)
+
+    def alone(value: str) -> bool:
+        if not rule.judges(value):
+            return value in output
+        hit = rule.match([value], "", output).get(rule.key(value))
+        return hit is not None and bool(hit.output)
+
+    assert _values_in_output(output, values) == {value for value in values if alone(value)}

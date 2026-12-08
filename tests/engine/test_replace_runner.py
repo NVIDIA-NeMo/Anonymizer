@@ -409,7 +409,20 @@ def test_evaluate_preserves_all_rows_when_llm_drops_some(
     saved_trace = pd.DataFrame(
         {
             COL_TEXT: ["Alice works at Acme", "Bob works at Globex"],
-            COL_FINAL_ENTITIES: [{"entities": []}, {"entities": []}],
+            COL_FINAL_ENTITIES: [
+                {
+                    "entities": [
+                        {"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5},
+                        {"value": "Acme", "label": "organization", "start_position": 15, "end_position": 19},
+                    ]
+                },
+                {
+                    "entities": [
+                        {"value": "Bob", "label": "first_name", "start_position": 0, "end_position": 3},
+                        {"value": "Globex", "label": "organization", "start_position": 13, "end_position": 19},
+                    ]
+                },
+            ],
             COL_REPLACED_TEXT: ["Maya works at NovaCorp", "Carl works at Initech"],
             COL_REPLACEMENT_MAP: [
                 {
