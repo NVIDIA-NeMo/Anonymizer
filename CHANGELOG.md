@@ -806,13 +806,13 @@ These are additions and break nothing.
   `ProtectionResult.producer(target, port)` and `ProtectionResult.selections(target)`. A target becomes ready once the
   operations on its own path have settled, but `protect` still dispatches in declared operation order. An arm a target
   did not take is `skipped` in its ledger, and its final candidate and the verifiers that count for it come from the
-  path it took. A workflow without a `Branch` runs as before (#TBD).
+  path it took. A workflow without a `Branch` runs as before (#477).
 - `Repair` in `anonymizer.graph`: a bounded evaluate, decide and repair loop with a replaceable evaluator (an
   operation or a workflow) and a separate `decide` rule. It is expanded once per iteration before anything runs, so
   `prepare` counts the worst case against limits and `request_budget`. The last evaluated candidate qualifies on its
   own iteration's evidence only; reaching the bound never withholds by itself. New `ProtectionResult.iterations()`
   and `exhausted()`, `Attempt.iteration`, `ledger(iterations=True)`, and `InspectionSummary.iterations` and
-  `exhausted`, all defaulting to the previous values outside a Repair (#TBD).
+  `exhausted`, all defaulting to the previous values outside a Repair (#477).
 
 ## Pending changes
 
