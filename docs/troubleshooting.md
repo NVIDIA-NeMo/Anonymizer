@@ -134,9 +134,9 @@ Try in order:
 
 Verify by re-running `preview` with `Annotate` and confirming the entity now appears tagged.
 
-Repeated text is handled occurrence by occurrence. A detected `John Smith` does not automatically create a separate `John` finding elsewhere, and accepting one `May` does not accept every `May`. Inspect the missed occurrence's source context rather than assuming that value propagation or name splitting will fill it in. A grounded augmenter suggestion may match more than one occurrence only when its exact surrounding context also matches.
+Repeated text is handled occurrence by occurrence. A detected `John Smith` does not automatically create a separate `John` finding elsewhere, and accepting one `May` does not accept every `May`. Inspect the missed occurrence's source context rather than assuming that value propagation or name splitting will fill it in. An augmenter value marks every occurrence of it that Anonymizer locates, and each one is validated.
 
-For augmentation misses, inspect `_augmentation_attempts` in `result.trace_dataframe`. Grounding failures receive one targeted correction attempt; still-ungrounded suggestions are dropped while valid suggestions and existing admitted detections are retained. Check `result.failed_records` separately for delivery or schema failures; a failed record is not a successful output with a missed entity.
+For augmentation misses, inspect `_augmented_entities` in `result.trace_dataframe`: each proposed value is listed as `located`, `known` or `unlocated`, with the items dropped for a blank or out-of-scope label counted. An unlocated value causes no correction request. Check `result.failed_records` separately for delivery or schema failures; a failed record is not a successful output with a missed entity.
 
 ### Too many false-positive entities
 
