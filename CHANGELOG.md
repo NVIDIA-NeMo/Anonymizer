@@ -843,6 +843,15 @@ labels from the reply. The warning is still shown once per failure, with that in
 the same applies to a traceback logged with it.
 - What to do: nothing; read the record's reason in `failed_records`.
 
+**Model config errors no longer print the entry or the line.** A `model_configs` YAML string that YAML could not
+read raised PyYAML's error, which quotes the offending line (for example an `api_key` line), and an entry that did not
+validate raised pydantic's `ValidationError`, which quotes the entry's values. Both now raise a `ValueError` (an
+`InvalidConfigError` from `Anonymizer()`) that gives the line and column and the YAML error class, or each field path
+and its problem, for example `Invalid model config: model: Field required; api_key: Extra inputs are not permitted`.
+Neither error carries the original as its cause or context.
+- What to do: code that caught `yaml.YAMLError` or pydantic's `ValidationError` from these calls should catch
+  `ValueError` (or `InvalidConfigError` from `Anonymizer()`).
+
 **A YAML error in a `--config` file no longer prints the offending token.** A value that YAML reads as a tag or an
 alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file) was quoted in the error. The error
 now names the file, line and column and a fixed description of the problem, and prints nothing from the file.

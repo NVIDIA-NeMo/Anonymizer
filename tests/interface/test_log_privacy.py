@@ -335,18 +335,10 @@ SECRET = "zqxsecret"
         pytest.param(
             f'model_configs:\n  - alias: a\n    provider: p\n    api_key: "{SECRET}\n',
             id="yaml-error-on-secret-line",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="src/anonymizer/engine/ndd/model_loader.py:422 lets PyYAML's error quote the offending line",
-            ),
         ),
         pytest.param(
             f"model_configs:\n  - alias: a\n    provider: p\n    api_key: {SECRET}\n",
             id="invalid-model-config",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="src/anonymizer/engine/ndd/model_loader.py:68 lets pydantic's ValidationError quote the input",
-            ),
         ),
         pytest.param(f"model_configs: {SECRET}\n", id="wrong-type"),
     ],

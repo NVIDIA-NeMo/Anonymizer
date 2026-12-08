@@ -10,7 +10,7 @@ from typing import Any, TypeVar, cast
 
 from data_designer.config.models import ModelConfig, ModelProvider, load_model_configs
 from data_designer.config.utils.io_helpers import load_config_file
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from anonymizer.config.models import (
     DetectionModelSelection,
@@ -65,7 +65,14 @@ def parse_model_configs(raw: str | Path | None) -> ParsedModelConfigs:
 
     user_selections = parsed.pop("selected_models", None)
     _validate_raw_model_configs_have_provider(parsed)
-    model_configs = load_model_configs(parsed)  # ty: ignore[invalid-argument-type]
+    # Raised outside the handler so the error has no __context__ either: pydantic's error holds the entries' values.
+    problem = ""
+    try:
+        model_configs = load_model_configs(parsed)  # ty: ignore[invalid-argument-type]
+    except ValidationError as exc:
+        problem = _describe_validation_error(exc)
+    if problem:
+        raise ValueError(f"Invalid model config: {problem}")
     return ParsedModelConfigs(
         model_configs=model_configs,
         selected_models=_merge_selections(user_selections),
@@ -416,10 +423,31 @@ def _validate_raw_model_configs_have_provider(parsed: dict[str, Any]) -> None:
         )
 
 
+def _describe_validation_error(exc: ValidationError) -> str:
+    """Each error's field path and problem, never the input: an entry can hold an API key."""
+    parts = []
+    for item in exc.errors(include_input=False, include_url=False, include_context=False):
+        where = ".".join(str(part) for part in item["loc"]) or "value"
+        # A validator's own message may quote the value; pydantic's built-in messages do not.
+        problem = item["type"] if item["type"] in ("value_error", "assertion_error") else item["msg"]
+        parts.append(f"{where}: {problem}")
+    return "; ".join(parts)
+
+
 def _parse_yaml_string(raw: str) -> dict[str, Any]:
     import yaml
 
-    parsed = yaml.safe_load(raw)
+    # The position and the error class only, raised outside the handler so the error has no __context__ either:
+    # yaml's message quotes the offending line, which may hold an API key.
+    problem = ""
+    try:
+        parsed = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        problem = f"Model config is not valid YAML{where}: {type(exc).__name__}"
+    if problem:
+        raise ValueError(problem)
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected YAML mapping, got {type(parsed).__name__}")
     return parsed
