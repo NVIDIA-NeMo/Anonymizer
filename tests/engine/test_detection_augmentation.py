@@ -34,11 +34,14 @@ from anonymizer.engine.detection.augmentation import (
     parse_response,
     place_proposals,
 )
+from anonymizer.engine.detection.candidates import materialize_admitted_candidates
 from anonymizer.engine.detection.custom_columns import finalize_entities, merge_and_build_candidates
 from anonymizer.engine.detection.detection_prompts import _get_augment_prompt
 from anonymizer.engine.detection.postprocess import EntitySpan, TagNotation, build_conflict_aware_tagged_text
 from anonymizer.engine.schemas import (
     AcceptedOrigin,
+    AdmissionReason,
+    AdmissionResult,
     AdmissionResults,
     AdmissionRoute,
     AdmissionStatus,
@@ -56,6 +59,29 @@ from anonymizer.engine.schemas import (
     SourceTextRef,
     SourceView,
 )
+
+
+def _validator_keeps(row: dict[str, Any]) -> None:
+    """Admit the augmenter's observations as if the validator kept each one, adding them to the row's admitted
+    candidates: the augmenter has no admission of its own."""
+    detection = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT])
+    admissions = AdmissionResults(
+        results=tuple(
+            AdmissionResult(
+                observation_ref=o.ref,
+                route=AdmissionRoute.llm_validation,
+                status=AdmissionStatus.accepted,
+                effective_label=o.label,
+                reason=AdmissionReason.validator_keep,
+            )
+            for o in detection.observations
+        )
+    )
+    added = materialize_admitted_candidates(
+        canonical_text=str(row[COL_TEXT]), detection_result=detection, admission_results=admissions
+    )
+    seeds = AdmittedCandidates.model_validate(row.get(COL_ADMITTED_CANDIDATES, {"candidates": []})).candidates
+    row[COL_ADMITTED_CANDIDATES] = AdmittedCandidates(candidates=(*seeds, *added)).model_dump(mode="json")
 
 
 def _ground_augmentation_items(*, canonical_text: str, source_view: SourceView, output: AugmenterResponse) -> Any:
@@ -246,7 +272,9 @@ def test_augmentation_publishes_its_detection_result_and_admissions(excluded: li
     assert AUGMENTATION_DETECTION_RESULT_ID != SEED_DETECTION_RESULT_ID
     admissions = AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS])
     # An excluded label is dropped when the reply is parsed, so it never becomes an observation.
-    assert [item.status for item in admissions.results] == ([] if excluded else [AdmissionStatus.accepted])
+    # The augmenter has no admission of its own; an excluded label is dropped when the reply is parsed.
+    assert admissions.results == ()
+    assert [o.admission_route for o in result.observations] == ([] if excluded else [AdmissionRoute.llm_validation])
 
 
 def test_grounding_materializes_every_exact_occurrence() -> None:
@@ -318,6 +346,7 @@ def test_ungroundable_augmentation_preserves_admitted_gliner_candidates_through_
     }
     invalid = _output({"value": "MAY", "label": "first_name"})
     _run_augmentation(row, _FakeFacade([invalid, invalid]))
+    _validator_keeps(row)
     merge_and_build_candidates(row)
     assert AdmittedCandidates.model_validate(row[COL_RECONCILED_CANDIDATES]).candidates == (seed,)
     assert [
@@ -359,6 +388,7 @@ def test_merge_consumes_grounded_augmentation_candidates() -> None:
     }
     _run_augmentation(row, _FakeFacade([output]))
 
+    _validator_keeps(row)
     merge_and_build_candidates(row)
 
     assert [
@@ -385,6 +415,7 @@ def test_finalization_does_not_propagate_equal_values_or_split_full_names() -> N
         _FakeFacade([output]),
         allowed_entity_labels=("full_name", "first_name", "last_name"),
     )
+    _validator_keeps(row)
     merge_and_build_candidates(row)
 
     finalize_entities(row)
@@ -446,6 +477,7 @@ def test_plain_rediscovery_uses_shared_reconciliation(
             excluded_entity_labels=[],
         )
     )
+    _validator_keeps(row)
     merge_and_build_candidates(row)
     finalize_entities(row)
     candidates = AdmittedCandidates.model_validate(row[COL_RECONCILED_CANDIDATES]).candidates
@@ -475,6 +507,7 @@ def test_organization_control_omission_is_distinct_from_reconciliation(omit_orga
         )
     )
     observations = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations
+    _validator_keeps(row)
     merge_and_build_candidates(row)
     finalize_entities(row)
     expected = [] if omit_organization else ["Cedar Labs"]

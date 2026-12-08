@@ -46,7 +46,7 @@ from anonymizer.engine.constants import (
     COL_VALIDATION_INVENTORIES,
     COL_VALIDATION_SKELETON,
 )
-from anonymizer.engine.detection.admission import find_duplicate_assigned_aliases
+from anonymizer.engine.detection.admission import find_duplicate_assigned_aliases, seed_twins
 from anonymizer.engine.detection.backend import load_seed_detection_results
 from anonymizer.engine.detection.postprocess import (
     EntitySpan,
@@ -187,9 +187,15 @@ def render_chunk_prompt(
 def build_validation_conflict_groups(
     observations: Sequence[Observation],
 ) -> list[tuple[Observation, ...]]:
-    """Build source-ordered connected components of overlapping observations."""
+    """Build source-ordered connected components of overlapping observations; a seed twin (``seed_twins``) is left
+    out, since its seed's decision rules it."""
+    twins = seed_twins(observations)
     ordered = sorted(
-        (observation for observation in observations if observation.admission_route is AdmissionRoute.llm_validation),
+        (
+            observation
+            for observation in observations
+            if observation.admission_route is AdmissionRoute.llm_validation and observation.ref not in twins
+        ),
         key=lambda item: (
             item.start_position,
             item.end_position,

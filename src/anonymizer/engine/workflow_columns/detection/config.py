@@ -60,7 +60,7 @@ class AugmentationConfig(SingleColumnConfig):
         return [
             RECORD_ID_COLUMN,
             COL_TEXT,
-            COL_ADMITTED_CANDIDATES,
+            COL_SEED_DETECTION_RESULT,
         ]
 
     @property
@@ -95,6 +95,9 @@ class DetectionTransformConfig(SingleColumnConfig):
     regex_constrained_entity_labels: list[str] = Field(default_factory=list)
     detection_result_id: str = SEED_DETECTION_RESULT_ID
     source_instance: str = "gliner"
+    augmenter_protected_labels: list[str] | None = None
+    """For ADMIT_VALIDATION_DECISIONS: labels whose tier-1 augmenter observations a validator drop keeps; None keeps
+    none."""
 
     _REQUIRED_COLUMNS: ClassVar[dict[DetectionTransformOperation, list[str]]] = {
         DetectionTransformOperation.PREPARE_DETECTOR_SOURCE: [COL_TEXT],
@@ -107,6 +110,7 @@ class DetectionTransformConfig(SingleColumnConfig):
         DetectionTransformOperation.PREPARE_VALIDATION_INPUTS: [COL_TEXT, COL_SEED_ENTITIES],
         DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS: [
             COL_SEED_DETECTION_RESULT,
+            COL_AUGMENTATION_DETECTION_RESULT,
             COL_VALIDATION_DECISIONS,
             COL_VALIDATION_INVENTORIES,
             COL_REGEX_DETECTION_RESULTS,
@@ -114,6 +118,7 @@ class DetectionTransformConfig(SingleColumnConfig):
         DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES: [
             COL_TEXT,
             COL_SEED_DETECTION_RESULT,
+            COL_AUGMENTATION_DETECTION_RESULT,
             COL_ADMISSION_RESULTS,
             COL_REGEX_DETECTION_RESULTS,
         ],
@@ -181,6 +186,7 @@ class ChunkedValidationConfig(SingleColumnConfig):
         return [
             COL_TEXT,
             COL_SEED_DETECTION_RESULT,
+            COL_AUGMENTATION_DETECTION_RESULT,
             COL_TAG_NOTATION,
             COL_REGEX_DETECTION_RESULTS,
         ]

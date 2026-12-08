@@ -38,6 +38,7 @@ from anonymizer.engine.constants import (
     COL_REGEX_DETECTION_RESULTS,
     COL_REGEX_VALIDATION_TRACE,
     COL_REPLACED_TEXT,
+    COL_SEED_DETECTION_RESULT,
     COL_SEED_ENTITIES,
     COL_TEXT,
     COL_VALIDATION_DECISIONS,
@@ -81,7 +82,7 @@ def test_regex_constrained_augmentation_retains_async_only_entrypoint() -> None:
         enabled=False,
         regex_constrained_entity_labels=["url"],
     )
-    assert config.required_columns == [RECORD_ID_COLUMN, COL_TEXT, COL_ADMITTED_CANDIDATES]
+    assert config.required_columns == [RECORD_ID_COLUMN, COL_TEXT, COL_SEED_DETECTION_RESULT]
     generator = AugmentationGenerator(config, resource_provider=Mock())
     with pytest.raises(NotImplementedError, match="async-only; use agenerate"):
         generator.generate({COL_TEXT: "url:https://example.org/private"})

@@ -33,9 +33,9 @@ from anonymizer.config.anonymizer_config import AnonymizerConfig, Detect, TextRe
 from anonymizer.config.regex import RegexRule
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import (
-    COL_ADMITTED_CANDIDATES,
     COL_AUGMENTATION_RESPONSE_FORMAT,
     COL_AUGMENTED_ENTITIES,
+    COL_SEED_DETECTION_RESULT,
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
@@ -48,6 +48,12 @@ from anonymizer.engine.workflow_columns.detection.config import AugmentationConf
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.engine.ndd.stub_provider import Reply, stub_provider
 
+_EMPTY_SEED = {
+    "detection_result_id": "seed",
+    "source_view": {"source_text_ref": {"record_id": "r", "field_id": "t"}, "start_position": 0, "end_position": 0},
+    "source_kind": "initial_detector",
+    "source_instance": "gliner",
+}
 _ALIAS = "augmenter-alias"
 _TEXT = "Ask Alice now"
 _ALICE = {"value": "Alice", "label": "first_name", "context_before": "Ask ", "context_after": " now"}
@@ -280,7 +286,7 @@ def _run_column(
     max_parallel_requests: int = 4,
     run_config: RunConfig | None = None,
 ) -> WorkflowRunResult:
-    df = pd.DataFrame({COL_TEXT: texts, COL_ADMITTED_CANDIDATES: [{"candidates": []} for _ in texts]})
+    df = pd.DataFrame({COL_TEXT: texts, COL_SEED_DETECTION_RESULT: [_EMPTY_SEED for _ in texts]})
     with stub_provider(lambda *_: _complete(_GOOD), bodies=bodies, body_script=body_script) as provider:
         designer = DataDesigner(
             artifact_path=tmp_path / "artifacts",

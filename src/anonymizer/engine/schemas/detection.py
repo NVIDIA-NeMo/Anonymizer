@@ -5,8 +5,17 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import StrEnum, auto
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from anonymizer.config.base import HiddenInputModel
 from anonymizer.engine.schemas.shared import _parse_raw_wrapper
@@ -80,6 +89,15 @@ class Observation(Positioned, FrozenStrictModel):
     source_instance: str = Field(min_length=1)
     admission_route: AdmissionRoute
     native_score: float | None = Field(default=None, allow_inf_nan=False)
+    locate_tier: LocateTier | None = None
+    """The tier that located an augmenter observation; None for every other detector (and left out of the dump)."""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_tier(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if data.get("locate_tier") is None:
+            data.pop("locate_tier", None)
+        return data
 
     @property
     def ref(self) -> ObservationRef:
@@ -235,7 +253,8 @@ class AdmissionReason(StrEnum):
     missing_decision_fallback = auto()
     unusable_reclass_fallback = auto()
     direct_acceptance = auto()
-    augmenter_output = auto()
+    augmenter_protected = auto()  # a validator drop of a protected augmenter value, kept with its proposed label
+    ineligible_reclass_fallback = auto()  # a protected value reclassed to an ineligible label keeps its proposed label
     ineligible_label = auto()
     missing_regex_evidence = auto()
 
@@ -255,7 +274,7 @@ class AdmissionResult(FrozenStrictModel):
             AdmissionReason.validator_keep,
             AdmissionReason.validator_reclass,
             AdmissionReason.direct_acceptance,
-            AdmissionReason.augmenter_output,
+            AdmissionReason.augmenter_protected,
         }
         rejected_reasons = {
             AdmissionReason.validator_drop,
@@ -265,17 +284,16 @@ class AdmissionResult(FrozenStrictModel):
         fallback_reasons = {
             AdmissionReason.missing_decision_fallback,
             AdmissionReason.unusable_reclass_fallback,
+            AdmissionReason.ineligible_reclass_fallback,
         }
         llm_reasons = {
             AdmissionReason.validator_keep,
             AdmissionReason.validator_reclass,
             AdmissionReason.validator_drop,
+            AdmissionReason.augmenter_protected,
             *fallback_reasons,
         }
-        direct_reasons = {
-            AdmissionReason.direct_acceptance,
-            AdmissionReason.augmenter_output,
-        }
+        direct_reasons = {AdmissionReason.direct_acceptance}
         if self.status is AdmissionStatus.rejected:
             if self.effective_label is not None:
                 raise ValueError("a rejected result has no effective label")

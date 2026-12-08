@@ -80,6 +80,7 @@ class DetectionTransformGenerator(ColumnGeneratorCellByCell[DetectionTransformCo
                 allowed_entity_labels=self.config.allowed_entity_labels,
                 excluded_entity_labels=self.config.excluded_entity_labels,
                 regex_constrained_entity_labels=self.config.regex_constrained_entity_labels,
+                augmenter_protected_labels=self.config.augmenter_protected_labels,
             )
         return _TRANSFORMS[operation](data)
 

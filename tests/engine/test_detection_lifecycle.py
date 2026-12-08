@@ -345,10 +345,16 @@ def test_validation_inventory_entry_rejects_invalid_aliases(
             AdmissionReason.missing_decision_fallback,
         ),
         (
-            AdmissionRoute.direct_acceptance,
+            AdmissionRoute.llm_validation,
             AdmissionStatus.accepted,
             "first_name",
-            AdmissionReason.augmenter_output,
+            AdmissionReason.augmenter_protected,
+        ),
+        (
+            AdmissionRoute.llm_validation,
+            AdmissionStatus.fallback_protected,
+            "first_name",
+            AdmissionReason.ineligible_reclass_fallback,
         ),
     ],
 )
@@ -404,7 +410,7 @@ def test_admission_result_accepts_consistent_terminal_state(
             AdmissionRoute.llm_validation,
             AdmissionStatus.accepted,
             "first_name",
-            AdmissionReason.augmenter_output,
+            AdmissionReason.direct_acceptance,
             "direct reason requires direct acceptance",
         ),
     ],

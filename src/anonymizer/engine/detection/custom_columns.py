@@ -20,6 +20,7 @@ from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
+    COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTED_CANDIDATES,
     COL_DETECTED_ENTITIES,
     COL_DETECTOR_SOURCE,
@@ -162,7 +163,13 @@ def merge_and_build_candidates(row: dict[str, Any]) -> dict[str, Any]:
 
 
 @custom_column_generator(
-    required_columns=[COL_TEXT, COL_SEED_DETECTION_RESULT, COL_ADMISSION_RESULTS, COL_REGEX_DETECTION_RESULTS],
+    required_columns=[
+        COL_TEXT,
+        COL_SEED_DETECTION_RESULT,
+        COL_AUGMENTATION_DETECTION_RESULT,
+        COL_ADMISSION_RESULTS,
+        COL_REGEX_DETECTION_RESULTS,
+    ],
     side_effect_columns=[
         COL_ADMITTED_CANDIDATES,
         COL_INITIAL_TAGGED_TEXT,
@@ -203,6 +210,7 @@ def prepare_validation_inputs(row: dict[str, Any]) -> dict[str, Any]:
 @custom_column_generator(
     required_columns=[
         COL_SEED_DETECTION_RESULT,
+        COL_AUGMENTATION_DETECTION_RESULT,
         COL_VALIDATION_DECISIONS,
         COL_VALIDATION_INVENTORIES,
         COL_REGEX_DETECTION_RESULTS,
@@ -214,6 +222,7 @@ def admit_validation_decisions(
     allowed_entity_labels: list[str] | None = None,
     excluded_entity_labels: list[str] | None = None,
     regex_constrained_entity_labels: list[str] | None = None,
+    augmenter_protected_labels: list[str] | None = None,
 ) -> dict[str, Any]:
     """Admit observations under the configured label policy, checking inventory agreement."""
     detection_result = load_seed_detection_results(row)
@@ -227,6 +236,7 @@ def admit_validation_decisions(
             excluded_labels=excluded_entity_labels,
         ),
         regex_constrained_entity_labels=regex_constrained_entity_labels or (),
+        protected_labels=augmenter_protected_labels,
     )
     row[COL_ADMISSION_RESULTS] = AdmissionResults(results=admission_results).model_dump(mode="json")
     return row

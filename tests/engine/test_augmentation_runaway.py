@@ -21,12 +21,18 @@ from data_designer.config.run_config import RunConfig
 from data_designer.engine.models.parsers.errors import ParserException
 from data_designer.interface.data_designer import DataDesigner
 
-from anonymizer.engine.constants import COL_ADMITTED_CANDIDATES, COL_AUGMENTED_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.constants import COL_AUGMENTED_ENTITIES, COL_SEED_DETECTION_RESULT, COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.augmentation import augment_row_async
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.workflow_columns.detection.config import AugmentationConfig
 from tests.engine.ndd.stub_provider import Reply, stub_provider
 
+_EMPTY_SEED = {
+    "detection_result_id": "seed",
+    "source_view": {"source_text_ref": {"record_id": "r", "field_id": "t"}, "start_position": 0, "end_position": 0},
+    "source_kind": "initial_detector",
+    "source_instance": "gliner",
+}
 _ALIAS = "augmenter-alias"
 _TEXT = "Ask Alice now"
 _ALICE = {"value": "Alice", "label": "first_name", "context_before": "Ask ", "context_after": " now"}
@@ -157,7 +163,7 @@ def _run(
             return 200, _BOB, "stop"
         return (200, alice_reply, "stop") if alice_reply is not None else repair_replies(body)
 
-    df = pd.DataFrame({COL_TEXT: [_TEXT, _BOB_TEXT], COL_ADMITTED_CANDIDATES: [{"candidates": []}] * 2})
+    df = pd.DataFrame({COL_TEXT: [_TEXT, _BOB_TEXT], COL_SEED_DETECTION_RESULT: [_EMPTY_SEED] * 2})
     with stub_provider(lambda *_: (200, _GOOD, "stop"), bodies=bodies, body_script=body_script) as provider:
         if provider_extra_body is not None:
             provider = provider.model_copy(update={"extra_body": provider_extra_body})

@@ -95,6 +95,7 @@ _TEXT = "Card ending in 7312 will be charged."
 # parses: the blank item is dropped and the reply kept.)
 _MALFORMED_AUGMENTER = '```json\n{"entities": "7312 will be charged"}\n```'
 _GOOD_AUGMENTER = '```json\n{"entities": [{"value": "7312", "label": "card_last_four"}]}\n```'
+_KEEP_C1 = '```json\n{"decisions": [{"id": "c1", "decision": "keep", "proposed_label": "", "reason": ""}]}\n```'
 _MALFORMED_QA = (
     '```json\n{"items": [{"id": 1, "aspect": "Charge", "importance": "important", "question": "What?"}]}\n```'
 )
@@ -145,6 +146,7 @@ def test_augmenter_retries_a_malformed_reply_instead_of_dropping_the_record(
     script, calls = scripted
     script[_DETECTOR] = [json.dumps({"entities": []})]
     script[_AUGMENTER] = [_MALFORMED_AUGMENTER, _GOOD_AUGMENTER]
+    script[_VALIDATOR] = [_KEEP_C1]  # the augmenter's value is validated with the detector's
 
     result = _detect(tmp_path)
 

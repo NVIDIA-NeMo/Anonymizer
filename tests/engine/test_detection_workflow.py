@@ -22,6 +22,7 @@ from anonymizer.config.options import DetectionOptions
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
+    COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_DETECTOR_SOURCE,
@@ -1292,6 +1293,7 @@ def test_validation_column_is_chunked_validation_plugin(
     assert set(validation_col.required_columns) == {
         COL_TEXT,
         COL_SEED_DETECTION_RESULT,
+        COL_AUGMENTATION_DETECTION_RESULT,
         COL_TAG_NOTATION,
         COL_REGEX_DETECTION_RESULTS,
     }

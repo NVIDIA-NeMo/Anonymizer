@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from typing import Any, SupportsFloat, SupportsIndex, SupportsInt
 
 from anonymizer.config.entity_labels import normalize_entity_label
-from anonymizer.engine.constants import COL_REGEX_DETECTION_RESULTS, COL_SEED_DETECTION_RESULT
+from anonymizer.engine.constants import (
+    COL_AUGMENTATION_DETECTION_RESULT,
+    COL_REGEX_DETECTION_RESULTS,
+    COL_SEED_DETECTION_RESULT,
+)
 from anonymizer.engine.schemas import (
     AdmissionRoute,
     DetectionResult,
@@ -24,11 +28,14 @@ logger = logging.getLogger(__name__)
 
 
 def load_seed_detection_results(row: dict[str, Any]) -> DetectionResultBatch:
-    """Load the initial detector and independent per-rule regex results."""
+    """Load the initial detector's and the per-rule regex results, and the augmenter's once it has run: every
+    observation the validator and admission see."""
+    augmenter = row.get(COL_AUGMENTATION_DETECTION_RESULT)
     return DetectionResultBatch(
         results=(
             DetectionResult.model_validate(row[COL_SEED_DETECTION_RESULT]),
             *(DetectionResult.model_validate(result) for result in row.get(COL_REGEX_DETECTION_RESULTS, [])),
+            *((DetectionResult.model_validate(augmenter),) if isinstance(augmenter, dict) else ()),
         )
     )
 

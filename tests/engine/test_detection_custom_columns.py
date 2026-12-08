@@ -322,20 +322,18 @@ def test_finalize_preserves_admission_label_scope_after_reclassification() -> No
     assert result[COL_TAGGED_TEXT] == "San Diego"
 
 
-def test_validation_rejection_is_not_replayed_against_augmenter_observation() -> None:
+@pytest.mark.parametrize("protected", [["first_name"], None], ids=["protected", "unprotected"])
+def test_a_seed_drop_rules_its_augmenter_twin_unless_protected(protected: list[str] | None) -> None:
     row = _validation_row(text="Alice", decision=ValidationChoice.drop)
-
-    admit_validation_decisions(row)
-    apply_validation_to_seed_entities(row)
-    assert row[COL_ADMITTED_CANDIDATES] == {"candidates": []}
-
     _augment(row, [{"value": "Alice", "label": "first_name"}])
+
+    admit_validation_decisions(row, augmenter_protected_labels=protected)
+    apply_validation_to_seed_entities(row)
     merge_and_build_candidates(row)
     finalize_entities(row)
 
-    assert [(item["value"], item["source"]) for item in row[COL_DETECTED_ENTITIES]["entities"]] == [
-        ("Alice", "augmenter")
-    ]
+    expected = [("Alice", "augmenter")] if protected else []
+    assert [(item["value"], item["source"]) for item in row[COL_DETECTED_ENTITIES]["entities"]] == expected
     assert COL_ADMISSION_RESULTS in row
 
 
