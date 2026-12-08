@@ -62,6 +62,22 @@ class DetectedSpan:
     score: float = 1.0
     source: str = "detector"
 
+    def _to_entity(self) -> dict[str, object]:
+        """The span as a ``final_entities`` entry, with the keys and the ``id`` the built-in detector writes."""
+        return {
+            "id": f"{self.label}_{self.start}_{self.end}",
+            "value": self.value,
+            "label": self.label,
+            "start_position": self.start,
+            "end_position": self.end,
+            "score": self.score,
+            "source": self.source,
+        }
+
+    def _to_standoff(self, entity_id: str) -> EntitySpan:
+        """The span as a standoff ``EntitySpan`` named ``entity_id``, for tagging."""
+        return EntitySpan(entity_id, self.value, self.label, self.start, self.end, self.score, self.source)
+
     def _mistyped_field(self) -> str:
         """The first field of the wrong type, or "": ``start`` and ``end`` are ints, ``value``, ``label`` and
         ``source`` are strings and ``score`` is a number (a bool is neither). Whether the span keeps the span contract
@@ -190,7 +206,7 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Dete
     frame[COL_LATENT_ENTITIES] = [
         {"latent_entities": [entity.model_dump(mode="json") for entity in row.latent]} for row in rows
     ]
-    frame[COL_FINAL_ENTITIES] = [{"entities": [_entity(s) for s in row.spans]} for row in rows]
+    frame[COL_FINAL_ENTITIES] = [{"entities": [s._to_entity() for s in row.spans]} for row in rows]
     frame[COL_ENTITIES_BY_VALUE] = [_by_value(row) for row in rows]
     named = {row.record_id for row in rows} | {failure.record_id for failure in result.failed}
     dropped = [
@@ -244,19 +260,6 @@ def _id_problem(record_id: object, ids: set[str], what: str) -> str:
     return ""
 
 
-def _entity(span: DetectedSpan) -> dict[str, object]:
-    """The span as a ``final_entities`` entry, with the keys and the ``id`` the built-in detector writes."""
-    return {
-        "id": f"{span.label}_{span.start}_{span.end}",
-        "value": span.value,
-        "label": span.label,
-        "start_position": span.start,
-        "end_position": span.end,
-        "score": span.score,
-        "source": span.source,
-    }
-
-
 def _tag_spans(text: str, spans: tuple[DetectedSpan, ...]) -> list[EntitySpan]:
     """The spans to tag, outer first: those that keep the span rule (``span_problem``, which the detect step's check
     also applies), less any that overlaps one already taken. A span that breaks the contract fails its record at
@@ -267,7 +270,7 @@ def _tag_spans(text: str, spans: tuple[DetectedSpan, ...]) -> list[EntitySpan]:
         sound = not span_problem(text, int(s.start), int(s.end), s.label, s.value)
         if sound and all(s.start >= t.end or s.end <= t.start for t in taken):
             taken.append(s)
-    return [EntitySpan(f"e{i}", s.value, s.label, s.start, s.end, s.score, s.source) for i, s in enumerate(taken)]
+    return [s._to_standoff(f"e{i}") for i, s in enumerate(taken)]
 
 
 def _by_value(row: DetectorRow) -> dict[str, Any]:

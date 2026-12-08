@@ -757,3 +757,25 @@ def test_detector_result_constructor_takes_only_rows_and_failed() -> None:
     import inspect
 
     assert list(inspect.signature(DetectorResult).parameters) == ["rows", "failed"]
+
+
+def test_a_detected_span_converts_to_its_entity_and_standoff() -> None:
+    span = DetectedSpan(0, 5, "first_name", "Alice", score=0.5, source="custom")
+    assert span._to_entity() == {
+        "id": "first_name_0_5",
+        "value": "Alice",
+        "label": "first_name",
+        "start_position": 0,
+        "end_position": 5,
+        "score": 0.5,
+        "source": "custom",
+    }
+    standoff = span._to_standoff("e0")
+    assert (standoff.entity_id, standoff.value, standoff.label, standoff.start_position, standoff.end_position) == (
+        "e0",
+        "Alice",
+        "first_name",
+        0,
+        5,
+    )
+    assert (standoff.score, standoff.source) == (0.5, "custom")
