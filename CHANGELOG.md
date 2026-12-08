@@ -296,7 +296,7 @@ result:
   characters.
 - A Replace runner whose `run()` forwards to `super().run()` fails a record whose spans cross, or otherwise break the
   span contract, at `replace` with the detect step's reason (`overlapping_output_ownership` for a crossing pair). The
-  other records are replaced. Before, one such record failed the whole batch with `GraphRejection`.
+  other records are replaced.
 - Rewrite keeps the values of the spans the collapse drops in its replacement view, on every path. The disposition
   can then ask to replace an inner value, and the `replacements_applied` check counts it: a record whose rewrite
   keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). Before, the value
@@ -306,14 +306,13 @@ result:
   privacy check (`high_leak`, `leakage_within_threshold`) does, on the stock runners and on a runner whose `run()`
   forwards to the built-in one. `needs_human_review` is `True`, `trace_dataframe` keeps the candidate, and
   `leftovers(row)` raises `ValueError` for the row. On the stock runners the outcome is `not_met` with
-  `available=False`; a runner override's result carries no outcome. Before, the text was released with the flag. A
-  check that could not be assessed still flags the record without withholding the text.
+  `available=False`; a runner override's result carries no outcome. A check that could not be assessed still flags
+  the record without withholding the text.
 - Availability cost: the check matches whole words and ignores case, so a single-word value to replace that is also a
   common word (May, Will, Mark, Hope, Rose, Jordan) now withholds the record whenever the rewrite uses the word, even
-  harmlessly ("she may come"). Before, such a record was released with the flag. Values of more than one word are
-  unaffected, and `trace_dataframe` keeps the candidate.
+  harmlessly ("she may come"). Values of more than one word are unaffected, and `trace_dataframe` keeps the
+  candidate.
 - `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
-  Before, `True` was sliced as 1 and a float raised `TypeError`.
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
   entities, and graph code should pass integer ranges.
 - Changed in: #455.
@@ -604,11 +603,10 @@ its input only through unique record IDs. Equal row counts or equal text are no 
 - What to do: a custom detector or runner that drops or reorders rows must keep record IDs or report positions.
 - Changed in: #319.
 
-**A reused assessment no longer qualifies a changed candidate.** Before, a verifier that returned an assessment it
-had computed for an earlier candidate, in an earlier run or earlier in the same workflow, could mark a changed
-candidate `met` and release it unchecked. A required check answered by such a verdict now reports
-`stale_assessment`, and the target is `not_met` and withheld; an advisory check reports `could_not_assess` with
-cause `stale_assessment`. The next entry states which verdicts count.
+**A reused assessment does not qualify a changed candidate.** An assessment a verifier computed for an earlier
+candidate, in an earlier run or earlier in the same workflow, does not mark a changed candidate `met`. A required
+check answered by such a verdict reports `stale_assessment`, and the target is `not_met` and withheld; an advisory
+check reports `could_not_assess` with cause `stale_assessment`. The next entry states which verdicts count.
 - What to do: see the next entry; verifiers now make their verdicts with `assess`.
 - Changed in: #462.
 
@@ -628,8 +626,7 @@ holds a reference to its target, not the target's text.
 counts.
 
 `assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
-`TypeError`, so the verifier call fails with `raised` and that message. Before, such a value was reported as a
-`failed` check, because only `satisfied is True` passes.
+`TypeError`, so the verifier call fails with `raised` and that message.
 - What to do: in each custom verifier, replace the `"target": "datum"` input with `"assess": "assessor"` (or add it)
   and return `assess(ok, reason)` instead of `Assessment(ok, target, reason)`. A phase-scoped verifier receives a
   tuple and returns `[a(ok) for a, ok in zip(assess, oks)]`. To call a verifier function outside a run, pass
