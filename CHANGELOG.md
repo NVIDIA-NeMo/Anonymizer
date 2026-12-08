@@ -74,14 +74,19 @@ did not keep the id column, and `result.id_column` was `None`.
 - What to do: make the id column's values present and unique, or leave `id_column` unset.
 - Changed in: #453.
 
-**CLI errors are one line, name the flag, and exit 2 for usage errors.** An error prints as `Error: <flag>: <message>`,
-naming the flag the user typed (`--protect`, not `privacy_goal.protect`), or `ANONYMIZER_HASH_KEY` for the key, and
-never echoes the input value. A missing key prints one line naming the variable. Words left over after a flag, most
-often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
-quote values that contain spaces`. An unknown command is not printed either. Exit codes:
-- 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, or an unsupported
-  `--output` format. It used to be 1.
-- 1: an input or I/O error, such as an unreadable source, a missing text or id column, or blank or duplicate ids.
+**CLI errors are one line, and exit 2 for usage errors.** An error prints as one `Error: <message>` line. A
+value a flag's model refuses names the flag the user typed (`--protect`, not `privacy_goal.protect`) and does not
+print the value given: `Error: --protect: String should have at least 10 characters`. Other errors may name no flag,
+and print the path, column name or output suffix they are about: `Error: --source: Input path is not a file: ...`,
+`Error: Input text column 'body2' not found.`, `Error: Unsupported output format: '.xyz'. ...`. A missing key prints
+one line naming the variable. Words left over after a flag, most often an unquoted value with spaces, are counted
+and not printed: `Error: 4 unexpected arguments after --instructions; quote values that contain spaces`.
+An unknown command is not printed either. Exit codes:
+- 2: a usage or config error, such as an unknown flag, a value a model refuses, an unsupported `--output` format, a
+  missing `--source`, or a source path that does not exist or is not a file. It used to be 1. A missing hash key, new
+  with the keyed `Hash`, also exits 2.
+- 1: an input or I/O error, such as a source file that cannot be read, a missing text or id column, or blank or
+  duplicate ids.
 - Any other error is a runtime fault: it prints a traceback and exits 1.
 - What to do: scripts that test for exit code 1 on a usage error should accept 2.
 - Changed in: #453.
@@ -293,24 +298,22 @@ result:
   characters.
 - A Replace runner whose `run()` forwards to `super().run()` fails a record whose spans cross, or otherwise break the
   span contract, at `replace` with the detect step's reason (`overlapping_output_ownership` for a crossing pair). The
-  other records are replaced. Before, one such record failed the whole batch with `GraphRejection`.
+  other records are replaced.
 - Rewrite keeps the values of the spans the collapse drops in its replacement view, on every path. The disposition
   can then ask to replace an inner value, and the `replacements_applied` check counts it: a record whose rewrite
-  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). Before, the value
-  left the view with its span, and a rewrite that kept it was released as clean. The row stays ready when the outer
-  span's substitute covers every occurrence of the value.
+  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). The row stays
+  ready when the outer span's substitute covers every occurrence of the value.
 - A Rewrite record whose final `replacements_applied` check fails has its rewritten text withheld (null), as a failed
   privacy check (`high_leak`, `leakage_within_threshold`) does, on the stock runners and on a runner whose `run()`
   forwards to the built-in one. `needs_human_review` is `True`, `trace_dataframe` keeps the candidate, and
   `leftovers(row)` raises `ValueError` for the row. On the stock runners the outcome is `not_met` with
-  `available=False`; a runner override's result carries no outcome. Before, the text was released with the flag. A
-  check that could not be assessed still flags the record without withholding the text.
+  `available=False`; a runner override's result carries no outcome. A check that could not be assessed still flags
+  the record without withholding the text.
 - Availability cost: the check matches whole words and ignores case, so a single-word value to replace that is also a
   common word (May, Will, Mark, Hope, Rose, Jordan) now withholds the record whenever the rewrite uses the word, even
-  harmlessly ("she may come"). Before, such a record was released with the flag. Values of more than one word are
-  unaffected, and `trace_dataframe` keeps the candidate.
+  harmlessly ("she may come"). Values of more than one word are unaffected, and `trace_dataframe` keeps the
+  candidate.
 - `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
-  Before, `True` was sliced as 1 and a float raised `TypeError`.
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
   entities, and graph code should pass integer ranges.
 - Changed in: #455.
@@ -527,7 +530,8 @@ returned unchanged.
 library produces holds plain JSON types (dict, list, str, int, float, bool, None), keyed by names, never by data.
 A missing value and an empty object are both `None`, never NaN, `pd.NA` or `{}`. Nested columns that came back
 as pyarrow structs, lists or maps (dtype `struct<...>[pyarrow]` and similar) now hold these Python values, with dtype
-`object`; scalar pyarrow columns keep their dtype. The user columns this affects are
+`object`; scalar pyarrow columns keep their dtype. A library column with no value in any row, which pyarrow types as
+`null`, holds `None` with dtype `object`: for example `_full_rewrite` when no rewrite response was usable. The user columns this affects are
 `final_entities`, `judge_evaluation`, `missed_entities`, `detection_invalid_entities`,
 `type_fidelity_invalid_replacements`, `relational_consistency_invalid_relations` and
 `attribute_fidelity_invalid_entities`. In `trace_dataframe`, the internal columns follow the same rule, and two
@@ -539,7 +543,7 @@ with the same values; a missing number in a numeric column reads back as NaN, as
 - What to do: `== {}` no longer matches; `is None` and `pd.isna` both work. Read label counts as
   `{r["label"]: r["count"] for r in counts or []}` instead of `json.loads(counts)`, and the entity classification
   the same way with `"classification"`.
-- Changed in: #429, and this release.
+- Changed in: #429, #479, and this release.
 
 **Trace frame columns changed.** Internal columns of `trace_dataframe`, whose names start with `_`, were added,
 removed, renamed and reordered. For example, `_augmentation_response_format` is new. In `evaluate()` traces, the
@@ -589,8 +593,9 @@ NA or NaN) shows "not available". v0.6.0 omitted the metric for `None`, and show
 **Replace previews highlight each substitute where it landed.** `display_record()` places the highlights in the
 replaced text from the edits Replace applied. Before, it searched the replaced text for each substitute and could
 highlight an earlier occurrence of the same string: in `Kim said Bob left` with `Bob` → `Kim`, it marked the first
-`Kim`. It also matched the replacement map case-insensitively, which Replace does not. The highlights in the original
-text are unchanged.
+`Kim`. It also matched the replacement map case-insensitively, which Replace does not. When those edits do not give
+the row's replaced text, such as a replaced text changed after Replace, it still falls back to searching the replaced
+text for every exact occurrence of each substitute. The highlights in the original text are unchanged.
 - What to do: nothing.
 - Changed in: #455.
 
@@ -599,34 +604,31 @@ its input only through unique record IDs. Equal row counts or equal text are no 
 - What to do: a custom detector or runner that drops or reorders rows must keep record IDs or report positions.
 - Changed in: #319.
 
-**A reused assessment no longer qualifies a changed candidate.** Before, a verifier that returned an assessment it
-had computed for an earlier candidate, in an earlier run or earlier in the same workflow, could mark a changed
-candidate `met` and release it unchecked. A required check answered by such a verdict now reports
-`stale_assessment`, and the target is `not_met` and withheld; an advisory check reports `could_not_assess` with
-cause `stale_assessment`. The next entry states which verdicts count.
-- What to do: see the next entry; verifiers now make their verdicts with `assess`.
+**A reused assessment does not qualify a changed candidate.** An assessment a verifier computed for an earlier
+candidate, in an earlier run or earlier in the same workflow, does not mark a changed candidate `met`. A required
+check answered by such a verdict reports `stale_assessment`, and the target is `not_met` and withheld; an advisory
+check reports `could_not_assess` with cause `stale_assessment`. The next entry states which verdicts count.
+- What to do: see the next entry; verifiers make their verdicts with `assess`.
 - Changed in: #462.
 
 **A graph SDK verifier reads `assess` and returns what it makes.** Every verifier declares the input
-`"assess": "assessor"` (the default inputs of `Operation.verifier` are now `{"text": "text", "assess": "assessor"}`)
+`"assess": "assessor"` (the default inputs of `Operation.verifier` are `{"text": "text", "assess": "assessor"}`)
 and returns `assess(satisfied, reason)`. A verifier without that input is rejected when its `Operation` is built,
 with `verifier_ports`; so is any other operation that reads `assess`, and an output named `assess` raises
-`seed_output_reserved`. The `target` seed is no longer issued per run: it is the graph's datum again.
+`seed_output_reserved`. The `target` seed is the graph's datum.
 
-A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` now means the verdict was
+A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` means the verdict was
 not made by that `assess`: kept from an earlier run, made by another verifier, returned for another check on the same
-candidate (which used to count), or built directly with `Assessment(...)`. A verdict made by the call's `assess` now
-counts after a copy, a pickle round trip or a trip through a process-pool worker, where it used to be stale. `assess`
+candidate, or built directly with `Assessment(...)`. A verdict made by the call's `assess`
+counts after a copy, a pickle round trip or a trip through a process-pool worker. `assess`
 holds a reference to its target, not the target's text.
 
-`Anonymizer.evaluate()` reports the same advisories as before; the graph run now decides whether each judge's verdict
-counts.
+In `Anonymizer.evaluate()`, the graph run decides whether each judge's verdict counts.
 
 `assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
-`TypeError`, so the verifier call fails with `raised` and that message. Before, such a value was reported as a
-`failed` check, because only `satisfied is True` passes.
-- What to do: in each custom verifier, replace the `"target": "datum"` input with `"assess": "assessor"` (or add it)
-  and return `assess(ok, reason)` instead of `Assessment(ok, target, reason)`. A phase-scoped verifier receives a
+`TypeError`, so the verifier call fails with `raised` and that message.
+- What to do: in each custom verifier, declare the `"assess": "assessor"` input and return `assess(ok, reason)`.
+  A phase-scoped verifier receives a
   tuple and returns `[a(ok) for a, ok in zip(assess, oks)]`. To call a verifier function outside a run, pass
   `Assessor(target)`. Pass `bool(...)` to `assess` when the verdict comes from numpy or pandas.
 - Changed in: #469.
@@ -685,11 +687,13 @@ longer see each other's overrides and can run at the same time.
 - What to do: nothing. A context value set inside a custom runner no longer leaks back to the caller.
 - Changed in: #321, #319.
 
-**Log lines carry fewer values.** Library log lines omit entity values, label lists, model aliases and record IDs.
-The `effective detection scope` line no longer lists label names; read `result.detection_scope` instead. Per-record
-failure debug lines are gone; read `result.failed_records`. Two failure warnings, the workflow-failure warning in
-the model adapter and the entity coverage judge's "scores may be unavailable" warning, name the exception class but
-not its message, because the message can carry record content; backend class names are shortened to a neutral form.
+**Log lines carry fewer values.** Library log lines omit entity values and record IDs, and give label-level detail
+as counts without label names. The warning about duplicate validator aliases names the aliases from your
+configuration. The `effective detection scope` line no longer lists label names; read `result.detection_scope`
+instead. Per-record failure debug lines are gone; read `result.failed_records`. Two failure warnings, the
+workflow-failure warning in the model adapter and the entity coverage judge's "scores may be unavailable" warning,
+name the exception class but not its message, because the message can carry record content; backend class names are
+shortened to a neutral form.
 - What to do: update log parsers.
 - Changed in: #319.
 

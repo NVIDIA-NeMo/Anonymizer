@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -208,8 +209,27 @@ def test_merge_entity_classifications_ignores_unrequested_and_default_labels(
         "email": "direct_identifier",
         "custom_widget_id": "direct_identifier",
     }
-    for label in ("email", "city", "invented_label"):
-        assert f"Ignoring classification for unrequested or locally resolved label {label!r}" in caplog.text
+    assert "Ignored 3 classification(s) for unrequested or locally resolved labels." in caplog.text
+
+
+def test_merge_entity_classifications_log_omits_model_written_label(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    row = {
+        COL_ENTITY_CLASSIFICATION_LOCAL: {"first_name": "direct_identifier"},
+        COL_ENTITY_CLASSIFICATION_UNMAPPED_LABELS: ["custom_widget_id"],
+        COL_ENTITY_CLASSIFICATION_LLM: {
+            "classifications": [
+                {"label": "Alice Smith", "category": "direct_identifier"},
+                {"label": "custom_widget_id", "category": "direct_identifier"},
+            ]
+        },
+    }
+    with caplog.at_level(logging.WARNING):
+        result = _merge_entity_classifications(row)
+    assert "Alice Smith" not in result[COL_ENTITY_CLASSIFICATION]
+    assert "Alice Smith" not in caplog.text
+    assert "Ignored 1 classification(s) for unrequested or locally resolved labels." in caplog.text
 
 
 def test_merge_entity_classifications_handles_empty_llm_result() -> None:
