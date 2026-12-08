@@ -526,7 +526,7 @@ def _flag_review(
 # to replace beyond the bound. A check that could not assess (no usable disposition) is not withheld here.
 _PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replacements_applied"})
 # Rewrite's runners take no detector kind: Rewrite releases a missed repeat for both kinds.
-_REWRITE_REPEATS = missed_repeat("rewrite", "builtin")
+_REWRITE_REPEATS = missed_repeat("rewrite")
 
 
 def _withhold(frame: pd.DataFrame, result: ProtectionResult, target_of: Mapping[int, Datum]) -> None:

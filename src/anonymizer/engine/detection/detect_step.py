@@ -39,9 +39,8 @@ from anonymizer.engine.ndd.backend import per_target
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema
-from anonymizer.engine.schemas.detection import EntitySchema
 from anonymizer.engine.spans import Spans
-from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, normalized, plain_outside
+from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, plain_outside
 
 RecordId = NewType("RecordId", str)
 """The facade's label for one input record, from its ``_anonymizer_record_id``; it lives within one call."""
@@ -53,7 +52,6 @@ class RowDetections:
 
     record_id: RecordId
     entities: EntitiesSchema
-    added: tuple[EntitySchema, ...] = ()  # spans the engine added at a built-in detector's missed repeats
     # Reported values the view lists beside the kept spans, as ``(value, labels)``: the detector's own pairs and the
     # values of spans the collapse dropped, where they occur outside every kept span; for Rewrite, also the value of
     # every span the collapse dropped, even when it occurs only inside a kept span.
@@ -80,12 +78,11 @@ class _RowCheck:
     unspanned: bool = False  # a reported value lies outside every kept span: the record fails ``unspanned_value``
     covered: frozenset[int] = frozenset()  # the positions of the returned entities the collapse drops
     rebuilt: bool = False  # its entities and by-value cells are rewritten (it lost entities or keeps spans)
-    appended: tuple[EntitySchema, ...] = ()  # its kept spans once repeat spans are added, when any were
 
 
 def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, repeats: RepeatHandling) -> _RowCheck:
     """Parse one returned row (``raw`` entities, ``listed`` by-value view), collapse its spans, check the span
-    contract, add repeat spans when ``repeats`` is ``"protect"``, and compute its view's extra pairs.
+    contract and compute its view's extra pairs.
 
     Every value the detector reported (its spans' values, collapsed spans included, and its pairs) must lie inside a
     kept span wherever it occurs, unless ``repeats`` is ``"release"``. A span that breaks the contract fails the row
@@ -110,36 +107,32 @@ def _check_row(datum: Datum, record_id: RecordId, raw: object, listed: object, r
     sound = not mention_problem(accepted_mentions(datum, entities))
     pairs = _listed_pairs(listed)
     values = [e.value for e in returned] + [value for value, _ in pairs]
-    detected = entities  # the kept spans before any repeat span is added
-    added: list[EntitySchema] = []
-    absorbed: list[EntitySchema] = []  # kept spans an added span contains
-    appended: tuple[EntitySchema, ...] = ()
-    if repeats is RepeatHandling.PROTECT and sound:
-        added = _repeat_spans(datum.text, entities, values, _first_labels(returned, pairs))
-        if added:  # an added span that contains a kept span is the outer span: collapse again
-            merged = EntitiesSchema(entities=[*entities.entities, *added])
-            inner = covered_spans(datum, merged)
-            absorbed = [e for i, e in enumerate(merged.entities) if i in inner and e.source != "repeat"]
-            entities = EntitiesSchema(entities=[e for i, e in enumerate(merged.entities) if i not in inner])
-            appended = tuple(entities.entities)
-    # The view's extras are judged against the detected spans, before repeat spans were added, and a kept span an
-    # added span absorbed keeps its value: the Substitute map is asked for every value the base asked for, so a model
-    # that maps only an inner value (a card's last four digits) can still complete the map. Rewrite adds no spans, so
-    # for it ``detected`` is the kept set.
-    extras = _extra_pairs(datum.text, detected, listed, raw) + tuple((e.value, (e.label,)) for e in absorbed) + folded
+    # A returned span that a repeat span (``source="repeat"``, the built-in's missed repeat) contains keeps its value
+    # in the view: the Substitute map is asked for every value the detector reported outside its own spans, so a
+    # model that maps only an inner value (a card's last four digits) can still complete the map.
+    repeats_kept = [e for e in entities.entities if e.source == "repeat"]
+    absorbed = tuple(
+        (e.value, (e.label,))
+        for i, e in enumerate(returned)
+        if i in covered
+        and e.source != "repeat"
+        and e.value
+        and e.label
+        and any(r.start_position <= e.start_position and e.end_position <= r.end_position for r in repeats_kept)
+    )
+    extras = _extra_pairs(datum.text, _without_repeats(entities), listed, raw) + absorbed + folded
     unspanned = (
         repeats is not RepeatHandling.RELEASE
         and sound
         and bool(values_outside_spans(datum.text, entities, values, MatchMode.EXACT))
     )
     return _RowCheck(
-        RowDetections(record_id, entities, tuple(added), extras),
+        RowDetections(record_id, entities, extras),
         unspanned=unspanned,
         covered=frozenset(covered),
         # A row with spans gets the view of its kept spans plus its extras (see ``_with_entities``); a row without
         # spans keeps the detector's view.
         rebuilt=bool(covered) or bool(entities.entities),
-        appended=appended,
     )
 
 
@@ -155,10 +148,9 @@ def detect_step(
     The seam has already placed every returned row at one distinct input position (``resolve_positions``).
 
     ``repeats`` says what happens to a reported value that occurs in the text outside every kept span (a missed
-    repeat). Replace replaces spans and nothing else, so with ``"fail"`` (a custom detector) the row fails with
-    ``unspanned_value``, and with ``"protect"`` (the built-in detector) a span is added at each such occurrence, with
-    the label of the first returned span whose value has the same normalized key. ``"release"`` (Rewrite) leaves it
-    to the by-value view the rewriter reads.
+    repeat). Replace replaces spans and nothing else, so with ``"fail"`` the row fails with ``unspanned_value``, for
+    every detector; the built-in detector spans its own missed repeats before it returns (``repeat_spans``).
+    ``"release"`` (Rewrite) leaves it to the by-value view the rewriter reads.
     """
 
     def run_detection(target: tuple[Datum, ...]) -> list[tuple[object, ...] | None]:
@@ -180,12 +172,11 @@ def detect_step(
         ]
         state.rows.update((datum, row.detections) for datum, row in zip(surviving, found))
         rebuilt = {i: set(row.covered) for i, row in enumerate(found) if row.rebuilt}  # row -> the entities it loses
-        appended = {i: list(row.appended) for i, row in enumerate(found) if row.appended}
         extras = {i: row.detections.extras for i, row in enumerate(found)}
         # Later steps read the by-value column for every returned row, so it is added even when no row is rebuilt.
         frame = result.dataframe
         if rebuilt or COL_ENTITIES_BY_VALUE not in frame.columns:
-            frame = _with_entities(frame, rebuilt, appended, extras)
+            frame = _with_entities(frame, rebuilt, extras=extras)
         # Every returned row carries the input record id at its resolved position: later stages name it by that id.
         if RECORD_ID_COLUMN not in frame.columns:
             frame = frame.assign(**{RECORD_ID_COLUMN: pd.Series(record_ids, index=frame.index, dtype=object)})
@@ -303,7 +294,6 @@ def fold_detection_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[Failed
 def _with_entities(
     frame: pd.DataFrame,
     covered: dict[int, set[int]],
-    appended: dict[int, list[EntitySchema]] | None = None,
     extras: dict[int, tuple[tuple[str, tuple[str, ...]], ...]] | None = None,
 ) -> pd.DataFrame:
     """A copy of ``frame`` whose rows at the positions in ``covered`` lose those entities, with their by-value view
@@ -322,11 +312,7 @@ def _with_entities(
     extras = extras or {}
     has_entities = COL_FINAL_ENTITIES in frame.columns
     given = list(frame[COL_FINAL_ENTITIES]) if has_entities else [None] * len(frame)
-    appended = appended or {}
-    final = [
-        _with_added(raw, appended[row]) if row in appended else _without(raw, covered[row]) if covered.get(row) else raw
-        for row, raw in enumerate(given)
-    ]
+    final = [_without(raw, covered[row]) if covered.get(row) else raw for row, raw in enumerate(given)]
     if has_entities:
         frame[COL_FINAL_ENTITIES] = final
     by_value = list(frame[COL_ENTITIES_BY_VALUE]) if COL_ENTITIES_BY_VALUE in frame.columns else [None] * len(given)
@@ -344,6 +330,12 @@ def _with_entities(
         for row, raw in enumerate(by_value)
     ]
     return frame
+
+
+def _without_repeats(entities: EntitiesSchema) -> EntitiesSchema:
+    """The kept spans less the repeat spans (``source="repeat"``): a view's extras are judged against the spans the
+    detector found, so a repeated value stays listed as it was before its repeats were spanned."""
+    return EntitiesSchema(entities=[e for e in entities.entities if e.source != "repeat"])
 
 
 def _extra_pairs(
@@ -412,62 +404,6 @@ def _without(raw: object, covered: set[int]) -> object:
     if not isinstance(entities, list):  # a wrapped model or another shape ``from_raw`` reads: use what it read
         entities = [e.model_dump(mode="json") for e in EntitiesSchema.from_raw(raw).entities]
     return _encoded_like(raw, {**payload, "entities": [e for i, e in enumerate(entities) if i not in covered]})
-
-
-def _with_added(raw: object, kept: list[EntitySchema]) -> object:
-    """The entities payload ``raw`` with its entities replaced by ``kept`` (a row that gained repeat spans), in its
-    own encoding and keeping its other keys; ``raw`` itself when the row gained none."""
-    if not kept:
-        return raw
-    payload = cast(dict[str, Any], to_python(json.loads(raw) if isinstance(raw, str) else raw))
-    return _encoded_like(raw, {**payload, "entities": [e.model_dump(mode="json") for e in kept]})
-
-
-def _first_labels(returned: list[EntitySchema], pairs: list[tuple[str, list[str]]]) -> dict[str, str]:
-    """Each reported value's label for an added span, by normalized key: the first returned span's (in detector
-    order, before the collapse), else the value's first by-value label."""
-    labels: dict[str, str] = {}
-    for entity in returned:
-        if entity.label:
-            labels.setdefault(normalized(entity.value), entity.label)
-    for value, listed in pairs:
-        if listed:
-            labels.setdefault(normalized(value), listed[0])
-    return labels
-
-
-def _repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dict[str, str]) -> list[EntitySchema]:
-    """A labelled span (``source="repeat"``) at each occurrence of a reported value outside every kept span.
-
-    Occurrences are ``count_values``' undetected spans in ``MatchMode.EXACT`` (the reported spelling, so "may" gains
-    no span from a reported ``May``), and for a value it cannot match (a one-character key in an unspaced script)
-    each plain match outside the kept spans. An occurrence that partly overlaps a kept or an earlier added span is
-    left out, so the row still fails ``unspanned_value``; one that contains a kept span is added, and the collapse
-    keeps it as the outer span. ``labels`` stay keyed by the folded ``normalized`` value (``_first_labels``), so an
-    exact repeat can take the label of a case or accent variant the detector returned first."""
-    distinct = [v for v in dict.fromkeys(values) if v]
-    spans = entity_spans(text, kept.entities)
-    detected = Spans(span for span, _ in spans if span is not None)
-    taken = [(span.start, span.end) for span in detected]
-    found: list[tuple[int, int, str]] = []
-    for leftover in count_values(text, spans, "", distinct, mode=MatchMode.EXACT):
-        found.extend((u.start, u.end, leftover.value) for u in leftover.undetected_spans)
-    rule = matcher(MatchMode.EXACT)
-    for value in distinct:
-        if not rule.judges(value):
-            found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
-    added: list[EntitySchema] = []
-    for start, end, value in sorted(set(found)):
-        label = labels.get(normalized(value))
-        crosses = any(s < end and start < e and not (start <= s and e <= end) for s, e in taken)
-        if label and not crosses:
-            taken.append((start, end))
-            added.append(
-                EntitySchema(
-                    value=text[start:end], label=label, start_position=start, end_position=end, source="repeat"
-                )
-            )
-    return added
 
 
 def _encoded_like(raw: object, payload: dict[str, Any]) -> object:

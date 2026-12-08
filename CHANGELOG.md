@@ -251,8 +251,9 @@ methods take `options` and `context` the same way.
 - Changed in: #407, #474.
 
 **A custom `detection_workflow` returns a `DetectorResult`.** This replaces the frame with `final_entities` and
-`_entities_by_value` columns, and it applies to every detector other than the built-in `EntityDetectionWorkflow`
-class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
+`_entities_by_value` columns. Every detector returns one, the built-in `EntityDetectionWorkflow` included, so a
+subclass of it that inherits `run` works, and one that overrides `run` returns a `DetectorResult` like any other
+detector.
 - A `DetectorResult` holds one `DetectorRow(record_id, spans, extra_values, latent)` per answered input record, named
   by its `_anonymizer_record_id`, and the records the detector failed. `DetectedSpan`, `DetectorRow`,
   `DetectorResult`, `FailedRecord` (for `DetectorResult.failed`), `InvalidDetectorResultError` and `TEXT_COLUMN` (the
@@ -262,15 +263,19 @@ class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
   failed twice. Before, each case went differently: v0.6.0 worked over a returned frame as it was, without these
   checks; a return value that is not a frame, such as a dict, raised
   `AttributeError`; and a span with a null label failed its record at `replace`.
-- A record the result neither answers nor fails fails at `detect` with `dropped_output`.
+- A record the result neither answers nor fails fails at `detect` with `dropped_output`. This applies to built-in
+  detection too: a row the built-in detector drops without recording a `FailedRecord` now fails with
+  `detect/dropped_output`; before, it vanished silently.
 - The engine renders `final_entities`, `_entities_by_value`, `tagged_text` and `_latent_entities` from the result. A
-  detector-supplied text column, `tagged_text` or `source_positions` is no longer read.
+  detector-supplied text column, `tagged_text` or `source_positions` is no longer read. Each `final_entities` entry
+  carries an `id` (`"{label}_{start}_{end}"`), and `_entities_by_value` is sorted by value with sorted labels, as for
+  built-in detection.
 - Failures from a custom `detection_workflow` are named by the input record's id (the `TextRecord` id, or a
   generated id for file input), not by the returned row's index.
 - What to do: build one `DetectorRow` per input row from `dataframe["_anonymizer_record_id"]`, move each span from
   the `final_entities` dict into `DetectedSpan(start, end, label, value)`, and move any value listed only in
   `_entities_by_value` into `extra_values`. See "Custom detection workflows".
-- Changed in: #445.
+- Changed in: #445, #476.
 
 **A custom runner's `run()` must keep `_anonymizer_record_id` on every row it returns.** This applies to a
 `replace_runner` or `rewrite_runner` that overrides `run()`.
@@ -285,9 +290,11 @@ class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
 - The "Detection complete — N entities found" log line counts the final (kept) entities for every detector, the
   built-in one included. Before, it counted the built-in detector's validated entities before label filtering, and 0
   for a custom detector.
-- Built-in detection in the Replace modes now replaces a missed repeat: where a detected value occurs again, spelled the
-  same, without a span, a span with the first detected span's label is added (`"source": "repeat"` in `final_entities`),
-  and the occurrence is replaced like the others. It was released unreplaced before. The added span covers the whole
+- Built-in detection now spans a missed repeat: where a detected value occurs again, spelled the same, without a span,
+  a span with the first detected span's label is added (`"source": "repeat"` in `final_entities`, with an `id` like any
+  other span), and in the Replace modes the occurrence is replaced like the others. It was released unreplaced before.
+  The built-in detector adds the span itself before it returns, so it applies in Replace and Rewrite and on every
+  runner path, including a `replace_runner` that overrides `run()`. The added span covers the whole
   matched word, so `order #W3916020` becomes `order [REDACTED_ORDER_ID]`. A case or accent variant gets no span and
   keeps its text, so a detected name that is also a common word leaves the word alone: with `May` detected, "May said
   she may come back in May." keeps "may". Such a row stays met, and a new advisory `undetected_value_kept` (Redact,
@@ -296,19 +303,22 @@ class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
   keeps whitespace and compatibility forms as spelled, with no Unicode normalization: "Mary Jane" gets no span on "Mary
   Jane" split across two lines, "Alice" none on fullwidth "Ａlice", and "Le" none on a decomposed "Lê". A repeat that
   crosses a kept span's edge gets no span, and its row fails at `detect` with `unspanned_value`; such a row was released
-  before. Rewrite is unchanged. Known limit: an occurrence spelled exactly like the detected value is still replaced
-  when it is a different word or entity, such as the month in "May said she may come back in May." or the country in
+  before. `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span like any other span,
+  and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row with one repeat,
+  `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph Rewrite
+  `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
+  Known limit: an occurrence spelled exactly like the detected value is still replaced when it is a different word or
+  entity, such as the month in "May said she may come back in May." or the country in
   "Jordan flew to Jordan." with the name detected, because each repeat is not yet judged in its context.
-- A `replace_runner` whose `run_with_detection` override does not accept the `detector` keyword (or `**kwargs`) now
-  raises `InvalidConfigError` before detection, naming the keyword. The facade passes
-  `detector="builtin" | "custom"` on every call. With a custom detector such an override raised `TypeError` on an
-  `unspanned_check` keyword, which `detector` replaces. A `rewrite_runner` override receives no new keyword.
+- A `replace_runner` that overrides `run_with_detection` is called without a detector-kind keyword again, as before
+  #445 (plus `session` for a stable Session). With a custom detector such an override raised `TypeError` on an
+  `unspanned_check` keyword before.
 - Substitute rows gain a `placeholder_in_text` column, `True` when the replaced text keeps a placeholder substitute
   (`[SUBSTITUTE_<LABEL>_<n>]`) of the row's own replacement map. The row is not failed and stays `met`, as in Rewrite,
   where the same situation flags the row for review.
-- What to do: update log parsers that read the entity count, and make a `run_with_detection` override accept
-  `detector`. Expect more replaced text, and some failed records, with built-in detection in the Replace modes.
-- Changed in: #445, #451.
+- What to do: update log parsers that read the entity count, and drop `detector` from a `run_with_detection`
+  override. Expect more replaced text, and some failed records, with built-in detection in the Replace modes.
+- Changed in: #445, #451, #476.
 
 **Five places that rebuild a text from replacement spans now follow one rule**: local replacement, tagged text for
 prompts, the `verify-patches` check and Rewrite's baseline use `anonymizer.engine.edits`, and `assemble_regions` keeps

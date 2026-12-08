@@ -72,10 +72,10 @@ class _Swallowing:
         return DetectorResult()
 
 
-# Static pins, checked by the type checker: a conforming class, a `**_` class and a Mock satisfy the Protocol; a
-# keyword-list workflow, one without the `latent_goal` default and the built-in workflow (it returns a frame, accepted
-# from that class alone) do not.
-_builtin: DetectionWorkflow = EntityDetectionWorkflow(adapter=Mock())  # ty: ignore[invalid-assignment]
+# Static pins, checked by the type checker: the built-in workflow (it returns a `DetectorResult` like any other), a
+# conforming class, a `**_` class and a Mock satisfy the Protocol; a keyword-list workflow and one without the
+# `latent_goal` default do not.
+_builtin: DetectionWorkflow = EntityDetectionWorkflow(adapter=Mock())
 _conforming: DetectionWorkflow = _Conforming()
 _swallowing: DetectionWorkflow = _Swallowing()
 _mock: DetectionWorkflow = Mock()

@@ -246,8 +246,8 @@ session = Session.restore(SessionSnapshot.from_bytes(saved))
   replayed, because fallbacks are not reused. These entries are bookkeeping, not assignments.
 - `Session()` without `stable_replacements=True` retains nothing, and the call behaves as it does without
   `session=`. A custom replace runner is called as it is without `session=`, so a `run()` or
-  `generate_validated_maps()` override written before `session` existed keeps working. A `run_with_detection()`
-  override must also accept `detector` (or `**kwargs`), or the run raises `InvalidConfigError` before detection.
+  `generate_validated_maps()` override written before `session` existed keeps working, as does a
+  `run_with_detection()` override.
 
 See [Graph SDK reference](graph-sdk/reference.md#session-provisional) for the Session itself.
 

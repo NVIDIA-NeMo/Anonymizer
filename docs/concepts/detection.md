@@ -32,7 +32,7 @@ When rewrite is configured, an additional step identifies **latent entities** --
 
 ### Occurrences and boundaries
 
-Each detection refers to a specific source span. Accepting one occurrence does not automatically accept every occurrence of the same text: in `May visited in May`, the two occurrences can have different meanings. Accepting `John Smith` also does not synthesize separate `first_name` and `last_name` detections.
+Each detection refers to a specific source span. Accepting one occurrence does not automatically accept every occurrence of the same text: in `May visited in May`, the two occurrences can have different meanings. After detection, the built-in detector separately adds a span at each exact repeat of a detected value that has none, labeled like the first detected span of that value (see [Custom detection workflows](#custom-detection-workflows)); this protects repeats downstream and is not a detection of them. Accepting `John Smith` also does not synthesize separate `first_name` and `last_name` detections.
 
 An augmenter suggestion can identify multiple occurrences when its exact value and surrounding context match at multiple positions. This is contextual matching, not propagation of an accepted value throughout the document. Other occurrences need their own detector observation or grounded augmentation suggestion; the augmenter is not guaranteed to recover them.
 
@@ -65,8 +65,8 @@ def run(self, dataframe, **kwargs):
 
 `DetectorRow.extra_values` lists `(value, label)` pairs the detector reports without a span, and `DetectorRow.latent`
 carries latent entities for Rewrite. The engine renders `final_entities`, `_entities_by_value` and `tagged_text` from
-them; a detector no longer returns those columns. Any detector other than the built-in `EntityDetectionWorkflow`
-class itself, its subclasses included, returns a `DetectorResult`.
+them; a detector no longer returns those columns. Every detector returns a `DetectorResult`: the built-in
+`EntityDetectionWorkflow` and its subclasses too.
 
 In Rewrite, a row with latent entries and no spans is rewritten under the privacy goal. `latent=()` means the detector
 found no latent entity, so a row with no spans, no extra values and `latent=()` passes through unchanged.
@@ -103,16 +103,17 @@ wherever it appears as spelled. The Replace modes (Redact, Hash, Annotate, Subst
 custom detector a row with a reported value that occurs, as spelled, in its text outside every kept span fails at the
 `detect` step with the reason `unspanned_value`. That includes a span's value repeated without a span, and a value that
 crosses two spans (`Paris/Rome` over spans on `Paris` and `Rome`). A case or accent variant outside every span does not
-fail the row. With built-in detection, the Replace modes instead add a span at each such occurrence (a missed repeat),
-with the label of the first detected span of the same value, so `final_entities` can hold spans the detector did not
-return (marked `"source": "repeat"`). A variant spelling gets no span and keeps its text: with `May` detected, "May said
+fail the row. Built-in detection instead adds a span at each such occurrence (a missed repeat) before it returns, in
+Replace and Rewrite alike and whichever runner runs, with the label of the first detected span of the same value, so
+`final_entities` can hold spans the model did not find (marked `"source": "repeat"`, with an `id` like any other
+span). A variant spelling gets no span and keeps its text: with `May` detected, "May said
 she may come back in May." keeps "may". The row is not failed and stays met, but the advisory `undetected_value_kept`
 fails for it, counted with case and accents folded, and `result.leftovers(row)` shows the count. An occurrence that
 partly overlaps a kept span (it crosses a span's edge, as the first "New York" does in "New York University is in New
 York." with spans on "York University" and the second "New York") gets no span: the row fails at the `detect` step with
 `unspanned_value`, as with a custom detector. The added span replaces the whole matched word, so text around a detected
-value, such as `#` in `order #W3916020`, is replaced with it. A caller's Replace runner that overrides `run()` receives the detection frame directly and gets no repeat spans. Rewrite passes a missed repeat to the rewriter in its
-replacement view, as before.
+value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span like
+any other span, and a missed repeat that has no span, such as a variant spelling, stays in its replacement view.
 
 Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing seam. A runner that overrides `run()`
 must keep `_anonymizer_record_id` on every row it returns. A row with no id, an id that is not an input id, or an id
