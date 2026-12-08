@@ -835,6 +835,14 @@ and `content()` gave `None`. Such a target is now available, and every read retu
 released. A target that is not released stays unavailable, so its source text is never returned (#477).
 - What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
 
+**A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
+`Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are
+decided again on a later call. A target that passed without a repair round, a workflow without a `Repair`, and a
+target withheld without entering a round (it keeps its decisions, in operation order) are unchanged. No built-in mode
+builds a `Repair`: built-in Replace, Rewrite and evaluate use a Session without a graph `Repair`, so they are
+unaffected (#477).
+- What to do: nothing; a later call decides these substitutes again.
+
 **Rejected detector results and record inputs no longer print record text.** `InvalidDetectorResultError` names a
 malformed span by its position, field and type (for example `span 0: score is float32`) instead of printing the span,
 and names an unknown record id by its type. Validation errors from `TextRecord`, `TextRecordsInput` and a latent entity,
