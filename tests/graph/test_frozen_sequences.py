@@ -27,8 +27,10 @@ def requiring_privacy(*steps: graph.Operation) -> graph.Workflow:
     return graph.Workflow("w", steps, requires=("privacy",))
 
 
-def recorder(seen: list[Any], port: str) -> graph.Operation:
-    return graph.Operation("op", lambda text, **kw: seen.append(kw[port]) or text, {"text": "text", port: port})
+def recorder(seen: list[Any], input_name: str) -> graph.Operation:
+    return graph.Operation(
+        "op", lambda text, **kw: seen.append(kw[input_name]) or text, {"text": "text", input_name: input_name}
+    )
 
 
 def test_checks_swapped_after_prepare_keep_failed_target_withheld() -> None:

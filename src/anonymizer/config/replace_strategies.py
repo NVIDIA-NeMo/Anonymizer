@@ -13,7 +13,7 @@ import cyclopts
 from pydantic import BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from anonymizer.config.base import FrozenConfig
-from anonymizer.folds import value_key
+from anonymizer.folds import label_key, value_key
 
 
 def _normalize_replace_kind(value: Any) -> Any:
@@ -191,7 +191,7 @@ _NOT_A_STRING_KEY = _RejectedKey("key must be a string")
 
 def names_the_key(name: object) -> bool:
     """Whether a field name is a spelling of Hash's ``key``: any case, with or without surrounding whitespace."""
-    return isinstance(name, str) and name.strip().casefold() == "key"
+    return isinstance(name, str) and label_key(name) == "key"
 
 
 class Hash(ReplaceMethodBase):

@@ -36,12 +36,9 @@ from anonymizer.engine.constants import (
     COL_TAGGED_TEXT,
     COL_TEXT,
 )
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.postprocess import EntitySpan, build_tagged_text, get_tag_notation
+from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
 from tests.detector_results import as_detector_result
@@ -181,7 +178,7 @@ def prompts(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
     return seen
 
 
-def _detect(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _detect(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     out = frame.copy()
     out[COL_FINAL_ENTITIES] = [
         {"entities": [dict(zip(_FIELDS, e, strict=True)) for e in _ENTITIES]} for _ in range(len(out))
@@ -194,7 +191,7 @@ def _detect(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
         build_tagged_text(text, spans, notation=notation)
         for text, notation in zip(out[COL_TEXT], out[COL_TAG_NOTATION])
     ]
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 class _Staged(RewriteWorkflow):

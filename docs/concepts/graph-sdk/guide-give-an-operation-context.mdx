@@ -24,7 +24,7 @@ A `ContextScope(target, items)` lists what one target may read. An item is one o
 - a `ContextView(target, over, start, end)`: the span `[start, end)` of another datum;
 - a `ContextSource(name, provider, max_items)`: a function you supply, called once per run, returning items.
 
-A step reads context by declaring the `context` input port. It receives a tuple of context items, each with the
+A step reads context by declaring the `context` input. It receives a tuple of context items, each with the
 fields `source` (the source name, or `"datum"` or `"view"`), `index`, `text` and `kind`.
 
 ```python
@@ -118,7 +118,7 @@ run. Static context (datums and views) over the run's ceiling is refused earlier
 ## Structured context
 
 Context items need not be text. Register a kind for them, set `kind=` on the source, and declare that kind on the
-step's `context` port. The value arrives in the item's `text` field with its own type:
+step's `context` input. The value arrives in the item's `text` field with its own type:
 
 ```python
 from anonymizer import graph as g
@@ -151,11 +151,11 @@ except g.GraphRejection as exc:
 
 ```text
 Thanks Dana, see you in [SITE].
-port_kind_mismatch | reader.context: persona != context
+input_kind_mismatch | reader.context: persona != context
 ```
 
-The second workflow declares its `context` port as plain text context, so `prepare` refuses it with
-`port_kind_mismatch` before the provider is ever called.
+The second workflow declares its `context` input as plain text context, so `prepare` refuses it with
+`input_kind_mismatch` before the provider is ever called.
 
 `register_kind(name, check, measure=None, copy=None)` takes:
 

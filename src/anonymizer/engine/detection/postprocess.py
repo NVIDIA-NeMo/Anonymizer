@@ -189,18 +189,6 @@ def get_tag_notation(text: str) -> str:
     return _choose_tag_notation(text).value
 
 
-def group_entities_by_value(entities: list[EntitySpan]) -> list[dict[str, str | list[str]]]:
-    """Group entities by normalized value for consistent replacement mapping."""
-    grouped: dict[str, set[str]] = {}
-    for entity in entities:
-        key = entity.value
-        grouped.setdefault(key, set()).add(entity.label)
-    return [
-        {"value": value, "labels": sorted(labels)}
-        for value, labels in sorted(grouped.items(), key=lambda item: item[0])
-    ]
-
-
 def _build_entity_id(*, label: str, start: int, end: int) -> str:
     return f"{label}_{start}_{end}"
 

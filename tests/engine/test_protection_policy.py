@@ -55,7 +55,7 @@ _EMITTED_REASONS = _graph_reasons() | {"unspanned_value", "dropped_output", "unp
 
 
 def test_the_tally_knows_every_emitted_reason() -> None:
-    assert len(_graph_reasons()) == 9  # the scan finds every site
+    assert len(_graph_reasons()) == 10  # the scan finds every site
     assert set(FailureReason) == _EMITTED_REASONS
     assert _KNOWN_FAILURE_REASONS == _EMITTED_REASONS
 

@@ -54,12 +54,8 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
     RESERVED_INPUT_COLUMNS,
 )
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
-from anonymizer.engine.detection.result import DetectorResult
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _build_entities_by_value
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.graph_core.execution import Advisory, Reason, TargetOutcome
 from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
@@ -89,12 +85,12 @@ def stub_input(tmp_path: Path) -> AnonymizerInput:
 
 
 def _make_anonymizer(
-    detection_return: EntityDetectionResult | None = None,
+    detection_return: DetectionFrame | None = None,
     replace_return: ReplacementResult | None = None,
     rewrite_return: RewriteResult | None = None,
 ) -> tuple[Anonymizer, Mock, Mock, Mock]:
     detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detection_workflow.run.return_value = detection_return or EntityDetectionResult(
+    detection_workflow.run.return_value = detection_return or DetectionFrame(
         dataframe=pd.DataFrame({COL_TEXT: ["Alice works at Acme"], COL_FINAL_ENTITIES: [{"entities": []}]}),
         failed_records=[],
     )
@@ -139,7 +135,7 @@ def test_run_merges_failed_records_from_both_stages(
     detection_failures = [FailedRecord(record_id="r1", step="detection", reason="timeout")]
     replace_failures = [FailedRecord(record_id="r2", step="replace", reason="parse error")]
 
-    detection_result = EntityDetectionResult(
+    detection_result = DetectionFrame(
         dataframe=pd.DataFrame({COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}]}),
         failed_records=detection_failures,
     )
@@ -169,7 +165,7 @@ def test_run_in_memory_records_exposes_ids_and_entities_in_public_dataframe() ->
         }
     )
     anonymizer, detection_workflow, _, _ = _make_anonymizer(
-        detection_return=EntityDetectionResult(dataframe=detected, failed_records=[]),
+        detection_return=DetectionFrame(dataframe=detected, failed_records=[]),
         replace_return=ReplacementResult(dataframe=replaced, failed_records=[]),
     )
 
@@ -805,7 +801,7 @@ def test_run_ignores_workflow_output_attrs_for_text_column_resolution(
     replace_df.attrs.update({"resolved_text_column": "WRONG_COL", "extra": "noise"})
 
     anonymizer, _, _, _ = _make_anonymizer(
-        detection_return=EntityDetectionResult(dataframe=detection_df, failed_records=[]),
+        detection_return=DetectionFrame(dataframe=detection_df, failed_records=[]),
         replace_return=ReplacementResult(dataframe=replace_df, failed_records=[]),
     )
 
@@ -1214,7 +1210,7 @@ def test_run_rewrite_merges_failed_records(stub_input: AnonymizerInput) -> None:
     detection_failures = [FailedRecord(record_id="r1", step="detection", reason="timeout")]
     rewrite_failures = [FailedRecord(record_id="r2", step="rewrite", reason="parse error")]
 
-    detection_result = EntityDetectionResult(
+    detection_result = DetectionFrame(
         dataframe=pd.DataFrame({COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}]}),
         failed_records=detection_failures,
     )
@@ -1995,7 +1991,7 @@ class _FirstWordDetector:
 
         return as_detector_result(dataframe, self.frame(dataframe))
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         self.calls.append(len(dataframe))
         frame = dataframe.copy()
         if self.record_ids:
@@ -2007,7 +2003,7 @@ class _FirstWordDetector:
         ]
         frame[COL_FINAL_ENTITIES] = entities
         frame[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-        return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
 
 
 def _dropped(dataframe: pd.DataFrame, row: int) -> list[FailedRecord]:

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The shared invocation runner and the dict port kinds: plain-copied, except the dict-copied metric kinds evaluate()
+"""The shared invocation runner and the dict output kinds: plain-copied, except the dict-copied metric kinds evaluate()
 reads."""
 
 from __future__ import annotations
@@ -101,31 +101,31 @@ def test_numpy_values_tuples_and_keys_are_converted_to_plain_python() -> None:
         1: {"nested": [True, None]},
     }
     graph = rows_as_graph(["a"])
-    port = run_invocation(graph, _metrics_workflow(value), LIMITS).value(graph.targets[0], "metrics")
-    assert port["array"] == [1, 2] and [type(v) for v in port["array"]] == [int, int]
-    assert port["pair"] == ["a", 0.5] and type(port["pair"][1]) is float
-    assert type(port["count"]) is int and port["count"] == 3
-    assert port["nan"] is None
-    assert port["1"] == {"nested": [True, None]}
+    metrics = run_invocation(graph, _metrics_workflow(value), LIMITS).value(graph.targets[0], "metrics")
+    assert metrics["array"] == [1, 2] and [type(v) for v in metrics["array"]] == [int, int]
+    assert metrics["pair"] == ["a", 0.5] and type(metrics["pair"][1]) is float
+    assert type(metrics["count"]) is int and metrics["count"] == 3
+    assert metrics["nan"] is None
+    assert metrics["1"] == {"nested": [True, None]}
 
 
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf"), np.float64("nan")])
 def test_nan_and_infinity_become_none_so_the_value_is_strict_json(number: float) -> None:
     graph = rows_as_graph(["a"])
-    port = run_invocation(graph, _metrics_workflow({"score": number, "items": [number]}), LIMITS).value(
+    metrics = run_invocation(graph, _metrics_workflow({"score": number, "items": [number]}), LIMITS).value(
         graph.targets[0], "metrics"
     )
-    assert port == {"score": None, "items": [None]}
-    json.dumps(port, allow_nan=False)
+    assert metrics == {"score": None, "items": [None]}
+    json.dumps(metrics, allow_nan=False)
 
 
 def test_a_plain_value_is_copied_deeply() -> None:
     value = {"score": 0.5, "nested": {"items": [1, "x", None, True]}}
     graph = rows_as_graph(["a"])
     result = run_invocation(graph, _metrics_workflow(value), LIMITS)
-    port = result.value(graph.targets[0], "metrics")
-    assert port == value
-    assert port is not value and port["nested"] is not value["nested"]
+    metrics = result.value(graph.targets[0], "metrics")
+    assert metrics == value
+    assert metrics is not value and metrics["nested"] is not value["nested"]
 
 
 @pytest.mark.parametrize(
@@ -145,8 +145,8 @@ def test_a_plain_value_is_copied_deeply() -> None:
 )
 def test_values_pydantic_core_converts(value: object, plain: object) -> None:
     graph = rows_as_graph(["a"])
-    port = run_invocation(graph, _metrics_workflow({"v": value}), LIMITS).value(graph.targets[0], "metrics")
-    assert port == {"v": plain}
+    metrics = run_invocation(graph, _metrics_workflow({"v": value}), LIMITS).value(graph.targets[0], "metrics")
+    assert metrics == {"v": plain}
 
 
 def _failing(error: Exception, *, verifier: bool) -> Workflow:

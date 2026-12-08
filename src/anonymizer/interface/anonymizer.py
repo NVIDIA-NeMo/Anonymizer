@@ -72,8 +72,8 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
 )
 from anonymizer.engine.detection.detect_step import fold_detection_frame
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
-from anonymizer.engine.detection.result import render_detector_result, validate_detector_result
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, render_detector_result, validate_detector_result
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
@@ -159,11 +159,11 @@ _ASSESSMENTS = {
 
 
 class _Judge(NamedTuple):
-    """One judge body: the runner call over the whole frame, its output port, the verdict columns it returns and
-    the ``context`` columns its port also carries for the verifiers, which judge nothing themselves."""
+    """One judge body: the runner call over the whole frame, its output, the verdict columns it returns and
+    the ``context`` columns that output also carries for the verifiers, which judge nothing themselves."""
 
     name: str
-    port: str
+    output: str
     kind: str
     columns: tuple[str, ...]
     run: Callable[[pd.DataFrame], tuple[pd.DataFrame, list[FailedRecord]]]
@@ -175,18 +175,18 @@ _UNPLACED_CAUSE = "unplaced"
 
 
 def _verdict(
-    port: str, column: str, reason: str, *, graded: bool = True, applies: Callable[[dict], bool] | None = None
+    output: str, column: str, reason: str, *, graded: bool = True, applies: Callable[[dict], bool] | None = None
 ) -> Callable[..., Assessment]:
-    """A model-free verifier over ``port``'s per-row metrics: ``None`` or NaN is unavailable, else ``== 1.0``.
+    """A model-free verifier over ``output``'s per-row metrics: ``None`` or NaN is unavailable, else ``== 1.0``.
 
     ``True == 1.0``, so one comparison serves boolean verdicts and fractions; ``graded=False`` records availability.
     An unavailable verdict on a row ``applies`` rejects is ``not_applicable``: the judge skips such rows by design.
     """
 
-    def verify(assess: Assessor, **ports: Any) -> Assessment:
-        value = ports[port].get(column)
+    def verify(assess: Assessor, **inputs: Any) -> Assessment:
+        value = inputs[output].get(column)
         if is_missing(value):
-            if applies is not None and not applies(ports[port]):
+            if applies is not None and not applies(inputs[output]):
                 return assess(None, "not_applicable")
             return assess(None, "judge_unavailable")
         satisfied = not graded or bool(value == 1.0)
@@ -203,7 +203,7 @@ def _evaluate_on_graph(
     A row is a target whose datum is its candidate text; nothing reads it. Each body places its returned rows on
     their targets by record id (``source_positions``), so a row a judge dropped, could not score or returned
     without a unique id carries ``None`` verdicts, never a failed target. Each verifier answers an advisory check of
-    its own name about its judge's port; the workflow requires none, so the verifiers report and qualify nothing.
+    its own name about its judge's output; the workflow requires none, so the verifiers report and qualify nothing.
     The output frame is the last body's, unfiltered; a body's own error is raised as 0.4.0 raised it.
     """
     texts = frame[candidate_column] if candidate_column in frame.columns else [None] * len(frame)
@@ -228,15 +228,16 @@ def _evaluate_on_graph(
         return judge_rows
 
     bodies = [
-        Operation.phase_scoped(j.name, body(j), {"target": DATUM}, {j.port: j.kind}, Requests.opaque()) for j in judges
+        Operation.phase_scoped(j.name, body(j), {"target": DATUM}, {j.output: j.kind}, Requests.opaque())
+        for j in judges
     ]
     verifiers: list[Operation] = []
     for judge in judges:
         for column in judge.columns:
-            inputs = {judge.port: judge.kind, "assess": ASSESSOR}
-            subject = (judge.port,)
+            inputs = {judge.output: judge.kind, "assess": ASSESSOR}
+            subject = (judge.output,)
             if column == COL_ENTITY_COVERAGE:
-                verify = _verdict(judge.port, column, "entities_leaked")
+                verify = _verdict(judge.output, column, "entities_leaked")
                 coverage = Operation.verifier(
                     "coverage", verify, {"text": TEXT, **inputs}, checks=("coverage",), subject=subject
                 )
@@ -244,9 +245,9 @@ def _evaluate_on_graph(
             else:
                 name, reason = _ASSESSMENTS[column]
                 verify = (
-                    _verdict(judge.port, column, reason, graded=False, applies=_judged_by_rewrite_judge)
+                    _verdict(judge.output, column, reason, graded=False, applies=_judged_by_rewrite_judge)
                     if column == COL_JUDGE_EVALUATION
-                    else _verdict(judge.port, column, reason)
+                    else _verdict(judge.output, column, reason)
                 )
                 verifiers.append(Operation.verifier(name, verify, inputs, checks=(name,), subject=subject))
     operations = (*bodies, *verifiers)
@@ -812,9 +813,10 @@ class Anonymizer:
         # '__nemo_anonymizer_text_input__'). The judge prompts reference the
         # internal names, so reverse the rename before the DD call and re-apply
         # it on the result.
+        # Judges read rows by index label, so they get a 0..n-1 index; the input's labels come back by record id.
         internal_df = from_output_shape(
             _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
-        )
+        ).reset_index(drop=True)
 
         if rewrite_config is not None:
 
@@ -948,7 +950,11 @@ class Anonymizer:
                     )
                 ],
             )
-        renamed_trace = to_output_shape(_rename_output_columns(judged_df, resolved_text_column=text_column))
+        renamed_trace = to_output_shape(
+            _rename_output_columns(
+                _with_input_index(judged_df, output.trace_dataframe), resolved_text_column=text_column
+            )
+        )
         outcomes = _reported_outcomes(
             evaluation,
             internal_df,
@@ -1094,14 +1100,14 @@ class Anonymizer:
         run_context = self._run_context(data_summary=data.data_summary, preview_num_records=preview_num_records)
         latent_goal = config.rewrite.privacy_goal if config.rewrite is not None else None
 
-        def detect(frame: pd.DataFrame) -> EntityDetectionResult:
+        def detect(frame: pd.DataFrame) -> DetectionFrame:
             # The workflow gets a copy: its rows are placed by record id against ``frame``, which it cannot change.
             returned: object = self._detection_workflow.run(
                 frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
             )
             return render_detector_result(frame, validate_detector_result(frame, returned))
 
-        def detect_then_announce(frame: pd.DataFrame) -> EntityDetectionResult:
+        def detect_then_announce(frame: pd.DataFrame) -> DetectionFrame:
             result = detect(frame)
             logger.info("🔄 Running replacement" if config.replace is not None else "✏️ Running rewrite pipeline")
             return result
@@ -1247,7 +1253,9 @@ class Anonymizer:
                 "%d record(s) failed during pipeline processing: %s.", len(all_failures), _failure_tally(all_failures)
             )
         text_col = resolved.resolved_text_column
-        renamed_trace = to_output_shape(_rename_output_columns(final_df, resolved_text_column=text_col))
+        renamed_trace = to_output_shape(
+            _rename_output_columns(_with_input_index(final_df, input_df), resolved_text_column=text_col)
+        )
         logger.info("🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures))
         record_record_metrics(
             final_df,
@@ -1479,6 +1487,18 @@ def _count_entities(df: pd.DataFrame) -> int:
     if COL_FINAL_ENTITIES not in df.columns:
         return 0
     return int(df[COL_FINAL_ENTITIES].apply(lambda raw: len(_unwrap_entities(raw))).sum())
+
+
+def _with_input_index(frame: pd.DataFrame, source: pd.DataFrame) -> pd.DataFrame:
+    """``frame`` with the index labels and name of ``source``, each row taking the label of the ``source`` row with
+    its record id. Stages return a fresh 0..n-1 index; a failed record's label is absent. ``frame`` is returned
+    unchanged when any of its rows cannot be placed by a unique id."""
+    positions = source_positions(source, frame)
+    if any(p is None for p in positions):
+        return frame
+    frame = frame.copy()
+    frame.index = source.index[list(cast("list[int]", positions))]
+    return frame
 
 
 def _rename_output_columns(df: pd.DataFrame, *, resolved_text_column: str) -> pd.DataFrame:

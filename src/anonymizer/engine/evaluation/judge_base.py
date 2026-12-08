@@ -24,7 +24,7 @@ from typing import ClassVar, Protocol, cast
 import pandas as pd
 from data_designer.config.column_types import ColumnConfigT
 from data_designer.config.models import ModelConfig
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from anonymizer.config.models import EvaluateModelSelection
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
@@ -35,6 +35,45 @@ from anonymizer.engine.row_partitioning import ROW_ORDER_COL, merge_and_reorder
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeColumnConfig, JudgeKind
 
 logger = logging.getLogger("anonymizer.evaluation.judge_base")
+
+
+class _VerdictSchema(BaseModel):
+    """A judge's structured answer: a boolean verdict field and a details list that must agree with it.
+
+    ``VERDICT`` and ``DETAILS`` name the two fields. When ``DETAILS_ARE_CHECKS`` is false the details list holds only
+    failures, so it must be empty exactly when the verdict is true; when true it holds every check made, each with a
+    ``passes`` flag, and must hold a failing check exactly when the verdict is false. A positive verdict with null
+    details reads as an empty list.
+    """
+
+    VERDICT: ClassVar[str]
+    DETAILS: ClassVar[str]
+    DETAILS_ARE_CHECKS: ClassVar[bool] = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_positive_null_details(cls, value: object) -> object:
+        if not isinstance(value, dict) or value.get(cls.VERDICT) is not True or value.get(cls.DETAILS) is not None:
+            return value
+        return {**value, cls.DETAILS: []}
+
+    @model_validator(mode="after")
+    def validate_verdict_details_consistency(self) -> _VerdictSchema:
+        verdict: bool = getattr(self, self.VERDICT)
+        details: list[BaseModel] = getattr(self, self.DETAILS)
+        name, of = self.DETAILS, self.VERDICT
+        if self.DETAILS_ARE_CHECKS:
+            has_failure = any(not getattr(entry, "passes") for entry in details)
+            if verdict and has_failure:
+                raise ValueError(f"{name} must not contain a failing check when {of} is True.")
+            if not verdict and not has_failure:
+                raise ValueError(f"{name} must contain at least one failing check when {of} is False.")
+        else:
+            if verdict and details:
+                raise ValueError(f"{name} must be empty when {of} is True.")
+            if not verdict and not details:
+                raise ValueError(f"{name} must be non-empty when {of} is False.")
+        return self
 
 
 @dataclass(frozen=True)

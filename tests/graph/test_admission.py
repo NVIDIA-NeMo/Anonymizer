@@ -140,7 +140,7 @@ def test_full_request_reports_give_an_exact_count() -> None:
     assert seen["total"] == "exact 3"
 
 
-def test_mutating_port_mapping_after_prepare_does_not_change_admitted_operation() -> None:
+def test_mutating_io_mapping_after_prepare_does_not_change_admitted_operation() -> None:
     g, (a, _) = graph("Alice one", "Alice two")
     outputs = {"metrics": METRICS}
     prepared = prepare(g, Workflow("w", (Operation("m", lambda text: {"n": 1}, {"text": TEXT}, outputs),)))

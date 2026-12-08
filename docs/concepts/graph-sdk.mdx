@@ -122,9 +122,9 @@ one target, made with the `assess` it receives. The verifier says which **check*
 judged (`subject=("text",)`). The `Workflow` lists the steps in order and names the checks a target must pass
 (`requires=("names_removed",)`).
 
-Each function receives its inputs as keyword arguments named after its input ports. `check_names` asks for `text`
+Each function receives its inputs as keyword arguments named after its inputs. `check_names` asks for `text`
 (the current text) and `assess` (the function that makes this call's verdict), so the verifier declares
-`{"text": "text", "assess": "assessor"}`: port name on the left, kind of value on the right. A verdict counts only
+`{"text": "text", "assess": "assessor"}`: input name on the left, kind of value on the right. A verdict counts only
 if the `assess` of the same call made it.
 
 **Prepare.** `prepare` checks the whole workflow before any of your functions runs: that every input can be

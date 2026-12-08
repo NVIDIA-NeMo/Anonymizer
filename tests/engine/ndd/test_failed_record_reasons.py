@@ -30,8 +30,9 @@ from anonymizer.config.regex import RegexRule
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import COL_REGEX_ENTITIES, COL_TEXT
 from anonymizer.engine.detection import regex_detection
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.regex_detection import resolve_regex_rules
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.ndd import adapter
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, NddAdapter, WorkflowRunResult
@@ -439,7 +440,7 @@ def test_multiline_exception_markers_do_not_leak_into_reasons_or_warnings(
 
     detector = builtin_stub(
         Mock(
-            return_value=EntityDetectionResult(
+            return_value=DetectionFrame(
                 dataframe=result.dataframe,
                 failed_records=result.failed_records,
                 source_positions=tuple(result.source_positions or ()),

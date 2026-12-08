@@ -4,15 +4,17 @@
 """What a detector returns, and the one conversion from it to the frame later steps read.
 
 Every detector returns a ``DetectorResult``: one ``DetectorRow`` per answered input record, named by the input's
-``_anonymizer_record_id``, plus the records it failed. The built-in ``EntityDetectionWorkflow`` returns the private
-subtype ``_BuiltinDetectorResult``, which also carries its own frame for the diagnostic columns. The seam validates and
-renders every result the same way and hands the later steps an ``EntityDetectionResult`` whose rows are input rows, in
+``_anonymizer_record_id``, plus the records it failed. The built-in ``EntityDetectionWorkflow`` also sets the result's
+private ``_diagnostics`` to its own frame, whose diagnostic columns the render joins back. The seam validates and
+renders every result the same way and hands the later steps an ``DetectionFrame`` whose rows are input rows, in
 input order, carrying their input record id.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 import pandas as pd
 
@@ -31,12 +33,12 @@ from anonymizer.engine.graph_core.authoring import span_problem
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.protection_policy import FailureReason, FailureStep
 from anonymizer.engine.row_partitioning import cell_text
-from anonymizer.engine.schemas import EntitiesByValueSchema, LatentEntitySchema
+from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, LatentEntitySchema
 from anonymizer.engine.schemas.detection import EntityByValueSchema
 
 
 @dataclass(frozen=True)
-class EntityDetectionResult:
+class DetectionFrame:
     """The detection frame later steps read, the records detection failed, and each row's input position."""
 
     dataframe: pd.DataFrame
@@ -58,6 +60,22 @@ class DetectedSpan:
     value: str
     score: float = 1.0
     source: str = "detector"
+
+    def _to_entity(self) -> dict[str, object]:
+        """The span as a ``final_entities`` entry, with the keys and the ``id`` the built-in detector writes."""
+        return {
+            "id": f"{self.label}_{self.start}_{self.end}",
+            "value": self.value,
+            "label": self.label,
+            "start_position": self.start,
+            "end_position": self.end,
+            "score": self.score,
+            "source": self.source,
+        }
+
+    def _to_standoff(self, entity_id: str) -> EntitySpan:
+        """The span as a standoff ``EntitySpan`` named ``entity_id``, for tagging."""
+        return EntitySpan(entity_id, self.value, self.label, self.start, self.end, self.score, self.source)
 
     def _mistyped_field(self) -> str:
         """The first field of the wrong type, or "": ``start`` and ``end`` are ints, ``value``, ``label`` and
@@ -118,6 +136,10 @@ class DetectorResult:
 
     rows: tuple[DetectorRow, ...] = ()
     failed: tuple[FailedRecord, ...] = ()
+    # The built-in detector's own frame (one row per answered record, with the record id column), whose diagnostic
+    # columns the render joins back by record id for traces, storage and per-record measurement. Not a constructor
+    # argument: only the built-in detector sets it.
+    _diagnostics: pd.DataFrame | None = field(default=None, init=False, compare=False, repr=False)
 
     def _problem(self, ids: set[str]) -> str:
         """The first rule the result breaks, or "": its collections are tuples or lists, each row keeps the row rules,
@@ -147,15 +169,6 @@ class DetectorResult:
         return ""
 
 
-@dataclass(frozen=True)
-class _BuiltinDetectorResult(DetectorResult):
-    """The built-in detector's result: its rows, and its own ``frame`` (one row per answered record, with the record id
-    column), whose diagnostic columns the render joins back by record id for traces, storage and per-record
-    measurement."""
-
-    frame: pd.DataFrame = field(default_factory=pd.DataFrame, compare=False, repr=False)
-
-
 def validate_detector_result(source: pd.DataFrame, result: object) -> DetectorResult:
     """``result`` when it can be placed against ``source``; else ``InvalidDetectorResultError`` with the first rule it
     breaks (``DetectorResult._problem``).
@@ -173,7 +186,7 @@ def validate_detector_result(source: pd.DataFrame, result: object) -> DetectorRe
     return result
 
 
-def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> EntityDetectionResult:
+def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> DetectionFrame:
     """The frame later steps read for a validated ``result``: one row per answered input record, in input order.
 
     Each row keeps its input columns and gains ``final_entities`` (its spans), ``_entities_by_value`` (its spans'
@@ -196,7 +209,7 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Enti
     frame[COL_LATENT_ENTITIES] = [
         {"latent_entities": [entity.model_dump(mode="json") for entity in row.latent]} for row in rows
     ]
-    frame[COL_FINAL_ENTITIES] = [{"entities": [_entity(s) for s in row.spans]} for row in rows]
+    frame[COL_FINAL_ENTITIES] = [{"entities": [s._to_entity() for s in row.spans]} for row in rows]
     frame[COL_ENTITIES_BY_VALUE] = [_by_value(row) for row in rows]
     named = {row.record_id for row in rows} | {failure.record_id for failure in result.failed}
     dropped = [
@@ -204,9 +217,9 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Enti
         for record_id in ids
         if record_id not in named
     ]
-    if isinstance(result, _BuiltinDetectorResult):
-        frame = _with_diagnostics(frame, result.frame)
-    return EntityDetectionResult(frame, [*result.failed, *dropped], positions)
+    if isinstance(result._diagnostics, pd.DataFrame):
+        frame = _with_diagnostics(frame, result._diagnostics)
+    return DetectionFrame(frame, [*result.failed, *dropped], positions)
 
 
 def _with_diagnostics(rendered: pd.DataFrame, builtin: pd.DataFrame) -> pd.DataFrame:
@@ -250,19 +263,6 @@ def _id_problem(record_id: object, ids: set[str], what: str) -> str:
     return ""
 
 
-def _entity(span: DetectedSpan) -> dict[str, object]:
-    """The span as a ``final_entities`` entry, with the keys and the ``id`` the built-in detector writes."""
-    return {
-        "id": f"{span.label}_{span.start}_{span.end}",
-        "value": span.value,
-        "label": span.label,
-        "start_position": span.start,
-        "end_position": span.end,
-        "score": span.score,
-        "source": span.source,
-    }
-
-
 def _tag_spans(text: str, spans: tuple[DetectedSpan, ...]) -> list[EntitySpan]:
     """The spans to tag, outer first: those that keep the span rule (``span_problem``, which the detect step's check
     also applies), less any that overlaps one already taken. A span that breaks the contract fails its record at
@@ -273,17 +273,32 @@ def _tag_spans(text: str, spans: tuple[DetectedSpan, ...]) -> list[EntitySpan]:
         sound = not span_problem(text, int(s.start), int(s.end), s.label, s.value)
         if sound and all(s.start >= t.end or s.end <= t.start for t in taken):
             taken.append(s)
-    return [EntitySpan(f"e{i}", s.value, s.label, s.start, s.end, s.score, s.source) for i, s in enumerate(taken)]
+    return [s._to_standoff(f"e{i}") for i, s in enumerate(taken)]
 
 
-def _by_value(row: DetectorRow) -> dict[str, object]:
-    """Each value of the row's spans and extra values with its labels, sorted by value and then label, as the
-    built-in detector sorts them."""
+def _by_value(row: DetectorRow) -> dict[str, Any]:
+    """The row's spans' values and its extra values with their labels (``by_value_cell``), empty labels skipped."""
+    return by_value_cell([*((s.value, s.label) for s in row.spans), *row.extra_values])
+
+
+def _build_entities_by_value(final_entities_raw: object) -> dict[str, Any]:
+    """The by-value view of a ``final_entities`` cell (``by_value_cell``), every value and label kept."""
+    parsed = EntitiesSchema.from_raw(final_entities_raw)
+    return by_value_cell(((e.value, e.label) for e in parsed.entities), keep_empty=True)
+
+
+def by_value_cell(pairs: Iterable[tuple[str, str]], *, keep_empty: bool = False) -> dict[str, Any]:
+    """The ``_entities_by_value`` cell for ``(value, label)`` pairs: each value with its labels, sorted by value and
+    then label.
+
+    The render skips an empty value and an empty label (keeping the value). A view derived from a frame's
+    ``final_entities`` (``keep_empty=True``) keeps both, as it always has; the two differ only on empty values and
+    labels."""
     labels: dict[str, set[str]] = {}
-    for value, label in [*((s.value, s.label) for s in row.spans), *row.extra_values]:
-        if value:
+    for value, label in pairs:
+        if value or keep_empty:
             listed = labels.setdefault(value, set())
-            if label:
+            if label or keep_empty:
                 listed.add(label)
     items = [EntityByValueSchema(value=v, labels=sorted(ls)) for v, ls in sorted(labels.items())]
     return EntitiesByValueSchema(entities_by_value=items).model_dump(mode="json")

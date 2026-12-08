@@ -14,11 +14,7 @@ import pandas as pd
 import pytest
 from pydantic import BaseModel
 
-from anonymizer.engine.evaluation.replace import (
-    attribute_fidelity_judge,
-    relational_consistency_judge,
-    type_fidelity_judge,
-)
+from anonymizer.engine.evaluation.replace.replace_judge import replacement_pairs
 from anonymizer.engine.replace.strategies import ReplacementEntry, _parse_replacements
 from anonymizer.engine.rewrite import parsers
 from anonymizer.engine.schemas import (
@@ -203,8 +199,7 @@ def test_from_raw_drop_matches_judges(raw: object) -> None:
     expected = _base_replacements_for_judge(raw)
     got = EntityReplacementMapSchema.from_raw(raw, on_invalid="drop")
     assert [{"original": r.original, "label": r.label, "synthetic": r.synthetic} for r in got] == expected
-    for judge in (attribute_fidelity_judge, relational_consistency_judge, type_fidelity_judge):
-        assert judge._replacements_for_judge(raw) == expected
+    assert replacement_pairs(raw) == expected
 
 
 def test_integer_synthetic_kept_by_skip_dropped_by_drop() -> None:
@@ -235,5 +230,4 @@ def test_from_raw_skip_matches_base_on_decoder_edges(raw: str) -> None:
 @pytest.mark.parametrize("raw", [_HUGE_INT_JSON, _LONE_SURROGATE_JSON], ids=["huge_int", "lone_surrogate"])
 def test_from_raw_drop_matches_base_on_decoder_edges(raw: str) -> None:
     expected = _outcome(_base_replacements_for_judge, raw)
-    for judge in (attribute_fidelity_judge, relational_consistency_judge, type_fidelity_judge):
-        assert _outcome(judge._replacements_for_judge, raw) == expected
+    assert _outcome(replacement_pairs, raw) == expected

@@ -1193,7 +1193,8 @@ def _measured_redact_run(tmp_path: Path, *, also: Callable[[], None] = lambda: N
     from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
     from anonymizer.config.replace_strategies import Redact
     from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_SEED_VALIDATION_CANDIDATES, COL_TEXT
-    from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+    from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+    from anonymizer.engine.detection.result import DetectionFrame
     from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
     from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
     from anonymizer.interface.anonymizer import Anonymizer
@@ -1203,7 +1204,7 @@ def _measured_redact_run(tmp_path: Path, *, also: Callable[[], None] = lambda: N
     pd.DataFrame({"text": ["Alice works at Acme"]}).to_csv(source, index=False)
     entities = {"entities": [{"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5}]}
     detection = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detection.run.return_value = EntityDetectionResult(
+    detection.run.return_value = DetectionFrame(
         dataframe=pd.DataFrame(
             {
                 COL_TEXT: ["Alice works at Acme"],

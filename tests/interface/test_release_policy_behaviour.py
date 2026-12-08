@@ -24,11 +24,8 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
@@ -47,7 +44,7 @@ def builtin_stub(run: Any) -> EntityDetectionWorkflow:
 # --- the Replace placeholder flag ----------------------------------------------------------------------------------------
 
 
-def _alice(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _alice(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     out = frame.copy()
     entities = [
         {"entities": [{"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5}]}
@@ -55,7 +52,7 @@ def _alice(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
     ]
     out[COL_FINAL_ENTITIES] = entities
     out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 @pytest.mark.parametrize(("synthetic", "flagged"), [("[SUBSTITUTE_FIRST_NAME_1]", True), ("Carol", False)])
@@ -186,7 +183,7 @@ _SPANS: dict[str, list[tuple[str, str, int]]] = {
 _SPAN_DATA = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in zip("abc", _SPANS)])
 
 
-def _spans(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _spans(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     out = frame.copy()
     entities = [
         {
@@ -199,7 +196,7 @@ def _spans(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
     ]
     out[COL_FINAL_ENTITIES] = entities
     out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 def test_a_rewrite_override_gets_the_folded_spans_and_a_crossing_pair_fails_its_record() -> None:
@@ -247,7 +244,7 @@ _REPEATS = {"f": "สมชายบอกให้สมชายมา", "j": 
 _REPEAT_DATA = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in _REPEATS.items()])
 
 
-def _first_occurrence(frame: pd.DataFrame, **_: Any) -> EntityDetectionResult:
+def _first_occurrence(frame: pd.DataFrame, **_: Any) -> DetectionFrame:
     """The built-in detector's pipeline, scripted: a span on the first occurrence of the name only."""
     out = frame.copy()
     entities = []
@@ -258,7 +255,7 @@ def _first_occurrence(frame: pd.DataFrame, **_: Any) -> EntityDetectionResult:
         )
     out[COL_FINAL_ENTITIES] = entities
     out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 @pytest.mark.parametrize("override", [False, True], ids=["built-in-runner", "forwarding-run"])

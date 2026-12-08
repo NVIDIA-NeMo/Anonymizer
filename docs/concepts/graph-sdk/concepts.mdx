@@ -49,10 +49,10 @@ the targets and the relations among them:
 The graph constructor validates the relations at once: a mention outside its target, a dependency cycle, or a
 datum from another scope raises `GraphRejection` immediately.
 
-## Compose: operations, ports and workflows
+## Compose: operations, inputs, outputs and workflows
 
-An **operation** (`Operation`) is one step: a name, your function, and its **ports**. An input port is a parameter
-of your function; an output port is a value it returns. Each port has a **kind**, a registered type name such as
+An **operation** (`Operation`) is one step: a name, your function, and its **inputs** and **outputs**. An input is a
+parameter of your function; an output is a value it returns. Each input and output has a **kind**, a registered type name such as
 `"text"` or `"datum"`, which the SDK uses to check that each input receives the kind of value its step expects.
 
 ```python
@@ -62,7 +62,7 @@ step = g.Operation("lowercase", lambda text: text.lower(), inputs={"text": "text
 print(step.inputs, step.outputs, step.scope)
 ```
 
-An input port is filled from the most recent earlier step that has an output port of the same name. If no earlier
+An input is filled from the most recent earlier step that has an output of the same name. If no earlier
 step has one, it is filled from a **seed**: a value the SDK supplies for every target.
 
 | Seed | Kind | Value for each target |
@@ -77,7 +77,7 @@ step has one, it is filled from a **seed**: a value the SDK supplies for every t
 | `record` | `record` | The record this target belongs to |
 | `assess` | `assessor` | The `Assessor` a verifier makes its verdict with; read by verifiers only |
 
-The **candidate** is the text a step produces for a target. Each step with an output port named `text` makes a new
+The **candidate** is the text a step produces for a target. Each step with an output named `text` makes a new
 candidate. The **final candidate** is the text returned by the last step that outputs `text`; it is what the SDK
 releases if the target qualifies.
 
@@ -100,7 +100,7 @@ assessment of the final candidate**, never on a step's success.
 
 Two details follow from it:
 
-- A verifier names its **subject**, the input ports its verdict is about, such as `subject=("text",)`. `prepare`
+- A verifier names its **subject**, the inputs its verdict is about, such as `subject=("text",)`. `prepare`
   uses the subject to make sure a required check is made on the text that would be released. A check of an earlier
   draft does not count, because a later step may have changed the text since. `prepare` refuses such a workflow
   with `required_check_not_final`.
@@ -115,7 +115,7 @@ A verifier of the final candidate may also answer checks the workflow does not r
 
 `prepare(graph, workflow, limits=..., request_budget=...)` validates everything that can be known before running:
 
-- every input port can be filled, with the kind its step declares;
+- every input can be filled, with the kind its step declares;
 - every required check is answered by a verifier of the final candidate;
 - operation names are unique (a nested step is named `inner/step`);
 - the graph fits the **limits** (`Limits`): number of targets, operations, mentions, context items and optional byte

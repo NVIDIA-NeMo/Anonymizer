@@ -5,7 +5,7 @@
 
 A Session stores assignments under a slot of three strings, ``(subject, label, normalized source value)``, and knows
 nothing about entities. Operations read it through a :class:`SessionView` seed and change it only by emitting
-:class:`Decision` values on an output port of kind ``decisions``; ``protect`` accepts them once per invocation.
+:class:`Decision` values on an output of kind ``decisions``; ``protect`` accepts them once per invocation.
 """
 
 from __future__ import annotations

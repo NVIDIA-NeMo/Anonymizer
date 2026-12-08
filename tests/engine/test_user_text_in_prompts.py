@@ -42,7 +42,8 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     COL_UTILITY_SCORE,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.prompt_utils import jinja_literal
 from anonymizer.engine.replace.llm_replace_workflow import _get_replacement_mapping_prompt
@@ -290,7 +291,7 @@ class _RecordingRunner(RewriteWorkflow):
 def test_anonymizer_passes_rewrite_instructions_to_the_runner(tmp_path: Path) -> None:
     detector = EntityDetectionWorkflow(adapter=Mock())
     detector.detect_frame = Mock(
-        side_effect=lambda frame, **_: EntityDetectionResult(
+        side_effect=lambda frame, **_: DetectionFrame(
             dataframe=frame, failed_records=[], source_positions=tuple(range(len(frame)))
         )
     )

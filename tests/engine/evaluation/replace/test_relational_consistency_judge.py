@@ -19,8 +19,8 @@ from anonymizer.engine.evaluation.replace.relational_consistency_judge import (
     RelationalConsistencyJudgeWorkflow,
     RelationalConsistencyJudgmentSchema,
     _judge_prompt,
-    _replacements_for_judge,
 )
+from anonymizer.engine.evaluation.replace.replace_judge import replacement_pairs
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeColumnConfig, JudgeKind
 
 _flatten_judgment = RelationalConsistencyJudgeWorkflow._flatten_judgment
@@ -94,16 +94,16 @@ def test_replacements_for_judge_flattens_dict_form() -> None:
             {"original": "TX", "label": "state", "synthetic": "OR"},
         ]
     }
-    assert _replacements_for_judge(raw) == [
+    assert replacement_pairs(raw) == [
         {"original": "Austin", "label": "city", "synthetic": "Portland"},
         {"original": "TX", "label": "state", "synthetic": "OR"},
     ]
 
 
 def test_replacements_for_judge_returns_empty_for_malformed() -> None:
-    assert _replacements_for_judge(None) == []
-    assert _replacements_for_judge("not json") == []
-    assert _replacements_for_judge(42) == []
+    assert replacement_pairs(None) == []
+    assert replacement_pairs("not json") == []
+    assert replacement_pairs(42) == []
 
 
 # ---------------------------------------------------------------------------

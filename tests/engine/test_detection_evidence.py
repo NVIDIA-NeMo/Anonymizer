@@ -1,0 +1,196 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The detect step publishes each target's detection evidence beside its mentions."""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Callable
+from typing import Any
+
+import pandas as pd
+
+from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.detection.detect_step import (
+    DETECTION_EVIDENCE,
+    DetectionEvidence,
+    DetectState,
+    EvidenceStatus,
+    detect_step,
+)
+from anonymizer.engine.detection.result import (
+    DetectedSpan,
+    DetectionFrame,
+    DetectorResult,
+    DetectorRow,
+    render_detector_result,
+)
+from anonymizer.engine.graph_core.authoring import (
+    MENTIONS,
+    GraphScope,
+    Mention,
+    Operation,
+    ProtectionGraph,
+    Workflow,
+)
+from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+
+TEXTS = ("Alice met Bob in Paris.", "Carol left Rome.", "Nothing here.")
+
+
+def _e(text: str, value: str, label: str) -> dict[str, Any]:
+    start = text.index(value)
+    return {"value": value, "label": label, "start_position": start, "end_position": start + len(value)}
+
+
+def _source(texts: tuple[str, ...] = TEXTS) -> pd.DataFrame:
+    return pd.DataFrame({COL_TEXT: list(texts), RECORD_ID_COLUMN: [f"r{i}" for i in range(len(texts))]})
+
+
+def _run(
+    detect: Callable[[pd.DataFrame], DetectionFrame], texts: tuple[str, ...] = TEXTS
+) -> tuple[ProtectionResult, tuple, list[tuple[Any, Any]]]:
+    """``detect`` through the detect step and a consumer that reads both ports; returns what the consumer saw."""
+    source = _source(texts)
+    scope = GraphScope()
+    targets = tuple(scope.datum(t) for t in source[COL_TEXT])
+    seen: list[tuple[Any, Any]] = []
+
+    def consume(text: str, mentions: tuple, evidence: DetectionEvidence) -> str:
+        seen.append((mentions, evidence))
+        return text
+
+    consumer = Operation(
+        "consume", consume, {"text": "text", "mentions": MENTIONS, "evidence": DETECTION_EVIDENCE}, {"text": "text"}
+    )
+    step = detect_step(source, detect, DetectState())
+    result = protect(prepare(ProtectionGraph(scope, targets), Workflow("w", (step, consumer))))
+    return result, targets, seen
+
+
+def _frame(rows: list[dict[str, Any]], positions: tuple[int, ...] | None = None) -> Callable:
+    def detect(df: pd.DataFrame) -> DetectionFrame:
+        at = positions if positions is not None else tuple(range(len(rows)))
+        out = df.iloc[list(at)].reset_index(drop=True)
+        out[COL_FINAL_ENTITIES] = [r["entities"] for r in rows]
+        out[COL_ENTITIES_BY_VALUE] = [r.get("by_value") for r in rows]
+        return DetectionFrame(out, [], at)
+
+    return detect
+
+
+def _evidence(r: ProtectionResult, targets: tuple) -> list[DetectionEvidence | None]:
+    return [r.value(t, "evidence") for t in targets]
+
+
+ROWS = [
+    {"entities": {"entities": [_e(TEXTS[0], "Alice", "first_name"), _e(TEXTS[0], "Paris", "city")]}},
+    {"entities": {"entities": [_e(TEXTS[1], "Carol", "first_name")]}},
+    {"entities": {"entities": []}},
+]
+
+
+def test_scripted_builtin_and_custom_publish_same_evidence() -> None:
+    builtin, targets, _ = _run(_frame(ROWS))
+    custom_rows = tuple(
+        DetectorRow(
+            f"r{i}",
+            spans=tuple(
+                DetectedSpan(e["start_position"], e["end_position"], e["label"], e["value"])
+                for e in row["entities"]["entities"]
+            ),
+        )
+        for i, row in enumerate(ROWS)
+    )
+    custom, custom_targets, _ = _run(lambda df: render_detector_result(df, DetectorResult(rows=custom_rows)))
+    assert _evidence(builtin, targets) == _evidence(custom, custom_targets)
+    assert [e.status for e in _evidence(builtin, targets) if e] == [
+        EvidenceStatus.ANSWERED,
+        EvidenceStatus.ANSWERED,
+        EvidenceStatus.ANSWERED_EMPTY,
+    ]
+
+
+def test_reordered_rows_attach_to_own_target() -> None:
+    by_value = {"entities_by_value": [{"value": "Bob", "labels": ["first_name"]}]}
+    rows = [ROWS[1], {**ROWS[0], "by_value": by_value}]
+    r, targets, _ = _run(_frame(rows, positions=(1, 0)))
+    first, second, third = _evidence(r, targets)
+    assert first is not None and first.reported == (("Bob", ("first_name",)),)
+    assert second is not None and second.reported == ()
+    assert third is None
+
+
+def _custom(*rows: DetectorRow) -> Callable[[pd.DataFrame], DetectionFrame]:
+    return lambda df: render_detector_result(df, DetectorResult(rows=rows))
+
+
+def test_reported_value_absent_from_text_is_answered() -> None:
+    r, targets, _ = _run(_custom(DetectorRow("r0", extra_values=(("Bob", "first_name"),))), texts=("Alice",))
+    assert r.value(targets[0], "evidence") == DetectionEvidence(
+        reported=(("Bob", ("first_name",)),), status=EvidenceStatus.ANSWERED
+    )
+
+
+def test_reported_value_in_text_is_answered() -> None:
+    r, targets, _ = _run(_custom(DetectorRow("r0", extra_values=(("Alice", "first_name"),))), texts=("Alice",))
+    assert r.value(targets[0], "evidence") == DetectionEvidence(
+        reported=(("Alice", ("first_name",)),), status=EvidenceStatus.ANSWERED
+    )
+
+
+def test_missing_required_evidence_is_not_empty_success() -> None:
+    r, targets, seen = _run(_frame(ROWS[:2], positions=(0, 1)))
+    assert r.outcome(targets[2]).terminal != "success"
+    assert r.value(targets[2], "evidence") is None
+    assert len(seen) == 2
+
+
+def test_kept_spans_agree_reported_values_differ() -> None:
+    text = TEXTS[0]
+    spans = {"entities": [_e(text, "Alice", "first_name")]}
+    rows = [
+        {"entities": spans, "by_value": {"entities_by_value": [{"value": "Bob", "labels": ["first_name"]}]}},
+        {"entities": {"entities": []}},
+        {"entities": {"entities": []}},
+    ]
+    other = [{**rows[0], "by_value": {"entities_by_value": [{"value": "Paris", "labels": ["city"]}]}}, *rows[1:]]
+    a, ta, _ = _run(_frame(rows))
+    b, tb, _ = _run(_frame(other))
+    assert r_mentions(a, ta[0]) == r_mentions(b, tb[0])
+    assert _evidence(a, ta)[0] != _evidence(b, tb)[0]
+
+
+def r_mentions(r: ProtectionResult, target: Any) -> list[tuple[int, int, str]]:
+    return [(m.start, m.end, m.label) for m in r.value(target, "mentions") or ()]
+
+
+def _holds_mention(value: object) -> bool:
+    if isinstance(value, Mention):
+        return True
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return any(_holds_mention(getattr(value, f.name)) for f in dataclasses.fields(value))
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return any(_holds_mention(v) for v in value)
+    if isinstance(value, dict):
+        return any(_holds_mention(v) for v in value.values())
+    return False
+
+
+def test_every_accepted_interval_grounded_in_own_target() -> None:
+    r, targets, seen = _run(_frame(ROWS))
+    for target in targets:
+        for m in r.value(target, "mentions") or ():
+            assert m.datum is target
+            assert target.text[m.start : m.end] == m.text
+    assert not any(_holds_mention(evidence) for _, evidence in seen)
+
+
+def test_after_review_rebinding_a_reader_of_both_ports_sees_graph_mentions_and_mention_free_evidence() -> None:
+    r, targets, seen = _run(_frame(ROWS))
+    assert [len(mentions) for mentions, _ in seen] == [2, 1, 0]
+    for (mentions, evidence), target in zip(seen, targets):
+        assert all(m.datum is target for m in mentions)
+        assert isinstance(evidence, DetectionEvidence)
+        assert not _holds_mention(evidence)
