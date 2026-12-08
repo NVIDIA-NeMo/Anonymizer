@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -21,6 +22,31 @@ _DEFAULT_NOISY_LOGGERS = [
     "openai",
     "asyncio",
 ]
+
+# pydantic prints the rejected input as ``input_value=<repr>, input_type=<type>`` in a ValidationError's text, and
+# DataDesigner puts that text in its warnings, so a model reply's entity values reach the log. The pattern keys on
+# pydantic's field names, not on DataDesigner's sentence; with no ``input_type`` after it, the rest of the line goes.
+_ECHOED_INPUT = re.compile(r"input_value=.*?(?=, input_type=)|input_value=[^\n]*")
+_ECHOED_INPUT_MARKER = "input_value=<omitted>"
+
+
+class _EchoedInputFilter(logging.Filter):
+    """Replace the input pydantic echoes in a DataDesigner record's message and traceback with a fixed marker.
+
+    The record is kept, so the warning still appears and counts once; only the echoed input is replaced. The record is
+    changed in place, so handlers after the library's own see the replaced text too.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "input_value=" in message:
+            record.msg, record.args = _ECHOED_INPUT.sub(_ECHOED_INPUT_MARKER, message), None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text and "input_value=" in record.exc_text:
+            record.exc_text = _ECHOED_INPUT.sub(_ECHOED_INPUT_MARKER, record.exc_text)
+        return True
+
 
 _anonymizer_handler: logging.Handler | None = None
 _configured = False
@@ -96,6 +122,7 @@ def configure_logging(
     dd_logger.handlers = [h for h in dd_logger.handlers if type(h) is not logging.StreamHandler]
     dd_handler = logging.StreamHandler(sys.stderr)
     dd_handler.setFormatter(logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", "%H:%M:%S"))
+    dd_handler.addFilter(_EchoedInputFilter())
     dd_logger.addHandler(dd_handler)
     dd_logger.propagate = False
     dd_logger.setLevel(config.data_designer_level)

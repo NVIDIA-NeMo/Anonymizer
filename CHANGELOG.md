@@ -837,6 +837,12 @@ and names an unknown record id by its type. Validation errors from `TextRecord`,
 and the error for a malformed local GLiNER entity, no longer include the input value.
 - What to do: find the rejected span by its position in the row; scores must still be `int` or `float`.
 
+**DataDesigner warnings no longer print the rejected model reply.** A DataDesigner warning about a reply that failed
+validation, shown on the library's stderr handler, quoted pydantic's `input_value=...`, which holds entity values and
+labels from the reply. The warning is still shown once per failure, with that input replaced by `input_value=<omitted>`;
+the same applies to a traceback logged with it.
+- What to do: nothing; read the record's reason in `failed_records`.
+
 **A YAML error in a `--config` file no longer prints the offending token.** A value that YAML reads as a tag or an
 alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file) was quoted in the error. The error
 now names the file, line and column and a fixed description of the problem, and prints nothing from the file.

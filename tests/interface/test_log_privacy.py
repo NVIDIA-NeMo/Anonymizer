@@ -198,15 +198,7 @@ _UNPARSEABLE = (
     "loggers",
     [
         pytest.param(("anonymizer",), id="anonymizer"),
-        pytest.param(
-            ("anonymizer", "data_designer"),
-            id="with-data-designer",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="DataDesigner's retry warning echoes pydantic's input_value (an entity value and label); "
-                "src/anonymizer/logging.py:96-101 attaches the data_designer logger to the library's stderr handler",
-            ),
-        ),
+        pytest.param(("anonymizer", "data_designer"), id="with-data-designer"),
     ],
 )
 def test_unparseable_reply_logs_carry_no_sentinel(
@@ -235,6 +227,11 @@ def test_unparseable_reply_logs_carry_no_sentinel(
 
     assert [r.step for r in result.failed_records] == ["entity-detection"]
     _assert_logs_clean(captured, loggers=loggers)
+    # DataDesigner's warning is kept, with the echoed input replaced by a fixed marker.
+    marked = [
+        r for r in captured.records if r.name.startswith("data_designer") and "input_value=<omitted>" in r.getMessage()
+    ]
+    assert len(marked) == 1 and marked[0].levelno == logging.WARNING
 
 
 # --- a detector result the seam rejects --------------------------------------------------------------------------------
