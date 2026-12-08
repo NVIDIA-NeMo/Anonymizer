@@ -63,6 +63,10 @@ class RowNormalization:
     ``extra_values`` are the reported values the view lists beside the kept spans, as ``(value, labels)``: the
     detector's own pairs and the values of spans the collapse dropped, where they occur outside every kept span; for
     Rewrite, also the value of every span the collapse dropped, even when it occurs only inside a kept span.
+
+    ``reported`` is what the detector reported without a kept span of its own, as ``(value, labels)``: the
+    ``extra_values``, then each value of its by-value view that is neither among them nor a kept span's value, wherever
+    it occurs. It feeds the detection evidence only; the view and the replacement read ``extra_values``.
     """
 
     record_id: RecordId
@@ -73,6 +77,7 @@ class RowNormalization:
     malformed: bool = False  # its entities payload does not parse
     unspanned: bool = False  # a reported value lies outside every kept span (checked only when ``repeats`` fails)
     crossing: bool = False  # two of its sound kept spans still overlap
+    reported: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def rebuilt(self) -> bool:
@@ -100,9 +105,9 @@ class DetectionEvidence:
 
     @classmethod
     def of(cls, row: RowNormalization) -> DetectionEvidence:
-        answered = bool(row.entities.entities or row.extra_values or row.latent)
+        answered = bool(row.entities.entities or row.reported or row.latent)
         status = EvidenceStatus.ANSWERED if answered else EvidenceStatus.ANSWERED_EMPTY
-        return cls(row.extra_values, row.latent, status)
+        return cls(row.reported, row.latent, status)
 
 
 DETECTION_EVIDENCE = register_kind("detection-evidence", lambda v: isinstance(v, DetectionEvidence))
@@ -194,7 +199,21 @@ def normalize_row(
         found,
         unspanned=unspanned,
         crossing=crossing,
+        reported=_reported(extras, pairs, entities),
     )
+
+
+def _reported(
+    extras: tuple[tuple[str, tuple[str, ...]], ...], listed: list[tuple[str, list[str]]], kept: EntitiesSchema
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """``extras`` plus each ``listed`` value that is neither among them nor the value of a ``kept`` span."""
+    seen = {value for value, _ in extras} | {e.value for e in kept.entities}
+    absent: dict[str, list[str]] = {}
+    for value, labels in listed:
+        if value not in seen:
+            merged = absent.setdefault(value, [])
+            merged.extend(label for label in labels if label not in merged)
+    return extras + tuple((value, tuple(labels)) for value, labels in absent.items())
 
 
 def normalize_rows(
