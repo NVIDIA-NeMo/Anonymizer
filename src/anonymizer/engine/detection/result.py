@@ -44,6 +44,9 @@ class DetectionFrame:
     dataframe: pd.DataFrame
     failed_records: list[FailedRecord]
     source_positions: tuple[int, ...] = ()
+    # The detection's effective labels, in their configured spelling: the only labels an advisory may name. The
+    # facade sets them; a frame built elsewhere has none.
+    labels: tuple[str, ...] = ()
 
 
 # The three types stay plain frozen dataclasses, like ``FailedRecord``: constructing one never raises, and the seam

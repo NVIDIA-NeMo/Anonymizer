@@ -1106,7 +1106,8 @@ class Anonymizer:
             returned: object = self._detection_workflow.run(
                 frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
             )
-            return render_detector_result(frame, validate_detector_result(frame, returned))
+            rendered = render_detector_result(frame, validate_detector_result(frame, returned))
+            return dataclasses.replace(rendered, labels=detection.ordered_labels)
 
         def detect_then_announce(frame: pd.DataFrame) -> DetectionFrame:
             result = detect(frame)

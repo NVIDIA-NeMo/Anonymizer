@@ -1942,12 +1942,13 @@ def _run_result(
     text: str = "Alice works at Acme",
     spans: list[dict] | None = None,
     augmented: object = None,
+    passthrough: bool = False,
 ) -> Any:
     """Run one row through ``Anonymizer.run()`` with ``adapter``; ``spans`` default to ``Alice`` at the start, and an
     empty list leaves ``final_entities`` out."""
     spans = [_span(text, "Alice")] if spans is None else spans
     values = sorted({span["value"] for span in spans} or {"Alice"})
-    entities = {"entities_by_value": [{"value": value, "labels": ["first_name"]} for value in values]}
+    entities = {"entities_by_value": [] if passthrough else [{"value": v, "labels": ["first_name"]} for v in values]}
     columns: dict[str, list[object]] = {RECORD_ID_COLUMN: ["rec"], COL_ENTITIES_BY_VALUE: [entities]}
     if spans:
         columns[COL_FINAL_ENTITIES] = [{"entities": spans}]
@@ -2687,7 +2688,25 @@ def test_a_row_with_an_unlocated_augmenter_value_is_met_flagged_and_advised(tmp_
 def test_a_row_without_unlocated_values_is_not_flagged_by_the_augmenter(tmp_path: Path) -> None:
     adapter = _ScriptedAdapter({"rec": 0})
     result = _run_result(adapter, tmp_path, augmented={"entities": [], "items": 0})
+    plain = _run_result(_ScriptedAdapter({"rec": 0}), tmp_path)
     assert result.dataframe["needs_human_review"].tolist() == [False]
+    assert not [a for a in result.outcome(0).advisories if a.check == "augmenter_unlocated"]
+    assert result.outcome(0).qualification == plain.outcome(0).qualification == "met"
+
+
+def test_a_passthrough_row_with_an_unlocated_augmenter_value_is_flagged_and_advised(tmp_path: Path) -> None:
+    """A row whose only proposals were unlocated has no entities and passes through the facade: it is flagged for
+    review and its outcome carries the advisory, with its qualification unchanged."""
+    text = "Nothing to see"
+    flagged = _run_result(_ScriptedAdapter({}), tmp_path, text, [], augmented=_UNLOCATED, passthrough=True)
+    plain = _run_result(_ScriptedAdapter({}), tmp_path, text, [], passthrough=True)
+    assert flagged.dataframe["needs_human_review"].tolist() == [True]
+    assert plain.dataframe["needs_human_review"].tolist() == [False]
+    assert [(a.status, a.cause) for a in flagged.outcome(0).advisories if a.check == "augmenter_unlocated"] == [
+        ("failed", "1 augmenter value(s) not found in the text; labels: first_name")
+    ]
+    assert not [a for a in plain.outcome(0).advisories if a.check == "augmenter_unlocated"]
+    assert flagged.outcome(0).qualification == plain.outcome(0).qualification
 
 
 def test_a_passthrough_row_with_an_unlocated_augmenter_value_needs_review() -> None:

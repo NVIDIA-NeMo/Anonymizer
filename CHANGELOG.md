@@ -930,7 +930,9 @@ normalization, and labels the augmenter made up, are validated under both. The s
 **An augmenter value that cannot be found in the text is reported, not dropped silently.** A row from the built-in
 detector whose augmenter proposed a value that no locating rule found (and that is not a detector value) keeps its
 outcome and gains the advisory `augmenter_unlocated` (Replace, every strategy) or `needs_human_review=True` with the
-same advisory (Rewrite, passthrough rows included). The cause gives the count and labels, never the values.
+same advisory (Rewrite, passthrough rows included). The cause gives the count and the configured labels, counting a
+label the model made up as "other" without naming it, and never the values. A custom `rewrite_runner` that overrides
+`run()` gets only the review flag, no advisory.
 - What to do: review flagged rows; the value may remain in the output.
 - Changed in: MA.
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from itertools import repeat
@@ -21,6 +21,7 @@ from typing import Any, NewType, cast
 
 import pandas as pd
 
+from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.engine.cells import to_python
 from anonymizer.engine.constants import (
     COL_AUGMENTED_ENTITIES,
@@ -67,20 +68,26 @@ RecordId = NewType("RecordId", str)
 @dataclass(frozen=True)
 class UnlocatedCount:
     """The augmenter pairs of one row that no tier located and no seed observation knows (``Placement.unlocated``):
-    how many, and their labels in order. Value-free: it never holds a value, so it can name the row's advisory."""
+    how many, the configured labels among theirs (in their configured spelling, in order) and how many distinct other
+    labels (a label the model invented in permissive mode). It holds no value and no string the model wrote, so it can
+    name the row's advisory."""
 
     pairs: int
     labels: tuple[str, ...]
+    other: int = 0
 
     @property
     def cause(self) -> str:
-        """The advisory's cause: the count and the labels, never the values."""
-        return f"{self.pairs} augmenter value(s) not found in the text; labels: {', '.join(self.labels)}"
+        """The advisory's cause: the count, the configured labels and the count of other labels."""
+        named = ", ".join(self.labels) or "none configured"
+        rest = f"; {self.other} other" if self.other else ""
+        return f"{self.pairs} augmenter value(s) not found in the text; labels: {named}{rest}"
 
     @classmethod
-    def of(cls, cell: object) -> UnlocatedCount | None:
-        """The count in an ``_augmented_entities`` cell; ``None`` when no pair is unlocated or the cell is missing
-        or malformed (no augmenter ran: a custom detector, or no model labels)."""
+    def of(cls, cell: object, configured: Sequence[str] = ()) -> UnlocatedCount | None:
+        """The count in an ``_augmented_entities`` cell, naming a label only when it is one of ``configured`` (by
+        label key, in the configured spelling); ``None`` when no pair is unlocated or the cell is missing or malformed
+        (no augmenter ran: a custom detector, or no model labels)."""
         if _absent(cell):
             return None
         try:
@@ -88,8 +95,13 @@ class UnlocatedCount:
             placed = PlacedProposals.model_validate(payload)
         except (ValueError, TypeError):
             return None
-        labels = [p.label for p in placed.entities if p.placement is Placement.unlocated]
-        return cls(len(labels), tuple(dict.fromkeys(labels))) if labels else None
+        keys = [normalize_entity_label(p.label) for p in placed.entities if p.placement is Placement.unlocated]
+        if not keys:
+            return None
+        spelling = {normalize_entity_label(label): label for label in reversed(configured)}
+        named = tuple(dict.fromkeys(spelling[k] for k in keys if k in spelling))
+        other = len({k for k in keys if k not in spelling})
+        return cls(len(keys), named, other)
 
 
 AUGMENTER_UNLOCATED = "augmenter_unlocated"
@@ -205,17 +217,18 @@ def normalize_row(
     latent: object,
     repeats: RepeatHandling,
     augmented: object = None,
+    configured: Sequence[str] = (),
 ) -> RowNormalization:
     """Parse one returned row (``raw`` entities, ``listed`` by-value view, ``latent`` cell), collapse its spans, check
     the span contract and compute its view's extra pairs; ``augmented`` is its ``_augmented_entities`` cell, read for
-    the ``UnlocatedCount`` only. The one builder of ``RowNormalization``.
+    the ``UnlocatedCount`` only, naming the ``configured`` labels. The one builder of ``RowNormalization``.
 
     Every value the detector reported (its spans' values, collapsed spans included, and its pairs) must lie inside a
     kept span wherever it occurs, unless ``repeats`` is ``"release"``. A span that breaks the contract fails the row
     with its own reason first, so a row is checked for missed repeats only when its spans are sound.
     """
     found = _latent(latent)
-    unlocated = UnlocatedCount.of(augmented)
+    unlocated = UnlocatedCount.of(augmented, configured)
     try:  # the parse Replace applies, so a malformed payload fails its record in every mode
         entities = EntitiesSchema.from_raw(raw, strict=True)
     except ValueError:
@@ -283,17 +296,21 @@ def _reported(
 
 
 def normalize_rows(
-    frame: pd.DataFrame, datums: Iterable[Datum], record_ids: Iterable[RecordId], repeats: RepeatHandling
+    frame: pd.DataFrame,
+    datums: Iterable[Datum],
+    record_ids: Iterable[RecordId],
+    repeats: RepeatHandling,
+    configured: Sequence[str] = (),
 ) -> list[RowNormalization]:
     """``normalize_row`` over each row of a returned detection ``frame``, owned by ``datums`` and named by
-    ``record_ids``."""
+    ``record_ids``; ``configured`` are the detection's effective labels (``DetectionFrame.labels``)."""
     n = len(frame)
     raw_entities = frame.get(COL_FINAL_ENTITIES, repeat({}, n))
     by_value = frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n))
     latent = frame.get(COL_LATENT_ENTITIES, repeat(None, n))
     augmented = frame.get(COL_AUGMENTED_ENTITIES, repeat(None, n))
     return [
-        normalize_row(datum, record_id, raw, listed, cell, repeats, placed)
+        normalize_row(datum, record_id, raw, listed, cell, repeats, placed, configured)
         for datum, record_id, raw, listed, cell, placed in zip(
             datums, record_ids, raw_entities, by_value, latent, augmented
         )
@@ -340,7 +357,7 @@ def detect_step(
         record_ids = [ids[position] for position in positions]
         _check_carried_ids(result.dataframe, record_ids)
         surviving = [target[position] for position in positions]
-        found = normalize_rows(result.dataframe, surviving, record_ids, repeats)
+        found = normalize_rows(result.dataframe, surviving, record_ids, repeats, result.labels)
         rebuilt = {i: set(row.covered) for i, row in enumerate(found) if row.rebuilt}  # row -> the entities it loses
         extras = {i: row.extra_values for i, row in enumerate(found)}
         # Later steps read the by-value column for every returned row, so it is added even when no row is rebuilt.
