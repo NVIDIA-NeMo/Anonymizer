@@ -44,13 +44,15 @@ def _e(text: str, value: str, label: str) -> dict[str, Any]:
     return {"value": value, "label": label, "start_position": start, "end_position": start + len(value)}
 
 
-def _source() -> pd.DataFrame:
-    return pd.DataFrame({COL_TEXT: list(TEXTS), RECORD_ID_COLUMN: [f"r{i}" for i in range(len(TEXTS))]})
+def _source(texts: tuple[str, ...] = TEXTS) -> pd.DataFrame:
+    return pd.DataFrame({COL_TEXT: list(texts), RECORD_ID_COLUMN: [f"r{i}" for i in range(len(texts))]})
 
 
-def _run(detect: Callable[[pd.DataFrame], DetectionFrame]) -> tuple[ProtectionResult, tuple, list[tuple[Any, Any]]]:
+def _run(
+    detect: Callable[[pd.DataFrame], DetectionFrame], texts: tuple[str, ...] = TEXTS
+) -> tuple[ProtectionResult, tuple, list[tuple[Any, Any]]]:
     """``detect`` through the detect step and a consumer that reads both ports; returns what the consumer saw."""
-    source = _source()
+    source = _source(texts)
     scope = GraphScope()
     targets = tuple(scope.datum(t) for t in source[COL_TEXT])
     seen: list[tuple[Any, Any]] = []
@@ -118,6 +120,24 @@ def test_reordered_rows_attach_to_own_target() -> None:
     assert first is not None and first.reported == (("Bob", ("first_name",)),)
     assert second is not None and second.reported == ()
     assert third is None
+
+
+def _custom(*rows: DetectorRow) -> Callable[[pd.DataFrame], DetectionFrame]:
+    return lambda df: render_detector_result(df, DetectorResult(rows=rows))
+
+
+def test_reported_value_absent_from_text_is_answered() -> None:
+    r, targets, _ = _run(_custom(DetectorRow("r0", extra_values=(("Bob", "first_name"),))), texts=("Alice",))
+    assert r.value(targets[0], "evidence") == DetectionEvidence(
+        reported=(("Bob", ("first_name",)),), status=EvidenceStatus.ANSWERED
+    )
+
+
+def test_reported_value_in_text_is_answered() -> None:
+    r, targets, _ = _run(_custom(DetectorRow("r0", extra_values=(("Alice", "first_name"),))), texts=("Alice",))
+    assert r.value(targets[0], "evidence") == DetectionEvidence(
+        reported=(("Alice", ("first_name",)),), status=EvidenceStatus.ANSWERED
+    )
 
 
 def test_missing_required_evidence_is_not_empty_success() -> None:
