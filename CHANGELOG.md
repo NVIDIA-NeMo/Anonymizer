@@ -782,7 +782,9 @@ name. `dataframe` and `trace_dataframe` now keep the input's index labels and na
 through `evaluate()`. A failed record's label is absent, so a default-index input whose second row fails returns
 `[0, 2]`. `outcome(row)`, `replacement_map(row)`, `leftovers(row)` and `display_record(index)` still take a row
 position, not an index label.
-- What to do: drop any `reset_index` or `set_axis` you added to realign results with the input; join on the index.
+- What to do: drop any `reset_index` or `set_axis` you added to realign results with the input. Join on the index
+  only when its labels are unique; with repeated labels, set `AnonymizerInput.id_column` and join on that column,
+  which `dataframe` keeps (in-memory records keep their `id` column).
 
 **Rewrite no longer releases a replaced value followed by an accent and a joiner.** A value marked for replacement
 that the response kept with a combining accent and then a zero-width joiner after it (for example `Jose`, U+0301,
