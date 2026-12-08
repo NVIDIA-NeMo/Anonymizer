@@ -668,3 +668,13 @@ def _literal(value: str, text: str) -> bool:
 )
 def test_literal_filter_keeps_whole_word_literals(value: str, text: str, literal: bool) -> None:
     assert _literal(value, text) is literal
+
+
+def test_case_variants_of_one_candidate_dedupe_to_one() -> None:
+    from anonymizer.engine.evaluation.entity_coverage_judge import _deduplicate_candidate_values
+
+    candidates: list[dict[str, object]] = [
+        {"value": "Alice", "label": "first_name"},
+        {"value": "alice ", "label": "first_name"},
+    ]
+    assert _deduplicate_candidate_values(candidates) == [candidates[0]]

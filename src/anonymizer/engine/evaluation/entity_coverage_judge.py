@@ -450,12 +450,13 @@ def _filter_nonliteral_entities(
 
 
 def _deduplicate_candidate_values(candidates: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Keep the first judge candidate for each ``MatchMode.CASELESS`` key."""
+    """Keep the first judge candidate for each casefolded ``MatchMode.CASELESS`` key, which is ``value_key``
+    (``tests/test_folds.py`` checks it), so "Alice" and "alice" are one candidate."""
     rule = matcher(MatchMode.CASELESS)
     deduplicated: list[dict[str, object]] = []
     seen: set[str] = set()
     for candidate in candidates:
-        key = rule.key(str(candidate.get("value", "")))
+        key = rule.key(str(candidate.get("value", ""))).casefold()
         if not key or key in seen:
             continue
         seen.add(key)
