@@ -134,6 +134,30 @@ def test_original_value_leak_counts_folded_variants_as_the_matcher_does(value: s
     assert _output_contains_original_value(output, value)
 
 
+@pytest.mark.xfail(strict=True, reason="the leak count folds the output once per entity")
+def test_original_value_leak_folds_the_output_once_per_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The leak count normalizes a row's output once, however many entities it checks."""
+    from anonymizer.engine import value_matching
+    from anonymizer.engine.constants import COL_REWRITTEN_TEXT
+    from anonymizer.measurement.metrics.rewrite import _original_value_leak_record_fields
+
+    output = "Alice met Bob and Carol in Paris; José stayed."
+    calls: list[str] = []
+    views = value_matching._Pipeline.views
+
+    def counted(self: Any, text: str) -> Any:
+        calls.append(text)
+        return views(self, text)
+
+    monkeypatch.setattr(value_matching._Pipeline, "views", counted)
+    entities = [{"value": v, "label": "first_name"} for v in ("Alice", "Bob", "Carol", "Dana", "Jose", "alice")]
+    record = _original_value_leak_record_fields(
+        {COL_REWRITTEN_TEXT: output}, columns={COL_REWRITTEN_TEXT}, final_entities=entities
+    )
+    assert calls.count(output) == 1
+    assert record["original_value_leak_source_entity_occurrence_count"] == 5
+
+
 def test_original_value_leak_ignores_a_value_continued_by_a_combining_mark() -> None:
     """A vowel sign after "राम" continues the word "रामायण", so the name is not in the output."""
     assert not _output_contains_original_value("ने रामायण पढ़ी।", "राम")
