@@ -47,11 +47,10 @@ def _original_value_leak_record_fields(
             "original_value_leak_source_entity_occurrence_label_counts": {},
         }
     output_text = str(row.get(output_column, ""))
-    leaked = [
-        entity
-        for entity in final_entities
-        if entity.get("value") and _output_contains_original_value(output_text, str(entity.get("value")))
-    ]
+    leaking = _values_in_output(
+        output_text, {str(entity.get("value")) for entity in final_entities if entity.get("value")}
+    )
+    leaked = [entity for entity in final_entities if entity.get("value") and str(entity.get("value")) in leaking]
     return {
         # v2 names make the two cardinalities explicit. Label counts are source
         # occurrence counts, so repeated spans remain visible.
@@ -64,19 +63,32 @@ def _original_value_leak_record_fields(
 
 
 def _output_contains_original_value(output_text: str, value: str) -> bool:
-    """Whether ``value`` occurs in ``output_text`` as a whole word under the matcher's ``MatchMode.FOLDED`` rule.
+    """Whether ``value`` occurs in ``output_text`` (``_values_in_output`` for one value)."""
+    return value in _values_in_output(output_text, {value})
+
+
+def _values_in_output(output_text: str, values: set[str]) -> set[str]:
+    """The ``values`` that occur in ``output_text`` as whole words under the matcher's ``MatchMode.FOLDED`` rule.
 
     The leak count is an audit, so it uses the rule the matching contract (``engine/value_matching.py``) gives to
     audits and advisories, as ``AnonymizerResult.leftovers()`` does: case, accents and invisible format characters are
-    folded. A value the matcher cannot judge (a one-character key in an unspaced script) counts when it occurs at all.
+    folded. The output is folded once and every judged value matched in one call. A value the matcher cannot judge (a
+    one-character key in an unspaced script) counts when it occurs at all.
     """
     from anonymizer.engine.value_matching import MatchMode, matcher
 
     rule = matcher(MatchMode.FOLDED)
-    if not rule.judges(value):
-        return bool(value) and value in output_text
-    found = rule.match([value], "", output_text).get(rule.key(value))
-    return found is not None and bool(found.output)
+    judged = {value for value in values if value and rule.judges(value)}
+    found = rule.match(judged, "", output_text) if judged else {}
+    present: set[str] = set()
+    for value in values:
+        if value in judged:
+            hit = found.get(rule.key(value))
+            if hit is not None and hit.output:
+                present.add(value)
+        elif value and value in output_text:
+            present.add(value)
+    return present
 
 
 def _output_text_column(columns: set[str]) -> str | None:

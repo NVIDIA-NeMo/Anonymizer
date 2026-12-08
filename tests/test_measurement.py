@@ -134,7 +134,6 @@ def test_original_value_leak_counts_folded_variants_as_the_matcher_does(value: s
     assert _output_contains_original_value(output, value)
 
 
-@pytest.mark.xfail(strict=True, reason="the leak count folds the output once per entity")
 def test_original_value_leak_folds_the_output_once_per_row(monkeypatch: pytest.MonkeyPatch) -> None:
     """The leak count normalizes a row's output once, however many entities it checks."""
     from anonymizer.engine import value_matching
