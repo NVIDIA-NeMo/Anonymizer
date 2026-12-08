@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from itertools import islice
-from typing import Any, Literal, NamedTuple, SupportsIndex, cast, overload
+from typing import Any, Literal, NamedTuple, SupportsIndex, TypeAlias, cast, overload
 
 from anonymizer.engine.graph_core import kernel as k
 from anonymizer.engine.graph_core.authoring import (
@@ -529,6 +529,21 @@ class TargetOutcome:
         return self.reasons[-1].code if self.reasons else ""
 
 
+# The count shapes on InspectionSummary: plain tuples of (key, value) pairs sorted by key; the aliases name the key.
+TerminalCounts: TypeAlias = tuple[tuple[str, int], ...]
+"""Targets per terminal (``success``, ``failed``, ``cancelled``, ``blocked``)."""
+QualificationCounts: TypeAlias = tuple[tuple[str, int], ...]
+"""Targets per qualification (``met``, ``not_met``, ``not_assessed``)."""
+ReasonCounts: TypeAlias = tuple[tuple[str, int], ...]
+"""Targets per last reason code."""
+ObservedCounts: TypeAlias = tuple[tuple[str, Count], ...]
+"""Observed counts per accounting line: ``binding``, ``correction``, ``retry``, ``total``, ``requests``."""
+IterationCounts: TypeAlias = tuple[tuple[str, int], ...]
+"""Targets per ``"<repair>=<last iteration reached>"``, for each Repair a target entered."""
+ExhaustedCounts: TypeAlias = tuple[tuple[str, int], ...]
+"""Targets per Repair name whose every allowed repair the target used."""
+
+
 @dataclass(frozen=True)
 class InspectionSummary:
     """Bounded, content-free summary: structure, counts and reason codes only."""
@@ -536,15 +551,15 @@ class InspectionSummary:
     operations: tuple[str, ...]
     targets: int
     planned_requests: Count
-    terminals: tuple[tuple[str, int], ...] | None = None
-    qualifications: tuple[tuple[str, int], ...] | None = None
-    reasons: tuple[tuple[str, int], ...] = ()
-    observed: tuple[tuple[str, Count], ...] = ()
+    terminals: TerminalCounts | None = None
+    qualifications: QualificationCounts | None = None
+    reasons: ReasonCounts = ()
+    observed: ObservedCounts = ()
     protected: int | None = None
     consistent: bool | None = None
     budget: str | None = None  # exceeded | within | unknown: observed requests against planned_requests
-    iterations: tuple[tuple[str, int], ...] = ()  # targets per "<repair>=<last iteration reached>"
-    exhausted: tuple[tuple[str, int], ...] = ()  # targets per Repair that used every allowed repair
+    iterations: IterationCounts = ()
+    exhausted: ExhaustedCounts = ()
 
     def render(self) -> str:
         ops = ", ".join(name[:64] for name in self.operations)
