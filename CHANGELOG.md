@@ -607,19 +607,19 @@ its input only through unique record IDs. Equal row counts or equal text are no 
 candidate, in an earlier run or earlier in the same workflow, does not mark a changed candidate `met`. A required
 check answered by such a verdict reports `stale_assessment`, and the target is `not_met` and withheld; an advisory
 check reports `could_not_assess` with cause `stale_assessment`. The next entry states which verdicts count.
-- What to do: see the next entry; verifiers now make their verdicts with `assess`.
+- What to do: see the next entry; verifiers make their verdicts with `assess`.
 - Changed in: #462.
 
 **A graph SDK verifier reads `assess` and returns what it makes.** Every verifier declares the input
-`"assess": "assessor"` (the default inputs of `Operation.verifier` are now `{"text": "text", "assess": "assessor"}`)
+`"assess": "assessor"` (the default inputs of `Operation.verifier` are `{"text": "text", "assess": "assessor"}`)
 and returns `assess(satisfied, reason)`. A verifier without that input is rejected when its `Operation` is built,
 with `verifier_ports`; so is any other operation that reads `assess`, and an output named `assess` raises
 `seed_output_reserved`. The `target` seed is no longer issued per run: it is the graph's datum again.
 
-A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` now means the verdict was
+A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` means the verdict was
 not made by that `assess`: kept from an earlier run, made by another verifier, returned for another check on the same
-candidate (which used to count), or built directly with `Assessment(...)`. A verdict made by the call's `assess` now
-counts after a copy, a pickle round trip or a trip through a process-pool worker, where it used to be stale. `assess`
+candidate, or built directly with `Assessment(...)`. A verdict made by the call's `assess`
+counts after a copy, a pickle round trip or a trip through a process-pool worker. `assess`
 holds a reference to its target, not the target's text.
 
 `Anonymizer.evaluate()` reports the same advisories as before; the graph run now decides whether each judge's verdict
@@ -627,8 +627,8 @@ counts.
 
 `assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
 `TypeError`, so the verifier call fails with `raised` and that message.
-- What to do: in each custom verifier, replace the `"target": "datum"` input with `"assess": "assessor"` (or add it)
-  and return `assess(ok, reason)` instead of `Assessment(ok, target, reason)`. A phase-scoped verifier receives a
+- What to do: in each custom verifier, declare the `"assess": "assessor"` input and return `assess(ok, reason)`.
+  A phase-scoped verifier receives a
   tuple and returns `[a(ok) for a, ok in zip(assess, oks)]`. To call a verifier function outside a run, pass
   `Assessor(target)`. Pass `bool(...)` to `assess` when the verdict comes from numpy or pandas.
 - Changed in: #469.
