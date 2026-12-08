@@ -623,8 +623,7 @@ candidate, or built directly with `Assessment(...)`. A verdict made by the call'
 counts after a copy, a pickle round trip or a trip through a process-pool worker. `assess`
 holds a reference to its target, not the target's text.
 
-`Anonymizer.evaluate()` reports the same advisories as before; the graph run decides whether each judge's verdict
-counts.
+In `Anonymizer.evaluate()`, the graph run decides whether each judge's verdict counts.
 
 `assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
 `TypeError`, so the verifier call fails with `raised` and that message.
