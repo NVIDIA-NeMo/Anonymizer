@@ -18,11 +18,10 @@ from anonymizer.folds import value_key
 _SRC = Path(anonymizer.__file__).parent
 
 # ``.casefold()`` calls allowed outside ``folds.py``, per file: the matching pipeline's casefolded view and needle,
-# the coverage judge's tokenizer and its candidate dedupe (a casefolded ``CASELESS`` key, equal to ``value_key``),
-# the placeholder parser and the detector-span check.
+# the coverage judge's tokenizer, the placeholder parser and the detector-span check.
 _ALLOWED_CASEFOLDS = {
     "engine/value_matching.py": 2,
-    "engine/evaluation/entity_coverage_judge.py": 2,
+    "engine/evaluation/entity_coverage_judge.py": 1,
     "engine/replace/llm_replace_workflow.py": 4,
     "engine/detection/backend.py": 2,
 }

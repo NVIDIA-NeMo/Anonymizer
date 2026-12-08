@@ -37,6 +37,7 @@ from anonymizer.engine.row_partitioning import (
 )
 from anonymizer.engine.schemas import EntitiesByValueSchema
 from anonymizer.engine.value_matching import MatchMode, matcher
+from anonymizer.folds import value_key
 
 logger = logging.getLogger("anonymizer.evaluation.entity_coverage_judge")
 
@@ -450,13 +451,12 @@ def _filter_nonliteral_entities(
 
 
 def _deduplicate_candidate_values(candidates: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Keep the first judge candidate for each casefolded ``MatchMode.CASELESS`` key, which is ``value_key``
+    """Keep the first judge candidate for each ``value_key``, the fold ``MatchMode.CASELESS`` searches under
     (``tests/test_folds.py`` checks it), so "Alice" and "alice" are one candidate."""
-    rule = matcher(MatchMode.CASELESS)
     deduplicated: list[dict[str, object]] = []
     seen: set[str] = set()
     for candidate in candidates:
-        key = rule.key(str(candidate.get("value", ""))).casefold()
+        key = value_key(str(candidate.get("value", "")))
         if not key or key in seen:
             continue
         seen.add(key)
