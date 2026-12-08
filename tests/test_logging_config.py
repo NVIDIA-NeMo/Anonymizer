@@ -85,3 +85,11 @@ def test_echoed_input_filter_keeps_the_record_and_replaces_only_the_input() -> N
     assert "secret" not in text
     assert "Any wording: 1 validation error [type=missing, input_value=<omitted>, input_type=dict] tail" in text
     assert "input_value=<omitted>, input_type=str" in text
+
+
+def test_echoed_input_filter_replaces_an_input_that_contains_the_input_type_marker() -> None:
+    message = "x [type=missing, input_value={'a': 'SECRET1, input_type=str] SECRETTAIL'}, input_type=dict] tail"
+    record = logging.LogRecord("data_designer.x", logging.WARNING, __file__, 1, message, None, None)
+
+    _EchoedInputFilter().filter(record)
+    assert record.getMessage() == "x [type=missing, input_value=<omitted>, input_type=dict] tail"

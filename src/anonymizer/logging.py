@@ -25,8 +25,9 @@ _DEFAULT_NOISY_LOGGERS = [
 
 # pydantic prints the rejected input as ``input_value=<repr>, input_type=<type>`` in a ValidationError's text, and
 # DataDesigner puts that text in its warnings, so a model reply's entity values reach the log. The pattern keys on
-# pydantic's field names, not on DataDesigner's sentence; with no ``input_type`` after it, the rest of the line goes.
-_ECHOED_INPUT = re.compile(r"input_value=.*?(?=, input_type=)|input_value=[^\n]*")
+# pydantic's field names, not on DataDesigner's sentence, and runs to the last ``, input_type=`` on the line (the
+# input's repr may contain that text); with none after it, the rest of the line goes.
+_ECHOED_INPUT = re.compile(r"input_value=[^\n]*(?=, input_type=)|input_value=[^\n]*")
 _ECHOED_INPUT_MARKER = "input_value=<omitted>"
 
 
