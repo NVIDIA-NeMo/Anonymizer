@@ -9,7 +9,8 @@ Text-matching rules in the package, one place each:
   Rewrite leftover checks, ``unspanned_value``, repeat spans) and for finding a substitute where Replace inserted it
   (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
   measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
-  ``normalized``).
+  ``normalized``). ``MatchMode.NARROW`` for locating an augmenter value that ``EXACT`` misses by normalization form or
+  kind of space.
 - Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
   ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
@@ -60,6 +61,11 @@ class MatchMode(StrEnum):
     Its normalization is ``anonymizer.folds.value_key`` up to case (``test_folds`` checks it); it is the literal test
     for the coverage judge's candidates.
 
+    ``NARROW``: the value with its case, NFC and whitespace runs collapsed on both sides, whole words; nothing else
+    folds (no marks stripped, no compatibility forms, no invisible characters dropped). For locating an augmenter value
+    that ``EXACT`` misses only by normalization form or by the kind of space ("Lê" in NFD text, U+202F against a
+    space). A zero-width space inside a value's spelling is not dropped, so "AnaLee" does not match "Ana\u200bLee".
+
     ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, the measured leak count
     (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
     step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
@@ -68,6 +74,7 @@ class MatchMode(StrEnum):
     EXACT = "exact"
     FOLDED = "folded"
     CASELESS = "caseless"
+    NARROW = "narrow"
 
 
 MatchKey = NewType("MatchKey", str)
@@ -252,7 +259,9 @@ def format_cause(leftovers: Iterable[Leftover]) -> str:
 # ``test_ascii_views_agree_with_the_aligned_steps`` checks over every ASCII character, so a step that changes
 # ASCII text fails that test until the shortcut accounts for it.
 
-_Chars = list[tuple[str, int]]  # each character with the index of its source character
+# Each character with the first and last index of the source characters it came from (the same index unless a step
+# composes several source characters into one, as ``_Nfc`` does).
+_Chars = list[tuple[str, int, int]]
 
 # Three kinds of value that are all ``int`` or ``str`` at runtime and must not be mixed up. ``ty`` rejects one where
 # another is expected; arithmetic gives a plain ``int`` back, so a computed index is wrapped where it is meant.
@@ -280,7 +289,7 @@ class _Nfkd:
 
     @staticmethod
     def aligned(chars: _Chars) -> _Chars:
-        out = [(d, i) for c, i in chars for d in (unicodedata.normalize("NFKD", c) if not c.isascii() else c)]
+        out = [(d, i, j) for c, i, j in chars for d in (unicodedata.normalize("NFKD", c) if not c.isascii() else c)]
         start = 0
         while start < len(out):
             if not unicodedata.combining(out[start][0]):
@@ -294,6 +303,48 @@ class _Nfkd:
         return out
 
 
+class _Nfc:
+    """NFC (the identity on ASCII), for ``NARROW``. Aligned: per run of a starter and the characters that can compose
+    with it (``_COMPOSES_BACK``), composed on its own, which is what NFC does to the whole
+    string. A run that NFC leaves unchanged keeps its indexes; otherwise every character it composes
+    to spans the whole run, so a span starts on the run's first source character and ends after its last
+    mark."""
+
+    @staticmethod
+    def text(text: str) -> str:
+        return text if text.isascii() else unicodedata.normalize("NFC", text)
+
+    @staticmethod
+    def aligned(chars: _Chars) -> _Chars:
+        out: _Chars = []
+        run: _Chars = []
+
+        def flush() -> None:
+            if not run:
+                return
+            spelled = "".join(c for c, _, _ in run)
+            composed = unicodedata.normalize("NFC", spelled)
+            if composed == spelled:
+                out.extend((c, i, j) for c, (_, i, j) in zip(composed, run, strict=True))
+            else:
+                first, last = run[0][1], max(j for _, _, j in run)
+                out.extend((c, first, last) for c in composed)
+            run.clear()
+
+        for char in chars:
+            c = char[0]
+            if not run or not (unicodedata.combining(c) or _COMPOSES_BACK.match(c)):
+                flush()
+            run.append(char)
+        flush()
+        return out
+
+
+# Characters that can compose with the one before them (NFC_Quick_Check=Maybe): combining marks, Hangul vowel and
+# trailing jamo, and the starters that close some Indic two-part vowels.
+_COMPOSES_BACK = regex.compile(r"\p{NFC_Quick_Check=Maybe}")
+
+
 class _DropIgnorables:
     """Drop invisible format characters (Unicode default-ignorable code points, as NFKC_Casefold does: soft hyphen,
     zero-width space, word joiner, bidi marks and isolates, BOM), so "An\u00ada" folds to "Ana". The zero-width joiner
@@ -305,7 +356,7 @@ class _DropIgnorables:
 
     @staticmethod
     def aligned(chars: _Chars) -> _Chars:
-        return [(c, i) for c, i in chars if c.isascii() or _IGNORABLE.match(c) is None]
+        return [(c, i, j) for c, i, j in chars if c.isascii() or _IGNORABLE.match(c) is None]
 
 
 _IGNORABLE = regex.compile(r"[\p{Default_Ignorable_Code_Point}--[\u200c\u200d]]", regex.V1)
@@ -320,7 +371,7 @@ class _StripMarks:
 
     @staticmethod
     def aligned(chars: _Chars) -> _Chars:
-        return [(c, i) for c, i in chars if c.isascii() or unicodedata.category(c) != "Mn"]
+        return [(c, i, j) for c, i, j in chars if c.isascii() or unicodedata.category(c) != "Mn"]
 
 
 class _CollapseWhitespace:
@@ -334,20 +385,20 @@ class _CollapseWhitespace:
     def aligned(chars: _Chars) -> _Chars:
         out: _Chars = []
         pending = False
-        for c, i in chars:
+        for c, i, j in chars:
             if c.isspace():
                 pending = bool(out)
             else:
                 if pending:
-                    out.append((" ", i))
+                    out.append((" ", i, i))
                     pending = False
-                out.append((c, i))
+                out.append((c, i, j))
         return out
 
 
 def _casefold(chars: _Chars) -> _Chars:
     """``str.casefold`` per character; an expansion ("ß" to "ss") keeps the one source index."""
-    return [(f, i) for c, i in chars for f in (c.casefold() if not c.isascii() else c.lower())]
+    return [(f, i, j) for c, i, j in chars for f in (c.casefold() if not c.isascii() else c.lower())]
 
 
 # Characters that continue the cluster before them, so a match never starts on one or ends before one: combining
@@ -429,6 +480,8 @@ class _View:
     origin: Sequence[_SourceIndex]
     source: str
     breaks: bool = False  # a ``_BREAKS`` character was dropped, so ``_word_edges_at_breaks`` can apply
+    # The last source index of each character, where a step composed several into one (``_Nfc``); else ``origin``.
+    origin_end: Sequence[_SourceIndex] | None = None
 
     @classmethod
     def identity(cls, text: str) -> _View:
@@ -438,7 +491,10 @@ class _View:
     @classmethod
     def aligned(cls, chars: _Chars, source: str, breaks: bool) -> _View:
         """The view an aligned step list spells, each character carrying its source index."""
-        return cls("".join(c for c, _ in chars), cast("list[_SourceIndex]", [i for _, i in chars]), source, breaks)
+        text = "".join(c for c, _, _ in chars)
+        origin = cast("list[_SourceIndex]", [i for _, i, _ in chars])
+        ends = cast("list[_SourceIndex]", [j for _, _, j in chars])
+        return cls(text, origin, source, breaks, None if ends == origin else ends)
 
     def candidates(self, needle: str) -> Iterator[_ViewIndex]:
         """Every start of ``needle`` in the view (``occurrences``), before any edge check."""
@@ -455,7 +511,8 @@ class _View:
     def source_span(self, start: _ViewIndex, end: _ViewIndex) -> Span:
         """The source span ``self.text[start:end]`` came from."""
         covered = self.origin[start:end]  # canonical reordering can move marks across sources
-        return Span(min(covered), max(covered) + 1)
+        ends = covered if self.origin_end is None else self.origin_end[start:end]
+        return Span(min(covered), max(ends) + 1)
 
 
 class _Views(NamedTuple):
@@ -517,7 +574,7 @@ class _Pipeline:
             if not self.fold_case:
                 return _Views(cased, cased)
             return _Views(cased, _View(cased.text.lower(), cased.origin, text))
-        chars: _Chars = list(zip(text, range(len(text))))
+        chars: _Chars = [(c, i, i) for i, c in enumerate(text)]
         for step in self.normalizers:
             chars = step.aligned(chars)
         breaks = any(c in _BREAKS for c in text) and any(isinstance(s, _DropIgnorables) for s in self.normalizers)
@@ -553,6 +610,8 @@ def _pipeline(mode: MatchMode) -> _Pipeline:
             return _Pipeline(normalizers=steps, fold_case=True)
         case MatchMode.CASELESS:
             return _Pipeline(normalizers=(_CollapseWhitespace(),), fold_case=True)
+        case MatchMode.NARROW:
+            return _Pipeline(normalizers=(_Nfc(), _CollapseWhitespace()), fold_case=False)
         case _:
             assert_never(mode)
 
