@@ -191,6 +191,28 @@ def test_accessors_expose_producer() -> None:
     assert result.producer(a, "source") is None
 
 
+def _two_note_writers() -> tuple[Any, Any]:
+    """Two operations that each write the non-default output ``note`` beside a pass-through of ``text``."""
+    g, (a,) = graph("x")
+    first = Operation("first", lambda text: {"text": text, "note": "one"}, outputs={"text": "text", "note": "text"})
+    second = Operation("second", lambda text: {"text": text, "note": "two"}, outputs={"text": "text", "note": "text"})
+    return protect(prepare(g, Workflow("w", (first, second)))), a
+
+
+def test_accessors_take_io_by_keyword() -> None:
+    result, a = _two_note_writers()
+    assert result.value(a, io="note") == "two"
+    assert result.value(a, io="note", producer="first") == "one"
+    assert result.producer(a, io="note") == "second"
+
+
+@pytest.mark.parametrize("accessor", ["value", "producer"])
+def test_accessors_reject_the_old_port_keyword(accessor: str) -> None:
+    result, a = _two_note_writers()
+    with pytest.raises(TypeError):
+        getattr(result, accessor)(a, port="note")
+
+
 def test_sequence_accessors_unchanged() -> None:
     rec = Recorder()
     g, (a,) = graph(f"{NAME}")
