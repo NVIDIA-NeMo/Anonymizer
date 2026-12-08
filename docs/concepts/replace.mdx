@@ -301,7 +301,7 @@ detected span that contains one of its matches, or `-` (`e-`) when no detected s
 in the source, `d` those inside a detected span, and `o` its occurrences in the replaced text. It holds no record
 text. To see which value an entry names and where it occurs, `result.leftovers(row)` returns one `Leftover` for
 every detected value, in the order `cause` uses (`cause` lists only those over the bound), with its `position`, `value`, `key`, `label`, `span`, `in_source`, `undetected_spans` and
-`output_spans`; unlike `cause`, it returns record text. `key` is the value's identity under the folded match `leftovers()` uses. It keeps case, so "Alice" and "alice" are separate entries; values with the same key are counted as one, for example "José" and "Jose", or " Alice " and "Alice". Its text depends on the match mode and is not stable across modes or releases. For example:
+`output_spans`; unlike `cause`, it returns record text. Both types can be imported for annotations: `from anonymizer import Leftover, MatchKey`. `key` is the value's identity under the folded match `leftovers()` uses. It keeps case, so "Alice" and "alice" are separate entries; values with the same key are counted as one, for example "José" and "Jose", or " Alice " and "Alice". Its text depends on the match mode and is not stable across modes or releases. For example:
 
 ```python
 [(x.position, x.value, x.output_spans) for x in result.leftovers(0)]

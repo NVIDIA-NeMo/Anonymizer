@@ -810,7 +810,12 @@ def test_leftover_key_type_has_a_public_name_and_is_documented() -> None:
     import typing
     from pathlib import Path
 
-    from anonymizer.engine.value_matching import Leftover, MatchKey
+    import anonymizer
+    from anonymizer import Leftover, MatchKey
+    from anonymizer.engine import value_matching as engine_matching
+
+    assert {"Leftover", "MatchKey"} <= set(anonymizer.__all__)
+    assert Leftover is engine_matching.Leftover and MatchKey is engine_matching.MatchKey
 
     assert typing.get_type_hints(Leftover)["key"] is MatchKey
     fields = [field.name for field in dataclasses.fields(Leftover)]

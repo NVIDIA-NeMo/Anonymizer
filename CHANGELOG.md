@@ -835,12 +835,12 @@ These are additions and break nothing.
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
-- `Leftover.key` and its type `MatchKey` (`anonymizer.engine.value_matching`, where `Leftover` is defined; neither is
-  exported from `anonymizer`). `key` is the value's identity under the match mode that produced the `Leftover`, and
-  values with the same key are counted as one. It keeps case: in the folded mode `leftovers()` uses, "Alice" and
-  "alice" are separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and is not stable
-  across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by keyword, so the
-  field's position (third, after `value`) breaks no caller (#478).
+- `Leftover`, the type `result.leftovers(row)` returns, and `MatchKey`, the type of its new `key` field, both exported
+  from `anonymizer`. `key` is the value's identity under the match mode that produced the `Leftover`, and values with
+  the same key are counted as one. It keeps case: in the folded mode `leftovers()` uses, "Alice" and "alice" are
+  separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and
+  is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
+  keyword, so the field's position (third, after `value`) breaks no caller (#478).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
