@@ -795,7 +795,7 @@ These are additions and break nothing.
 - `anonymizer.graph`, the graph SDK (#319). It is provisional, and its names may change. `prepare` rejects two
   operations with the same flattened name (`duplicate_operation_name`), an operation input that no earlier output or
   seed fills (`unbound_input`), and an input whose kind differs from the value it would receive
-  (`input_kind_mismatch`). `Operation` rejects a verifier whose inputs or outputs break the verifier shape
+  (`input_kind_mismatch`). `Operation` rejects an operation whose inputs or outputs break the verifier rules
   (`verifier_io`). `ProtectionResult.value(target, io)` reads an operation output by name
   (#TBD).
 - `result.leftovers(row)` on `run()` and `preview()` results. It returns the counted values of a row as `Leftover`
