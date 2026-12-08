@@ -776,6 +776,14 @@ These are additions and break nothing.
 
 ## Pending changes
 
+**Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
+with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
+name. `dataframe` and `trace_dataframe` now keep the input's index labels and name,
+through `evaluate()`. A failed record's label is absent, so a default-index input whose second row fails returns
+`[0, 2]`. `outcome(row)`, `replacement_map(row)`, `leftovers(row)` and `display_record(index)` still take a row
+position, not an index label.
+- What to do: drop any `reset_index` or `set_axis` you added to realign results with the input; join on the index.
+
 **Rewrite no longer releases a replaced value followed by an accent and a joiner.** A value marked for replacement
 that the response kept with a combining accent and then a zero-width joiner after it (for example `Jose`, U+0301,
 U+200D) was not counted as left in the text, so the record was released as protected. It is now counted, and the
