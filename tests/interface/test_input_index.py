@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 import pandas as pd
 import pytest
 
-from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Rewrite
+from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, EvaluateConfig, Rewrite
 from anonymizer.config.replace_strategies import Redact, Substitute
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detection_workflow import (
@@ -101,3 +102,29 @@ def test_results_keep_the_input_index(
     ):
         assert list(frame.index) == list(expected)
         assert frame.index.name == expected.name
+
+
+@pytest.mark.parametrize(
+    ("config", "evaluate_config"),
+    [
+        (AnonymizerConfig(replace=Substitute()), None),
+        (AnonymizerConfig(replace=Redact()), EvaluateConfig(compute_detection_validity=True)),
+    ],
+    ids=["substitute", "redact_detection_validity"],
+)
+def test_evaluate_with_repeated_labels_degrades_when_judges_fail(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, config: AnonymizerConfig, evaluate_config: EvaluateConfig | None
+) -> None:
+    anonymizer = Anonymizer(detection_workflow=_detector(entities=True, fail_middle=False))
+    with patch.object(NddAdapter, "run_workflow", _fake_run_workflow):
+        result = anonymizer.run(config=config, data=_input(tmp_path, INDEXES["repeated"]))
+
+    def unavailable(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
+        raise RuntimeError("endpoint down")
+
+    with patch.object(NddAdapter, "run_workflow", unavailable), caplog.at_level(logging.WARNING):
+        evaluated = anonymizer.evaluate(result, config=evaluate_config)
+
+    assert "unavailable" in caplog.text
+    assert list(evaluated.dataframe.index) == ["x", "x", "y"]
+    assert evaluated.dataframe.index.name == "k"
