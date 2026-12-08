@@ -856,9 +856,10 @@ class Anonymizer:
         # '__nemo_anonymizer_text_input__'). The judge prompts reference the
         # internal names, so reverse the rename before the DD call and re-apply
         # it on the result.
+        # Judges read rows by index label, so they get a 0..n-1 index; the input's labels come back by record id.
         internal_df = from_output_shape(
             _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
-        )
+        ).reset_index(drop=True)
 
         if rewrite_config is not None:
 
