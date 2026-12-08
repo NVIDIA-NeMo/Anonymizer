@@ -336,18 +336,19 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Bran
 
 
 def _versions(source: k.Source | k.Choice) -> frozenset[int]:
-    """The nodes a bound port can read on some path (-1: a seed)."""
+    """The nodes a bound input can read on some path (-1: a seed)."""
     if isinstance(source, k.Choice):
         return frozenset().union(*(_versions(alt) for _, _, alt in source.alternatives))
     return frozenset({-1 if source.node is None else source.node})
 
 
 def _covering(ops: _Flattened, plan: k.Plan, finals: frozenset[int]) -> dict[int, frozenset[int]]:
-    """Per final candidate, the verifiers whose every declared subject derives from it, from declared ports only.
+    """Per final candidate, the verifiers whose every declared subject derives from it, from declared inputs and
+    outputs only.
 
     A candidate version is the index of the operation whose ``text`` output it is, or -1 for the source text. The
     seeds ``text``, ``source``, ``mentions`` and ``target`` derive from the source text; ``context``, ``session``,
-    ``identities``, ``record`` and ``assess`` from none. A port after a branch derives from what any arm passes on:
+    ``identities``, ``record`` and ``assess`` from none. An output after a branch derives from what any arm passes on:
     this is admission's view over every path, and ``_covers`` decides for the path a target took.
     Interim rule: every output of a text-producing operation derives from the version it emits, so evidence it
     returns beside its text counts as about that text. Any other operation's outputs derive from all its inputs.
@@ -361,24 +362,24 @@ def _covering(ops: _Flattened, plan: k.Plan, finals: frozenset[int]) -> dict[int
         if source.node is None:
             return (
                 frozenset()
-                if source.port in ("context", "session", "identities", "record", "assess")
+                if source.output in ("context", "session", "identities", "record", "assess")
                 else frozenset({-1})
             )
-        return outputs[source.node][source.port]
+        return outputs[source.node][source.output]
 
     for i, (name, op) in enumerate(ops):
-        read = {port: derived(source) for port, source in plan.sources[i].items()}
+        read = {input_name: derived(source) for input_name, source in plan.sources[i].items()}
         if op.subject and not op.is_verifier:
             raise k.GraphRejection("verifier_subject_invalid", f"{name}: not a verifier")
         if op.is_verifier and op.checks and not op.subject:
             raise k.GraphRejection("verifier_subject_invalid", f"{name}: undeclared")
-        for port in op.subject:
-            if port not in read:
-                raise k.GraphRejection("verifier_subject_invalid", f"{name}.{port}: not an input")
-            if not read[port]:
-                raise k.GraphRejection("verifier_subject_invalid", f"{name}.{port}: about no candidate")
+        for input_name in op.subject:
+            if input_name not in read:
+                raise k.GraphRejection("verifier_subject_invalid", f"{name}.{input_name}: not an input")
+            if not read[input_name]:
+                raise k.GraphRejection("verifier_subject_invalid", f"{name}.{input_name}: about no candidate")
         for f in finals:
-            if op.subject and all(f in read[port] for port in op.subject):
+            if op.subject and all(f in read[input_name] for input_name in op.subject):
                 covering[f].add(i)
         made = frozenset({i}) if "text" in op.outputs else frozenset().union(*read.values())
         outputs.append(dict.fromkeys(op.outputs, made))
@@ -419,7 +420,7 @@ def _admit(graph: ProtectionGraph, ops: _Flattened, limits: Limits, admitted: fr
 def _context_kind(graph: ProtectionGraph) -> str:
     """The ``context`` seed kind: ``context`` for text items, else the one structured kind every item has.
 
-    A consumer reading ``context`` must declare this kind on its port, so a mismatch is rejected at compilation.
+    A consumer reading ``context`` must declare this kind on that input, so a mismatch is rejected at compilation.
     """
     kinds = {i.kind if isinstance(i, ContextSource) else TEXT for cs in graph.context for i in cs.items} - {TEXT}
     if not kinds:
@@ -602,14 +603,14 @@ class ProtectionResult:
     def outcome(self, target: Datum) -> TargetOutcome:
         return self.outcomes[self._index(target)]
 
-    def value(self, target: Datum, port: str = "text", producer: str | None = None) -> Any:
-        """Explicit port read: the latest value of ``port`` for ``target`` from any operation, or from the
-        operation named ``producer`` only; None if never produced."""
+    def value(self, target: Datum, io: str = "text", producer: str | None = None) -> Any:
+        """Explicit read of an operation output: the latest value of ``io`` for ``target`` from any operation,
+        or from the operation named ``producer`` only; None if never produced."""
         outputs = self.state.rows[self._index(target)].outputs
         if producer is not None:
             names = self.prepared.names
-            return outputs.get(names.index(producer), {}).get(port) if producer in names else None
-        found = [out[port] for _, out in sorted(outputs.items()) if port in out]
+            return outputs.get(names.index(producer), {}).get(io) if producer in names else None
+        found = [out[io] for _, out in sorted(outputs.items()) if io in out]
         return found[-1] if found else None
 
     def content(self) -> tuple[tuple[Datum, str | None], ...]:
@@ -675,10 +676,10 @@ class ProtectionResult:
         """Only qualified, releasable output."""
         return {d: self._final(d) for d, o in zip(self.targets, self.outcomes) if o.protected}
 
-    def producer(self, target: Datum, port: str = "text") -> str | None:
-        """The operation whose ``port`` output a later reader of ``port`` gets for ``target`` after the last
+    def producer(self, target: Datum, io: str = "text") -> str | None:
+        """The operation whose ``io`` output a later reader of ``io`` gets for ``target`` after the last
         operation, following the arms its branches selected; None for a seed value or an unselected path."""
-        bound = self.prepared.plan.exits.get(port)
+        bound = self.prepared.plan.exits.get(io)
         source = None if bound is None else k.resolve(self.state.rows[self._index(target)], bound)
         return None if source is None or source.node is None else self.prepared.names[source.node]
 
@@ -893,7 +894,7 @@ def _derives(
     if found is None:
         return frozenset()
     if found.node is None:
-        return frozenset() if found.port in _NO_CANDIDATE_SEEDS else frozenset({-1})
+        return frozenset() if found.output in _NO_CANDIDATE_SEEDS else frozenset({-1})
     node = found.node
     if node not in memo:
         if "text" in p.plan.nodes[node].outputs:
@@ -911,12 +912,12 @@ def _covers(
     subject: tuple[str, ...],
     memo: dict[int, frozenset[int]],
 ) -> bool:
-    """Whether every subject port of ``verifier``, resolved on the arms ``row`` took, derives from ``final``.
+    """Whether every subject input of ``verifier``, resolved on the arms ``row`` took, derives from ``final``.
 
     Admission's coverage is a union over every path; this is the check for the path the target actually took.
     """
     sources = p.plan.sources[verifier]
-    return bool(subject) and all(final in _derives(p, row, sources[port], memo) for port in subject)
+    return bool(subject) and all(final in _derives(p, row, sources[input_name], memo) for input_name in subject)
 
 
 def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
@@ -1026,7 +1027,7 @@ def _accept_decisions(p: PreparedProtection, state: k.State, consistent: bool, s
     """
     if state.cancelled or not consistent:
         return SessionChanges()
-    ports = [[port for port, name in node.outputs.items() if name == DECISIONS] for node in p.plan.nodes]
+    decision_outputs = [[output for output, name in node.outputs.items() if name == DECISIONS] for node in p.plan.nodes]
     found: list[tuple[Decision, str]] = []
     for u in _acceptance_order(p.graph):
         row = state.rows[u]
@@ -1034,7 +1035,7 @@ def _accept_decisions(p: PreparedProtection, state: k.State, consistent: bool, s
             continue
         outputs = row.outputs
         for i in sorted(outputs):
-            found += [(d, p.names[i]) for port in ports[i] for d in outputs[i][port]]
+            found += [(d, p.names[i]) for output in decision_outputs[i] for d in outputs[i][output]]
     return session._accept(found)
 
 
@@ -1042,7 +1043,7 @@ def _mention_review(p: PreparedProtection) -> k.Review:
     """Check produced mentions at acceptance: each publication's are valid for their target, and the publication
     as a whole fits what remains of ``max_mentions`` after the declared and earlier accepted mentions."""
     room = p.limits.max_mentions - len(p.graph.mentions)
-    ports = [[port for port, name in node.outputs.items() if name == MENTIONS] for node in p.plan.nodes]
+    mention_outputs = [[output for output, name in node.outputs.items() if name == MENTIONS] for node in p.plan.nodes]
 
     def review(index: int, published: list[tuple[int, dict[str, Any]]]) -> dict[int, str]:
         nonlocal room
@@ -1050,12 +1051,12 @@ def _mention_review(p: PreparedProtection) -> k.Review:
         count = 0
         for unit, outputs in published:
             target = p.graph.targets[unit]
-            for port in ports[index]:
-                if problem := mention_problem(outputs[port], target):
+            for output in mention_outputs[index]:
+                if problem := mention_problem(outputs[output], target):
                     failed[unit] = problem
                     break
-                outputs[port] = rebound(outputs[port], target)
-                count += len(outputs[port])
+                outputs[output] = rebound(outputs[output], target)
+                count += len(outputs[output])
         if count > room:  # every target of an over-limit publication fails
             return {unit: failed.get(unit, "over_limit") for unit, _ in published}
         room -= count

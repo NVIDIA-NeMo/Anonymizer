@@ -159,11 +159,11 @@ _ASSESSMENTS = {
 
 
 class _Judge(NamedTuple):
-    """One judge body: the runner call over the whole frame, its output port, the verdict columns it returns and
-    the ``context`` columns its port also carries for the verifiers, which judge nothing themselves."""
+    """One judge body: the runner call over the whole frame, its output, the verdict columns it returns and
+    the ``context`` columns that output also carries for the verifiers, which judge nothing themselves."""
 
     name: str
-    port: str
+    output: str
     kind: str
     columns: tuple[str, ...]
     run: Callable[[pd.DataFrame], tuple[pd.DataFrame, list[FailedRecord]]]
@@ -175,18 +175,18 @@ _UNPLACED_CAUSE = "unplaced"
 
 
 def _verdict(
-    port: str, column: str, reason: str, *, graded: bool = True, applies: Callable[[dict], bool] | None = None
+    output: str, column: str, reason: str, *, graded: bool = True, applies: Callable[[dict], bool] | None = None
 ) -> Callable[..., Assessment]:
-    """A model-free verifier over ``port``'s per-row metrics: ``None`` or NaN is unavailable, else ``== 1.0``.
+    """A model-free verifier over ``output``'s per-row metrics: ``None`` or NaN is unavailable, else ``== 1.0``.
 
     ``True == 1.0``, so one comparison serves boolean verdicts and fractions; ``graded=False`` records availability.
     An unavailable verdict on a row ``applies`` rejects is ``not_applicable``: the judge skips such rows by design.
     """
 
-    def verify(assess: Assessor, **ports: Any) -> Assessment:
-        value = ports[port].get(column)
+    def verify(assess: Assessor, **inputs: Any) -> Assessment:
+        value = inputs[output].get(column)
         if is_missing(value):
-            if applies is not None and not applies(ports[port]):
+            if applies is not None and not applies(inputs[output]):
                 return assess(None, "not_applicable")
             return assess(None, "judge_unavailable")
         satisfied = not graded or bool(value == 1.0)
@@ -203,7 +203,7 @@ def _evaluate_on_graph(
     A row is a target whose datum is its candidate text; nothing reads it. Each body places its returned rows on
     their targets by record id (``source_positions``), so a row a judge dropped, could not score or returned
     without a unique id carries ``None`` verdicts, never a failed target. Each verifier answers an advisory check of
-    its own name about its judge's port; the workflow requires none, so the verifiers report and qualify nothing.
+    its own name about its judge's output; the workflow requires none, so the verifiers report and qualify nothing.
     The output frame is the last body's, unfiltered; a body's own error is raised as 0.4.0 raised it.
     """
     texts = frame[candidate_column] if candidate_column in frame.columns else [None] * len(frame)
@@ -228,15 +228,16 @@ def _evaluate_on_graph(
         return judge_rows
 
     bodies = [
-        Operation.phase_scoped(j.name, body(j), {"target": DATUM}, {j.port: j.kind}, Requests.opaque()) for j in judges
+        Operation.phase_scoped(j.name, body(j), {"target": DATUM}, {j.output: j.kind}, Requests.opaque())
+        for j in judges
     ]
     verifiers: list[Operation] = []
     for judge in judges:
         for column in judge.columns:
-            inputs = {judge.port: judge.kind, "assess": ASSESSOR}
-            subject = (judge.port,)
+            inputs = {judge.output: judge.kind, "assess": ASSESSOR}
+            subject = (judge.output,)
             if column == COL_ENTITY_COVERAGE:
-                verify = _verdict(judge.port, column, "entities_leaked")
+                verify = _verdict(judge.output, column, "entities_leaked")
                 coverage = Operation.verifier(
                     "coverage", verify, {"text": TEXT, **inputs}, checks=("coverage",), subject=subject
                 )
@@ -244,9 +245,9 @@ def _evaluate_on_graph(
             else:
                 name, reason = _ASSESSMENTS[column]
                 verify = (
-                    _verdict(judge.port, column, reason, graded=False, applies=_judged_by_rewrite_judge)
+                    _verdict(judge.output, column, reason, graded=False, applies=_judged_by_rewrite_judge)
                     if column == COL_JUDGE_EVALUATION
-                    else _verdict(judge.port, column, reason)
+                    else _verdict(judge.output, column, reason)
                 )
                 verifiers.append(Operation.verifier(name, verify, inputs, checks=(name,), subject=subject))
     operations = (*bodies, *verifiers)

@@ -45,7 +45,7 @@ Import the module as `from anonymizer import graph as g`.
 | `Advisory` | The verdict on a check the workflow does not require. |
 | `InspectionSummary` | Content-free counts for a plan or a run. |
 | `GraphRejection` | The error raised for invalid declarations and workflows. |
-| `register_kind` | Register a port value kind. |
+| `register_kind` | Register a value kind for operation inputs and outputs. |
 | `Session` | Caller-held state that keeps assignments across runs (provisional). |
 | `SessionMode` | The mode of a `Session`. |
 | `SessionView` | The read-only view of a `Session` an operation receives. |
@@ -95,15 +95,15 @@ delivered.
 
 **`Operation(name, fn, inputs={"text": "text"}, outputs={"text": "text"}, requests=Requests(), scope="target", checks=(), subject=())`**
 
-- `fn` is called with one keyword argument per input port.
-- With one output port, `fn` returns the value; with several, a mapping with exactly those port names.
+- `fn` is called with one keyword argument per input.
+- With one output, `fn` returns the value; with several, a mapping with exactly those output names.
 - `scope` is `"target"` (once per target) or `"phase_scoped"` (once for all ready targets).
-- `checks`: the checks a verifier's assessment answers. `subject`: the input ports it is about. Both are tuples.
+- `checks`: the checks a verifier's assessment answers. `subject`: the inputs it is about. Both are tuples.
 - `is_verifier`: `True` when an output has kind `"assessment"`.
 - An output named `session`, `identities`, `record` or `assess` raises `seed_output_reserved`. An `assessment` output
-  alongside other outputs or under another port name, an output port named `assessment` of another kind, a verifier
+  alongside other outputs or under another output name, an output named `assessment` of another kind, a verifier
   without the input `{"assess": "assessor"}`, or another operation with an `assess` input, raises
-  `GraphRejection("verifier_ports")`.
+  `GraphRejection("verifier_io")`.
 
 **`Branch(name, select, arms, outputs=("text",))`**: a step of a `Workflow` that sends each target down one arm.
 
@@ -111,25 +111,25 @@ delivered.
   is not one of the keys, including one that is not a string, fails the target as `no_eligible_path`.
 - `arms` maps each key to a `Workflow` (it may be empty); a tuple of `(key, workflow)` pairs is accepted too. Keys
   are non-empty, distinct and contain no `/`. The other arms' operations are `skipped` for that target.
-- An arm reads what was bound before the branch. What it produces stays inside it, except the ports in `outputs`:
+- An arm reads what was bound before the branch. What it produces stays inside it, except those named in `outputs`:
   after the branch they read the selected arm's latest value, or the value from before the branch when the arm does
   not produce one.
 - Operation names are `<branch>/<select>` and `<branch>/<key>/<operation>`. A target becomes ready for an operation
   once the operations on its own path before it have settled. `protect` still dispatches in declared operation order
   (each operation over every target ready for it), so a target does not run ahead of the others; a target-major
   schedule is not offered yet. A phase-scoped operation is called once over every target that reaches it.
-- A verifier counts for a target only when each of its `subject` ports, read on the arms that target took, derives
+- A verifier counts for a target only when each of its `subject` inputs, read on the arms that target took, derives
   from that target's final candidate.
 - Each requirement must be answerable on every path's final candidate (`required_check_not_final`). The planned
   request count adds every arm and becomes an upper bound.
 - `invalid_branch`: no arms; an arm that is not a `Workflow`; an empty, repeated or `/`-containing key; or `select`
   outputs other than `{"arm": "arm"}`.
-  `branch_output_unbound`: a port in `outputs` that some arm leaves unbound, or that arms give different kinds.
+  `branch_output_unbound`: a name in `outputs` that some arm leaves unbound, or that arms give different kinds.
 
 **`Repair(name, body, evaluate, decide, max_iterations, findings="findings")`**: a step of a `Workflow` that evaluates
 each target's candidate and repairs it until `decide` passes it or the bound is reached.
 
-- `evaluate` is an operation, or a `Workflow`, that reads the current `text` and produces the port `findings`.
+- `evaluate` is an operation, or a `Workflow`, that reads the current `text` and produces the output `findings`.
 - `decide` has outputs `{"arm": "arm"}` and returns `"pass"` or `"repair"`; any other value fails the target as
   `no_eligible_path`. Replacing `decide` changes routing without touching `evaluate`, and the reverse.
 - On `"repair"`, `body` (a `Workflow`) reads the prior candidate `text`, the `findings` about it and `remaining`
@@ -137,7 +137,7 @@ each target's candidate and repairs it until `decide` passes it or the bound is 
 - `evaluate` runs at most `max_iterations + 1` times (once at a limit of 0); `body` and `decide` at most
   `max_iterations` times. No decision is asked after the last evaluation.
 - After the loop, `text` and `findings` are the last evaluated candidate's, and nothing else any round produces is
-  bound (a later reader of another `evaluate` output is `unbound_port`). A verifier counts only for the candidate
+  bound (a later reader of another `evaluate` output is `unbound_input`). A verifier counts only for the candidate
   it read, so that candidate qualifies on its own iteration's evidence; a verdict returned from another iteration is
   `stale_assessment`. Reaching the bound never withholds anything by itself: release comes from the required checks.
 - The loop is expanded before anything runs, one round per iteration on `Branch`: operation names are
@@ -224,15 +224,15 @@ The built-in kinds are `text`, `mentions`, `context`, `datum`, `assessment`, `as
 | `record` | `record` | The target's record |
 | `assess` | `assessor` | The `Assessor` for this verifier call; verifiers only |
 
-An input port binds to the latest earlier output of the same name, else to the seed of that name.
+An input binds to the latest earlier output of the same name, else to the seed of that name.
 
 ### What a verifier's subject traces to (provisional)
 
-`prepare` decides whether a verifier checked the final candidate from declared ports only. The seeds `text`,
-`source`, `mentions` and `target` trace to the original text; `context`, `session`, `identities`, `record` and `assess` trace to no text. Each step with
+`prepare` decides whether a verifier checked the final candidate from declared inputs and outputs only. The
+seeds `text`, `source`, `mentions` and `target` trace to the original text; `context`, `session`, `identities`, `record` and `assess` trace to no text. Each step with
 a `text` output makes a new candidate, and every output of that step traces to that candidate; this rule, that
 evidence returned beside a text is about that text, is marked interim in the code. Any other step's outputs trace
-to everything its inputs trace to. A verifier counts for required checks only when every subject port traces to the
+to everything its inputs trace to. A verifier counts for required checks only when every subject input traces to the
 final candidate.
 
 A verifier with neither `checks` nor `subject` is allowed and answers no check. A verifier of earlier text is a
@@ -302,8 +302,8 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 - `s.size` is the number of assignments the Session holds and `s.label_counts()` the same by label; both leave out
   fallback entries. An empty Session is still truthy, so test `s is None` rather than `s`.
 - Operations change the Session only by returning a tuple of `Decision(slot, value, supersedes=False)` values on an
-  output port of kind `decisions` (`invalid_decision` otherwise). `protect` finds decisions by kind: it accepts every
-  output port of kind `decisions`, whatever its name, and ignores a port named `decisions` of another kind. It
+  output of kind `decisions` (`invalid_decision` otherwise). `protect` finds decisions by kind: it accepts every
+  output of kind `decisions`, whatever its name, and ignores an output named `decisions` of another kind. It
   accepts them once, after the run, in target order: the first decision fixes a new slot, a different later one is
   ignored unless it sets `supersedes=True`, and `result.session_changes` counts what happened. A cancelled or
   inconsistent run accepts nothing; a withheld target's decisions are still accepted.
@@ -336,12 +336,12 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 | `consistent` | `False` when a verifier returned an assessment for another target or none |
 | `protected` | `dict[Datum, str]` of released targets to final candidates; the original text when no step outputs `text` |
 | `content()` | `((target, final candidate or None), ...)`; `None` when the last step on the target's path that outputs `text` produced nothing for the target, and an earlier candidate is never substituted; a released target with no step that outputs `text` gives its source text; no protection claim |
-| `value(target, port="text", producer=None)` | The latest value of `port`, or the value from the step named `producer`; `None` if never produced or when no step is named `producer`. A raw read: an `assessment` read this way may be one that did not count, and without `producer` the latest `text` can differ from the final candidate `producer()` names (for example a branch that does not pass `text` on) |
+| `value(target, io="text", producer=None)` | The latest value of `io`, or the value from the step named `producer`; `None` if never produced or when no step is named `producer`. A raw read: an `assessment` read this way may be one that did not count, and without `producer` the latest `text` can differ from the final candidate `producer()` names (for example a branch that does not pass `text` on) |
 | `compose(parts)` | Final candidates of `parts` joined in the given order |
 | `reconstruct(parts, source)` | Final candidates joined in the order of the positions `source` maps them to |
 | `assemble_regions(source, regions)` | `source` with each `(start, end, target)` range replaced by that target's final candidate |
 | `ledger(iterations=False)` | `((target, operation, status), ...)` for every target and step, with the step's `Repair` iteration as a fourth item when `iterations=True`; `skipped` for an arm its branch did not select |
-| `producer(target, port="text")` | The name of the step whose `port` output the target ends with, following its selected arms; `None` for a seed value or an unselected path |
+| `producer(target, io="text")` | The name of the step whose `io` output the target ends with, following its selected arms; `None` for a seed value or an unselected path |
 | `iterations(target)` | `dict` of each `Repair` the target entered to the last iteration it reached (0: evaluated once); a `Repair` on an arm it did not take is left out |
 | `exhausted(target)` | The `Repair` names whose every allowed repair the target used; a path fact, never a reason |
 | `selections(target)` | `dict` of each branch selector's name to the arm key it chose for the target |
@@ -371,7 +371,7 @@ is the verifier's stated reason for `failed` and `could_not_assess`, and empty o
 | `raised` | A step raised, or a phase-scoped step returned an exception for this target. |
 | `missing_output` | A phase-scoped step returned `None` for this target. |
 | `no_eligible_path` | A branch selector returned a value that names none of its arms (or is not a string). |
-| `invalid_output` | A step returned a value of the wrong kind or port names, or a detector returned an entry that is not a `Mention`. |
+| `invalid_output` | A step returned a value of the wrong kind or output names, or a detector returned an entry that is not a `Mention`. |
 | `mention_not_on_target`, `mention_out_of_range`, `mention_slice_mismatch`, `mention_unlabelled`, `overlapping_output_ownership` | Mentions a step returned broke a mention rule. |
 | `over_limit` | Mentions returned in one call passed `Limits.max_mentions`. |
 | `unspanned_value` | Replace with a custom detector: a value the detector reported occurs in the text outside every kept span. |
@@ -453,7 +453,7 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `empty_record` | `GraphScope.record`, `ProtectionGraph` | A record has no members. |
 | `invalid_request_count` | `Requests` | Count is negative or not an integer. |
 | `names_not_tuple` | `Operation`, `Workflow`, `prepare` | `checks`, `subject`, `requires` or `capabilities` given as a string. |
-| `verifier_ports` | `Operation` | An `assessment` output alongside other outputs or under another name, an output port named `assessment` of another kind, a verifier without `{"assess": "assessor"}` among its inputs, or another operation with an `assess` input. |
+| `verifier_io` | `Operation` | An `assessment` output alongside other outputs or under another name, an output named `assessment` of another kind, a verifier without `{"assess": "assessor"}` among its inputs, or another operation with an `assess` input. |
 | `seed_output_reserved` | `Operation` | An output named `session`, `identities`, `record` or `assess`. |
 | `invalid_subject_key`, `reserved_subject_key` | `SubjectKey` | An empty key, or `by-value` or `substitute-fallback`. |
 | `invalid_slot`, `invalid_value` | `SessionView` | A slot that is not `(SubjectKey, str, str)`, or a value that is not a `str`. |
@@ -489,18 +489,18 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `over_limit` | A count limit is passed. `detail` names the field. |
 | `over_byte_ceiling` | A byte ceiling is passed by targets or static context. |
 | `unsupported_context_kind` | Mixed context kinds, or a source kind with no byte measure under a byte ceiling. |
-| `unknown_kind` | A port or source names a kind never registered. |
+| `unknown_kind` | An input, output or source names a kind never registered. |
 | `capability_not_admitted` | The workflow is empty, or a step is not in `capabilities`. |
 | `hard_budget_without_visibility` | `request_budget` given but the plan is unknown. |
 | `over_request_budget` | The plan is above `request_budget`. |
-| `unbound_port` | An input port has no earlier output or seed of its name. |
-| `port_kind_mismatch` | An input port's kind differs from the value it would receive. |
+| `unbound_input` | An input has no earlier output or seed of its name. |
+| `input_kind_mismatch` | An input's kind differs from the value it would receive. |
 | `final_text_not_text` | The last `text` output has a kind other than `text`. |
-| `verifier_subject_invalid` | A verifier with `checks` but no `subject`; a subject port that is not an input or traces to no text; or `subject` on a non-verifier. |
+| `verifier_subject_invalid` | A verifier with `checks` but no `subject`; a subject name that is not an input or traces to no text; or `subject` on a non-verifier. |
 | `required_check_not_final` | A required check with no verifier of the final candidate on some path. `detail` names it. |
 | `invalid_repair` | A `Repair` with a bad `max_iterations`, `body`, `evaluate`, `decide` or `findings`. |
 | `invalid_branch` | A `Branch` with no arms, an arm that is not a `Workflow`, an empty, repeated or `/`-containing arm key, or a selector without outputs `{"arm": "arm"}`. |
-| `branch_output_unbound` | A port in `Branch.outputs` that some arm leaves unbound or that arms give different kinds. |
+| `branch_output_unbound` | A name in `Branch.outputs` that some arm leaves unbound or that arms give different kinds. |
 | `not_a_session` | `session=` is not a `Session` (also at `protect`). |
 | `session_without_resolution` | A stable Session with no `decisions` output in the workflow. |
 | `invalid_partial_release` | `partial_release` is not a bool. |

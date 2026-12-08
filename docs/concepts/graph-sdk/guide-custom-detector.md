@@ -16,8 +16,8 @@ A **mention** (`Mention`) marks one span of a target: `Mention(datum, start, end
 are a half-open character range `[start, end)` of the target's **original** text. `text`, if given, must equal
 that slice; the SDK checks it, which catches off-by-one offsets.
 
-A detector is an operation with an output port of kind `mentions`. It returns a tuple of `Mention` values for its
-target. A later step that declares an input port named `mentions` receives them.
+A detector is an operation with an output of kind `mentions`. It returns a tuple of `Mention` values for its
+target. A later step that declares an input named `mentions` receives them.
 
 ## Detect, replace, rescan
 
@@ -77,7 +77,7 @@ The detector reads the `source` seed, not `text`. Offsets always refer to the or
 look at the original text, or run before any step changes it. `replace_mentions` reads `text`, which here is still
 the original because no step has changed it yet; it replaces from the end so earlier offsets stay valid.
 
-Because the detector's output port is named `mentions`, it replaces the graph's declared mentions for every later
+Because the detector's output is named `mentions`, it replaces the graph's declared mentions for every later
 step that reads `mentions`.
 
 The rescan shows less than it may seem to. The verifier searches the output with the same `EMAIL` regular

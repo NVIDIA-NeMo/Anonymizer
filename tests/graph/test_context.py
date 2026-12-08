@@ -154,7 +154,7 @@ def test_kind_mismatch_is_rejected_before_retrieval() -> None:
     calls: list[str] = []
     with pytest.raises(GraphRejection) as info:
         _bind(PERSONA, [{"role": "nurse"}], calls, [], consumer="context")
-    assert info.value.code == "port_kind_mismatch"
+    assert info.value.code == "input_kind_mismatch"
     assert not calls
 
 

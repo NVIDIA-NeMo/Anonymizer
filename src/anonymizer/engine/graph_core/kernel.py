@@ -50,8 +50,8 @@ _TYPE_ERROR_CODES = frozenset({"datum_not_text", "names_not_tuple"})
 
 @dataclass(frozen=True)
 class ArtifactKind:
-    """A registered value kind for typed ports: a membership check, an optional UTF-8 byte measure and an optional
-    copy applied to each accepted value, so the producer cannot change it afterwards."""
+    """A registered value kind for typed operation inputs and outputs: a membership check, an optional UTF-8 byte
+    measure and an optional copy applied to each accepted value, so the producer cannot change it afterwards."""
 
     name: str
     check: Callable[[Any], bool]
@@ -87,7 +87,7 @@ def kind(name: str) -> ArtifactKind:
 
 @dataclass(frozen=True)
 class Node:
-    """One operation node with typed input and output ports; ``impl`` is a caller-supplied callable.
+    """One operation node with typed inputs and outputs; ``impl`` is a caller-supplied callable.
 
     ``arms`` lists the branch arms enclosing the node, as ``(selector node, arm key)`` pairs, outermost first;
     ``choices`` is set only on a branch selector and names the arm keys it may return.
@@ -104,7 +104,7 @@ class Node:
 
 @dataclass(frozen=True)
 class Branch:
-    """A selector node, the arms it chooses between and the ports the selected arm passes on.
+    """A selector node, the arms it chooses between and the outputs the selected arm passes on.
 
     An arm sees what was bound before the branch; what it produces stays inside it except ``outputs``, which after
     the branch read the selected arm's latest value (an arm that does not produce one passes on the value from
@@ -118,21 +118,21 @@ class Branch:
 
 @dataclass(frozen=True)
 class Scope:
-    """Items whose outputs stay inside, except the ports in ``outputs``, which leave with their latest value."""
+    """Items whose outputs stay inside, except those named in ``outputs``, which leave with their latest value."""
 
     items: tuple[Node | Branch | Scope, ...]
     outputs: tuple[str, ...]
 
 
 class Source(NamedTuple):
-    """Where an input port reads: a seed value (``node`` is None) or the output ``port`` of node ``node``."""
+    """Where an input reads: the seed named ``output`` (``node`` is None) or the output ``output`` of node ``node``."""
 
     node: int | None
-    port: str
+    output: str
 
 
 class Choice(NamedTuple):
-    """A port after a branch: one source per arm, ``(selector, key, source)``; a unit reads the selected one."""
+    """An output after a branch: one source per arm, ``(selector, key, source)``; a unit reads the selected one."""
 
     alternatives: tuple[tuple[int, str, Source | Choice], ...]
 
@@ -142,7 +142,7 @@ class Plan:
     """Immutable compiled plan: nodes in declared order, each node's input sources and the nodes it waits for.
 
     ``after`` holds, per node, the earlier nodes that must settle first on a unit's path (a node in another arm
-    of the same branch is never on that path). ``exits`` binds each port as it stands after the last node.
+    of the same branch is never on that path). ``exits`` binds each output as it stands after the last node.
     """
 
     nodes: tuple[Node, ...]
@@ -153,7 +153,7 @@ class Plan:
 
 
 def compile_sequence(nodes: tuple[Node | Branch | Scope, ...], seeds: Mapping[str, str]) -> Plan:
-    """Bind each input port to the latest earlier output of the same name on its path, else to a seed; check kinds.
+    """Bind each input to the latest earlier output of the same name on its path, else to a seed; check kinds.
 
     A :class:`Branch` compiles to its selector followed by each arm's nodes in declared order; a :class:`Scope` to
     its items, after which only its declared outputs stay bound.
@@ -176,27 +176,27 @@ def compile_sequence(nodes: tuple[Node | Branch | Scope, ...], seeds: Mapping[st
         for item in items:
             if isinstance(item, Scope):
                 end = walk(item.items, dict(latest), arms)
-                for port in item.outputs:
-                    if port not in end:
-                        raise GraphRejection("branch_output_unbound", port)
-                    latest[port] = end[port]
+                for output in item.outputs:
+                    if output not in end:
+                        raise GraphRejection("branch_output_unbound", output)
+                    latest[output] = end[output]
                 continue
             node = item.select if isinstance(item, Branch) else item
             for name in (*node.inputs.values(), *node.outputs.values()):
                 known(name)
             bound: dict[str, Source | Choice] = {}
-            for port, want in node.inputs.items():
-                if port not in latest:
-                    raise GraphRejection("unbound_port", f"{node.name}.{port}")
-                source, have = latest[port]
+            for input_name, want in node.inputs.items():
+                if input_name not in latest:
+                    raise GraphRejection("unbound_input", f"{node.name}.{input_name}")
+                source, have = latest[input_name]
                 if have != want:
-                    raise GraphRejection("port_kind_mismatch", f"{node.name}.{port}: {have} != {want}")
-                bound[port] = source
+                    raise GraphRejection("input_kind_mismatch", f"{node.name}.{input_name}: {have} != {want}")
+                bound[input_name] = source
             index = len(flat)
             if not isinstance(item, Branch):
                 flat.append(Node(node.name, node.inputs, node.outputs, node.impl, node.scope, arms))
                 sources.append(MappingProxyType(bound))
-                latest.update({port: (Source(index, port), kind) for port, kind in node.outputs.items()})
+                latest.update({output: (Source(index, output), kind) for output, kind in node.outputs.items()})
                 continue
             keys = [key for key, _ in item.arms]
             if len(node.outputs) != 1 or not keys or len(set(keys)) != len(keys):
@@ -204,14 +204,14 @@ def compile_sequence(nodes: tuple[Node | Branch | Scope, ...], seeds: Mapping[st
             flat.append(Node(node.name, node.inputs, node.outputs, node.impl, node.scope, arms, frozenset(keys)))
             sources.append(MappingProxyType(bound))
             ends = [(key, walk(body, dict(latest), (*arms, (index, key)))) for key, body in item.arms]
-            for port in item.outputs:
-                kinds = {end[port][1] for _, end in ends if port in end}
-                if len(kinds) != 1 or any(port not in end for _, end in ends):
-                    raise GraphRejection("branch_output_unbound", f"{node.name}.{port}")
-                latest[port] = (Choice(tuple((index, key, end[port][0]) for key, end in ends)), kinds.pop())
+            for output in item.outputs:
+                kinds = {end[output][1] for _, end in ends if output in end}
+                if len(kinds) != 1 or any(output not in end for _, end in ends):
+                    raise GraphRejection("branch_output_unbound", f"{node.name}.{output}")
+                latest[output] = (Choice(tuple((index, key, end[output][0]) for key, end in ends)), kinds.pop())
         return latest
 
-    exits = walk(tuple(nodes), {port: (Source(None, port), name) for port, name in seeds.items()}, ())
+    exits = walk(tuple(nodes), {seed: (Source(None, seed), name) for seed, name in seeds.items()}, ())
 
     def apart(a: Node, b: Node) -> bool:  # in different arms of one branch
         return any(s == t and k != j for s, k in a.arms for t, j in b.arms)
@@ -222,7 +222,7 @@ def compile_sequence(nodes: tuple[Node | Branch | Scope, ...], seeds: Mapping[st
         tuple(sources),
         MappingProxyType(dict(seeds)),
         after,
-        MappingProxyType({port: source for port, (source, _) in exits.items()}),
+        MappingProxyType({name: source for name, (source, _) in exits.items()}),
     )
 
 
@@ -450,12 +450,12 @@ def ready(plan: Plan, state: State) -> list[tuple[int, int]]:
 
 def _inputs(plan: Plan, row: Row, node: int) -> dict[str, Any]:
     values: dict[str, Any] = {}
-    for port, bound in plan.sources[node].items():
+    for input_name, bound in plan.sources[node].items():
         source = resolve(row, bound)
         if source is None:
-            raise RuntimeError(f"unresolved input {plan.nodes[node].name}.{port}")
+            raise RuntimeError(f"unresolved input {plan.nodes[node].name}.{input_name}")
         origin = row.seeds if source.node is None else row.outputs[source.node]
-        values[port] = origin[port]
+        values[input_name] = origin[input_name]
     return values
 
 
@@ -471,19 +471,19 @@ def _choose(plan: Plan, state: State, index: int, unit: int) -> None:
 
 
 def _outputs(node: Node, raw: Any) -> dict[str, Any]:
-    ports = list(node.outputs)
-    if len(ports) == 1:
-        raw = {ports[0]: raw}
-    if not isinstance(raw, Mapping) or set(raw) != set(ports):
-        raise TypeError("output ports mismatch")
+    outputs = list(node.outputs)
+    if len(outputs) == 1:
+        raw = {outputs[0]: raw}
+    if not isinstance(raw, Mapping) or set(raw) != set(outputs):
+        raise TypeError("output names mismatch")
     accepted: dict[str, Any] = {}
     if node.choices and not all(isinstance(v, str) and v in node.choices for v in raw.values()):
         raise _NoPath(f"{node.name} selected {list(raw.values())!r}, not one of {sorted(node.choices)}")
-    for port, value in raw.items():
-        found = kind(node.outputs[port])
+    for output, value in raw.items():
+        found = kind(node.outputs[output])
         if not found.check(value):
-            raise TypeError(f"output port {port!r} is not of kind {node.outputs[port]!r}")
-        accepted[port] = found.copy(value) if found.copy else value
+            raise TypeError(f"output {output!r} is not of kind {node.outputs[output]!r}")
+        accepted[output] = found.copy(value) if found.copy else value
     return accepted
 
 
@@ -492,7 +492,7 @@ class _NoPath(TypeError):
 
 
 # Called with a node index and one publication's (unit, outputs); returns a failure reason for each unit it rejects.
-# It may replace an accepted unit's port value with an equal one (a mention rebound onto the graph's own datum).
+# It may replace an accepted unit's output value with an equal one (a mention rebound onto the graph's own datum).
 Review = Callable[[int, list[tuple[int, dict[str, Any]]]], Mapping[int, str]]
 
 
@@ -544,7 +544,7 @@ def _run_invocation(plan: Plan, state: State, index: int, units: list[int], revi
     raw: Any = None
     with activation() as observed:
         try:
-            raw = node.impl(**{port: tuple(args[port] for args in calls) for port in node.inputs})
+            raw = node.impl(**{input_name: tuple(args[input_name] for args in calls) for input_name in node.inputs})
         except Exception as exc:
             raised = exc
     first = {units[0]: observed.requests}
