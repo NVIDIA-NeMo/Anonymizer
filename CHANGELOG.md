@@ -239,8 +239,11 @@ and a response that adds the example to a real answer has its real answer applie
 
 **A missed repeat inside another missed repeat is spanned.** When the built-in detector spans the repeats it
 missed, a repeat that lies inside an earlier added repeat span (`Lee` inside a repeated `Ana Lee`) gets its own span,
-as one that contains a kept span already did. The outer span still protects the text, so released output is
-unchanged; a Replace runner that overrides `run()` sees the inner span in the detection frame it receives.
+as one that contains a kept span already did. The outer span still protects the text, so the built-in Replace and
+Rewrite routes release the same output. A runner that overrides `run()` sees a different detection frame. A Replace
+override sees the inner span. A Rewrite override gets a rebuilt by-value view for a row that gained an inner span: a
+listed pair loses the labels it has only for values inside kept spans, and labels can change order (`Bo` with
+`['city', 'first_name']` becomes `['first_name']`). That view is the one the built-in Rewrite route already reads.
 - What to do: nothing.
 
 ### Detection contract
