@@ -68,7 +68,7 @@ def test_the_ruled_decisions() -> None:
     assert FailureReason.DROPPED_OUTPUT == "dropped_output"
     assert FailureReason.UNPLACED_OUTPUT == "unplaced_output"
     assert _UNPLACED_CAUSE == "unplaced"
-    assert list(ReviewFlag) == ["undetected_value_kept", "placeholder_in_text"]
+    assert list(ReviewFlag) == ["undetected_value_kept", "placeholder_in_text", "augmenter_unlocated"]
     assert list(RepeatHandling) == ["fail", "release"]
 
 

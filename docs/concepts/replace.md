@@ -311,6 +311,12 @@ such as "may" left in "May said she may come back in May." with `May` detected, 
 value a custom detector reports only in its pair list, with no span, is not counted, so its case or accent variant is
 not flagged.
 
+Rows detected by the built-in detector also carry the advisory `augmenter_unlocated`, under every strategy: `failed`
+when the augmenter proposed a value that none of its locating rules found in the text (and that is not a detector
+value), and `passed` otherwise. Its `cause` gives the count and the labels, never the values, for example
+`1 augmenter value(s) not found in the text; labels: first_name`. The row stays met; such a value may still be in the
+output. A custom detector has no augmenter, so its rows carry no such advisory.
+
 `no_detected_value_added` matches words, not meanings: an ordinary word spelled like a detected value, such as "will"
 when the name "Will" was detected, passes it when the source already held it outside the detected spans, and a
 replacement that equals or contains another detected value is reported. Like every advisory, it never changes the row's

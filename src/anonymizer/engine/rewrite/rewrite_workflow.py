@@ -18,6 +18,7 @@ from anonymizer.config.models import EvaluateModelSelection, ReplaceModelSelecti
 from anonymizer.config.rewrite import EvaluationCriteria, PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
+    COL_AUGMENTED_ENTITIES,
     COL_DETECTION_INVALID_ENTITIES,
     COL_DETECTION_VALID,
     COL_ENTITIES_BY_VALUE,
@@ -40,7 +41,13 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
-from anonymizer.engine.detection.detect_step import DetectState, NormalizedDetection, detect_step
+from anonymizer.engine.detection.detect_step import (
+    DetectState,
+    NormalizedDetection,
+    UnlocatedCount,
+    detect_step,
+    with_unlocated_advisory,
+)
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
@@ -263,10 +270,14 @@ def _apply_passthrough_defaults(
     text_col: str = COL_TEXT,
     defaults: dict[str, object] | None = None,
 ) -> pd.DataFrame:
-    """Set default output columns on passthrough (no-entity) rows."""
+    """Set default output columns on passthrough (no-entity) rows. A row whose augmenter proposed a value not found in
+    the text (``UnlocatedCount``) needs human review: its only proposals may all have been unlocated."""
     df[COL_REWRITTEN_TEXT] = df[text_col]
     for col, default in (defaults or _PASSTHROUGH_DEFAULTS).items():
         df[col] = default
+    if COL_NEEDS_HUMAN_REVIEW in df.columns and COL_AUGMENTED_ENTITIES in df.columns:
+        unlocated = df[COL_AUGMENTED_ENTITIES].map(lambda cell: UnlocatedCount.of(cell) is not None).astype(bool)
+        df[COL_NEEDS_HUMAN_REVIEW] = df[COL_NEEDS_HUMAN_REVIEW].astype(bool) | unlocated
     return df
 
 
@@ -355,6 +366,7 @@ def _rewrite_entry(row: dict[str, object]) -> dict[str, object] | RewriteUnavail
         "placeholder_in_text": placeholder_in_text(text, row.get(COL_REPLACEMENT_MAP)),
         # The final evaluation left a privacy question unanswered; False when it was not asked (passthrough rows).
         "privacy_items_omitted": _set(row.get(COL_PRIVACY_ITEMS_OMITTED)),
+        ReviewFlag.AUGMENTER_UNLOCATED.value: UnlocatedCount.of(row.get(COL_AUGMENTED_ENTITIES)) is not None,
     }
     return {"text": text, "metrics": metrics}
 
@@ -373,12 +385,13 @@ def _rewrite_entries(
         # After a partial repair the frame is passing rows then repaired rows: key on the row order, not position.
         rows.frame = rows.frame.sort_values(ROW_ORDER_COL).reset_index(drop=True)
     entries = {owner(record[ROW_ORDER_COL]): _rewrite_entry(record) for record in rows.frame.to_dict("records")}
-    for order in passthrough_rows[ROW_ORDER_COL]:
-        target = owner(order)
+    for record in passthrough_rows.to_dict("records"):
+        target = owner(record[ROW_ORDER_COL])
         entries[target] = _rewrite_entry(
             {
                 COL_REWRITTEN_TEXT: target.text,
                 COL_SENSITIVITY_DISPOSITION: {"sensitivity_disposition": []},
+                COL_AUGMENTED_ENTITIES: record.get(COL_AUGMENTED_ENTITIES),
                 **_PASSTHROUGH_DEFAULTS,
             }
         )
@@ -793,7 +806,10 @@ class RewriteWorkflow:
         positions = tuple(sorted([*frame[ROW_ORDER_COL], *passthrough_rows[ROW_ORDER_COL]]))
         withheld = set() if entity_rows.empty else set(frame.loc[frame[COL_REWRITTEN_TEXT].isna(), ROW_ORDER_COL])
         outcomes = tuple(
-            _unavailable_if(_named_step(result.outcome(normalized.owners[order])), order in withheld)
+            with_unlocated_advisory(
+                _unavailable_if(_named_step(result.outcome(normalized.owners[order])), order in withheld),
+                normalized.rows[order],
+            )
             for order in positions
         )
         failed = [*state.failures, *rows.failed]

@@ -16,10 +16,11 @@ from data_designer.config.models import ModelConfig
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.models import EvaluateModelSelection, ReplaceModelSelection
-from anonymizer.config.replace_strategies import Hash, Redact, Substitute
+from anonymizer.config.replace_strategies import Annotate, Hash, Redact, Substitute
 from anonymizer.engine.constants import (
     COL_ATTRIBUTE_FIDELITY_JUDGE,
     COL_ATTRIBUTE_FIDELITY_VALID,
+    COL_AUGMENTED_ENTITIES,
     COL_DETECTION_VALID,
     COL_ENTITIES_BY_VALUE,
     COL_ENTITY_COVERAGE,
@@ -1129,3 +1130,37 @@ def _added(outcome: Any) -> tuple[Any, ...]:
     """The outcome's ``no_detected_value_added`` advisories: these tests are about that check, not the
     ``undetected_value_kept`` advisory beside it."""
     return tuple(a for a in outcome.advisories if a.check == "no_detected_value_added")
+
+
+# --- The unlocated flag (spec L13) -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strategy", [Redact(), Annotate()], ids=["redact", "annotate"])
+def test_replace_reports_unlocated_augmenter_values_as_an_advisory(
+    strategy: Any, stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
+) -> None:
+    """A row whose augmenter proposed a value not found in the text keeps its qualification and gains a failed
+    ``augmenter_unlocated`` advisory naming the count and labels, never the value; other rows have none."""
+    entities = {"entities": [{"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5}]}
+    unlocated = {"entities": [{"value": "Zed", "label": "first_name", "placement": "unlocated"}], "items": 1}
+    frame = pd.DataFrame(
+        {
+            COL_TEXT: ["Alice called", "Alice wrote"],
+            COL_FINAL_ENTITIES: [entities, entities],
+            COL_AUGMENTED_ENTITIES: [unlocated, {"entities": [], "items": 0}],
+        }
+    )
+    result = ReplacementWorkflow().run_with_detection(
+        _ids(frame),
+        detect=lambda df: DetectionFrame(df, [], tuple(range(len(df)))),
+        replace_method=strategy,
+        model_configs=stub_model_configs,
+        selected_models=stub_replace_model_selection,
+    )
+    outcomes = result.outcomes
+    assert outcomes is not None
+    found = [
+        [(a.status, a.cause) for a in outcome.advisories if a.check == "augmenter_unlocated"] for outcome in outcomes
+    ]
+    assert found == [[("failed", "1 augmenter value(s) not found in the text; labels: first_name")], []]
+    assert len({o.qualification for o in outcomes}) == 1  # the advisory moves no qualification

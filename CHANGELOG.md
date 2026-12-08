@@ -927,6 +927,13 @@ normalization, and labels the augmenter made up, are validated under both. The s
 - What to do: nothing to keep the default; pass `Detect(augmenter_values="validate")` for fewer redacted common words.
 - Changed in: MA.
 
+**An augmenter value that cannot be found in the text is reported, not dropped silently.** A row from the built-in
+detector whose augmenter proposed a value that no locating rule found (and that is not a detector value) keeps its
+outcome and gains the advisory `augmenter_unlocated` (Replace, every strategy) or `needs_human_review=True` with the
+same advisory (Rewrite, passthrough rows included). The cause gives the count and labels, never the values.
+- What to do: review flagged rows; the value may remain in the output.
+- Changed in: MA.
+
 **Augmenter trace columns removed.** `_augmentation_attempts`, `_augmentation_admission_results` and
 `_augmented_candidates` are gone from `result.trace_dataframe`. `_augmented_entities` now lists each proposed pair
 with its placement (`located`, `known`, `unlocated`), locating rule and occurrence count, and counts dropped items.
