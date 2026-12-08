@@ -3,8 +3,9 @@
 
 """The ``detect`` step shared by the Replace and Rewrite invocations.
 
-One phase-scoped operation calls the caller's detector over the whole input frame and returns each surviving
-row's accepted mentions. The caller reads what the detector returned from a ``DetectState``.
+One phase-scoped operation calls the caller's detector over the whole input frame and publishes, per surviving row,
+its accepted mentions and its ``DetectionEvidence``. The caller reads what the detector returned from a
+``DetectState``.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import json
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from enum import StrEnum, auto
 from itertools import repeat
 from typing import Any, NewType, cast
 
@@ -40,6 +42,7 @@ from anonymizer.engine.graph_core.authoring import (
     Requests,
     mention_problem,
 )
+from anonymizer.engine.graph_core.kernel import register_kind
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
@@ -76,6 +79,33 @@ class RowNormalization:
         """Its entities and by-value cells are rewritten: it lost entities or keeps spans. A row without spans keeps
         the detector's view."""
         return bool(self.covered) or bool(self.entities.entities)
+
+
+class EvidenceStatus(StrEnum):
+    """How the detector answered a target. A target that fails at ``detect`` publishes no evidence."""
+
+    ANSWERED = auto()  # it reported something: a kept span, a value without a span or a latent entry
+    ANSWERED_EMPTY = auto()  # it answered and reported nothing
+
+
+@dataclass(frozen=True)
+class DetectionEvidence:
+    """What the detector reported for one target beside its mentions: the values without an accepted span
+    (``reported``, as ``(value, labels)``), the latent entries and the status. It holds no ``Mention``: the mentions
+    are their own port, rebound onto the graph's datum when accepted."""
+
+    reported: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    latent: tuple[LatentEntitySchema, ...] = ()
+    status: EvidenceStatus = EvidenceStatus.ANSWERED_EMPTY
+
+    @classmethod
+    def of(cls, row: RowNormalization) -> DetectionEvidence:
+        answered = bool(row.entities.entities or row.extra_values or row.latent)
+        status = EvidenceStatus.ANSWERED if answered else EvidenceStatus.ANSWERED_EMPTY
+        return cls(row.extra_values, row.latent, status)
+
+
+DETECTION_EVIDENCE = register_kind("detection-evidence", lambda v: isinstance(v, DetectionEvidence))
 
 
 @dataclass(frozen=True)
@@ -212,7 +242,7 @@ def detect_step(
     ``"release"`` (Rewrite) leaves it to the by-value view the rewriter reads.
     """
 
-    def run_detection(target: tuple[Datum, ...]) -> list[tuple[object, ...] | None]:
+    def run_detection(target: tuple[Datum, ...]) -> list[dict[str, object] | None]:
         started = time.perf_counter()
         result = detect(dataframe)
         state.elapsed.append(time.perf_counter() - started)
@@ -244,9 +274,18 @@ def detect_step(
             else tuple(accepted_mentions(d, row.entities))
             for d, row in zip(surviving, found)
         ]
-        return per_target(mentions, positions, len(target))
+        published: list[dict[str, object]] = [
+            {"mentions": entry, "evidence": DetectionEvidence.of(row)} for entry, row in zip(mentions, found)
+        ]
+        return per_target(published, positions, len(target))
 
-    return Operation.phase_scoped("detect", run_detection, {"target": DATUM}, {"mentions": MENTIONS}, Requests.opaque())
+    return Operation.phase_scoped(
+        "detect",
+        run_detection,
+        {"target": DATUM},
+        {"mentions": MENTIONS, "evidence": DETECTION_EVIDENCE},
+        Requests.opaque(),
+    )
 
 
 def _input_ids(dataframe: pd.DataFrame) -> list[RecordId]:

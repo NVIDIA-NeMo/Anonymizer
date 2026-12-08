@@ -793,6 +793,9 @@ These change no public name and no behaviour for supported input.
 - **Character ranges have one type.** Detection, replacement and the leftover checks carry character ranges as `Span`
   and `Spans` (`anonymizer.engine.spans`) instead of raw offset pairs. No behaviour changes for any reachable input
   (#430).
+- **The detect step publishes detection evidence.** Beside each target's `mentions`, the detect step publishes an
+  internal `evidence` output: the values the detector reported without an accepted span, its latent entries and
+  whether it answered with anything. Nothing public reads it yet, and failures are unchanged.
 
 ### New public names
 
