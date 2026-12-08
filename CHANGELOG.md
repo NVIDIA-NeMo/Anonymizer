@@ -74,9 +74,11 @@ did not keep the id column, and `result.id_column` was `None`.
 - What to do: make the id column's values present and unique, or leave `id_column` unset.
 - Changed in: #453.
 
-**CLI errors are one line, name the flag, and exit 2 for usage errors.** An error prints as `Error: <flag>: <message>`,
-naming the flag the user typed (`--protect`, not `privacy_goal.protect`), or `ANONYMIZER_HASH_KEY` for the key, and
-never echoes the input value. A missing key prints one line naming the variable. Words left over after a flag, most
+**CLI errors are one line, name the flag, and exit 2 for usage errors.** An error prints as one `Error: <message>`
+line. An error about a flag's value names the flag the user typed (`--protect`, not `privacy_goal.protect`), or
+`ANONYMIZER_HASH_KEY` for the key, as in `Error: --source: Input path is not a file: ...`, and never echoes the input
+value. Other errors carry no `<flag>:` prefix, such as `Error: --source is required` and `Error: Unknown option:
+--bogus.` A missing key prints one line naming the variable. Words left over after a flag, most
 often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
 quote values that contain spaces`. An unknown command is not printed either. Exit codes:
 - 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, an unsupported
