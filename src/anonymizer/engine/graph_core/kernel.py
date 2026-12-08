@@ -615,14 +615,15 @@ def step(
             apply(state, CancelRequested())
             return False
         _run_invocation(plan, state, index, units, review)
+        for unit in units:
+            _choose(plan, state, index, unit)
     else:
         for unit in units:
             if cancelled():
                 apply(state, CancelRequested())
                 return False
             _run_target(plan, state, index, unit, review)
-    for unit in units:
-        _choose(plan, state, index, unit)
+            _choose(plan, state, index, unit)  # before the next check, so a completed choice survives cancellation
     return True
 
 

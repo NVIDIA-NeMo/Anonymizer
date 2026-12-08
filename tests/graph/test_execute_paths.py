@@ -338,3 +338,20 @@ def test_non_string_selection_has_no_eligible_path() -> None:
     pick = Operation("pick", lambda text: 1, outputs={"arm": "arm"})
     result = protect(prepare(g, Workflow("w", (Branch("b", pick, {"k": Workflow("k", ())}),))))
     assert result.outcome(a).reason == "no_eligible_path"
+
+
+def test_cancel_between_targets_keeps_a_completed_choice() -> None:
+    token = CancelToken()
+
+    def pick(text: str) -> str:
+        if text == "one":
+            token.cancel()
+        return "k"
+
+    other = Workflow("o", (Operation("x", lambda text: text),))
+    br = Branch("b", Operation("pick", pick, outputs={"arm": "arm"}), {"k": Workflow("k", ()), "o": other})
+    g, (one, two) = graph("one", "two")
+    result = run_in_frame(protect, prepare(g, Workflow("w", (br,))), token=token)
+    assert result.selections(one) == {"b/pick": "k"}
+    assert (one, "b/o/x", "skipped") in result.ledger()
+    assert (two, "b/pick", "cancelled") in result.ledger()
