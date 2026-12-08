@@ -822,3 +822,49 @@ def test_unicode_whitespace_reconcile_log_omits_record_id(
     assert "john-doe-medical-123" not in caplog.text
     _assert_no_pii_in_logs(caplog, extra_secrets=("Alice", "Carol Jones"))
     assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0]["replacements"][0]["synthetic"] == "Carol Jones"
+
+
+def test_map_log_lines_omit_model_written_labels(
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With entity_labels unset an augmenter label is model text; neither map log line may print it."""
+    label = "alice smith"
+    entities = {
+        "entities_by_value": [
+            {"value": "Bob Jones", "labels": [label]},
+            {"value": "Carol", "labels": [label]},
+        ]
+    }
+    calls: list[pd.DataFrame] = []
+
+    def run_workflow(dataframe: pd.DataFrame, **_: object) -> WorkflowRunResult:
+        calls.append(dataframe.copy())
+        output = dataframe.copy()
+        if len(calls) == 1:
+            replacements = [{"original": "Bob Jones", "label": label, "synthetic": "Noah Smith"}]
+        else:
+            replacements = [
+                {"original": "Bob Jones", "label": label, "synthetic": "Noah Smith"},
+                {"original": "Carol", "label": label, "synthetic": "Maya"},
+            ]
+        output[COL_REPLACEMENT_MAP] = [{"replacements": replacements}] * len(output)
+        return positional_run_result(dataframe=output, failed_records=[])
+
+    adapter = Mock()
+    adapter.run_workflow.side_effect = run_workflow
+    input_df = pd.DataFrame(
+        {RECORD_ID_COLUMN: ["r1"], COL_TEXT: ["Bob Jones met Carol."], COL_ENTITIES_BY_VALUE: [entities]}
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="anonymizer"):
+        result = LlmReplaceWorkflow(adapter=adapter).generate_validated_maps(
+            input_df, model_configs=stub_model_configs, selected_models=stub_replace_model_selection
+        )
+
+    assert len(calls) == 2
+    assert result.failed_records == []
+    assert "Replacement map reconciled Unicode whitespace" in caplog.text
+    assert "Substitution maps incomplete" in caplog.text
+    assert label not in caplog.text.lower()
