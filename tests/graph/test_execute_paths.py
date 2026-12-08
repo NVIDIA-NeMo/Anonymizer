@@ -355,3 +355,41 @@ def test_cancel_between_targets_keeps_a_completed_choice() -> None:
     assert result.selections(one) == {"b/pick": "k"}
     assert (one, "b/o/x", "skipped") in result.ledger()
     assert (two, "b/pick", "cancelled") in result.ledger()
+
+
+def _source_final_workflows(rec: Recorder) -> list[Workflow]:
+    """Two ways a target's final candidate is its source text: no operation outputs ``text``, or the target takes
+    an empty arm."""
+    keep = Branch(
+        "route",
+        Operation("pick", lambda text: "keep", outputs={"arm": "arm"}),
+        {"keep": Workflow("keep", ()), "rewrite": Workflow("rw", (rec.transform("redact"),))},
+    )
+    return [
+        Workflow("verify_only", (rec.verifier(),), requires=("verifier",)),
+        Workflow("keep_arm", (keep, rec.verifier()), requires=("verifier",)),
+    ]
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["verifier_only", "empty_arm"])
+def test_a_released_source_final_is_available_to_every_read(which: int) -> None:
+    rec = Recorder()
+    g, (a,) = graph("nothing to hide")
+    result = protect(prepare(g, _source_final_workflows(rec)[which]))
+    assert result.protected == {a: "nothing to hide"}
+    assert result.outcome(a).available
+    assert result.content() == ((a, "nothing to hide"),)
+    assert result.compose([a]) == "nothing to hide"
+    assert result.reconstruct([a], {a: 0}) == "nothing to hide"
+    assert result.assemble_regions("<x>", [(1, 2, a)]) == "<nothing to hide>"
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["verifier_only", "empty_arm"])
+def test_a_failing_source_final_stays_unavailable(which: int) -> None:
+    rec = Recorder()
+    g, (a,) = graph(f"{NAME} is here")
+    result = protect(prepare(g, _source_final_workflows(rec)[which]))
+    assert result.protected == {}
+    assert not result.outcome(a).available
+    assert result.content() == ((a, None),)
+    assert rejected(lambda: result.compose([a])) == "unavailable_input"
