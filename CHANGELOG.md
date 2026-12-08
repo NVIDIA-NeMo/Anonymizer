@@ -797,7 +797,7 @@ These are additions and break nothing.
   seed fills (`unbound_input`), and an input whose kind differs from the value it would receive
   (`input_kind_mismatch`). `Operation` rejects an operation whose inputs or outputs break the verifier rules
   (`verifier_io`). `ProtectionResult.value(target, io)` reads an operation output by name
-  (#TBD).
+  (#480).
 - `result.leftovers(row)` on `run()` and `preview()` results. It returns the counted values of a row as `Leftover`
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
