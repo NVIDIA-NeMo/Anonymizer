@@ -251,34 +251,10 @@ def _validation_example_output(*, labels: list[str], excluded: set[str]) -> str:
 
 _AUGMENT_EXAMPLE_TEXT = "Jane Doe lives in Santa Clara. She works full-time."
 _AUGMENT_EXAMPLE_ENTITIES: tuple[dict[str, str], ...] = (
-    {
-        "value": "Jane",
-        "context_before": "",
-        "context_after": " Doe lives in ",
-        "label": "first_name",
-        "reason": "first name",
-    },
-    {
-        "value": "Doe",
-        "context_before": "Jane ",
-        "context_after": " lives in Santa Clara. ",
-        "label": "last_name",
-        "reason": "last name",
-    },
-    {
-        "value": "Santa Clara",
-        "context_before": "Doe lives in ",
-        "context_after": ". She works full-time.",
-        "label": "city",
-        "reason": "city",
-    },
-    {
-        "value": "full-time",
-        "context_before": "in Santa Clara. She works ",
-        "context_after": ".",
-        "label": "employment_status",
-        "reason": "employment status",
-    },
+    {"value": "Jane", "label": "first_name"},
+    {"value": "Doe", "label": "last_name"},
+    {"value": "Santa Clara", "label": "city"},
+    {"value": "full-time", "label": "employment_status"},
 )
 
 # Label-specific guidance, rendered only when the label is active.
@@ -399,15 +375,9 @@ PERSONAL NAMES:
   the extracted span.
 - Extract only text that is explicitly present in the input.
   Never reconstruct, guess, or generate a value that does not appear verbatim.
-- Return "context_before" and "context_after" as exact, immediately adjacent
-  substrings from the underlying source text. Aim for a few words (two to five)
-  on each side, or a comparably informative phrase for text without whitespace
-  boundaries. Near a source boundary, use whatever context is available.
-- Context does not have to identify a unique occurrence. Do not add extra words
-  just to make it unique; the engine accepts every exact contextual match.
-- At least one context field must be non-empty unless "value" is the entire
-  source text. Do not return offsets; the engine derives them from the exact
-  value and context.
+- Return each distinct value and label pair once, even when the value occurs
+  several times; the engine finds every occurrence. Return only "value" and
+  "label" for each entity, with no offsets or surrounding text.
 {disguised_hints_block}
 <<EXAMPLE_BLOCK>>
 

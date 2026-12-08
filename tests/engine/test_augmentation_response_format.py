@@ -43,7 +43,7 @@ from anonymizer.engine.detection.augmentation import augment_row_async, build_re
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import load_models_config
-from anonymizer.engine.schemas import AugmentedEntitiesSchema
+from anonymizer.engine.schemas import AugmenterResponse
 from anonymizer.engine.workflow_columns.detection.config import AugmentationConfig
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.engine.ndd.stub_provider import Reply, stub_provider
@@ -54,9 +54,8 @@ _ALICE = {"value": "Alice", "label": "first_name", "context_before": "Ask ", "co
 _GOOD = json.dumps({"entities": [_ALICE]})
 _UNGROUNDED = json.dumps({"entities": [{**_ALICE, "value": "ALICE"}]})
 _FENCED = f"```json\n{_GOOD}\n```"
-_SCHEMA = AugmentedEntitiesSchema.model_json_schema()
-_SCHEMA["$defs"]["AugmentedEntitySchema"]["required"] += ["context_before", "context_after"]
-_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmentedEntitiesSchema", "schema": _SCHEMA}}
+_SCHEMA = AugmenterResponse.model_json_schema()
+_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmenterResponse", "schema": _SCHEMA}}
 _FENCE_LINE = "* Your JSON response must be returned within a Markdown, ```json code fence.\n"
 _REJECTION = "response_format json_schema is not supported"
 
@@ -83,14 +82,14 @@ class _ScriptedFacade:
         self.script = list(script)
         self.calls: list[dict[str, Any]] = []
 
-    def generate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[ChatMessage]]:
+    def generate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[ChatMessage]]:
         self.calls.append(kwargs)
         reply = self.script.pop(0)
         if isinstance(reply, Exception):
             raise reply
         return kwargs["parser"](reply), [ChatMessage.as_assistant(content=reply)]
 
-    async def agenerate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[ChatMessage]]:
+    async def agenerate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[ChatMessage]]:
         return self.generate(**kwargs)
 
 
@@ -164,7 +163,7 @@ def test_user_extra_body_response_format_turns_ours_off(
 
 def test_constrained_request_keeps_the_fence_instruction() -> None:
     # Dropping the fence line under the schema made gemma-4-31B loop until max_tokens on 23 of 30 calls; with it, 0 of 30.
-    plain_recipe = PydanticResponseRecipe(data_type=AugmentedEntitiesSchema)
+    plain_recipe = PydanticResponseRecipe(data_type=AugmenterResponse)
     today = plain_recipe.apply_recipe_to_user_prompt(f"Source: {_TEXT}")
     assert _FENCE_LINE in today
     sent = _ScriptedFacade([_GOOD])
@@ -201,9 +200,7 @@ def test_matching_rejection_retries_once_without_the_field_and_switches_off(
         later = _augment(later_facade, switch)
 
     assert [("response_format" in call) for call in facade.calls] == [True, False]
-    assert facade.calls[1]["prompt"].endswith(
-        PydanticResponseRecipe(data_type=AugmentedEntitiesSchema).task_instructions
-    )
+    assert facade.calls[1]["prompt"].endswith(PydanticResponseRecipe(data_type=AugmenterResponse).task_instructions)
     assert first[COL_AUGMENTATION_RESPONSE_FORMAT] == "fallback"
     assert len(later_facade.calls) == 1 and "response_format" not in later_facade.calls[0]
     assert later[COL_AUGMENTATION_RESPONSE_FORMAT] == "fallback"
@@ -370,7 +367,7 @@ def test_user_extra_body_reaches_the_wire_instead_of_ours(tmp_path: Path, where:
 
 def test_restarts_and_corrections_keep_the_schema(tmp_path: Path) -> None:
     bodies: list[dict[str, Any]] = []
-    replies = iter(['{"entities": [{"value": "Alice",', '{"entities": [{"label": "first_name"}]}'])
+    replies = iter(['{"entities": [{"value": "Alice",', '{"entities": [{"value": 1}]}'])
 
     result = _run_column(
         tmp_path,
@@ -496,12 +493,15 @@ def test_anonymizer_run_with_five_cut_off_augmenter_replies_trips_the_early_shut
         _run_with_cut_off_augmenter(tmp_path, 5)
 
 
-def test_the_sent_schema_requires_both_context_keys_and_allows_them_empty() -> None:
+def test_the_sent_schema_asks_for_values_and_labels_only() -> None:
+    """The constrained request asks for each entity's value and label, nothing else; the fence line stays."""
     facade = _ScriptedFacade([_GOOD])
 
     _augment(facade, _openai())
 
-    schema = facade.calls[0]["response_format"]["json_schema"]["schema"]
-    entity = schema["$defs"]["AugmentedEntitySchema"]
-    assert {"context_before", "context_after"} <= set(entity["required"])
-    assert all(entity["properties"][key].get("minLength", 0) == 0 for key in ("context_before", "context_after"))
+    call = facade.calls[0]
+    schema = call["response_format"]["json_schema"]["schema"]
+    assert set(schema["properties"]) == {"entities"}
+    assert set(schema["$defs"]["AugmenterItem"]["properties"]) == {"value", "label"}
+    assert _FENCE_LINE in call["prompt"]
+    assert "context" not in json.dumps(schema)

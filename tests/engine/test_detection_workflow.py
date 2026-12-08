@@ -71,7 +71,7 @@ from anonymizer.engine.ndd.model_loader import (
 )
 from anonymizer.engine.prompt_utils import jinja_literal
 from anonymizer.engine.schemas import (
-    AugmentedEntitiesSchema,
+    AugmenterResponse,
     EntitiesSchema,
     SourceTextRef,
     SourceView,
@@ -703,9 +703,10 @@ def test_augment_prompt_permissive_when_using_defaults() -> None:
     assert "phone_number, age" in prompt
     assert "If no known label fits, create a concise snake_case label" in prompt
     assert "employment_status" in prompt
-    assert '"context_before"' in prompt
-    assert '"context_after"' in prompt
-    assert "a few words (two to five)" in prompt
+    assert "context_before" not in prompt
+    assert "context_after" not in prompt
+    assert '"reason"' not in prompt
+    assert "Return each distinct value and label pair once" in prompt
     assert "Never copy those tags" not in prompt
 
 
@@ -766,7 +767,7 @@ def test_plain_augment_prompt_examples_ground_exact_source(notation: TagNotation
         )
     )
     output_line = next(line for line in rendered.splitlines() if line.startswith("Output: "))
-    output = AugmentedEntitiesSchema.model_validate_json(output_line.removeprefix("Output: "))
+    output = AugmenterResponse.model_validate_json(output_line.removeprefix("Output: "))
     source = "Jane Doe lives in Santa Clara. She works full-time."
     result = _ground_augmentation_items(
         canonical_text=source,
@@ -783,17 +784,14 @@ def test_plain_augment_prompt_examples_ground_exact_source(notation: TagNotation
     assert "already-tagged" not in rendered
     assert "engine-inserted" not in rendered
     assert "Input text: Literal <city>source</city> stays unchanged." in rendered
-    assert "a few words (two to five)" in rendered
-    assert "Context does not have to identify a unique occurrence" in rendered
-    assert output.entities[1].context_after == " lives in Santa Clara. "
+    assert "context" not in output_line
+    assert all(set(item) == {"value", "label"} for item in json.loads(output_line.removeprefix("Output: "))["entities"])
     expected_values = ["Jane", "Doe", "Santa Clara"] if strict_labels else ["Jane", "Doe", "Santa Clara", "full-time"]
     assert result.failures == ()
     assert [item.value for item in result.grounded_entities.entities] == expected_values
     assert [(source[item.span.slice], item.span.start, item.span.end) for item in result.occurrences] == [
         (value, source.index(value), source.index(value) + len(value)) for value in expected_values
     ]
-    if not strict_labels:
-        assert output.entities[3].context_before == "in Santa Clara. She works "
 
 
 def test_augment_prompt_receives_only_configured_examples() -> None:

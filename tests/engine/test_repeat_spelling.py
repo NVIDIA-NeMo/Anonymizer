@@ -73,7 +73,7 @@ def _reply(alias: str, request: ChatCompletionRequest) -> str:
         ids = list(dict.fromkeys(re.findall(r'\\"id\\":\s*\\"([^\\"]+)\\"', request_template)))
         decisions = [{"id": i, "decision": "keep", "proposed_label": "", "reason": ""} for i in ids]
         return json.dumps({"decisions": decisions})
-    if "context_before" in messages:
+    if "Find sensitive entities in text" in messages:
         return '{"entities": []}'
     replacements = []
     for value, (label, synthetic) in _SYNTHETIC.items():

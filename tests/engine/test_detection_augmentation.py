@@ -32,8 +32,6 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.augmentation import (
     _find_exact_occurrences,
     _ground_augmentation_items,
-    _ground_item,
-    _repair_message,
     augment_row_async,
 )
 from anonymizer.engine.detection.custom_columns import finalize_entities, merge_and_build_candidates
@@ -51,13 +49,12 @@ from anonymizer.engine.schemas import (
     AugmentationAttemptTrace,
     AugmentationGroundingFailure,
     AugmentationGroundingFailureCategory,
-    AugmentedEntitiesSchema,
+    AugmenterResponse,
     DetectionResult,
     ObservationRef,
     SourceTextRef,
     SourceView,
 )
-from anonymizer.engine.spans import Span
 
 
 @pytest.mark.parametrize("category", list(AugmentationGroundingFailureCategory))
@@ -93,63 +90,34 @@ def test_grounding_failure_categories_are_a_closed_set() -> None:
 
 @pytest.mark.parametrize("extras", [{"confidence": 0.9}, {"failure_categories": ["non_verbatim_context"]}])
 def test_augmentation_parser_ignores_unknown_fields_before_grounding(extras: dict[str, Any]) -> None:
-    entity = {"value": "Alice", "label": "first_name", "context_before": "Ask ", "context_after": " now"}
-    recipe = PydanticResponseRecipe(data_type=AugmentedEntitiesSchema)
+    entity = {"value": "Alice", "label": "first_name"}
+    recipe = PydanticResponseRecipe(data_type=AugmenterResponse)
     output = recipe.parse(json.dumps({"entities": [{**entity, **extras}], "decisions": []}))
 
-    assert isinstance(output, AugmentedEntitiesSchema)
-    assert output.model_dump() == {"entities": [{**entity, "reason": None}]}
+    assert isinstance(output, AugmenterResponse)
+    assert output.model_dump() == {"entities": [entity]}
     text = "Ask Alice now"
     grounded = _ground_augmentation_items(canonical_text=text, source_view=_view(text), output=output)
     assert grounded.failures == ()
     assert len(grounded.occurrences) == 1
 
 
-@pytest.mark.parametrize("entity", [{"value": "Alice"}, {"value": 123, "label": "first_name"}])
+@pytest.mark.parametrize("entity", [{"value": 123, "label": "first_name"}, {"value": "Alice", "label": ["x"]}])
 def test_augmentation_schema_still_rejects_invalid_known_fields(entity: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
-        AugmentedEntitiesSchema.model_validate({"entities": [{**entity, "confidence": 0.9}]})
-
-
-def test_ignored_context_typo_does_not_bypass_grounding() -> None:
-    text = "Ask Alice now"
-    output = AugmentedEntitiesSchema.model_validate(
-        {"entities": [{"value": "Alice", "label": "first_name", "context_befor": "Ask "}]}
-    )
-
-    grounded = _ground_augmentation_items(canonical_text=text, source_view=_view(text), output=output)
-
-    assert grounded.occurrences == ()
-    assert grounded.failures[0].category is AugmentationGroundingFailureCategory.missing_context
-
-
-def test_grounding_rejects_contexts_that_match_different_occurrences() -> None:
-    text = "A May X B May Y"
-    result = _ground_augmentation_items(
-        canonical_text=text,
-        source_view=_view(text),
-        output=_output({"value": "May", "context_before": "A ", "context_after": " Y", "label": "first_name"}),
-    )
-    assert result.failures[0].category is AugmentationGroundingFailureCategory.zero_contextual_matches
-    assert result.occurrences == ()
-    assert result.grounded_entities.entities == []
-    repair = _repair_message(
-        output=_output({"value": "May", "context_before": "A ", "context_after": " Y", "label": "first_name"}),
-        failures=result.failures,
-    )
-    assert json.loads(repair.split("\n")[-1])[0]["failure_categories"] == ["zero_contextual_matches"]
+        AugmenterResponse.model_validate({"entities": [{**entity, "confidence": 0.9}]})
 
 
 class _FakeFacade:
-    def __init__(self, responses: list[AugmentedEntitiesSchema]) -> None:
+    def __init__(self, responses: list[AugmenterResponse]) -> None:
         self.responses = list(responses)
         self.calls: list[dict[str, Any]] = []
 
-    def generate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+    def generate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
         self.calls.append(kwargs)
         return self.responses.pop(0), []
 
-    async def agenerate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+    async def agenerate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
         return self.generate(**kwargs)
 
 
@@ -161,8 +129,8 @@ def _view(text: str) -> SourceView:
     )
 
 
-def _output(*entities: dict[str, str]) -> AugmentedEntitiesSchema:
-    return AugmentedEntitiesSchema.model_validate({"entities": list(entities)})
+def _output(*entities: dict[str, str]) -> AugmenterResponse:
+    return AugmenterResponse.model_validate({"entities": list(entities)})
 
 
 def _run_augmentation(
@@ -225,9 +193,9 @@ def test_exact_occurrences_include_overlapping_matches() -> None:
 
 
 @pytest.mark.parametrize("value", [" Alice", "Alice ", " Alice ", "\tAlice\n"])
-def test_value_edge_whitespace_becomes_context_not_part_of_the_span(value: str) -> None:
+def test_value_edge_whitespace_is_not_part_of_the_span(value: str) -> None:
     text = f"Ask {value} now"
-    output = _output({"value": value, "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    output = _output({"value": value, "label": "first_name"})
     facade = _FakeFacade([output])
     row = _run_augmentation({RECORD_ID_COLUMN: "record-1", COL_TEXT: text}, facade)
     assert len(facade.calls) == 1
@@ -236,34 +204,27 @@ def test_value_edge_whitespace_becomes_context_not_part_of_the_span(value: str) 
     assert [(item.value, item.start_position, item.end_position) for item in observations] == [
         ("Alice", start, start + 5)
     ]
-    grounded = AugmentedEntitiesSchema.model_validate(row[COL_AUGMENTED_ENTITIES]).entities[0]
+    grounded = AugmenterResponse.model_validate(row[COL_AUGMENTED_ENTITIES]).entities[0]
     assert grounded.value == "Alice"
-    assert grounded.context_before == text[:start]
-    assert grounded.context_after == text[start + 5 :]
     assert output.entities[0].value == value
 
 
-def test_whitespace_only_value_is_an_ungroundable_item() -> None:
+def test_whitespace_only_value_is_dropped_without_a_correction() -> None:
     text = "Ask   now"
     result = _ground_augmentation_items(
         canonical_text=text,
         source_view=_view(text),
-        output=_output({"value": "   ", "context_before": "Ask", "context_after": "now", "label": "first_name"}),
+        output=_output({"value": "   ", "label": "first_name"}),
     )
     assert result.grounded_entities.entities == []
     assert result.occurrences == ()
-    assert result.failures == (
-        AugmentationGroundingFailure(
-            item_index=1,
-            category=AugmentationGroundingFailureCategory.non_verbatim_value,
-        ),
-    )
+    assert result.failures == ()
 
 
 @pytest.mark.parametrize("excluded", [[], ["first_name"]])
 def test_augmentation_publishes_its_detection_result_and_admissions(excluded: list[str]) -> None:
     text = "Ask May now"
-    output = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    output = _output({"value": "May", "label": "first_name"})
     row = asyncio.run(
         augment_row_async(
             row={RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
@@ -284,16 +245,9 @@ def test_augmentation_publishes_its_detection_result_and_admissions(excluded: li
     assert admissions.results[0].status is expected
 
 
-def test_grounding_materializes_every_exact_contextual_occurrence() -> None:
+def test_grounding_materializes_every_exact_occurrence() -> None:
     text = "She told May to stop laughing. They told May to stop laughing again."
-    output = _output(
-        {
-            "value": "May",
-            "context_before": "told ",
-            "context_after": " to stop laughing",
-            "label": "first_name",
-        }
-    )
+    output = _output({"value": "May", "label": "first_name"})
 
     result = _ground_augmentation_items(
         canonical_text=text,
@@ -309,78 +263,11 @@ def test_grounding_materializes_every_exact_contextual_occurrence() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "value", "before", "after", "starts", "failures"),
-    [
-        ("May now", "May", "", " now", (0,), ()),
-        ("Ask May", "May", "Ask ", "", (4,), ()),
-        ("May", "May", "", "", (0,), ()),
-        ("May now", "May", "Ask ", " now", (), ("non_verbatim_context",)),
-        ("Ask May", "May", "Ask ", " later", (), ("non_verbatim_context",)),
-        ("May now", "May", "", " now!", (), ("non_verbatim_context",)),
-        ("Ask May", "May", "!Ask ", "", (), ("non_verbatim_context",)),
-        ("Éva met Éva", "Éva", "", " met Éva", (0,), ()),
-        ("Éva met Éva", "Éva", "Éva met ", "", (8,), ()),
-    ],
-)
-def test_context_matching_respects_source_edges(
-    text: str,
-    value: str,
-    before: str,
-    after: str,
-    starts: tuple[int, ...],
-    failures: tuple[str, ...],
-) -> None:
-    actual_failures, actual_starts = _ground_item(
-        view_text=text, value=value, context_before=before, context_after=after
-    )
-    assert tuple(failure.value for failure in actual_failures) == failures
-    assert actual_starts == starts
-
-
-def test_context_matching_retains_all_matches_in_a_repetitive_record() -> None:
-    unit = "Ask May now. "
-    repetitions = 2000
-    failures, starts = _ground_item(
-        view_text=unit * repetitions, value="May", context_before="Ask ", context_after=" now."
-    )
-    assert failures == ()
-    assert starts == tuple(index * len(unit) + 4 for index in range(repetitions))
-
-
-def test_empty_context_is_valid_only_when_value_is_the_entire_view() -> None:
-    result = _ground_augmentation_items(
-        canonical_text="May",
-        source_view=_view("May"),
-        output=_output({"value": "May", "context_before": "", "context_after": "", "label": "first_name"}),
-    )
-    assert result.failures == ()
-    assert result.grounded_entities.entities[0].value == "May"
-    assert [item.span for item in result.occurrences] == [Span(0, 3)]
-
-    result = _ground_augmentation_items(
-        canonical_text="Ask May now",
-        source_view=_view("Ask May now"),
-        output=_output({"value": "May", "context_before": "", "context_after": "", "label": "first_name"}),
-    )
-    assert result.occurrences == ()
-    assert result.grounded_entities.entities == []
-    assert [failure.category for failure in result.failures] == ["missing_context"]
-
-
-@pytest.mark.parametrize(
     ("entity", "category"),
     [
         (
-            {"value": "MAY", "context_before": "Ask ", "context_after": " now", "label": "first_name"},
+            {"value": "MAY", "label": "first_name"},
             "non_verbatim_value",
-        ),
-        (
-            {"value": "May", "context_before": "Tell ", "context_after": " now", "label": "first_name"},
-            "non_verbatim_context",
-        ),
-        (
-            {"value": "May", "context_before": "Ask ", "context_after": " later", "label": "first_name"},
-            "non_verbatim_context",
         ),
     ],
 )
@@ -393,8 +280,8 @@ def test_grounding_rejects_nonverbatim_output(entity: dict[str, str], category: 
 
 
 def test_augmentation_retries_failed_items_once_and_publishes_lifecycle_state() -> None:
-    bad = _output({"value": "MAY", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
-    good = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    bad = _output({"value": "MAY", "label": "first_name"})
+    good = _output({"value": "May", "label": "first_name"})
     facade = _FakeFacade([bad, good])
     row: dict[str, Any] = {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"}
 
@@ -424,9 +311,9 @@ def test_targeted_retry_preserves_grounded_items_and_records_only_safe_diagnosti
     retry_result: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     text = "Ask Alice now. Ask Bob later. Ask Carol soon."
-    alice = {"value": "Alice", "context_before": "Ask ", "context_after": " now.", "label": "first_name"}
-    bob = {"value": "Bob", "context_before": "Ask ", "context_after": " later.", "label": "first_name"}
-    carol = {"value": "Carol", "context_before": "Ask ", "context_after": " soon.", "label": "first_name"}
+    alice = {"value": "Alice", "label": "first_name"}
+    bob = {"value": "Bob", "label": "first_name"}
+    carol = {"value": "Carol", "label": "first_name"}
     bad_bob = {**bob, "value": "BOB"}
     bad_carol = {**carol, "value": "CAROL"}
     corrections = {
@@ -488,7 +375,7 @@ def test_targeted_retry_preserves_grounded_items_and_records_only_safe_diagnosti
 
 
 def test_all_grounding_failures_return_empty_augmentation() -> None:
-    invalid = _output({"value": "MAY", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    invalid = _output({"value": "MAY", "label": "first_name"})
     result = _run_augmentation(
         {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"},
         _FakeFacade([invalid, invalid]),
@@ -526,7 +413,7 @@ def test_ungroundable_augmentation_preserves_admitted_gliner_candidates_through_
         COL_TEXT: text,
         COL_ADMITTED_CANDIDATES: AdmittedCandidates(candidates=(seed,)).model_dump(mode="json"),
     }
-    invalid = _output({"value": "MAY", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    invalid = _output({"value": "MAY", "label": "first_name"})
     _run_augmentation(row, _FakeFacade([invalid, invalid]))
     merge_and_build_candidates(row)
     assert AdmittedCandidates.model_validate(row[COL_RECONCILED_CANDIDATES]).candidates == (seed,)
@@ -537,8 +424,8 @@ def test_ungroundable_augmentation_preserves_admitted_gliner_candidates_through_
 
 def test_corrections_receive_ids_after_merging_in_source_order() -> None:
     text = "Ask Alice now. Ask Bob later."
-    alice = {"value": "Alice", "context_before": "Ask ", "context_after": " now.", "label": "first_name"}
-    bob = {"value": "Bob", "context_before": "Ask ", "context_after": " later.", "label": "first_name"}
+    alice = {"value": "Alice", "label": "first_name"}
+    bob = {"value": "Bob", "label": "first_name"}
     row = _run_augmentation(
         {RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
         _FakeFacade([_output(bob, {**alice, "value": "ALICE"}), _output(alice)]),
@@ -551,14 +438,14 @@ def test_corrections_receive_ids_after_merging_in_source_order() -> None:
 @pytest.mark.parametrize("on_retry", [False, True])
 def test_real_augmentation_failures_still_raise(failure_kind: str, on_retry: bool) -> None:
     class FailingFacade(_FakeFacade):
-        def generate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+        def generate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
             if self.responses:
                 return super().generate(**kwargs)
             if failure_kind == "transport":
                 raise ConnectionError("transport unavailable")
-            return _output({"value": "missing required fields"}), []
+            return AugmenterResponse.model_validate({"entities": [{"value": 123, "label": "first_name"}]}), []
 
-    invalid = _output({"value": "MAY", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    invalid = _output({"value": "MAY", "label": "first_name"})
     with pytest.raises(ConnectionError if failure_kind == "transport" else ValidationError):
         _run_augmentation(
             {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"},
@@ -567,7 +454,7 @@ def test_real_augmentation_failures_still_raise(failure_kind: str, on_retry: boo
 
 
 def test_out_of_scope_augmentation_label_is_rejected_without_retry() -> None:
-    output = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "month"})
+    output = _output({"value": "May", "label": "month"})
     facade = _FakeFacade([output])
     row: dict[str, Any] = {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"}
 
@@ -580,7 +467,7 @@ def test_out_of_scope_augmentation_label_is_rejected_without_retry() -> None:
 
 
 def test_merge_consumes_grounded_augmentation_candidates() -> None:
-    output = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    output = _output({"value": "May", "label": "first_name"})
     row: dict[str, Any] = {
         RECORD_ID_COLUMN: "record-1",
         COL_TEXT: "Ask May now",
@@ -601,8 +488,6 @@ def test_finalization_does_not_propagate_equal_values_or_split_full_names() -> N
     output = _output(
         {
             "value": "John Smith",
-            "context_before": "",
-            "context_after": " arrived.",
             "label": "full_name",
         }
     )
@@ -672,9 +557,7 @@ def test_plain_rediscovery_uses_shared_reconciliation(
             row=row,
             prompt_template=_get_augment_prompt(data_summary=None, labels=["city", "first_name"]),
             model_alias="augmenter-model",
-            facade=_FakeFacade(
-                [_output({"value": value, "label": label, "context_before": before, "context_after": after})]
-            ),
+            facade=_FakeFacade([_output({"value": value, "label": label})]),
             allowed_entity_labels=["city", "first_name"],
             excluded_entity_labels=[],
         )
@@ -692,13 +575,7 @@ def test_plain_rediscovery_uses_shared_reconciliation(
 def test_organization_control_omission_is_distinct_from_reconciliation(omit_organization: bool) -> None:
     # Synthetic analogue of the reported Gemma omission; no live-model recall assertion.
     text = "Contact Cedar Labs today."
-    output = (
-        _output()
-        if omit_organization
-        else _output(
-            {"value": "Cedar Labs", "label": "organization", "context_before": "Contact ", "context_after": " today."}
-        )
-    )
+    output = _output() if omit_organization else _output({"value": "Cedar Labs", "label": "organization"})
     row = asyncio.run(
         augment_row_async(
             row={

@@ -475,20 +475,23 @@ class ValidationDecisionsSchema(BaseModel):
     decisions: list[ValidationDecisionSchema] = Field(default_factory=list)
 
 
-class AugmentedEntitySchema(BaseModel):
+class AugmenterItem(BaseModel):
+    """One pair as the augmenter writes it. Lenient: a blank or missing field is dropped when the reply is parsed, not
+    a reason to reject the reply, and any other key is ignored."""
+
     model_config = ConfigDict(extra="ignore")
 
-    value: str = Field(min_length=1)
-    context_before: str = ""
-    context_after: str = ""
-    label: str = Field(min_length=1)
-    reason: str | None = None
+    value: str = ""
+    label: str = ""
 
 
-class AugmentedEntitiesSchema(BaseModel):
+class AugmenterResponse(BaseModel):
+    """The augmenter reply: ``{"entities": [{"value": ..., "label": ...}]}``; its JSON schema is what a constrained
+    request sends."""
+
     model_config = ConfigDict(extra="ignore")
 
-    entities: list[AugmentedEntitySchema] = Field(default_factory=list)
+    entities: list[AugmenterItem] = Field(default_factory=list)
 
 
 class AugmentationAttemptOutcome(StrEnum):

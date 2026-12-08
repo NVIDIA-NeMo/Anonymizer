@@ -53,7 +53,7 @@ from anonymizer.engine.schemas import (
     AdmissionResults,
     AdmissionRoute,
     AdmissionStatus,
-    AugmentedEntitiesSchema,
+    AugmenterResponse,
     DetectionResult,
     EffectiveLabelPolicy,
     Observation,
@@ -212,7 +212,7 @@ def _augment(
     excluded_labels: list[str] | None = None,
 ) -> None:
     facade = Mock()
-    facade.agenerate = AsyncMock(return_value=(AugmentedEntitiesSchema.model_validate({"entities": entities}), []))
+    facade.agenerate = AsyncMock(return_value=(AugmenterResponse.model_validate({"entities": entities}), []))
     row[RECORD_ID_COLUMN] = "record-1"
     asyncio.run(
         augment_row_async(

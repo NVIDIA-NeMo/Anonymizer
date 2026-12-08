@@ -1190,15 +1190,9 @@ def test_ndd_adapter_traces_augmentation_plugin_calls(
     trace_mode: str,
     scenario: str,
 ) -> None:
-    good = {
-        "value": "Alice",
-        "context_before": "",
-        "context_after": " works at Acme",
-        "label": "first_name",
-        "reason": "name",
-    }
+    good = {"value": "Alice", "label": "first_name"}
     valid_reply = json.dumps({"entities": [good]})
-    correction_reply = json.dumps({"entities": [{**good, "context_before": "wrong private context"}]})
+    correction_reply = json.dumps({"entities": [{**good, "value": "wrong private context"}]})
     scenario_replies: dict[str, list[str | Exception]] = {
         "success": [valid_reply],
         "correction": [correction_reply, valid_reply],

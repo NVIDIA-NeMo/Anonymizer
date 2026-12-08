@@ -55,7 +55,7 @@ from anonymizer.engine.schemas import (
     AdmissionResults,
     AdmissionStatus,
     AdmittedCandidates,
-    AugmentedEntitiesSchema,
+    AugmenterResponse,
     DetectionResult,
     DetectionResultBatch,
     EffectiveLabelPolicy,
@@ -418,11 +418,11 @@ class _Augmenter:
         self.entities = entities
         self.calls = 0
 
-    def generate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+    def generate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
         self.calls += 1
-        return AugmentedEntitiesSchema.model_validate({"entities": self.entities}), []
+        return AugmenterResponse.model_validate({"entities": self.entities}), []
 
-    async def agenerate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+    async def agenerate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
         return self.generate(**kwargs)
 
 
@@ -443,14 +443,7 @@ def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(valid
     _admit(row, [{"id": "c1", "decision": "keep"}] if validate_matches else [], constrained=["token"])
     model = _Augmenter(
         [
-            {
-                "value": "ABC",
-                "label": "token",
-                "context_before": "allow:",
-                "context_after": " deny:ABC",
-                "reason": "identifier",
-            },
-            {"value": "ABC", "label": "token", "context_before": "deny:", "context_after": "", "reason": "identifier"},
+            {"value": "ABC", "label": "token"},
         ]
     )
     kwargs: dict[str, Any] = {
