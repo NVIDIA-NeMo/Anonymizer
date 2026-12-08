@@ -88,9 +88,12 @@ class DetectorRow:
     latent: tuple[LatentEntitySchema, ...] = ()
 
     def _problem(self, ids: set[str], position: int = 0) -> str:
-        """The first rule the row breaks, or "", naming the row by its ``position`` in ``DetectorResult.rows``: its collections are tuples or lists, it names one of the input
-        ``ids``, each span is well typed, each latent entry is a ``LatentEntity`` and each extra value is a non-empty
-        ``(value, label)`` pair of strings. The record id is not echoed: a detector may put record text in it."""
+        """The first rule the row breaks, or "", naming the row by its ``position`` in ``DetectorResult.rows``.
+
+        The rules: its collections are tuples or lists, it names one of the input ``ids``, each span is well typed, each
+        latent entry is a ``LatentEntity`` and each extra value is a non-empty ``(value, label)`` pair of strings. The
+        record id is not echoed: a detector may put record text in it.
+        """
         row = f"DetectorResult.rows[{position}]"
         if problem := _id_problem(self.record_id, ids, "row"):
             return problem
