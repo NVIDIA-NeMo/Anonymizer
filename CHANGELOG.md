@@ -79,9 +79,10 @@ naming the flag the user typed (`--protect`, not `privacy_goal.protect`), or `AN
 never echoes the input value. A missing key prints one line naming the variable. Words left over after a flag, most
 often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
 quote values that contain spaces`. An unknown command is not printed either. Exit codes:
-- 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, or an unsupported
-  `--output` format. It used to be 1.
-- 1: an input or I/O error, such as an unreadable source, a missing text or id column, or blank or duplicate ids.
+- 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, an unsupported
+  `--output` format, a missing `--source`, or a source path that does not exist or is not a file. It used to be 1.
+- 1: an input or I/O error, such as a source file that cannot be read, a missing text or id column, or blank or
+  duplicate ids.
 - Any other error is a runtime fault: it prints a traceback and exits 1.
 - What to do: scripts that test for exit code 1 on a usage error should accept 2.
 - Changed in: #453.
