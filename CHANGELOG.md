@@ -828,6 +828,13 @@ iterator (such as `DataFrame.itertuples()`) returned the source text unchanged, 
 failed target. It now assembles and rejects as it does for a list.
 - What to do: nothing; check any output assembled from an iterator before this fix.
 
+**A released graph target whose final text is its source text can be composed.** When no operation on a target's
+path outputs `text` (a verifier-only workflow, or an empty `Branch` arm), `protected` released the source text but
+`available` was false, so `compose`, `reconstruct` and `assemble_regions` refused the target as `unavailable_input`
+and `content()` gave `None`. Such a target is now available, and every read returns its source text, once it is
+released. A target that did not qualify stays unavailable, so its source text is never returned (#477).
+- What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
+
 **Rejected detector results and record inputs no longer print record text.** `InvalidDetectorResultError` names a
 malformed span by its position, field and type (for example `span 0: score is float32`) instead of printing the span,
 and names an unknown record id by its type. Validation errors from `TextRecord`, `TextRecordsInput` and a latent entity,

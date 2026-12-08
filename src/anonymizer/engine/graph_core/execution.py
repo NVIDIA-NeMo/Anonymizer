@@ -673,12 +673,7 @@ class ProtectionResult:
     @property
     def protected(self) -> dict[Datum, str]:
         """Only qualified, releasable output."""
-        # With no text-producing operation on the target's path, the verified text is the source text.
-        return {
-            d: d.text if _final_node(self.prepared, row) == -1 else self._final(d)
-            for d, o, row in zip(self.targets, self.outcomes, self.state.rows)
-            if o.protected
-        }
+        return {d: self._final(d) for d, o in zip(self.targets, self.outcomes) if o.protected}
 
     def producer(self, target: Datum, port: str = "text") -> str | None:
         """The operation whose ``port`` output a later reader of ``port`` gets for ``target`` after the last
@@ -804,11 +799,14 @@ class ProtectionResult:
         return (Count(total, "lower") if reported else Count(None, "unknown")), total
 
     def _final(self, target: Datum) -> Any:
-        """The final candidate: the own output of the last text operation on the target's path; earlier text is never
-        substituted."""
+        """The final candidate: the own output of the last text operation on the target's path, or the source text
+        when no text operation is on that path; earlier text is never substituted. Callers read it only for an
+        available target (see ``_reconcile``)."""
         row = self.state.rows[self._index(target)]
         final = _final_node(self.prepared, row)
-        return None if final is None or final < 0 else row.outputs.get(final, {}).get("text")
+        if final == -1:
+            return target.text
+        return None if final is None else row.outputs.get(final, {}).get("text")
 
     @cached_property
     def _positions(self) -> dict[Datum, int]:
@@ -1216,7 +1214,11 @@ def _reconcile(
     outcomes = []
     for u, (d, (terminal, qual, reasons)) in enumerate(zip(g.targets, verdicts)):
         final = _final_node(p, state.rows[u])
-        available = final is not None and "text" in state.rows[u].outputs.get(final, {})
+        # A source-text final is available only once released: compose and the other reads do not check
+        # protection, so a target that failed its checks must not hand back its source text.
+        available = (
+            d in released if final == -1 else final is not None and "text" in state.rows[u].outputs.get(final, {})
+        )
         if qual == "met" and d not in released and not reasons:
             reasons.append(Reason("withheld" if p.workflow.release == "protected" else "annotation"))
         failed = failures.get(u)
