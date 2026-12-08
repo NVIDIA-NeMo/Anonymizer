@@ -256,13 +256,6 @@ def _first_id(frame: pd.DataFrame) -> str:
     return str(frame[RECORD_ID_COLUMN].iloc[0])
 
 
-def _record_id_leak(line: int) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(
-        strict=True,
-        reason=f"src/anonymizer/engine/detection/result.py:{line} quotes the record id in InvalidDetectorResultError",
-    )
-
-
 @pytest.mark.parametrize(
     "make",
     [
@@ -270,42 +263,34 @@ def _record_id_leak(line: int) -> pytest.MarkDecorator:
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f)), DetectorRow(_first_id(f)))),
             id="repeated-id",
-            marks=_record_id_leak(143),
         ),
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=cast(Any, "x")),)),
             id="spans-not-a-sequence",
-            marks=_record_id_leak(98),
         ),
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=cast(Any, ("notaspan",))),)),
             id="span-not-a-detected-span",
-            marks=_record_id_leak(102),
         ),
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=(_span(value=5),)),)),
             id="non-text-value",
-            marks=_record_id_leak(106),
         ),
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=(_span(start=0.0),)),)),
             id="float-offset",
-            marks=_record_id_leak(106),
         ),
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=(_span(source=None),)),)),
             id="null-source",
-            marks=_record_id_leak(106),
         ),
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), extra_values=((f"{VALUE}one", ""),)),)),
             id="unlabelled-extra",
-            marks=_record_id_leak(110),
         ),
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), latent=cast(Any, ({"value": f"{VALUE}one"},))),)),
             id="latent-dict",
-            marks=_record_id_leak(108),
         ),
     ],
 )

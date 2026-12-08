@@ -852,6 +852,13 @@ Neither error carries the original as its cause or context.
 - What to do: code that caught `yaml.YAMLError` or pydantic's `ValidationError` from these calls should catch
   `ValueError` (or `InvalidConfigError` from `Anonymizer()`).
 
+**`InvalidDetectorResultError` names a row by position, not by record id.** A malformed row was named as
+`record '<id>'`, and an id answered or failed twice was quoted, although a detector may put record text in the id.
+The error now names `DetectorResult.rows[i]` or `DetectorResult.failed[i]`, for example
+`DetectorResult.rows[0] has a malformed span 0: start is float`, and an id answered or failed twice is reported at the
+later entry's position.
+- What to do: find the row or failure by its position in the result.
+
 **A YAML error in a `--config` file no longer prints the offending token.** A value that YAML reads as a tag or an
 alias (one starting with `!`, `!!` or `*`, such as a hash key placed in the file) was quoted in the error. The error
 now names the file, line and column and a fixed description of the problem, and prints nothing from the file.
