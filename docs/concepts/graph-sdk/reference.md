@@ -491,7 +491,7 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `unbound_input` | An input has no earlier output or seed of its name. |
 | `input_kind_mismatch` | An input's kind differs from the value it would receive. |
 | `final_text_not_text` | The last `text` output has a kind other than `text`. |
-| `verifier_subject_invalid` | A verifier with `checks` but no `subject`; a subject input that is not an input or traces to no text; or `subject` on a non-verifier. |
+| `verifier_subject_invalid` | A verifier with `checks` but no `subject`; a subject name that is not an input or traces to no text; or `subject` on a non-verifier. |
 | `required_check_not_final` | A required check with no verifier of the final candidate on some path. `detail` names it. |
 | `invalid_repair` | A `Repair` with a bad `max_iterations`, `body`, `evaluate`, `decide` or `findings`. |
 | `invalid_branch` | A `Branch` with no arms, an arm that is not a `Workflow`, an empty, repeated or `/`-containing arm key, or a selector without outputs `{"arm": "arm"}`. |

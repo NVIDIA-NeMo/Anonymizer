@@ -137,7 +137,7 @@ def test_no_session_equals_an_explicit_off_off_session() -> None:
     assert seen == [None] * 4
 
 
-def test_stable_session_without_decisions_port_is_rejected_before_callbacks() -> None:
+def test_stable_session_without_decisions_output_is_rejected_before_callbacks() -> None:
     calls: list[str] = []
     op = graph.Operation("t", lambda text: calls.append("t") or text)
     session = graph.Session(stable_replacements=True)

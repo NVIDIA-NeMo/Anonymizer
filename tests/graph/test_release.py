@@ -195,7 +195,7 @@ def test_later_failure_makes_target_absent_but_earlier_text_stays_readable() -> 
     assert r.value(t, "text", producer="A") == "a-text"
 
 
-def test_consumer_of_failed_port_is_blocked() -> None:
+def test_consumer_of_failed_output_is_blocked() -> None:
     g, _ = graph("Alice")
     consumer = Operation("C", lambda text: text, {"text": TEXT})
     ledger = dict((op, s) for _, op, s in run(g, Operation("A", str), Operation("B", _boom), consumer).ledger())

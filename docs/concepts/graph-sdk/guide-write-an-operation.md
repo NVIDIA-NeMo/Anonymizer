@@ -103,7 +103,7 @@ Three things to notice:
 - `"count"` is not a built-in kind, so the program registers it with `register_kind(name, check)`. The check
   receives each value the step returns; a value that fails it fails the target with `invalid_output`. Kinds are
   registered for the whole process and the first registration of a name wins, so choose distinctive names.
-- `result.value(target, io)` reads the latest value of any operation input/output for a target.
+- `result.value(target, io)` reads the latest value of any operation output for a target.
 - The target is not released: the workflow requires no checks, so qualification is `not_assessed` and nothing is
   protected. To release output, add a verifier ([next guide](guide-verify-and-require-checks.md)). To read the text
   anyway, use `result.value` or `result.content()`, which make no protection claim.

@@ -301,7 +301,7 @@ def test_cancel_before_next_iteration() -> None:
     assert result.outcome(a).terminal == "cancelled"
 
 
-def test_evaluate_ports_other_than_findings_stay_inside_the_loop() -> None:
+def test_evaluate_outputs_other_than_findings_stay_inside_the_loop() -> None:
     """Only ``text`` and ``findings`` leave a Repair: a reader of another evaluate output after the loop would get
     the first candidate's value on a repaired target, so it is unbound."""
     calls = Calls()

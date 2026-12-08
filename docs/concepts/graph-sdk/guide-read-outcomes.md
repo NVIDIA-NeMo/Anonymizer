@@ -162,7 +162,7 @@ the same type before the run, with only the first three filled. The `observed` r
 |---|---|---|
 | `result.protected` | A dict of released targets to their final candidate | Yes |
 | `result.content()` | Each target with its final candidate, or `None` when it has none | No |
-| `result.value(target, io)` | The latest value of any operation input/output for a target | No |
+| `result.value(target, io)` | The latest value of any operation output for a target | No |
 | `result.value(target, io, producer=name)` | That output's value from the named step only | No |
 
 Release only what `result.protected` holds. The other reads are for inspection and debugging.
