@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from itertools import islice
-from typing import Any, Literal, SupportsIndex, cast, overload
+from typing import Any, Literal, NamedTuple, SupportsIndex, cast, overload
 
 from anonymizer.engine.graph_core import kernel as k
 from anonymizer.engine.graph_core.authoring import (
@@ -50,6 +50,17 @@ Terminal = Literal["success", "failed", "cancelled", "blocked"]
 Qualification = Literal["met", "not_met", "not_assessed"]
 AttemptStatus = Literal["running", "succeeded", "failed", "blocked", "cancelled"]
 AdvisoryStatus = Literal["passed", "failed", "could_not_assess", "scored", "not_applicable"]
+
+
+class _RepairRecord(NamedTuple):
+    """One lowered Repair: its full name, its bound, the node of each iteration's ``bound`` (iterations 1 and later)
+    and round 0's first node (dispatched only for a target that enters the loop)."""
+
+    name: str
+    max_iterations: int
+    bounds: tuple[int, ...]
+    start: int
+
 
 SEEDS = {
     "text": TEXT,
@@ -94,7 +105,7 @@ class PreparedProtection:
     partial_release: bool = False
     # Per node its iteration (0 outside a Repair); per Repair its name, bound and the node of each iteration's bound.
     _iterations: tuple[int, ...] = field(default=(), repr=False)
-    _repairs: tuple[tuple[str, int, tuple[int, ...], int], ...] = field(default=(), repr=False)
+    _repairs: tuple[_RepairRecord, ...] = field(default=(), repr=False)
 
     def summary(self) -> InspectionSummary:
         return InspectionSummary(self.names, len(self.graph.targets), self.planned_requests)
@@ -242,7 +253,7 @@ class _Lowered:
     the index of each iteration's ``bound`` node (iterations 1 and later)."""
 
     iterations: list[int] = field(default_factory=list)
-    repairs: list[tuple[str, int, tuple[int, ...], int]] = field(default_factory=list)
+    repairs: list[_RepairRecord] = field(default_factory=list)
     bounds: set[str] = field(default_factory=set)  # the names of the synthetic bound nodes
 
     def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> k.Node:
@@ -314,7 +325,7 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Bran
 
     start = len(acc.iterations)  # round 0's first node: dispatched only for a target that enters the loop
     items = round_(0)
-    acc.repairs.append((f"{prefix}{r.name}", r.max_iterations, tuple(bounds), start))
+    acc.repairs.append(_RepairRecord(f"{prefix}{r.name}", r.max_iterations, tuple(bounds), start))
     return [k.Scope(tuple(items), ("text", r.findings))]
 
 
@@ -706,15 +717,15 @@ class ProtectionResult:
         an arm the target did not take, or one it never reached, is left out."""
         row = self.state.rows[self._index(target)]
         return {
-            name: _reached(row, bounds)
-            for name, _, bounds, start in self.prepared._repairs
-            if row.status[start] not in _NOT_ENTERED
+            r.name: _reached(row, r.bounds) for r in self.prepared._repairs if row.status[r.start] not in _NOT_ENTERED
         }
 
     def exhausted(self, target: Datum) -> tuple[str, ...]:
         """The Repairs whose every allowed repair ``target`` used (a path fact, never a reason to withhold)."""
         row = self.state.rows[self._index(target)]
-        return tuple(n for n, bound, bounds, _ in self.prepared._repairs if bound and _reached(row, bounds) == bound)
+        return tuple(
+            r.name for r in self.prepared._repairs if r.max_iterations and _reached(row, r.bounds) == r.max_iterations
+        )
 
     def summary(self) -> InspectionSummary:
         p = self.prepared
