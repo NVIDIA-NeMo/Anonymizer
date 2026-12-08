@@ -812,9 +812,10 @@ class Anonymizer:
         # '__nemo_anonymizer_text_input__'). The judge prompts reference the
         # internal names, so reverse the rename before the DD call and re-apply
         # it on the result.
+        # Judges read rows by index label, so they get a 0..n-1 index; the input's labels come back by record id.
         internal_df = from_output_shape(
             _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
-        )
+        ).reset_index(drop=True)
 
         if rewrite_config is not None:
 
@@ -948,7 +949,11 @@ class Anonymizer:
                     )
                 ],
             )
-        renamed_trace = to_output_shape(_rename_output_columns(judged_df, resolved_text_column=text_column))
+        renamed_trace = to_output_shape(
+            _rename_output_columns(
+                _with_input_index(judged_df, output.trace_dataframe), resolved_text_column=text_column
+            )
+        )
         outcomes = _reported_outcomes(
             evaluation,
             internal_df,
@@ -1247,7 +1252,9 @@ class Anonymizer:
                 "%d record(s) failed during pipeline processing: %s.", len(all_failures), _failure_tally(all_failures)
             )
         text_col = resolved.resolved_text_column
-        renamed_trace = to_output_shape(_rename_output_columns(final_df, resolved_text_column=text_col))
+        renamed_trace = to_output_shape(
+            _rename_output_columns(_with_input_index(final_df, input_df), resolved_text_column=text_col)
+        )
         logger.info("🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures))
         record_record_metrics(
             final_df,
@@ -1479,6 +1486,18 @@ def _count_entities(df: pd.DataFrame) -> int:
     if COL_FINAL_ENTITIES not in df.columns:
         return 0
     return int(df[COL_FINAL_ENTITIES].apply(lambda raw: len(_unwrap_entities(raw))).sum())
+
+
+def _with_input_index(frame: pd.DataFrame, source: pd.DataFrame) -> pd.DataFrame:
+    """``frame`` with the index labels and name of ``source``, each row taking the label of the ``source`` row with
+    its record id. Stages return a fresh 0..n-1 index; a failed record's label is absent. ``frame`` is returned
+    unchanged when any of its rows cannot be placed by a unique id."""
+    positions = source_positions(source, frame)
+    if any(p is None for p in positions):
+        return frame
+    frame = frame.copy()
+    frame.index = source.index[list(cast("list[int]", positions))]
+    return frame
 
 
 def _rename_output_columns(df: pd.DataFrame, *, resolved_text_column: str) -> pd.DataFrame:

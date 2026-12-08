@@ -240,7 +240,7 @@ After running rewrite, you can score detection recall and the holistic rewrite q
 | `protected` | May the row's output be released? | `True`, `False` |
 
 A row that is not released stays in the output frame, so read its outcome before you use the row. `reasons` says
-why a row is `not_met`, and `advisories` holds checks that are reported but never change release. A row index
+why a row is `not_met`, and `advisories` holds checks that are reported but never change release. A row position
 outside the result raises `IndexError`, as does a result from a custom `replace_runner` or `rewrite_runner`, which
 carries no outcomes.
 
