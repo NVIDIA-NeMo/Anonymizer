@@ -209,8 +209,7 @@ def test_merge_entity_classifications_ignores_unrequested_and_default_labels(
         "email": "direct_identifier",
         "custom_widget_id": "direct_identifier",
     }
-    for label in ("email", "city", "invented_label"):
-        assert f"Ignoring classification for unrequested or locally resolved label {label!r}" in caplog.text
+    assert "Ignored 3 classification(s) for unrequested or locally resolved labels." in caplog.text
 
 
 def test_merge_entity_classifications_log_omits_model_written_label(
