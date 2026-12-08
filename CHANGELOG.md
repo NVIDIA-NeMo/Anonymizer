@@ -543,7 +543,7 @@ with the same values; a missing number in a numeric column reads back as NaN, as
 - What to do: `== {}` no longer matches; `is None` and `pd.isna` both work. Read label counts as
   `{r["label"]: r["count"] for r in counts or []}` instead of `json.loads(counts)`, and the entity classification
   the same way with `"classification"`.
-- Changed in: #429, #TBD, and this release.
+- Changed in: #429, #479, and this release.
 
 **Trace frame columns changed.** Internal columns of `trace_dataframe`, whose names start with `_`, were added,
 removed, renamed and reordered. For example, `_augmentation_response_format` is new. In `evaluate()` traces, the
@@ -687,9 +687,10 @@ longer see each other's overrides and can run at the same time.
 - What to do: nothing. A context value set inside a custom runner no longer leaks back to the caller.
 - Changed in: #321, #319.
 
-**Log lines carry fewer values.** Library log lines omit entity values and record IDs. Label names can still
-appear, alone or as counts by label such as `missing_by_label={'full_name': 1}`, and the warning about duplicate
-validator aliases names the aliases from your configuration. The `effective detection scope` line no longer lists
+**Log lines carry fewer values.** Library log lines omit entity values and record IDs, and give label-level
+detail as counts without label names. One exception remains: the rewrite warning about a disposition entry that does
+not match its supplied entity names the model's label and the supplied label. The warning about duplicate validator
+aliases names the aliases from your configuration. The `effective detection scope` line no longer lists
 label names; read `result.detection_scope` instead. Per-record failure debug lines are gone; read
 `result.failed_records`. Two failure warnings, the workflow-failure warning in
 the model adapter and the entity coverage judge's "scores may be unavailable" warning, name the exception class but

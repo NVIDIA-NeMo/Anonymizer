@@ -793,7 +793,7 @@ def test_unicode_whitespace_reconcile_log_omits_record_id(
     stub_model_configs: list[ModelConfig],
     stub_replace_model_selection: ReplaceModelSelection,
 ) -> None:
-    """The reconcile DEBUG line gives counts by label but never the caller's record id."""
+    """The reconcile DEBUG line gives a count but never the caller's record id."""
     entities = {"entities_by_value": [{"value": "Alice Smith", "labels": ["full_name"]}]}
     replacement = {"original": "Alice Smith", "label": "full_name", "synthetic": "Carol Jones"}
 
@@ -818,7 +818,7 @@ def test_unicode_whitespace_reconcile_log_omits_record_id(
         )
 
     assert "Replacement map reconciled Unicode whitespace" in caplog.text
-    assert "reconciled_by_label" in caplog.text
+    assert "reconciled=1" in caplog.text
     assert "john-doe-medical-123" not in caplog.text
     _assert_no_pii_in_logs(caplog, extra_secrets=("Alice", "Carol Jones"))
     assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0]["replacements"][0]["synthetic"] == "Carol Jones"

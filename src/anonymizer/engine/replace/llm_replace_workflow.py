@@ -220,12 +220,11 @@ class LlmReplaceWorkflow:
                     )
             pending = [position for position in pending if position in returned and missing[position]]
             if pending and attempt == 0:
+                # Counts only: with entity_labels unset, a label may be model-written text.
                 logger.warning(
-                    "Substitution maps incomplete in %d record(s); retrying %d missing pair(s) once "
-                    "(missing_by_label=%s)",
+                    "Substitution maps incomplete in %d record(s); retrying %d missing pair(s) once",
                     len(pending),
                     sum(len(missing[position]) for position in pending),
-                    dict(sorted(Counter(label for position in pending for _, label in missing[position]).items())),
                 )
 
         for position in pending:
@@ -664,7 +663,7 @@ def _filter_replacement_map_to_input_entities(
             equivalent_pairs.setdefault(key, set()).add((value, label))
     filtered: list[dict[str, str]] = []
     filled: dict[tuple[str, str], str] = {}
-    reconciled_labels: Counter[str] = Counter()
+    reconciled = 0
     for replacement in parsed_map.replacements:
         key = (replacement.original, replacement.label)
         if key not in allowed_pairs:
@@ -679,7 +678,7 @@ def _filter_replacement_map_to_input_entities(
             continue
         if replacement.original != key[0]:
             replacement = replacement.model_copy(update={"original": key[0]})
-            reconciled_labels[replacement.label] += 1
+            reconciled += 1
         filled[key] = replacement.synthetic
         filtered.append(replacement.model_dump())
     if not reconcile_unicode_whitespace:
@@ -702,12 +701,9 @@ def _filter_replacement_map_to_input_entities(
                     filled[(entity.value, label)] = synthetic
                     filtered.append({"original": entity.value, "label": label, "synthetic": synthetic})
 
-    if reconciled_labels:
-        logger.debug(
-            "Replacement map reconciled Unicode whitespace; reconciled=%d (reconciled_by_label=%s)",
-            sum(reconciled_labels.values()),
-            dict(sorted(reconciled_labels.items())),
-        )
+    if reconciled:
+        # Count only: with entity_labels unset, a label may be model-written text.
+        logger.debug("Replacement map reconciled Unicode whitespace; reconciled=%d", reconciled)
     if logger.isEnabledFor(logging.DEBUG):
         raw_pairs = {(r.original, r.label) for r in parsed_map.replacements}
         filtered_pairs = {(f["original"], f["label"]) for f in filtered}
