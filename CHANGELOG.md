@@ -816,6 +816,17 @@ These are additions and break nothing.
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
+- `Branch` in `anonymizer.graph`: a per-target choice between workflows made by a selector operation, and
+  `ProtectionResult.producer(target, port)` and `ProtectionResult.selections(target)`. A target becomes ready once the
+  operations on its own path have settled, but `protect` still dispatches in declared operation order. An arm a target
+  did not take is `skipped` in its ledger, and its final candidate and the verifiers that count for it come from the
+  path it took. A workflow without a `Branch` runs as before (#477).
+- `Repair` in `anonymizer.graph`: a bounded evaluate, decide and repair loop with a replaceable evaluator (an
+  operation or a workflow) and a separate `decide` rule. It is expanded once per iteration before anything runs, so
+  `prepare` counts the worst case against limits and `request_budget`. The last evaluated candidate qualifies on its
+  own iteration's evidence only; reaching the bound never withholds by itself. New `ProtectionResult.iterations()`
+  and `exhausted()`, `Attempt.iteration`, `ledger(iterations=True)`, and `InspectionSummary.iterations` and
+  `exhausted`, all defaulting to the previous values outside a Repair (#477).
 
 ## Pending changes
 
@@ -838,6 +849,21 @@ same rule.
 iterator (such as `DataFrame.itertuples()`) returned the source text unchanged, as if protected, and did not reject a
 failed target. It now assembles and rejects as it does for a list.
 - What to do: nothing; check any output assembled from an iterator before this fix.
+
+**A released graph target whose final text is its source text can be composed.** When no operation on a target's
+path outputs `text` (a verifier-only workflow, or an empty `Branch` arm), `protected` released the source text but
+`available` was false, so `compose`, `reconstruct` and `assemble_regions` refused the target as `unavailable_input`
+and `content()` gave `None`. Such a target is now available, and every read returns its source text, once it is
+released. A target that is not released stays unavailable, so its source text is never returned (#477).
+- What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
+
+**A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
+`Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are
+decided again on a later call. A target that passed without a repair round, a workflow without a `Repair`, and a
+target withheld without entering a round (it keeps its decisions, in operation order) are unchanged. No built-in mode
+builds a `Repair`: built-in Replace, Rewrite and evaluate use a Session without a graph `Repair`, so they are
+unaffected (#477).
+- What to do: nothing; a later call decides these substitutes again.
 
 **Rejected detector results and record inputs no longer print record text.** `InvalidDetectorResultError` names a
 malformed span by its position, field and type (for example `span 0: score is float32`) instead of printing the span,
