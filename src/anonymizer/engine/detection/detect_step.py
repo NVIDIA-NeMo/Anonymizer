@@ -97,7 +97,7 @@ class EvidenceStatus(StrEnum):
 class DetectionEvidence:
     """What the detector reported for one target beside its mentions: the values without an accepted span
     (``reported``, as ``(value, labels)``), the latent entries and the status. It holds no ``Mention``: the mentions
-    are their own port, rebound onto the graph's datum when accepted."""
+    are their own output, rebound onto the graph's datum when accepted."""
 
     reported: tuple[tuple[str, tuple[str, ...]], ...] = ()
     latent: tuple[LatentEntitySchema, ...] = ()

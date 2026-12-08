@@ -51,7 +51,7 @@ def _source(texts: tuple[str, ...] = TEXTS) -> pd.DataFrame:
 def _run(
     detect: Callable[[pd.DataFrame], DetectionFrame], texts: tuple[str, ...] = TEXTS
 ) -> tuple[ProtectionResult, tuple, list[tuple[Any, Any]]]:
-    """``detect`` through the detect step and a consumer that reads both ports; returns what the consumer saw."""
+    """``detect`` through the detect step and a consumer that reads both outputs; returns what the consumer saw."""
     source = _source(texts)
     scope = GraphScope()
     targets = tuple(scope.datum(t) for t in source[COL_TEXT])
@@ -187,7 +187,7 @@ def test_every_accepted_interval_grounded_in_own_target() -> None:
     assert not any(_holds_mention(evidence) for _, evidence in seen)
 
 
-def test_after_review_rebinding_a_reader_of_both_ports_sees_graph_mentions_and_mention_free_evidence() -> None:
+def test_after_review_rebinding_a_reader_of_both_outputs_sees_graph_mentions_and_mention_free_evidence() -> None:
     r, targets, seen = _run(_frame(ROWS))
     assert [len(mentions) for mentions, _ in seen] == [2, 1, 0]
     for (mentions, evidence), target in zip(seen, targets):
