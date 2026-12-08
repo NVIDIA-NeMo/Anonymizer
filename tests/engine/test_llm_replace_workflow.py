@@ -14,7 +14,7 @@ import pytest
 from data_designer.config.models import ModelConfig
 
 from anonymizer.config.models import ReplaceModelSelection
-from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_REPLACEMENT_MAP, COL_TEXT
+from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_REPLACEMENT_MAP, COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.graph_core.session import BY_VALUE, SessionMode, SessionView
 from anonymizer.engine.ndd.adapter import WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import (
@@ -790,3 +790,38 @@ def test_substitute_filter_does_not_fill_from_another_label(
         reconcile_unicode_whitespace=True,
     )
     assert filtered == {"replacements": expected}
+
+
+def test_unicode_whitespace_reconcile_log_omits_record_id(
+    caplog: pytest.LogCaptureFixture,
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+) -> None:
+    """The reconcile DEBUG line gives counts by label but never the caller's record id."""
+    entities = {"entities_by_value": [{"value": "Alice Smith", "labels": ["full_name"]}]}
+    replacement = {"original": "Alice Smith", "label": "full_name", "synthetic": "Carol Jones"}
+
+    def run_workflow(dataframe: pd.DataFrame, **_: object) -> WorkflowRunResult:
+        output = dataframe.copy()
+        output[COL_REPLACEMENT_MAP] = [{"replacements": [replacement]}] * len(output)
+        return positional_run_result(dataframe=output, failed_records=[])
+
+    adapter = Mock()
+    adapter.run_workflow.side_effect = run_workflow
+    input_df = pd.DataFrame(
+        {
+            RECORD_ID_COLUMN: ["john-doe-medical-123"],
+            COL_TEXT: ["Alice Smith called."],
+            COL_ENTITIES_BY_VALUE: [entities],
+        }
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="anonymizer"):
+        result = LlmReplaceWorkflow(adapter=adapter).generate_validated_maps(
+            input_df, model_configs=stub_model_configs, selected_models=stub_replace_model_selection
+        )
+
+    assert "Replacement map reconciled Unicode whitespace" in caplog.text
+    assert "reconciled_by_label" in caplog.text
+    assert "john-doe-medical-123" not in caplog.text
+    assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0]["replacements"][0]["synthetic"] == "Carol Jones"
