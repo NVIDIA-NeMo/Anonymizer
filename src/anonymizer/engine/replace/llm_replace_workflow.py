@@ -185,7 +185,6 @@ class LlmReplaceWorkflow:
                 filtered = _filter_replacement_map_to_input_entities(
                     raw_map=row.get(COL_REPLACEMENT_MAP),
                     parsed_entities=expected[position],
-                    record_id=str(source[RECORD_ID_COLUMN].iloc[position]),
                     reconcile_unicode_whitespace=True,
                 )
                 additions = [
@@ -308,7 +307,6 @@ class LlmReplaceWorkflow:
             lambda row: _filter_replacement_map_to_input_entities(
                 raw_map=row.get(COL_REPLACEMENT_MAP, {"replacements": []}),
                 parsed_entities=EntitiesByValueSchema.from_raw(row.get(entities_column, {})),
-                record_id=str(row.get("_anonymizer_record_id", "")),
             ),
             axis=1,
         )
@@ -635,7 +633,6 @@ def _filter_replacement_map_to_input_entities(
     *,
     raw_map: object,
     parsed_entities: EntitiesByValueSchema,
-    record_id: str = "",
     reconcile_unicode_whitespace: bool = False,
 ) -> dict[str, list[dict[str, str]]]:
     """Keep requested entries, optionally reconciling unambiguous Unicode spaces.
@@ -707,8 +704,7 @@ def _filter_replacement_map_to_input_entities(
 
     if reconciled_labels:
         logger.debug(
-            "Replacement map reconciled Unicode whitespace for record %s; reconciled=%d (reconciled_by_label=%s)",
-            record_id or "<unknown>",
+            "Replacement map reconciled Unicode whitespace; reconciled=%d (reconciled_by_label=%s)",
             sum(reconciled_labels.values()),
             dict(sorted(reconciled_labels.items())),
         )

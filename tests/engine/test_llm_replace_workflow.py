@@ -298,9 +298,7 @@ def test_filter_replacement_map_debug_log_does_not_leak_pii(
     }
 
     with caplog.at_level(logging.DEBUG, logger="anonymizer"):
-        result = _filter_replacement_map_to_input_entities(
-            raw_map=raw_map, parsed_entities=parsed_entities, record_id="row-abc123"
-        )
+        result = _filter_replacement_map_to_input_entities(raw_map=raw_map, parsed_entities=parsed_entities)
 
     assert "Replacement map: requested=" in caplog.text
     assert "requested=3" in caplog.text
@@ -328,7 +326,7 @@ def test_filter_replacement_map_anomaly_summaries_do_not_leak_pii(
     }
 
     with caplog.at_level(logging.DEBUG, logger="anonymizer"):
-        _filter_replacement_map_to_input_entities(raw_map=raw_map, parsed_entities=parsed_entities, record_id="row-xyz")
+        _filter_replacement_map_to_input_entities(raw_map=raw_map, parsed_entities=parsed_entities)
 
     assert "unrequested=1" in caplog.text
     assert "unfilled=1" in caplog.text
@@ -394,9 +392,7 @@ def test_filter_replacement_map_empty_warning_does_not_leak_pii(
     }
 
     with caplog.at_level(logging.WARNING, logger="anonymizer"):
-        result = _filter_replacement_map_to_input_entities(
-            raw_map=raw_map, parsed_entities=parsed_entities, record_id="row-empty"
-        )
+        result = _filter_replacement_map_to_input_entities(raw_map=raw_map, parsed_entities=parsed_entities)
 
     assert "Replacement map empty after filtering" in caplog.text
     assert "first_name" not in caplog.text
