@@ -566,7 +566,7 @@ kept and then counted as missed. Now the value must occur as a whole word, with 
 and nothing else normalized (a new internal matching mode, `CASELESS`). Values in scripts written without spaces
 ("田中", Thai names) still match inside a line.
 - What to do: nothing. Expect `entity_coverage` to rise for rows where the judge reported a fragment of a word.
-- Changed in: #TBD.
+- Changed in: #478.
 
 ### Results
 
@@ -831,6 +831,11 @@ These are additions and break nothing.
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
+- `Leftover.key` and its type `MatchKey` (`anonymizer.engine.value_matching`, where `Leftover` is defined; neither is
+  exported from `anonymizer`). `key` is the value's identity under the match mode that produced the `Leftover`: in
+  the folded mode `leftovers()` uses, "Alice" and "alice" share one. Its text depends on the mode and is not stable
+  across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by keyword, so the
+  field's position (third, after `value`) breaks no caller (#478).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).

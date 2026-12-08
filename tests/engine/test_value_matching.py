@@ -789,3 +789,22 @@ def test_word_edges_agree_with_the_word_pattern() -> None:
             expected = pattern.match(text, start) is not None
             assert value_matching._word_edges(text, start, start + len(key)) == expected, (key, text, start)
     assert checked > 20_000
+
+
+def test_leftover_key_type_has_a_public_name_and_is_documented() -> None:
+    """``Leftover.key`` is typed ``MatchKey`` at ``anonymizer.engine.value_matching``, and every ``Leftover`` field
+    is named where the docs list them."""
+    import dataclasses
+    import typing
+    from pathlib import Path
+
+    from anonymizer.engine.value_matching import Leftover, MatchKey
+
+    assert typing.get_type_hints(Leftover)["key"] is MatchKey
+    fields = [field.name for field in dataclasses.fields(Leftover)]
+    assert "key" in fields
+    docs = Path(__file__).resolve().parents[2] / "docs" / "concepts"
+    for page in ("replace.md", "replace.mdx", "rewrite.md", "rewrite.mdx"):
+        text = (docs / page).read_text(encoding="utf-8")
+        listing = text[text.index("`result.leftovers(row)` returns") :][:1200]
+        assert all(f"`{name}`" in listing for name in fields), page

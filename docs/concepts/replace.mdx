@@ -300,8 +300,8 @@ position, among the row's entities sorted by start, of the value's own detected 
 detected span that contains one of its matches, or `-` (`e-`) when no detected span holds it; `n` the value's occurrences
 in the source, `d` those inside a detected span, and `o` its occurrences in the replaced text. It holds no record
 text. To see which value an entry names and where it occurs, `result.leftovers(row)` returns one `Leftover` for
-every detected value, in the order `cause` uses (`cause` lists only those over the bound), with its `position`, `value`, `label`, `span`, `in_source`, `undetected_spans` and
-`output_spans`; unlike `cause`, it returns record text. For example:
+every detected value, in the order `cause` uses (`cause` lists only those over the bound), with its `position`, `value`, `key`, `label`, `span`, `in_source`, `undetected_spans` and
+`output_spans`; unlike `cause`, it returns record text. `key` is the value's identity under the folded match `leftovers()` uses, so "Alice" and "alice" share one; its text depends on the match mode and is not stable across releases. For example:
 
 ```python
 [(x.position, x.value, x.output_spans) for x in result.leftovers(0)]
