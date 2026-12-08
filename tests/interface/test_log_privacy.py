@@ -1,0 +1,344 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Sentinel privacy test over the library's log lines and raised exception text.
+
+The CHANGELOG promises that library log lines omit entity values and record IDs and give label-level detail as
+counts without label names (the duplicate validator alias warning may name the configured aliases). Each case runs a
+route with distinctive sentinel strings as record ids, entity values and labels, captures every record of the
+``anonymizer`` logger tree at DEBUG, and asserts no sentinel appears in a log line or in ``str``, ``repr`` or
+``errors()`` of a raised exception.
+
+DEBUG is in scope: the promise says "library log lines" without a level, and the same entry removes the per-record
+failure debug lines, so a debug line is held to the same rule. Only the ``anonymizer`` logger tree is checked;
+DataDesigner's own loggers are not the library's.
+"""
+
+from __future__ import annotations
+
+import logging
+import warnings
+from collections import defaultdict
+from collections.abc import Callable, Generator
+from pathlib import Path
+from typing import Any, cast
+
+import pandas as pd
+import pytest
+from data_designer.config.models import ModelConfig
+from data_designer.engine.models.clients import factory as client_factory
+from data_designer.interface.data_designer import DataDesigner
+
+from anonymizer import DetectedSpan, DetectorResult, DetectorRow, InvalidDetectorResultError
+from anonymizer import logging as anonymizer_logging
+from anonymizer.config.anonymizer_config import (
+    AnonymizerConfig,
+    Detect,
+    EvaluateConfig,
+    Rewrite,
+    TextRecord,
+    TextRecordsInput,
+)
+from anonymizer.config.models import DetectionModelSelection
+from anonymizer.config.replace_strategies import Redact, Substitute
+from anonymizer.engine.constants import COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.ndd.adapter import NddAdapter
+from anonymizer.engine.ndd.model_loader import parse_model_configs
+from anonymizer.interface.anonymizer import Anonymizer
+from anonymizer.logging import LoggingConfig, configure_logging
+from tests.conftest import detection_context
+from tests.engine.test_malformed_model_reply import _PROVIDER, _model, _ScriptedClient
+from tests.parity import harness
+from tests.parity.harness import Case, scripted
+
+RECORD_ID = "zqxrid"
+VALUE = "Zqxval"
+LABEL = "zqxlbl"
+SENTINELS = (RECORD_ID, VALUE, LABEL)
+
+RECORDS = [
+    (f"{RECORD_ID}a", f"{VALUE}one works at {VALUE}corp."),
+    (f"{RECORD_ID}b", f"{VALUE}two lives in {VALUE}town."),
+    (f"{RECORD_ID}c", f"{VALUE}three met {VALUE}one."),
+    (f"{RECORD_ID}d", "The sky is blue."),
+]
+LEXICON = {
+    f"{VALUE}one": f"{LABEL}person",
+    f"{VALUE}two": f"{LABEL}person",
+    f"{VALUE}three": f"{LABEL}person",
+    f"{VALUE}corp": f"{LABEL}org",
+    f"{VALUE}town": f"{LABEL}place",
+}
+SYNTHETIC = {value: f"Synth{i}" for i, value in enumerate(LEXICON)}
+
+
+def _data() -> TextRecordsInput:
+    return TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in RECORDS])
+
+
+@pytest.fixture
+def captured(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> Generator[pytest.LogCaptureFixture]:
+    """The ``anonymizer`` logger tree at DEBUG, configured the way a user turns debug logging on."""
+    logger = logging.getLogger("anonymizer")
+    previous = logger.level
+    for name in ("_configured", "_active_config", "_anonymizer_handler"):
+        monkeypatch.setattr(anonymizer_logging, name, getattr(anonymizer_logging, name))
+    configure_logging(LoggingConfig.debug())
+    caplog.handler.setLevel(logging.DEBUG)
+    yield caplog
+    logger.setLevel(previous)
+
+
+def _leaks(text: str, sentinels: tuple[str, ...] = SENTINELS) -> list[str]:
+    folded = text.casefold()
+    return [s for s in sentinels if s.casefold() in folded]
+
+
+def _assert_logs_clean(caplog: pytest.LogCaptureFixture, sentinels: tuple[str, ...] = SENTINELS) -> None:
+    formatter = logging.Formatter("%(name)s %(levelname)s %(message)s")
+    leaking = [
+        f"{r.levelname} {r.name}:{r.lineno}: {r.getMessage()[:200]}"
+        for r in caplog.records
+        if r.name.startswith("anonymizer") and _leaks(formatter.format(r), sentinels)
+    ]
+    assert not leaking, "sentinel in log lines:\n" + "\n".join(leaking)
+
+
+def _assert_exception_clean(exc: BaseException, sentinels: tuple[str, ...] = SENTINELS) -> None:
+    texts = [str(exc), repr(exc)]
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        texts.append(repr(errors()))
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None:
+        texts += [str(cause), repr(cause)]
+    leaking = [t[:200] for t in texts if _leaks(t, sentinels)]
+    assert not leaking, f"sentinel in {type(exc).__name__} text: {leaking}"
+
+
+def _assert_warnings_clean(caught: list[warnings.WarningMessage]) -> None:
+    leaking = [str(w.message)[:200] for w in caught if _leaks(str(w.message))]
+    assert not leaking, f"sentinel in warnings: {leaking}"
+
+
+@pytest.fixture
+def sentinel_script(monkeypatch: pytest.MonkeyPatch) -> None:
+    for value, synthetic in SYNTHETIC.items():
+        monkeypatch.setitem(harness.SYNTHETIC, value, synthetic)
+
+
+ROUTES = [
+    Case("redact", lambda: AnonymizerConfig(replace=Redact()), lexicon=LEXICON, drops={"entity-detection": "two"}),
+    Case(
+        "substitute",
+        lambda: AnonymizerConfig(replace=Substitute()),
+        EvaluateConfig(compute_detection_validity=True),
+        lexicon=LEXICON,
+        drops={"replace-map-generation": "two"},
+        missed=f"{VALUE}one works",
+        missed_entity={"value": "works", "label": f"{LABEL}job", "reasoning": "a job"},
+    ),
+    Case(
+        "rewrite",
+        lambda: AnonymizerConfig(rewrite=Rewrite(max_repair_iterations=1)),
+        EvaluateConfig(compute_detection_validity=True),
+        lexicon=LEXICON,
+        drops={"rewrite-pipeline": "three", "latent-entity-detection": "sky"},
+        repairs="two",
+        heals=False,
+        missed=f"{VALUE}one works",
+        missed_entity={"value": "works", "label": f"{LABEL}job", "reasoning": "a job"},
+    ),
+    Case(
+        "rewrite_combined",
+        lambda: AnonymizerConfig(rewrite=Rewrite(use_combined_graph=True)),
+        lexicon=LEXICON,
+        drops={"rewrite-combined": "two", "entity-coverage-judge": "three"},
+    ),
+]
+
+
+@pytest.mark.parametrize("case", ROUTES, ids=[c.name for c in ROUTES])
+def test_route_logs_carry_no_sentinel(
+    case: Case, tmp_path: Path, captured: pytest.LogCaptureFixture, sentinel_script: None
+) -> None:
+    """run(), preview() and evaluate() of a route, with failed records, log no record id, value or label."""
+    anonymizer = Anonymizer(artifact_path=tmp_path)
+    with warnings.catch_warnings(record=True) as caught, scripted(case):
+        warnings.simplefilter("always")
+        result = anonymizer.run(config=case.config(), data=_data())
+        anonymizer.preview(config=case.config(), data=_data(), num_records=3)
+        anonymizer.evaluate(result, config=case.evaluate)
+
+    assert result.failed_records, "the case should exercise a failed record"
+    assert any(r.levelno == logging.DEBUG for r in captured.records)
+    _assert_logs_clean(captured)
+    _assert_warnings_clean(caught)
+
+
+# --- a reply that cannot be parsed, through the real DataDesigner run ------------------------------------------------
+
+_DETECTOR, _VALIDATOR, _AUGMENTER = "scripted-detector", "scripted-validator", "scripted-augmenter"
+_UNPARSEABLE = (
+    f'```json\n{{"entities": [{{"value": "{VALUE}one", "context_before": "", '
+    f'"context_after". works", "label": "{LABEL}person"}}]}}\n```'
+)
+
+
+def test_unparseable_reply_logs_carry_no_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured: pytest.LogCaptureFixture
+) -> None:
+    script: dict[str, list[str]] = {_DETECTOR: ['{"entities": []}'], _AUGMENTER: [_UNPARSEABLE]}
+    calls: dict[str, int] = defaultdict(int)
+
+    def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> _ScriptedClient:
+        return _ScriptedClient(model_config.alias, script, calls)
+
+    monkeypatch.setattr(client_factory, "create_model_client", create_model_client)
+    selection = DetectionModelSelection(
+        entity_detector=_DETECTOR,
+        entity_validator=[_VALIDATOR],
+        entity_augmenter=_AUGMENTER,
+        latent_detector=_AUGMENTER,
+    )
+    adapter = NddAdapter(data_designer=DataDesigner(artifact_path=tmp_path, model_providers=[_PROVIDER]))
+    frame = pd.DataFrame({COL_TEXT: [RECORDS[0][1], "Nothing to see."], RECORD_ID_COLUMN: [RECORDS[0][0], "clean"]})
+    result = EntityDetectionWorkflow(adapter=adapter).detect_and_validate_entities(
+        frame,
+        options=Detect(gliner_threshold=0.3).resolve(),
+        context=detection_context([_model(_DETECTOR), _model(_VALIDATOR), _model(_AUGMENTER)], selection),
+    )
+
+    assert [r.step for r in result.failed_records] == ["entity-detection"]
+    _assert_logs_clean(captured)
+
+
+# --- a detector result the seam rejects --------------------------------------------------------------------------------
+
+
+class _BadDetector:
+    """A custom detector whose result cannot be placed: ``make`` builds it from the input frame."""
+
+    def __init__(self, make: Callable[[pd.DataFrame], DetectorResult]) -> None:
+        self._make = make
+
+    def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
+        return self._make(dataframe)
+
+
+def _span(**fields: Any) -> DetectedSpan:
+    values: dict[str, Any] = {"start": 0, "end": 9, "label": f"{LABEL}person", "value": f"{VALUE}one", **fields}
+    return DetectedSpan(**values)
+
+
+def _first_id(frame: pd.DataFrame) -> str:
+    return str(frame[RECORD_ID_COLUMN].iloc[0])
+
+
+def _record_id_leak(line: int) -> pytest.MarkDecorator:
+    return pytest.mark.xfail(
+        strict=True,
+        reason=f"src/anonymizer/engine/detection/result.py:{line} quotes the record id in InvalidDetectorResultError",
+    )
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda f: DetectorResult(rows=(DetectorRow(f"{RECORD_ID}zz"),)), id="unknown-id"),
+        pytest.param(
+            lambda f: DetectorResult(rows=(DetectorRow(_first_id(f)), DetectorRow(_first_id(f)))),
+            id="repeated-id",
+            marks=_record_id_leak(143),
+        ),
+        pytest.param(
+            lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=(_span(value=5),)),)),
+            id="non-text-value",
+            marks=_record_id_leak(106),
+        ),
+        pytest.param(
+            lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=(_span(start=0.0),)),)),
+            id="float-offset",
+            marks=_record_id_leak(106),
+        ),
+        pytest.param(
+            lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=(_span(source=None),)),)),
+            id="null-source",
+            marks=_record_id_leak(106),
+        ),
+        pytest.param(
+            lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), extra_values=((f"{VALUE}one", ""),)),)),
+            id="unlabelled-extra",
+            marks=_record_id_leak(110),
+        ),
+        pytest.param(
+            lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), latent=cast(Any, ({"value": f"{VALUE}one"},))),)),
+            id="latent-dict",
+            marks=_record_id_leak(108),
+        ),
+    ],
+)
+def test_rejected_detector_result_carries_no_sentinel(
+    make: Callable[[pd.DataFrame], DetectorResult], tmp_path: Path, captured: pytest.LogCaptureFixture
+) -> None:
+    anonymizer = Anonymizer(artifact_path=tmp_path, detection_workflow=cast(Any, _BadDetector(make)))
+    with pytest.raises(InvalidDetectorResultError) as raised:
+        anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=_data())
+
+    _assert_logs_clean(captured)
+    _assert_exception_clean(raised.value)
+
+
+# --- model config YAML errors --------------------------------------------------------------------------------------
+
+SECRET = "zqxsecret"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            f"model_configs:\n  - alias: a\n    provider: p\n    api_key: {SECRET}\n   bad: [",
+            id="yaml-error-elsewhere",
+        ),
+        pytest.param(
+            f'model_configs:\n  - alias: a\n    provider: p\n    api_key: "{SECRET}\n',
+            id="yaml-error-on-secret-line",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="src/anonymizer/engine/ndd/model_loader.py:422 lets PyYAML's error quote the offending line",
+            ),
+        ),
+        pytest.param(
+            f"model_configs:\n  - alias: a\n    provider: p\n    api_key: {SECRET}\n",
+            id="invalid-model-config",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="src/anonymizer/engine/ndd/model_loader.py:68 lets pydantic's ValidationError quote the input",
+            ),
+        ),
+        pytest.param(f"model_configs: {SECRET}\n", id="wrong-type"),
+    ],
+)
+def test_model_config_error_carries_no_secret(raw: str, captured: pytest.LogCaptureFixture) -> None:
+    with pytest.raises(Exception) as raised:
+        parse_model_configs(raw)
+
+    _assert_logs_clean(captured, (SECRET,))
+    _assert_exception_clean(raised.value, (SECRET,))
+
+
+def test_duplicate_validator_aliases_are_the_allowed_named_exception(captured: pytest.LogCaptureFixture) -> None:
+    """The CHANGELOG lets the duplicate validator alias warning name the configured aliases, and nothing else."""
+    alias = f"{LABEL}alias"
+    DetectionModelSelection(
+        entity_detector=_DETECTOR,
+        entity_validator=[alias, alias],
+        entity_augmenter=_AUGMENTER,
+        latent_detector=_AUGMENTER,
+    )
+
+    warning = [r for r in captured.records if "duplicate aliases" in r.getMessage()]
+    assert len(warning) == 1 and alias in warning[0].getMessage()
+    _assert_logs_clean(captured, (RECORD_ID, VALUE))
