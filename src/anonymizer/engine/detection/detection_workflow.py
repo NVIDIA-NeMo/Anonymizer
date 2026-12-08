@@ -20,7 +20,7 @@ from data_designer.config.models import ModelConfig
 
 from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import DetectionModelSelection
-from anonymizer.config.options import DetectionOptions, RunContext
+from anonymizer.config.options import AugmenterValues, DetectionOptions, RunContext
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
@@ -521,7 +521,9 @@ def _detection_columns(
                 allowed_entity_labels=scope.allowed,
                 excluded_entity_labels=scope.excluded,
                 regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
-                augmenter_protected_labels=scope.labels,
+                augmenter_protected_labels=(
+                    scope.labels if options.augmenter_values is AugmenterValues.PROTECT else None
+                ),
             ),
             DetectionTransformConfig(
                 name=COL_SEED_ENTITIES_JSON,

@@ -144,6 +144,22 @@ def test_a_protected_tier_1_value_survives_a_drop_and_its_seed_twin_too() -> Non
     )
 
 
+@pytest.mark.parametrize("protected", [_CONFIGURED, None], ids=["protect", "validate"])
+@pytest.mark.parametrize("twin", [False, True], ids=["sent", "seed-twin"])
+def test_validate_lets_a_drop_reject_every_augmenter_value(protected: list[str] | None, twin: bool) -> None:
+    observation = _augmenter()
+    results = (_result(_seed()), _result(observation)) if twin else (_result(observation),)
+    admitted = _admit(
+        DetectionResultBatch(results=results),
+        _seed() if twin else observation,
+        _decision(ValidationChoice.drop),
+        protected=protected,
+    )
+    expected = AdmissionReason.augmenter_protected if protected else AdmissionReason.validator_drop
+    assert admitted["augmentation"].reason is expected
+
+
+@pytest.mark.parametrize("protected", [_CONFIGURED, None], ids=["protect", "validate"])
 @pytest.mark.parametrize(
     "observation",
     [
@@ -152,17 +168,24 @@ def test_a_protected_tier_1_value_survives_a_drop_and_its_seed_twin_too() -> Non
         pytest.param(_augmenter(label="nickname"), id="invented-label"),
     ],
 )
-def test_a_drop_rejects_what_protect_does_not_cover(observation: Observation) -> None:
+def test_a_drop_rejects_what_protect_does_not_cover(observation: Observation, protected: list[str] | None) -> None:
     admitted = _admit(
-        DetectionResultBatch(results=(_result(observation),)), observation, _decision(ValidationChoice.drop)
+        DetectionResultBatch(results=(_result(observation),)),
+        observation,
+        _decision(ValidationChoice.drop),
+        protected=protected,
     )
     assert admitted["augmentation"].reason is AdmissionReason.validator_drop
 
 
-def test_a_reclass_applies_to_a_protected_value() -> None:
+@pytest.mark.parametrize("protected", [_CONFIGURED, None], ids=["protect", "validate"])
+def test_a_reclass_applies_under_both_settings(protected: list[str] | None) -> None:
     observation = _augmenter()
     admitted = _admit(
-        DetectionResultBatch(results=(_result(observation),)), observation, _decision(ValidationChoice.reclass, "date")
+        DetectionResultBatch(results=(_result(observation),)),
+        observation,
+        _decision(ValidationChoice.reclass, "date"),
+        protected=protected,
     )
     assert (admitted["augmentation"].effective_label, admitted["augmentation"].reason) == (
         "date",
@@ -194,13 +217,15 @@ def test_a_protected_reclass_to_an_ineligible_label_keeps_the_proposed_label(pro
     ) == (AdmissionStatus.fallback_protected, "first_name", AdmissionReason.ineligible_reclass_fallback)
 
 
-def test_an_ineligible_proposed_label_is_rejected_even_when_protected() -> None:
+@pytest.mark.parametrize("protected", [_CONFIGURED, None], ids=["protect", "validate"])
+def test_an_ineligible_proposed_label_is_rejected_under_every_setting(protected: list[str] | None) -> None:
     observation = _augmenter()
     admitted = _admit(
         DetectionResultBatch(results=(_result(observation),)),
         observation,
         _decision(ValidationChoice.keep),
         excluded=["first_name"],
+        protected=protected,
     )
     assert admitted["augmentation"].reason is AdmissionReason.ineligible_label
 

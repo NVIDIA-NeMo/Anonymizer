@@ -18,7 +18,7 @@ from jinja2 import Environment, StrictUndefined
 
 from anonymizer.config.anonymizer_config import Detect, DetectionScope
 from anonymizer.config.models import DetectionModelSelection
-from anonymizer.config.options import DetectionOptions
+from anonymizer.config.options import AugmenterValues, DetectionOptions
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
@@ -1474,3 +1474,34 @@ def test_detection_keeps_resolution_label_order(
     prompt = _find_column(kwargs["columns"], COL_VALIDATION_DECISIONS).prompt_template
     label_lines = [line[2:].split(":")[0] for line in prompt.splitlines() if line.startswith("- ")]
     assert [label for label in label_lines if label in expected][: len(expected)] == expected
+
+
+@pytest.mark.parametrize(
+    ("values", "protected"),
+    [(None, True), (AugmenterValues.PROTECT, True), (AugmenterValues.VALIDATE, False)],
+    ids=["default", "protect", "validate"],
+)
+def test_augmenter_values_set_the_protected_labels_of_admission(
+    stub_detector_model_configs: list[ModelConfig],
+    stub_detection_model_selection: DetectionModelSelection,
+    values: AugmenterValues | None,
+    protected: bool,
+) -> None:
+    adapter = Mock()
+    adapter.run_workflow.return_value = positional_run_result(
+        dataframe=pd.DataFrame({COL_TEXT: ["Alice"], COL_DETECTED_ENTITIES: [{"entities": []}]}), failed_records=[]
+    )
+    detect = Detect(entity_labels=["first_name", "city"])
+    if values is not None:
+        detect = Detect(entity_labels=["first_name", "city"], augmenter_values=values)
+    EntityDetectionWorkflow(adapter=adapter).detect_frame(
+        pd.DataFrame({COL_TEXT: ["Alice"]}),
+        options=detect.resolve(),
+        context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
+    )
+    columns = adapter.run_workflow.call_args.kwargs["columns"]
+    admission = _find_column(columns, COL_ADMISSION_RESULTS)
+    labels = admission.augmenter_protected_labels
+    assert (sorted(labels) if labels is not None else None) == (["city", "first_name"] if protected else None)
+    names = [column.name for column in columns]
+    assert names.index(COL_AUGMENTED_ENTITIES) < names.index(COL_VALIDATION_DECISIONS)
