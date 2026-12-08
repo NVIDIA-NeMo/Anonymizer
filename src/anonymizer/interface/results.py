@@ -72,6 +72,7 @@ class _DisplayMixin:
 
     def outcome(self, row: int) -> TargetOutcome:
         """The protection outcome of output row ``row``: its ``qualification`` and the ``reasons`` behind it.
+        ``row`` is a row position, not an index label.
 
         ``qualification`` is ``"met"`` when every required check passed for the row, ``"not_met"`` when the
         row did not finish or a required check failed, could not decide (a ``could_not_assess`` reason) or gave
@@ -105,7 +106,8 @@ class _DisplayMixin:
 
     def replacement_map(self, row: int) -> tuple[Replacement, ...]:
         """The replacement map of output row ``row``; empty when the trace carries no map. Each entry's
-        ``placeholder`` is the token-shape check described on :class:`Replacement`.
+        ``placeholder`` is the token-shape check described on :class:`Replacement`. ``row`` is a row position, not an
+        index label.
 
         Raises:
             IndexError: ``row`` is not an output row.
@@ -121,7 +123,7 @@ class _DisplayMixin:
     def leftovers(self, row: int) -> tuple[Leftover, ...]:
         """Each detected value of output row ``row`` as the leftover check counts it, in ``cause`` order: Replace's
         advisory ``no_detected_value_added``, or Rewrite's ``replacements_applied`` and its review flag. Holds record
-        text, for auditing your own result.
+        text, for auditing your own result. ``row`` is a row position, not an index label.
 
         The check is the one of the saved strategy (``rewrite_config`` or ``replace_method``), and the source cell is
         read as that check reads it. A result with neither saved is read as Rewrite when it has the rewritten column.
@@ -167,7 +169,7 @@ class _DisplayMixin:
         """Render a record with entity highlights and replacement map in a notebook.
 
         Args:
-            index: Row index to display. If None, cycles through records on repeated calls.
+            index: Row position to display, not an index label. If None, cycles through records on repeated calls.
         """
         i = index if index is not None else self._display_cycle_index
         if i < 0 or i >= len(self.trace_dataframe):
