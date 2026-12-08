@@ -341,7 +341,7 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 | `assemble_regions(source, regions)` | `source` with each `(start, end, target)` range replaced by that target's final candidate |
 | `ledger(iterations=False)` | `((target, operation, status), ...)` for every target and step, with the step's `Repair` iteration as a fourth item when `iterations=True`; `skipped` for an arm its branch did not select |
 | `producer(target, port="text")` | The name of the step whose `port` output the target ends with, following its selected arms; `None` for a seed value or an unselected path |
-| `iterations(target)` | `dict` of each `Repair`'s name to the last iteration the target reached (0: evaluated once) |
+| `iterations(target)` | `dict` of each `Repair` the target entered to the last iteration it reached (0: evaluated once); a `Repair` on an arm it did not take is left out |
 | `exhausted(target)` | The `Repair` names whose every allowed repair the target used; a path fact, never a reason |
 | `selections(target)` | `dict` of each branch selector's name to the arm key it chose for the target |
 | `attempts` | One `Attempt` per target for each step call that happened; a phase-scoped call records one per target it received |

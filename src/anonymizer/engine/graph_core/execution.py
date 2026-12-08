@@ -94,7 +94,7 @@ class PreparedProtection:
     partial_release: bool = False
     # Per node its iteration (0 outside a Repair); per Repair its name, bound and the node of each iteration's bound.
     _iterations: tuple[int, ...] = field(default=(), repr=False)
-    _repairs: tuple[tuple[str, int, tuple[int, ...]], ...] = field(default=(), repr=False)
+    _repairs: tuple[tuple[str, int, tuple[int, ...], int], ...] = field(default=(), repr=False)
 
     def summary(self) -> InspectionSummary:
         return InspectionSummary(self.names, len(self.graph.targets), self.planned_requests)
@@ -242,7 +242,7 @@ class _Lowered:
     the index of each iteration's ``bound`` node (iterations 1 and later)."""
 
     iterations: list[int] = field(default_factory=list)
-    repairs: list[tuple[str, int, tuple[int, ...]]] = field(default_factory=list)
+    repairs: list[tuple[str, int, tuple[int, ...], int]] = field(default_factory=list)
     bounds: set[str] = field(default_factory=set)  # the names of the synthetic bound nodes
 
     def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> k.Node:
@@ -312,8 +312,9 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Bran
             items.append(k.Branch(decide, arms, ("text", r.findings)))
         return items
 
+    start = len(acc.iterations)  # round 0's first node: dispatched only for a target that enters the loop
     items = round_(0)
-    acc.repairs.append((f"{prefix}{r.name}", r.max_iterations, tuple(bounds)))
+    acc.repairs.append((f"{prefix}{r.name}", r.max_iterations, tuple(bounds), start))
     return [k.Scope(tuple(items), ("text", r.findings))]
 
 
@@ -701,14 +702,19 @@ class ProtectionResult:
         return tuple(ledger) if iterations else tuple(e[:3] for e in ledger)
 
     def iterations(self, target: Datum) -> dict[str, int]:
-        """Per Repair, the last iteration ``target`` reached (0: only the first evaluation)."""
+        """Per Repair ``target`` entered, the last iteration it reached (0: only the first evaluation); a Repair on
+        an arm the target did not take, or one it never reached, is left out."""
         row = self.state.rows[self._index(target)]
-        return {name: _reached(row, bounds) for name, _, bounds in self.prepared._repairs}
+        return {
+            name: _reached(row, bounds)
+            for name, _, bounds, start in self.prepared._repairs
+            if row.status[start] not in _NOT_ENTERED
+        }
 
     def exhausted(self, target: Datum) -> tuple[str, ...]:
         """The Repairs whose every allowed repair ``target`` used (a path fact, never a reason to withhold)."""
         row = self.state.rows[self._index(target)]
-        return tuple(n for n, bound, bounds in self.prepared._repairs if bound and _reached(row, bounds) == bound)
+        return tuple(n for n, bound, bounds, _ in self.prepared._repairs if bound and _reached(row, bounds) == bound)
 
     def summary(self) -> InspectionSummary:
         p = self.prepared
@@ -831,6 +837,9 @@ def _measure(stage: str, **fields: Any) -> contextlib.AbstractContextManager[dic
 def _counts(p: PreparedProtection) -> dict[str, int]:
     """The content-free sizes a boundary measurement carries."""
     return {"operation_count": len(p.names), "target_count": len(p.graph.targets)}
+
+
+_NOT_ENTERED = frozenset({k.Status.PENDING, k.Status.SKIPPED, k.Status.BLOCKED})
 
 
 def _reached(row: k.Row, bounds: tuple[int, ...]) -> int:

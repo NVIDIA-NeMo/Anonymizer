@@ -398,3 +398,17 @@ def test_the_declared_size_matches_the_expansion() -> None:
     for n in (0, 1, 3):
         w = loop(calls, n, evaluate=Workflow("ev", (find(calls), clean(calls))))
         assert _size(w.steps) == len(prepare(g, w).names)
+
+
+def test_a_repair_the_target_never_entered_is_not_reported() -> None:
+    from anonymizer.engine.graph_core.authoring import Branch
+
+    calls = Calls()
+    rep = Repair("fix", Workflow("body", (redact_one(calls),)), find(calls), decide(calls), 2)
+    pick = Operation("pick", lambda text: "skip" if text == "plain" else "fix", outputs={"arm": "arm"})
+    br = Branch("b", pick, {"skip": Workflow("s", ()), "fix": Workflow("f", (rep,))})
+    g, (a, b) = graph("plain", "Alice")
+    result = protect(prepare(g, Workflow("w", (br,))))
+    assert result.iterations(a) == {}
+    assert result.iterations(b) == {"b/fix/fix": 1}
+    assert result.summary().iterations == (("b/fix/fix=1", 1),)
