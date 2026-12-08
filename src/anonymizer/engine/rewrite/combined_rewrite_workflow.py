@@ -42,7 +42,6 @@ from anonymizer.engine.constants import (
     COL_REWRITTEN_TEXT_NEXT,
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
-    RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
 from anonymizer.engine.ndd.adapter import NddAdapter
@@ -164,7 +163,6 @@ def _filter_replacement_map(row: dict[str, Any]) -> dict[str, Any]:
     filtered = _filter_replacement_map_to_input_entities(
         raw_map=row.get(COL_REPLACEMENT_MAP_RAW, {"replacements": []}) if requested else {"replacements": []},
         parsed_entities=parsed,
-        record_id=str(row.get(RECORD_ID_COLUMN, "")),
     )
     row[COL_REPLACEMENT_MAP] = _fold_replacement_maps([filtered], "record", [_requested_values(parsed)])[0]
     row[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
