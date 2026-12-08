@@ -434,20 +434,27 @@ def _describe_validation_error(exc: ValidationError) -> str:
     return "; ".join(parts)
 
 
-def _parse_yaml_string(raw: str) -> dict[str, Any]:
+def _safe_load_yaml(text: str, source: str) -> object:
+    """``text`` read as YAML; an error names ``source``, the position and the error class only.
+
+    yaml's message quotes the offending line or token (a tag or an alias), which may hold an API key, so none of it is
+    printed, and the error is raised outside the handler so it has no ``__context__`` either. The position is where
+    the problem starts (``context_mark``) when yaml gives one, else where it was found (``problem_mark``).
+    """
     import yaml
 
-    # The position and the error class only, raised outside the handler so the error has no __context__ either:
-    # yaml's message quotes the offending line, which may hold an API key.
     problem = ""
     try:
-        parsed = yaml.safe_load(raw)
+        return yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        mark = getattr(exc, "problem_mark", None)
+        mark = getattr(exc, "context_mark", None) or getattr(exc, "problem_mark", None)
         where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
-        problem = f"Model config is not valid YAML{where}: {type(exc).__name__}"
-    if problem:
-        raise ValueError(problem)
+        problem = f"{source} is not valid YAML{where}: {type(exc).__name__}"
+    raise ValueError(problem)
+
+
+def _parse_yaml_string(raw: str) -> dict[str, Any]:
+    parsed = _safe_load_yaml(raw, "Model config")
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected YAML mapping, got {type(parsed).__name__}")
     return parsed
@@ -456,7 +463,7 @@ def _parse_yaml_string(raw: str) -> dict[str, Any]:
 def _load_yaml_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"Config file not found: {path}")
-    data = load_config_file(path)
+    data = _safe_load_yaml(path.read_text(encoding="utf-8"), f"Config file {path.name}")
     if not isinstance(data, dict):
         raise ValueError(f"Expected mapping in {path}, got {type(data).__name__}")
     return data

@@ -340,6 +340,21 @@ def test_model_config_error_carries_no_secret(raw: str, captured: pytest.LogCapt
     _assert_exception_clean(raised.value, (SECRET,))
 
 
+@pytest.mark.parametrize("token", [f"!{SECRET} x", f"*{SECRET}"], ids=["tag", "alias"])
+@pytest.mark.parametrize("as_path", [True, False], ids=["path", "str-path"])
+def test_model_config_file_error_carries_no_secret(
+    token: str, as_path: bool, tmp_path: Path, captured: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(f"model_configs:\n  - alias: {token}\n    provider: p\n")
+    with pytest.raises(ValueError) as raised:
+        parse_model_configs(path if as_path else str(path))
+
+    assert "models.yaml" in str(raised.value) and "line 2" in str(raised.value)
+    _assert_logs_clean(captured, (SECRET,))
+    _assert_exception_clean(raised.value, (SECRET,))
+
+
 def test_duplicate_validator_aliases_are_the_allowed_named_exception(captured: pytest.LogCaptureFixture) -> None:
     """The CHANGELOG lets the duplicate validator alias warning name the configured aliases, and nothing else."""
     alias = f"{LABEL}alias"

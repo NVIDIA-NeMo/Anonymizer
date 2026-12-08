@@ -844,13 +844,14 @@ the same applies to a traceback logged with it.
 - What to do: nothing; read the record's reason in `failed_records`.
 
 **Model config errors no longer print the entry or the line.** A `model_configs` YAML string that YAML could not
-read raised PyYAML's error, which quotes the offending line (for example an `api_key` line), and an entry that did not
-validate raised pydantic's `ValidationError`, which quotes the entry's values. Both now raise a `ValueError` (an
-`InvalidConfigError` from `Anonymizer()`) that gives the line and column and the YAML error class, or each field path
-and its problem, for example `Invalid model config: model: Field required; api_key: Extra inputs are not permitted`.
+read raised PyYAML's error, which quotes the offending line (for example an `api_key` line); a `model_configs` file
+raised DataDesigner's `InvalidFileFormatError`, which quotes a tag or alias token from the file; and an entry that did
+not validate raised pydantic's `ValidationError`, which quotes the entry's values. All now raise a `ValueError` (an
+`InvalidConfigError` from `Anonymizer()`) that gives the file name for a file, the line and column where the problem
+starts and the YAML error class, or each field path and its problem, for example `Invalid model config: model: Field required; api_key: Extra inputs are not permitted`.
 Neither error carries the original as its cause or context.
-- What to do: code that caught `yaml.YAMLError` or pydantic's `ValidationError` from these calls should catch
-  `ValueError` (or `InvalidConfigError` from `Anonymizer()`).
+- What to do: code that caught `yaml.YAMLError`, `InvalidFileFormatError` or pydantic's `ValidationError` from these
+  calls should catch `ValueError` (or `InvalidConfigError` from `Anonymizer()`).
 
 **`InvalidDetectorResultError` names a row by position, not by record id.** A malformed row was named as
 `record '<id>'`, and an id answered or failed twice was quoted, although a detector may put record text in the id.
