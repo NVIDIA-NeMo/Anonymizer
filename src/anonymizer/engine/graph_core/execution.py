@@ -52,6 +52,12 @@ AttemptStatus = Literal["running", "succeeded", "failed", "blocked", "cancelled"
 AdvisoryStatus = Literal["passed", "failed", "could_not_assess", "scored", "not_applicable"]
 
 
+_Flattened: TypeAlias = tuple[tuple[str, Operation], ...]
+"""A workflow's operations as ``Workflow.flatten`` gives them: ``(flattened name, operation)`` in node order."""
+_Arms: TypeAlias = tuple[tuple[str, Workflow], ...]
+"""A Branch's arms as stored: ``(arm key, workflow)`` in declared order."""
+
+
 class _RepairRecord(NamedTuple):
     """One lowered Repair: its full name, its bound, the node of each iteration's ``bound`` (iterations 1 and later)
     and round 0's first node (dispatched only for a target that enters the loop)."""
@@ -243,8 +249,8 @@ def _prepare(
     return replace(prepared, seal=_seal(prepared))
 
 
-def _arms(b: Branch) -> tuple[tuple[str, Workflow], ...]:
-    return cast(tuple[tuple[str, Workflow], ...], b.arms)
+def _arms(b: Branch) -> _Arms:
+    return cast(_Arms, b.arms)
 
 
 @dataclass
@@ -336,9 +342,7 @@ def _versions(source: k.Source | k.Choice) -> frozenset[int]:
     return frozenset({-1 if source.node is None else source.node})
 
 
-def _covering(
-    ops: tuple[tuple[str, Operation], ...], plan: k.Plan, finals: frozenset[int]
-) -> dict[int, frozenset[int]]:
+def _covering(ops: _Flattened, plan: k.Plan, finals: frozenset[int]) -> dict[int, frozenset[int]]:
     """Per final candidate, the verifiers whose every declared subject derives from it, from declared ports only.
 
     A candidate version is the index of the operation whose ``text`` output it is, or -1 for the source text. The
@@ -387,9 +391,7 @@ def _seal(p: PreparedProtection) -> str:
     return hashlib.blake2b(ids.encode(), key=_SEAL_KEY).hexdigest()
 
 
-def _admit(
-    graph: ProtectionGraph, ops: tuple[tuple[str, Operation], ...], limits: Limits, admitted: frozenset[str]
-) -> None:
+def _admit(graph: ProtectionGraph, ops: _Flattened, limits: Limits, admitted: frozenset[str]) -> None:
     """The limit and capability checks, run at preparation and again before execution."""
     if len(ops) > limits.max_operations:
         raise k.GraphRejection("over_limit", "max_operations")
@@ -433,7 +435,7 @@ def _static_text(item: Datum | ContextView) -> str:
     return item.text if isinstance(item, Datum) else item.over.text[item.start : item.end]
 
 
-def _planned(ops: tuple[tuple[str, Operation], ...], targets: int) -> Count:
+def _planned(ops: _Flattened, targets: int) -> Count:
     bounds = {op.requests.bound for _, op in ops}
     if "opaque" in bounds:
         return Count(None, "opaque")
