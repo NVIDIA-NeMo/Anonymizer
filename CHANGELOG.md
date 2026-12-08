@@ -237,6 +237,12 @@ and a response that adds the example to a real answer has its real answer applie
 - What to do: nothing.
 - Changed in: #467.
 
+**A missed repeat inside another missed repeat is spanned.** When the built-in detector spans the repeats it
+missed, a repeat that lies inside an earlier added repeat span (`Lee` inside a repeated `Ana Lee`) gets its own span,
+as one that contains a kept span already did. The outer span still protects the text, so released output is
+unchanged; a Replace runner that overrides `run()` sees the inner span in the detection frame it receives.
+- What to do: nothing.
+
 ### Detection contract
 
 **A custom `detection_workflow` is called with `options`, `context` and `latent_goal`.** `run(dataframe, *,
