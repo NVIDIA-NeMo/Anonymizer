@@ -2280,3 +2280,42 @@ def test_a_non_ascii_custom_label_matches_ground_truth_under_the_detection_fold(
     metrics = _entity_relaxed_ground_truth_metrics(detected, ground_truth)
 
     assert metrics["entity_relaxed_label_compatible_gt_found_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "Alice met ALICE and alice; José, Jose and An­a left. राम ने रामायण पढ़ी। 田中さん and 李.",
+        "Midwestern lawyers, (Midwest), key_suffix, New York.",
+        "",
+    ],
+)
+def test_original_value_leak_batch_equals_one_value_at_a_time(output: str) -> None:
+    """Matching every value in one call gives the same answer per value as matching each value on its own."""
+    from anonymizer.engine.value_matching import MatchMode, matcher
+    from anonymizer.measurement.metrics.rewrite import _values_in_output
+
+    values = {
+        "Alice",
+        "alice",
+        "Jose",
+        "José",
+        "Ana",
+        "राम",
+        "田中",
+        "李",
+        "Midwest",
+        "lawyer",
+        "key",
+        "New York",
+        "Zed",
+    }
+    rule = matcher(MatchMode.FOLDED)
+
+    def alone(value: str) -> bool:
+        if not rule.judges(value):
+            return value in output
+        hit = rule.match([value], "", output).get(rule.key(value))
+        return hit is not None and bool(hit.output)
+
+    assert _values_in_output(output, values) == {value for value in values if alone(value)}
