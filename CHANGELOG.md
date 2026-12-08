@@ -563,8 +563,12 @@ folded, and substitutes as whole words spelled as inserted, by the package's mat
 **The coverage judge counts only whole-word literals.** Entity coverage drops a judge-reported value that is not
 literally in the original text. It tested a case- and whitespace-folded substring, so "Ann" in "Joanne called" was
 kept and then counted as missed. Now the value must occur as a whole word, with case folded and whitespace collapsed
-and nothing else normalized (a new internal matching mode, `CASELESS`). Values in scripts written without spaces
-("田中", Thai names) still match inside a line.
+and nothing else normalized (a new internal matching mode, `CASELESS`). A value of at most three characters written
+all in uppercase keeps its case, so "ID" is no longer a literal of "show an id" nor "CA" of "in ca now". The whole-word
+rule also drops a value glued to a letter or digit, such as "12" in "a12b" or "(555) 123-4567" in "call(555)
+123-4567". Values in scripts written without spaces ("田中", Thai names) still match inside a line. The check that a
+literal candidate is covered by a detected entity is still token-based, so a candidate inside a longer unspaced or
+underscore-joined detected value is still counted as missed.
 - What to do: nothing. Expect `entity_coverage` to rise for rows where the judge reported a fragment of a word.
 - Changed in: #478.
 
@@ -832,8 +836,9 @@ These are additions and break nothing.
   keeps that row's reasons (#426, #431).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
 - `Leftover.key` and its type `MatchKey` (`anonymizer.engine.value_matching`, where `Leftover` is defined; neither is
-  exported from `anonymizer`). `key` is the value's identity under the match mode that produced the `Leftover`: in
-  the folded mode `leftovers()` uses, "Alice" and "alice" share one. Its text depends on the mode and is not stable
+  exported from `anonymizer`). `key` is the value's identity under the match mode that produced the `Leftover`, and
+  values with the same key are counted as one. It keeps case: in the folded mode `leftovers()` uses, "Alice" and
+  "alice" are separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and is not stable
   across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by keyword, so the
   field's position (third, after `value`) breaks no caller (#478).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and

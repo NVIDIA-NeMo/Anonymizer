@@ -80,9 +80,9 @@ class Leftover:
     """One detected value of a row, as the leftover checks count it (``count_values``).
 
     ``value`` is the value counted, as first given. ``key`` (a ``MatchKey``) is its identity under the match mode that
-    produced this ``Leftover``: values with equal keys are counted as one, so in ``FOLDED`` "Alice" and "alice" share
-    a key. The key's text depends on the mode and is not stable across modes or releases; ``leftovers()`` uses
-    ``FOLDED``. ``position`` is the entity a cause names (``e<position>``): the
+    produced this ``Leftover``, and values with equal keys are counted as one. The key keeps case: in ``FOLDED``
+    "Alice" and "alice" are separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. The
+    key's text depends on the mode and is not stable across modes or releases; ``leftovers()`` uses ``FOLDED``. ``position`` is the entity a cause names (``e<position>``): the
     value's own detected span; else the first of the spans holding its matches, where a match's holder is the
     containing outermost span that starts last (``Spans.container_of``); else ``None`` (``e-``). ``label`` and
     ``span`` are that entity's, or ``None``. ``in_source`` counts the value's matches in the source,
