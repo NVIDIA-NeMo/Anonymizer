@@ -9,10 +9,16 @@ import pytest
 
 from anonymizer.engine.constants import SOURCE_KIND_AUGMENTER
 from anonymizer.engine.detection.admission import apply_validation_admission, seed_twins
+from anonymizer.engine.detection.candidates import (
+    coalesce_exact_candidates,
+    materialize_admitted_candidates,
+    reconcile_candidates,
+)
 from anonymizer.engine.detection.chunked_validation import build_validation_conflict_groups
 from anonymizer.engine.schemas import (
     AdmissionReason,
     AdmissionResult,
+    AdmissionResults,
     AdmissionRoute,
     AdmissionStatus,
     DetectionResult,
@@ -256,3 +262,97 @@ def test_protected_scope_and_an_eligible_proposed_label_are_never_rejected(
         DetectionResultBatch(results=results), sent, decision, allowed=_CONFIGURED, constrained=("token",)
     )
     assert admitted["augmentation"].status is not AdmissionStatus.rejected
+
+
+# The reviewer's case table: "May" first_name at (4, 7), one seed per route, an augmenter twin found at tier 1 or 2.
+_SEEDS = {
+    "gliner-llm": ("seed", "initial_detector", AdmissionRoute.llm_validation),
+    "regex-user-llm": ("regex:u", "regex_user", AdmissionRoute.llm_validation),
+    "regex-user-direct": ("regex:u", "regex_user", AdmissionRoute.direct_acceptance),
+    "regex-builtin-direct": ("regex:b", "regex_builtin", AdmissionRoute.direct_acceptance),
+}
+_TABLE_DECISIONS = {
+    "keep": (ValidationChoice.keep, ""),
+    "drop": (ValidationChoice.drop, ""),
+    "reclass-date": (ValidationChoice.reclass, "date"),
+    "reclass-reserved": (ValidationChoice.reclass, "nagroup_g2"),
+    "missing": (None, ""),
+}
+
+
+def _expected_final(direct: bool, tier: LocateTier, protect: bool, decision: str) -> list[tuple[str, str]]:
+    """The spec: a direct seed accepts its twin; otherwise the seed's decision rules the twin, and under protect a
+    tier-1 twin that decision would reject keeps its proposed label."""
+    if direct:
+        return [("May", "first_name")]
+    kept = protect and tier is LocateTier.exact
+    return {
+        "keep": [("May", "first_name")],
+        "drop": [("May", "first_name")] if kept else [],
+        "reclass-date": [("May", "date")],
+        "reclass-reserved": [("May", "first_name")] if kept else [],
+        "missing": [("May", "first_name")],
+    }[decision]
+
+
+@pytest.mark.parametrize("decision", list(_TABLE_DECISIONS))
+@pytest.mark.parametrize("protect", [True, False], ids=["protect", "validate"])
+@pytest.mark.parametrize("tier", [LocateTier.exact, LocateTier.word], ids=["tier-1", "tier-2"])
+@pytest.mark.parametrize("seed_name", list(_SEEDS))
+def test_seed_twin_table(seed_name: str, tier: LocateTier, protect: bool, decision: str) -> None:
+    result_id, kind, route = _SEEDS[seed_name]
+    seed = _observation(result_id, kind).model_copy(update={"admission_route": route})
+    twin = _augmenter(tier=tier)
+    batch = DetectionResultBatch(results=(_result(seed), _result(twin)))
+    sent = [o for group in build_validation_conflict_groups(batch.observations) for o in group]
+    direct = route is AdmissionRoute.direct_acceptance
+    assert sent == ([] if direct else [seed])  # the twin is never sent; a direct seed sends no item at all
+
+    policy = EffectiveLabelPolicy.from_labels(allowed_labels=None, excluded_labels=[])
+    choice, proposed = _TABLE_DECISIONS[decision]
+    entries = tuple(
+        ValidationInventoryEntry(
+            alias=f"c{i}", observation_ref=o.ref, value=o.value, label=o.label, start_position=4, end_position=7
+        )
+        for i, o in enumerate(sent, start=1)
+    )
+    inventories = (
+        (
+            ValidationRequestInventory(
+                request_id="q1",
+                source_text_ref=_REF,
+                context_view=_VIEW,
+                source_context=_TEXT,
+                effective_label_policy=policy,
+                entries=entries,
+            ),
+        )
+        if entries
+        else ()
+    )
+    decisions = ValidationRequestDecisionSets(
+        responses=tuple(
+            ValidationRequestDecisionSet(
+                request_id="q1",
+                decisions=tuple(
+                    RawValidationDecisionSchema(id=e.alias, decision=choice, proposed_label=proposed) for e in entries
+                ),
+            )
+            for _ in inventories
+        )
+    )
+    admissions = apply_validation_admission(
+        detection_result=batch,
+        inventories=inventories,
+        decision_sets=decisions,
+        effective_label_policy=policy,
+        protected_labels=_CONFIGURED if protect else None,
+    )
+    candidates = reconcile_candidates(
+        coalesce_exact_candidates(
+            materialize_admitted_candidates(
+                canonical_text=_TEXT, detection_result=batch, admission_results=AdmissionResults(results=admissions)
+            )
+        )
+    )
+    assert [(c.value, c.label) for c in candidates] == _expected_final(direct, tier, protect, decision)

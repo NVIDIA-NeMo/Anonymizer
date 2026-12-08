@@ -254,6 +254,7 @@ class AdmissionReason(StrEnum):
     unusable_reclass_fallback = auto()
     direct_acceptance = auto()
     augmenter_protected = auto()  # a validator drop of a protected augmenter value, kept with its proposed label
+    seed_direct_acceptance = auto()  # an augmenter seed twin of a directly accepted observation, accepted with it
     ineligible_reclass_fallback = auto()  # a protected value reclassed to an ineligible label keeps its proposed label
     ineligible_label = auto()
     missing_regex_evidence = auto()
@@ -275,6 +276,7 @@ class AdmissionResult(FrozenStrictModel):
             AdmissionReason.validator_reclass,
             AdmissionReason.direct_acceptance,
             AdmissionReason.augmenter_protected,
+            AdmissionReason.seed_direct_acceptance,
         }
         rejected_reasons = {
             AdmissionReason.validator_drop,
@@ -291,6 +293,7 @@ class AdmissionResult(FrozenStrictModel):
             AdmissionReason.validator_reclass,
             AdmissionReason.validator_drop,
             AdmissionReason.augmenter_protected,
+            AdmissionReason.seed_direct_acceptance,
             *fallback_reasons,
         }
         direct_reasons = {AdmissionReason.direct_acceptance}

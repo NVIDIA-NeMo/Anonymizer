@@ -110,9 +110,18 @@ def apply_validation_admission(
                 protected=protected(observation),
             )
     for twin_ref, seed_ref in twins.items():
+        twin = observations_by_ref[twin_ref]
+        if observations_by_ref[seed_ref].admission_route is AdmissionRoute.direct_acceptance:
+            admissions_by_observation[twin_ref] = AdmissionResult(
+                observation_ref=twin_ref,
+                route=twin.admission_route,
+                status=AdmissionStatus.accepted,
+                effective_label=twin.label,
+                reason=AdmissionReason.seed_direct_acceptance,
+            )
+            continue
         if seed_ref not in decisions_by_observation:
             raise ValueError("a seed twin's seed observation was not assigned to a validation request")
-        twin = observations_by_ref[twin_ref]
         admissions_by_observation[twin_ref] = _admit_llm_observation(
             observation=twin, decision=decisions_by_observation[seed_ref], protected=protected(twin)
         )
@@ -152,14 +161,13 @@ def apply_validation_admission(
 
 
 def seed_twins(observations: Iterable[Observation]) -> dict[ObservationRef, ObservationRef]:
-    """Each augmenter observation whose span and label key equal a validated detector observation's, mapped to the
-    first such observation: the twin is not sent to the validator, and the seed's decision rules it."""
+    """Each augmenter observation whose span and label key equal a detector or regex observation's (either route),
+    mapped to the first such observation: the twin is not sent to the validator, and the seed's decision rules it (a
+    directly accepted seed accepts its twin)."""
     observations = tuple(observations)
     seeds: dict[tuple[Span, str], ObservationRef] = {}
     for observation in observations:
-        if observation.source_kind != SOURCE_KIND_AUGMENTER and (
-            observation.admission_route is AdmissionRoute.llm_validation
-        ):
+        if observation.source_kind != SOURCE_KIND_AUGMENTER:
             seeds.setdefault((observation.span, normalize_entity_label(observation.label)), observation.ref)
     return {
         observation.ref: seeds[key]
