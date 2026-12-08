@@ -527,7 +527,8 @@ returned unchanged.
 library produces holds plain JSON types (dict, list, str, int, float, bool, None), keyed by names, never by data.
 A missing value and an empty object are both `None`, never NaN, `pd.NA` or `{}`. Nested columns that came back
 as pyarrow structs, lists or maps (dtype `struct<...>[pyarrow]` and similar) now hold these Python values, with dtype
-`object`; scalar pyarrow columns keep their dtype. The user columns this affects are
+`object`; scalar pyarrow columns keep their dtype. A nested column with no value in any row, such as `_full_rewrite`
+when no rewrite response was usable, also holds `None`. The user columns this affects are
 `final_entities`, `judge_evaluation`, `missed_entities`, `detection_invalid_entities`,
 `type_fidelity_invalid_replacements`, `relational_consistency_invalid_relations` and
 `attribute_fidelity_invalid_entities`. In `trace_dataframe`, the internal columns follow the same rule, and two
@@ -539,7 +540,7 @@ with the same values; a missing number in a numeric column reads back as NaN, as
 - What to do: `== {}` no longer matches; `is None` and `pd.isna` both work. Read label counts as
   `{r["label"]: r["count"] for r in counts or []}` instead of `json.loads(counts)`, and the entity classification
   the same way with `"classification"`.
-- Changed in: #429, and this release.
+- Changed in: #429, #TBD, and this release.
 
 **Trace frame columns changed.** Internal columns of `trace_dataframe`, whose names start with `_`, were added,
 removed, renamed and reordered. For example, `_augmentation_response_format` is new. In `evaluate()` traces, the
