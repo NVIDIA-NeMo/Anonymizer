@@ -45,7 +45,7 @@ from anonymizer.config.replace_strategies import Redact, Substitute
 from anonymizer.engine.constants import COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.ndd.adapter import NddAdapter
-from anonymizer.engine.ndd.model_loader import parse_model_configs
+from anonymizer.engine.ndd.model_loader import parse_model_configs, parse_model_providers
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.logging import LoggingConfig, configure_logging
 from tests.conftest import detection_context
@@ -351,6 +351,28 @@ def test_model_config_file_error_carries_no_secret(
         parse_model_configs(path if as_path else str(path))
 
     assert "models.yaml" in str(raised.value) and "line 2" in str(raised.value)
+    _assert_logs_clean(captured, (SECRET,))
+    _assert_exception_clean(raised.value, (SECRET,))
+
+
+PROVIDER_ERRORS = {
+    "tag": f"providers:\n  - name: !{SECRET} x\n",
+    "alias": f"providers:\n  - name: *{SECRET}\n",
+    "unterminated-quote-on-api-key": f'providers:\n  - name: p\n    endpoint: http://x.invalid\n    api_key: "{SECRET}\n',
+    "invalid-entry": f"providers:\n  - name: p\n    api_key: {SECRET}\n",
+}
+
+
+@pytest.mark.parametrize("raw", list(PROVIDER_ERRORS.values()), ids=list(PROVIDER_ERRORS))
+@pytest.mark.parametrize("route", ["string", "file"])
+def test_model_provider_error_carries_no_secret(
+    raw: str, route: str, tmp_path: Path, captured: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "providers.yaml"
+    path.write_text(raw)
+    with pytest.raises(ValueError) as raised:
+        parse_model_providers(raw if route == "string" else path)
+
     _assert_logs_clean(captured, (SECRET,))
     _assert_exception_clean(raised.value, (SECRET,))
 

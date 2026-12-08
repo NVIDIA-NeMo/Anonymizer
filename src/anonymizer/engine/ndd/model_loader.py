@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from data_designer.config.models import ModelConfig, ModelProvider, load_model_configs
-from data_designer.config.utils.io_helpers import load_config_file
 from pydantic import BaseModel, ValidationError
 
 from anonymizer.config.models import (
@@ -119,13 +118,19 @@ def parse_model_providers(raw: list[ModelProvider] | str | Path | None) -> list[
             if not candidate.is_file():
                 raise FileNotFoundError(f"Providers config file not found: {candidate}")
             raw = candidate
-    config_dict = load_config_file(raw)  # ty: ignore[invalid-argument-type]
+    config_dict = _load_yaml_dict(raw) if isinstance(raw, Path) else _parse_yaml_string(raw, "model_providers")
     raw_providers = config_dict.get("providers")
     if not isinstance(raw_providers, list):
         raise ValueError("model_providers YAML must contain a top-level 'providers' list.")
     if not raw_providers:
         raise ValueError("model_providers must contain at least one provider.")
-    return [ModelProvider.model_validate(provider) for provider in raw_providers]
+    # Raised outside the handler so the error has no __context__ either: pydantic's error holds the entries' values.
+    problem = ""
+    try:
+        return [ModelProvider.model_validate(provider) for provider in raw_providers]
+    except ValidationError as exc:
+        problem = _describe_validation_error(exc)
+    raise ValueError(f"Invalid model provider: {problem}")
 
 
 def load_models_config(config_dir: Path | None = None) -> dict[str, Any]:
@@ -453,8 +458,8 @@ def _safe_load_yaml(text: str, source: str) -> object:
     raise ValueError(problem)
 
 
-def _parse_yaml_string(raw: str) -> dict[str, Any]:
-    parsed = _safe_load_yaml(raw, "Model config")
+def _parse_yaml_string(raw: str, source: str = "Model config") -> dict[str, Any]:
+    parsed = _safe_load_yaml(raw, source)
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected YAML mapping, got {type(parsed).__name__}")
     return parsed
@@ -464,6 +469,8 @@ def _load_yaml_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"Config file not found: {path}")
     data = _safe_load_yaml(path.read_text(encoding="utf-8"), f"Config file {path.name}")
+    if data is None:
+        raise ValueError(f"Configuration file is empty: {path}")
     if not isinstance(data, dict):
         raise ValueError(f"Expected mapping in {path}, got {type(data).__name__}")
     return data

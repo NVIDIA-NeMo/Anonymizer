@@ -849,7 +849,10 @@ raised DataDesigner's `InvalidFileFormatError`, which quotes a tag or alias toke
 not validate raised pydantic's `ValidationError`, which quotes the entry's values. All now raise a `ValueError` (an
 `InvalidConfigError` from `Anonymizer()`) that gives the file name for a file, the line and column where the problem
 starts and the YAML error class, or each field path and its problem, for example `Invalid model config: model: Field required; api_key: Extra inputs are not permitted`.
-Neither error carries the original as its cause or context.
+None of these errors carries the original as its cause or context.
+`model_providers`, as a YAML string or file, follows the same rules: a YAML error gives the position and error class,
+and an invalid provider entry raises `Invalid model provider: ...` with field paths only. A multi-line YAML string for
+`model_providers` is now read; it raised an `AttributeError` before.
 - What to do: code that caught `yaml.YAMLError`, `InvalidFileFormatError` or pydantic's `ValidationError` from these
   calls should catch `ValueError` (or `InvalidConfigError` from `Anonymizer()`).
 
