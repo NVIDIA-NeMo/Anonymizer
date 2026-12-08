@@ -299,9 +299,8 @@ result:
   other records are replaced.
 - Rewrite keeps the values of the spans the collapse drops in its replacement view, on every path. The disposition
   can then ask to replace an inner value, and the `replacements_applied` check counts it: a record whose rewrite
-  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). Before, the value
-  left the view with its span, and a rewrite that kept it was released as clean. The row stays ready when the outer
-  span's substitute covers every occurrence of the value.
+  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). The row stays
+  ready when the outer span's substitute covers every occurrence of the value.
 - A Rewrite record whose final `replacements_applied` check fails has its rewritten text withheld (null), as a failed
   privacy check (`high_leak`, `leakage_within_threshold`) does, on the stock runners and on a runner whose `run()`
   forwards to the built-in one. `needs_human_review` is `True`, `trace_dataframe` keeps the candidate, and
