@@ -80,7 +80,8 @@ print the value given: `Error: --protect: String should have at least 10 charact
 and print the path, column name or output suffix they are about: `Error: --source: Input path is not a file: ...`,
 `Error: Input text column 'body2' not found.`, `Error: Unsupported output format: '.xyz'. ...`. A missing key prints
 one line naming the variable. Words left over after a flag, most often an unquoted value with spaces, are counted
-and not printed: `Error: 4 unexpected arguments after --instructions; quote values that contain spaces`. An unknown command is not printed either. Exit codes:
+and not printed: `Error: 4 unexpected arguments after --instructions; quote values that contain spaces`.
+An unknown command is not printed either. Exit codes:
 - 2: a usage or config error, such as an unknown flag, a value a model refuses, an unsupported `--output` format, a
   missing `--source`, or a source path that does not exist or is not a file. It used to be 1. A missing hash key, new
   with the keyed `Hash`, also exits 2.
