@@ -10,8 +10,9 @@ route with distinctive sentinel strings as record ids, entity values and labels,
 ``errors()`` of a raised exception.
 
 DEBUG is in scope: the promise says "library log lines" without a level, and the same entry removes the per-record
-failure debug lines, so a debug line is held to the same rule. Only the ``anonymizer`` logger tree is checked;
-DataDesigner's own loggers are not the library's.
+failure debug lines, so a debug line is held to the same rule. The ``data_designer`` logger is in scope too where a
+case runs DataDesigner: ``configure_logging`` attaches it to the library's own stderr handler at WARNING by default, so
+users read its lines in the same stream as the library's.
 """
 
 from __future__ import annotations
@@ -86,7 +87,10 @@ def captured(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) 
         monkeypatch.setattr(anonymizer_logging, name, getattr(anonymizer_logging, name))
     configure_logging(LoggingConfig.debug())
     caplog.handler.setLevel(logging.DEBUG)
+    dd_logger = logging.getLogger("data_designer")
+    dd_logger.addHandler(caplog.handler)
     yield caplog
+    dd_logger.removeHandler(caplog.handler)
     logger.setLevel(previous)
 
 
@@ -95,12 +99,16 @@ def _leaks(text: str, sentinels: tuple[str, ...] = SENTINELS) -> list[str]:
     return [s for s in sentinels if s.casefold() in folded]
 
 
-def _assert_logs_clean(caplog: pytest.LogCaptureFixture, sentinels: tuple[str, ...] = SENTINELS) -> None:
+def _assert_logs_clean(
+    caplog: pytest.LogCaptureFixture,
+    sentinels: tuple[str, ...] = SENTINELS,
+    loggers: tuple[str, ...] = ("anonymizer",),
+) -> None:
     formatter = logging.Formatter("%(name)s %(levelname)s %(message)s")
     leaking = [
         f"{r.levelname} {r.name}:{r.lineno}: {r.getMessage()[:200]}"
         for r in caplog.records
-        if r.name.startswith("anonymizer") and _leaks(formatter.format(r), sentinels)
+        if r.name.split(".")[0] in loggers and _leaks(formatter.format(r), sentinels)
     ]
     assert not leaking, "sentinel in log lines:\n" + "\n".join(leaking)
 
@@ -186,8 +194,23 @@ _UNPARSEABLE = (
 )
 
 
+@pytest.mark.parametrize(
+    "loggers",
+    [
+        pytest.param(("anonymizer",), id="anonymizer"),
+        pytest.param(
+            ("anonymizer", "data_designer"),
+            id="with-data-designer",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="DataDesigner's retry warning echoes pydantic's input_value (an entity value and label); "
+                "src/anonymizer/logging.py:96-101 attaches the data_designer logger to the library's stderr handler",
+            ),
+        ),
+    ],
+)
 def test_unparseable_reply_logs_carry_no_sentinel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured: pytest.LogCaptureFixture
+    loggers: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured: pytest.LogCaptureFixture
 ) -> None:
     script: dict[str, list[str]] = {_DETECTOR: ['{"entities": []}'], _AUGMENTER: [_UNPARSEABLE]}
     calls: dict[str, int] = defaultdict(int)
@@ -211,7 +234,7 @@ def test_unparseable_reply_logs_carry_no_sentinel(
     )
 
     assert [r.step for r in result.failed_records] == ["entity-detection"]
-    _assert_logs_clean(captured)
+    _assert_logs_clean(captured, loggers=loggers)
 
 
 # --- a detector result the seam rejects --------------------------------------------------------------------------------
@@ -251,6 +274,16 @@ def _record_id_leak(line: int) -> pytest.MarkDecorator:
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f)), DetectorRow(_first_id(f)))),
             id="repeated-id",
             marks=_record_id_leak(143),
+        ),
+        pytest.param(
+            lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=cast(Any, "x")),)),
+            id="spans-not-a-sequence",
+            marks=_record_id_leak(98),
+        ),
+        pytest.param(
+            lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=cast(Any, ("notaspan",))),)),
+            id="span-not-a-detected-span",
+            marks=_record_id_leak(102),
         ),
         pytest.param(
             lambda f: DetectorResult(rows=(DetectorRow(_first_id(f), spans=(_span(value=5),)),)),
