@@ -82,7 +82,7 @@ A `Reason` has `code`, `check`, `verifier` and `cause`. The codes:
 | `missing` | A required check has no assessment from a verifier of the final candidate for this target. `prepare` and the verifier construction rules are designed to prevent this, so it is not expected in normal use. |
 | `raised` | A step raised, or a phase-scoped step returned an exception for this target. |
 | `missing_output` | A phase-scoped step returned `None` for this target. |
-| `invalid_output` | A step returned a value of the wrong kind or the wrong port names. |
+| `invalid_output` | A step returned a value of the wrong kind or the wrong output names. |
 | `mention_not_on_target`, `mention_out_of_range`, `mention_slice_mismatch`, `mention_unlabelled`, `overlapping_output_ownership` | A detector's mentions broke a rule ([guide](/concepts/graph-sdk/guide-custom-detector)). |
 | `over_limit` | Mentions returned in one call passed `Limits.max_mentions`. |
 | `binding_failed` | A context source this target reads did not return usable items ([guide](/concepts/graph-sdk/guide-give-an-operation-context)). |
@@ -166,7 +166,7 @@ the same type before the run, with only the first three filled. The `observed` r
 |---|---|---|
 | `result.protected` | A dict of released targets to their final candidate | Yes |
 | `result.content()` | Each target with its final candidate, or `None` when it has none | No |
-| `result.value(target, port)` | The latest value of any port for a target | No |
-| `result.value(target, port, producer=name)` | That port's value from the named step only | No |
+| `result.value(target, io)` | The latest value of any operation input/output for a target | No |
+| `result.value(target, io, producer=name)` | That output's value from the named step only | No |
 
 Release only what `result.protected` holds. The other reads are for inspection and debugging.

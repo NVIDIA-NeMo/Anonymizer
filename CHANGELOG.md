@@ -793,7 +793,10 @@ These are additions and break nothing.
   exported from `anonymizer` for custom detectors (#445).
 - `session=` on `run()` and `preview()`, with `Session` from `anonymizer.graph` (#408).
 - `anonymizer.graph`, the graph SDK (#319). It is provisional, and its names may change. `prepare` rejects two
-  operations with the same flattened name (`duplicate_operation_name`).
+  operations with the same flattened name (`duplicate_operation_name`), an operation input that no earlier output or
+  seed fills (`unbound_input`), and an input whose kind differs from the value it would receive
+  (`input_kind_mismatch`). `ProtectionResult.value(target, io)` reads an operation input/output by name
+  (changed in #TBD).
 - `result.leftovers(row)` on `run()` and `preview()` results. It returns the counted values of a row as `Leftover`
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
@@ -803,7 +806,7 @@ These are additions and break nothing.
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
 - `Branch` in `anonymizer.graph`: a per-target choice between workflows made by a selector operation, and
-  `ProtectionResult.producer(target, port)` and `ProtectionResult.selections(target)`. A target becomes ready once the
+  `ProtectionResult.producer(target, io)` and `ProtectionResult.selections(target)`. A target becomes ready once the
   operations on its own path have settled, but `protect` still dispatches in declared operation order. An arm a target
   did not take is `skipped` in its ledger, and its final candidate and the verifiers that count for it come from the
   path it took. A workflow without a `Branch` runs as before (#477).

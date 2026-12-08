@@ -310,7 +310,7 @@ def test_evaluate_ports_other_than_findings_stay_inside_the_loop() -> None:
     ev = Workflow("ev", (find(calls), score, clean(calls)))
     r = Repair("fix", Workflow("body", (redact_one(calls),)), ev, decide(calls), 2)
     g, _ = graph("Alice")
-    assert rejected(lambda: prepare(g, Workflow("w", (r, reader), requires=("clean",)))) == "unbound_port"
+    assert rejected(lambda: prepare(g, Workflow("w", (r, reader), requires=("clean",)))) == "unbound_input"
 
 
 def test_body_must_output_text() -> None:

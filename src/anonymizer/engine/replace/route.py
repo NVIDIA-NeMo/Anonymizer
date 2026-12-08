@@ -12,7 +12,7 @@ canonical result without rerunning work; Annotate output is an annotation result
 
 Substitute runs as one invocation. Its phase-scoped ``substitute-map`` step makes one ``LlmReplaceWorkflow`` call
 over the whole frame (DataDesigner batches it) and returns each row's replacement map; a row DataDesigner dropped gets
-no map and fails at that step. ``replace`` then reads the map from its ``replacement_map`` port, and the patch verifier
+no map and fails at that step. ``replace`` then reads the map from its ``replacement_map`` input, and the patch verifier
 runs per row.
 """
 
@@ -197,7 +197,7 @@ def _substitute_map_step(
 ) -> Operation:
     """One ``generate_validated_maps`` call over ``frame(target)``'s frame and the target each of its rows belongs to.
 
-    Under a stable Session, each row's decisions go out on its target's ``decisions`` port."""
+    Under a stable Session, each row's decisions go out on its target's ``decisions`` output."""
 
     def generate_maps(target: tuple[Datum, ...], session: tuple[SessionView, ...]) -> list[dict[str, Any] | None]:
         source, owners = frame(target)
@@ -384,7 +384,7 @@ def _protect_rows(
     """Run ``replace`` then the patch verifier over every lowered row.
 
     ``replace`` applies the row's accepted ``mentions``. Each row's map comes from ``map_step``'s
-    ``replacement_map`` port when there is one, else from ``build_map`` over those mentions; ``detect_op``, when
+    ``replacement_map`` input when there is one, else from ``build_map`` over those mentions; ``detect_op``, when
     given, runs first and supplies the mentions the graph does not declare. ``session`` goes to ``prepare`` and
     ``protect``; under a stable one, a local ``build_map`` decides nothing, so ``replace`` returns no decisions.
     """

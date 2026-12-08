@@ -33,19 +33,19 @@ def _operation(outputs: dict[str, str], fn: Any = lambda text: {}) -> Operation:
 @pytest.mark.parametrize(
     "outputs",
     [
-        {"evidence": ASSESSMENT, "assessment": TEXT},  # the crash layout: the "assessment" port holds text
-        {"assessment": ASSESSMENT, "text": TEXT},  # an extra port beside the assessment
-        {"evidence": ASSESSMENT},  # the only assessment port is not named "assessment"
+        {"evidence": ASSESSMENT, "assessment": TEXT},  # the crash layout: the "assessment" output holds text
+        {"assessment": ASSESSMENT, "text": TEXT},  # an extra output beside the assessment
+        {"evidence": ASSESSMENT},  # the only assessment output is not named "assessment"
         {"assessment": TEXT},  # named "assessment" but not assessment-kind
     ],
-    ids=["evidence-and-text-assessment", "extra-port", "evidence-only", "text-assessment"],
+    ids=["evidence-and-text-assessment", "extra-output", "evidence-only", "text-assessment"],
 )
 def test_nonstandard_verifier_layout_is_rejected_at_construction(outputs: dict[str, str]) -> None:
     with pytest.raises(GraphRejection) as info:
         _operation(outputs)
     assert info.value.code == "verifier_ports"
     assert not isinstance(info.value, TypeError)
-    assert "odd" in info.value.detail and all(port in info.value.detail for port in outputs)
+    assert "odd" in info.value.detail and all(output in info.value.detail for output in outputs)
 
 
 @pytest.mark.parametrize(

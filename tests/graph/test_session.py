@@ -346,7 +346,7 @@ def test_an_ignored_decision_is_visible_only_as_a_count() -> None:
     """A differing decision without ``supersedes`` keeps the retained value; the Session reports only a count.
 
     Neither the result's ``session_changes`` nor the Session or its snapshot names the slot, operation or target
-    of an ignored decision; the emitted tuple stays readable only as the operation's own port output.
+    of an ignored decision; the emitted tuple stays readable only as the operation's own output.
     """
     session = graph.Session(stable_replacements=True)
     p = prepared(emit(lambda i: (graph.Decision(SLOT, f"V{i}"),)), texts=("0", "1"), session=session)

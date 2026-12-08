@@ -18,7 +18,7 @@ so you can send them in one request, or split them however your client prefers.
 
 ## A phase-scoped operation
 
-Build it with `Operation.phase_scoped`. Your function receives each input port as a tuple, one entry per target in
+Build it with `Operation.phase_scoped`. Your function receives each input as a tuple, one entry per target in
 target order, and returns a sequence with one entry per target in the same order. The example uses a stand-in
 client in place of a model, so it runs without a network:
 

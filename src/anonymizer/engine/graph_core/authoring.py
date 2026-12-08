@@ -509,16 +509,16 @@ def _reject_bare_string(field_name: str, value: object, what: str) -> None:
 
 @dataclass(frozen=True)
 class Operation:
-    """A caller-supplied local operation with typed ports and declared requests.
+    """A caller-supplied local operation with typed inputs and outputs and declared requests.
 
-    Input ports bind by name to the latest earlier output, else to the per-target seeds ``text`` (current candidate),
+    Inputs bind by name to the latest earlier output, else to the per-target seeds ``text`` (current candidate),
     ``source`` (original text), ``mentions``, ``context``, ``target``, ``session`` (a read-only Session view),
     ``identities`` (the target's declarations, by start and end), ``record`` (the target's Record) and ``assess`` (a
     verifier's :class:`Assessor`). An operation whose output kind is ``assessment`` is a verifier; ``checks`` names
-    the workflow requirements its assessment answers and ``subject`` names the input ports the assessment is about
+    the workflow requirements its assessment answers and ``subject`` names the inputs the assessment is about
     (required with ``checks``; there is no default). A verifier's outputs are exactly
     ``{"assessment": "assessment"}`` and its inputs include ``{"assess": "assessor"}``; any other layout with an
-    ``assessment`` kind or port name, or an ``assess`` input on any other operation, is rejected with
+    ``assessment`` kind or output name, or an ``assess`` input on any other operation, is rejected with
     ``GraphRejection("verifier_ports")``.
     """
 
@@ -533,15 +533,15 @@ class Operation:
 
     def __post_init__(self) -> None:
         _reject_bare_string("checks", self.checks, "check names")
-        _reject_bare_string("subject", self.subject, "input port names")
+        _reject_bare_string("subject", self.subject, "input names")
         object.__setattr__(self, "subject", tuple(self.subject))
         object.__setattr__(self, "checks", tuple(self.checks))
         if self.scope == "invocation":  # older spelling of "phase_scoped"
             object.__setattr__(self, "scope", "phase_scoped")
-        # The caller keeps its own mappings; the admitted ports cannot change after preparation.
+        # The caller keeps its own mappings; the admitted inputs and outputs cannot change after preparation.
         object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
         object.__setattr__(self, "outputs", MappingProxyType(dict(self.outputs)))
-        # Reconciliation reads the port named "assessment" as an Assessment, so a verifier declares only that port.
+        # Reconciliation reads the output named "assessment" as an Assessment, so a verifier declares only that output.
         standard = {"assessment": ASSESSMENT}
         if (ASSESSMENT in self.outputs.values() or "assessment" in self.outputs) and self.outputs != standard:
             raise GraphRejection("verifier_ports", f"{self.name}: outputs must be {standard}; got {dict(self.outputs)}")
@@ -638,7 +638,7 @@ class Branch:
     ``select`` is an operation with one output of kind ``arm`` (``{"arm": "arm"}``); it returns the key of the arm
     the target takes, and any other value fails the target as ``no_eligible_path``. The other arms do not run for
     that target; their operations are ``skipped``. Each arm reads what was bound before the branch. What an arm
-    produces stays inside it, except the ports named in ``outputs``: after the branch they read the selected arm's
+    produces stays inside it, except the outputs named in ``outputs``: after the branch they read the selected arm's
     latest value, or the value from before the branch when that arm does not produce one (an empty arm keeps it).
     Operation names are ``<branch>/<select>`` and ``<branch>/<arm key>/<operation>``. ``arms`` is a mapping, or a
     tuple of ``(key, workflow)`` pairs; keys are non-empty, distinct and contain no ``/`` (``invalid_branch``).
@@ -650,7 +650,7 @@ class Branch:
     outputs: tuple[str, ...] = ("text",)
 
     def __post_init__(self) -> None:
-        _reject_bare_string("outputs", self.outputs, "port names")
+        _reject_bare_string("outputs", self.outputs, "output names")
         arms = tuple(self.arms.items()) if isinstance(self.arms, Mapping) else tuple(self.arms)
         if not arms or not all(isinstance(k, str) and k and "/" not in k and isinstance(w, Workflow) for k, w in arms):
             raise GraphRejection(
@@ -674,7 +674,7 @@ class Branch:
 class Repair:
     """A bounded evaluate, decide and repair loop, run per target.
 
-    ``evaluate`` (an operation, or a workflow) reads the current candidate and produces the port ``findings``.
+    ``evaluate`` (an operation, or a workflow) reads the current candidate and produces the output ``findings``.
     ``decide`` is an operation with outputs ``{"arm": "arm"}`` that returns ``"pass"`` or ``"repair"``; any other
     value fails the target as ``no_eligible_path``. On ``"repair"``, ``body`` runs on the prior candidate
     (``text``), the ``findings`` about it and ``remaining`` (the repairs left after this one, kind ``count``), and
@@ -706,7 +706,7 @@ class Repair:
         if dict(self.decide.outputs) != {"arm": ARM}:
             raise GraphRejection("invalid_repair", f"{self.name}: decide outputs must be {{'arm': {ARM!r}}}")
         if not isinstance(self.findings, str) or not self.findings:
-            raise GraphRejection("invalid_repair", f"{self.name}: findings must name a port")
+            raise GraphRejection("invalid_repair", f"{self.name}: findings must name an output")
         # Without a new candidate every round would evaluate the same one, and earlier verdicts would count for it.
         if not any("text" in op.outputs for _, op in self.body.flatten()):
             raise GraphRejection("invalid_repair", f"{self.name}: body must output 'text'")

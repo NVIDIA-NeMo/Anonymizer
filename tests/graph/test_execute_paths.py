@@ -178,7 +178,7 @@ def test_branch_local_outputs_do_not_leak() -> None:
     note = Operation("note", lambda text: "n", outputs={"note": "text"})
     reader = Operation("reader", lambda note: note, inputs={"note": "text"})
     w = Workflow("w", (_branch(rec, rewrite=(note,)), reader))
-    assert rejected(lambda: prepare(g, w)) == "unbound_port"
+    assert rejected(lambda: prepare(g, w)) == "unbound_input"
 
 
 def test_accessors_expose_producer() -> None:
@@ -296,8 +296,8 @@ def test_evidence_on_a_nested_arm_candidate_does_not_cover_the_source() -> None:
     assert [r.code for r in result.outcome(a).reasons] == ["missing"]
 
 
-def test_multiport_subject_resolves_each_port_on_the_path() -> None:
-    """A second subject port that derives from an arm-local candidate does not make the verdict about the source."""
+def test_multi_input_subject_resolves_each_input_on_the_path() -> None:
+    """A second subject input that derives from an arm-local candidate does not make the verdict about the source."""
     g, (a,) = graph(f"{NAME} wrote this")
     redact = Operation("redact", lambda text: text.replace(NAME, "[NAME]"))
     n1 = Operation("n1", lambda text: text, outputs={"note": "text"})

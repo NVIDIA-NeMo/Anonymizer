@@ -10,10 +10,10 @@ one value from it, and handle a step that fails.
 
     The graph SDK is provisional. Names, signatures and default values may change in a later release.
 
-## The function and its ports
+## The function, its inputs and its outputs
 
-An operation calls your function with keyword arguments, one per input port, so the parameter names must match the
-port names. The default ports are one input and one output, both named `text`, so a function from string to string
+An operation calls your function with keyword arguments, one per input, so the parameter names must match the
+input names. The defaults are one input and one output, both named `text`, so a function from string to string
 with a parameter named `text` needs nothing else:
 
 ```python
@@ -39,17 +39,17 @@ success 'Hello World'
 ```
 
 A method such as `str.strip` cannot be passed directly: its parameter is not named `text`, so the call fails and the
-target's reason is `raised`. Wrap it in a function, or a `lambda text: text.strip()`, whose parameter has the port's
+target's reason is `raised`. Wrap it in a function, or a `lambda text: text.strip()`, whose parameter has the input's
 name.
 
-To read other values, declare them in `inputs` as `{port name: kind}`. Any input port that no earlier step
+To read other values, declare them in `inputs` as `{input name: kind}`. Any input that no earlier step
 outputs is filled from a seed: `text` (current candidate), `source` (original text), `mentions`, `context`,
-`target`, `session` (a read-only Session view), `identities` and `record`. The [concepts page](concepts.md#compose-operations-ports-and-workflows) lists their kinds.
+`target`, `session` (a read-only Session view), `identities` and `record`. The [concepts page](concepts.md#compose-operations-inputs-outputs-and-workflows) lists their kinds.
 
 ## Return several values
 
-With one output port, return the value itself. With several, return a mapping with exactly those port names. A
-later step reads an output by declaring an input port of the same name and kind.
+With one output, return the value itself. With several, return a mapping with exactly those output names. A
+later step reads an output by declaring an input of the same name and kind.
 
 This workflow masks phone numbers, returns how many it masked as a second output, and a later step reads that count
 together with the original text:
@@ -103,7 +103,7 @@ Three things to notice:
 - `"count"` is not a built-in kind, so the program registers it with `register_kind(name, check)`. The check
   receives each value the step returns; a value that fails it fails the target with `invalid_output`. Kinds are
   registered for the whole process and the first registration of a name wins, so choose distinctive names.
-- `result.value(target, port)` reads the latest value of any port for a target.
+- `result.value(target, io)` reads the latest value of any operation input/output for a target.
 - The target is not released: the workflow requires no checks, so qualification is `not_assessed` and nothing is
   protected. To release output, add a verifier ([next guide](guide-verify-and-require-checks.md)). To read the text
   anyway, use `result.value` or `result.content()`, which make no protection claim.
@@ -137,7 +137,7 @@ None
 The failed target has no final candidate: `content()` gives `None`, never the original text. Use `outcome.error` to
 log or re-raise the exception; it is never printed in summaries.
 
-A step that returns the wrong kind of value, or a mapping with the wrong port names, fails its target with
+A step that returns the wrong kind of value, or a mapping with the wrong output names, fails its target with
 `invalid_output`.
 
 ## Mistakes `prepare` catches
@@ -161,12 +161,12 @@ for step in (
 ```
 
 ```text
-unbound_port | needs-summary.summary
-port_kind_mismatch | wrong-kind.target: datum != text
+unbound_input | needs-summary.summary
+input_kind_mismatch | wrong-kind.target: datum != text
 ```
 
-`unbound_port` means no earlier step outputs that port and no seed has its name. `port_kind_mismatch` means the
-port exists with another kind.
+`unbound_input` means no earlier step outputs that input and no seed has its name. `input_kind_mismatch` means the
+input exists with another kind.
 
 Other rules checked when you build an operation: an output may not be named `session`, `identities` or `record`
 (`seed_output_reserved`),
