@@ -820,4 +820,5 @@ def test_unicode_whitespace_reconcile_log_omits_record_id(
     assert "Replacement map reconciled Unicode whitespace" in caplog.text
     assert "reconciled_by_label" in caplog.text
     assert "john-doe-medical-123" not in caplog.text
+    _assert_no_pii_in_logs(caplog, extra_secrets=("Alice", "Carol Jones"))
     assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0]["replacements"][0]["synthetic"] == "Carol Jones"

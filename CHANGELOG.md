@@ -689,8 +689,9 @@ longer see each other's overrides and can run at the same time.
 
 **Log lines carry fewer values.** Library log lines omit entity values and record IDs. Label names can still
 appear, alone or as counts by label such as `missing_by_label={'full_name': 1}`, and the warning about duplicate
-validator aliases names the aliases from your configuration. The `effective detection scope` line no longer lists label names; read `result.detection_scope` instead. Per-record
-failure debug lines are gone; read `result.failed_records`. Two failure warnings, the workflow-failure warning in
+validator aliases names the aliases from your configuration. The `effective detection scope` line no longer lists
+label names; read `result.detection_scope` instead. Per-record failure debug lines are gone; read
+`result.failed_records`. Two failure warnings, the workflow-failure warning in
 the model adapter and the entity coverage judge's "scores may be unavailable" warning, name the exception class but
 not its message, because the message can carry record content; backend class names are shortened to a neutral form.
 - What to do: update log parsers.
