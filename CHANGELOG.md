@@ -558,6 +558,33 @@ and the number of rows, never the message. v0.6.0 logged these at DEBUG.
 - What to do: nothing. Alert on the new WARNING lines if you watch for unavailable scores.
 - Changed in: #411, #420.
 
+**Replace judges score only the replacements Replace applied.** The type fidelity, relational consistency and
+attribute fidelity judges read every pair in the replacement map, including a pair whose entity is nested in another
+(Replace replaces the outer span) or whose original is at no entity span. Those pairs were never applied, so the judges
+scored text the output does not contain. Now each judge reads only the pairs Replace applied to the row; a row left
+with none (fewer than two for relational consistency) passes without a judge call.
+- What to do: nothing. Expect judge scores to change only for rows whose map holds such pairs.
+- Changed in: #TBD.
+
+**The record display highlights whole words only in its map fallback.** When a Replace row's entities do not place
+the substitutes, `display_record()` finds the map's values in the texts. It matched by substring, so "Al" was
+highlighted inside "Also" and "Tom" inside "Tomorrow". Now originals are found as whole words with case and accents
+folded, and substitutes as whole words spelled as inserted, by the package's matching rule.
+- What to do: nothing. Display only; results and scores do not change.
+- Changed in: #TBD.
+
+**The coverage judge counts only whole-word literals.** Entity coverage drops a judge-reported value that is not
+literally in the original text. It tested a case- and whitespace-folded substring, so "Ann" in "Joanne called" was
+kept and then counted as missed. Now the value must occur as a whole word, with case folded and whitespace collapsed
+and nothing else normalized (a new internal matching mode, `CASELESS`). A value of at most three characters written
+all in uppercase keeps its case, so "ID" is no longer a literal of "show an id" nor "CA" of "in ca now". The whole-word
+rule also drops a value glued to a letter or digit, such as "12" in "a12b" or "(555) 123-4567" in "call(555)
+123-4567". Values in scripts written without spaces ("田中", Thai names) still match inside a line. The check that a
+literal candidate is covered by a detected entity is still token-based, so a candidate inside a longer unspaced or
+underscore-joined detected value is still counted as missed.
+- What to do: nothing. Expect `entity_coverage` to rise for rows where the judge reported a fragment of a word.
+- Changed in: #478.
+
 ### Results
 
 **Input columns named like combined Rewrite's round columns are refused.** An input column named after an internal
@@ -773,6 +800,15 @@ causes, still raises.
 - What to do: measurement tooling that expects a fixed set of stages must accept the new ones.
 - Changed in: #319, #397.
 
+**The measured leak count uses the package's matching rule.** The `original_value_leak_*` fields of a measurement
+record counted an original value found by exact substring with no letter or digit at either edge. They now use the
+matcher's folded rule (`MatchMode.FOLDED`), as `AnonymizerResult.leftovers()` does. A case, accent or invisible-format
+variant of the value now counts ("acme" for `Acme`), and so does a common word that folds to a detected name ("may"
+for `May`). A value followed by a combining mark that continues the word no longer counts ("राम" inside "रामायण").
+- What to do: expect different leak counts in measurement records; compare runs from before and after this change
+  with care.
+- Changed in: #TBD.
+
 **The CLI shows a traceback for a graph rejection.** A `GraphRejection` raised during a CLI command is not turned into
 an `Error: ...` line. It ends the command with its traceback, as a wiring fault.
 - What to do: scripts that parse CLI errors should also expect a traceback for this error type.
@@ -813,6 +849,12 @@ These are additions and break nothing.
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
+- `Leftover`, the type `result.leftovers(row)` returns, and `MatchKey`, the type of its new `key` field, both exported
+  from `anonymizer`. `key` is the value's identity under the match mode that produced the `Leftover`, and values with
+  the same key are counted as one. It keeps case: in the folded mode `leftovers()` uses, "Alice" and "alice" are
+  separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and
+  is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
+  keyword, so the field's position (third, after `value`) breaks no caller (#478).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).

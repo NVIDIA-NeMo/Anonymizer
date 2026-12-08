@@ -36,6 +36,7 @@ from anonymizer.engine.row_partitioning import (
     restore_diagnostic_columns,
 )
 from anonymizer.engine.schemas import EntitiesByValueSchema
+from anonymizer.engine.value_matching import MatchMode, matcher
 from anonymizer.folds import value_key
 
 logger = logging.getLogger("anonymizer.evaluation.entity_coverage_judge")
@@ -395,11 +396,6 @@ def _find_missed_candidates(
     return [entity for entity in candidates if not _is_candidate_value_covered(entity.get("value", ""), final_values)]
 
 
-def _normalize_literal_text(value: object) -> str:
-    """Normalize case and whitespace while preserving the literal token sequence."""
-    return value_key(str(value))
-
-
 def _filter_out_of_scope_entities(
     entities: list[_CandidateT],
     entity_labels: list[str] | None,
@@ -436,24 +432,34 @@ def _filter_nonliteral_entities(
     entities: list[dict[str, object]],
     original_text: object,
 ) -> list[dict[str, object]]:
-    """Drop judge-reported values that are not literal spans in the original text."""
-    normalized_original = _normalize_literal_text(original_text)
-    return [
-        entity
-        for entity in entities
-        if (value := _normalize_literal_text(entity.get("value", ""))) and value in normalized_original
-    ]
+    """Drop judge-reported values that are not literals of the original text: whole words under
+    ``MatchMode.CASELESS`` (case folded, whitespace collapsed, nothing else), so "Ann" is not a literal of "Joanne"
+    and "Jose" is not one of "José". A value the matcher cannot judge (one character of an unspaced script) is a
+    literal when it occurs at all."""
+    text = str(original_text)
+    rule = matcher(MatchMode.CASELESS)
+    values = [str(entity.get("value", "")) for entity in entities]
+    found = rule.match([v for v in values if rule.judges(v)], text, "")
+    kept: list[dict[str, object]] = []
+    for entity, value in zip(entities, values):
+        if not value.strip():
+            continue
+        hit = found.get(rule.key(value))
+        if (hit is not None and hit.source) or (not rule.judges(value) and value.strip() in text):
+            kept.append(entity)
+    return kept
 
 
 def _deduplicate_candidate_values(candidates: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Keep the first judge candidate for each unique normalized value."""
+    """Keep the first judge candidate for each ``value_key``, the fold ``MatchMode.CASELESS`` searches under
+    (``tests/test_folds.py`` checks it), so "Alice" and "alice" are one candidate."""
     deduplicated: list[dict[str, object]] = []
     seen: set[str] = set()
     for candidate in candidates:
-        value = _normalize_literal_text(candidate.get("value", ""))
-        if not value or value in seen:
+        key = value_key(str(candidate.get("value", "")))
+        if not key or key in seen:
             continue
-        seen.add(value)
+        seen.add(key)
         deduplicated.append(candidate)
     return deduplicated
 
