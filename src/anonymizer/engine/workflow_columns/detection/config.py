@@ -13,11 +13,8 @@ from anonymizer.config.regex import DEFAULT_REGEX_TIMEOUT_SECONDS_PER_MILLION_CH
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTATION_ADMISSION_RESULTS,
-    COL_AUGMENTATION_ATTEMPTS,
     COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTATION_RESPONSE_FORMAT,
-    COL_AUGMENTED_CANDIDATES,
     COL_INITIAL_TAGGED_TEXT,
     COL_RAW_DETECTED,
     COL_RECONCILED_CANDIDATES,
@@ -67,9 +64,6 @@ class AugmentationConfig(SingleColumnConfig):
     def side_effect_columns(self) -> list[str]:
         return [
             COL_AUGMENTATION_DETECTION_RESULT,
-            COL_AUGMENTATION_ADMISSION_RESULTS,
-            COL_AUGMENTATION_ATTEMPTS,
-            COL_AUGMENTED_CANDIDATES,
             COL_AUGMENTATION_RESPONSE_FORMAT,
         ]
 
@@ -126,7 +120,6 @@ class DetectionTransformConfig(SingleColumnConfig):
         DetectionTransformOperation.MERGE_AND_BUILD_CANDIDATES: [
             COL_TEXT,
             COL_ADMITTED_CANDIDATES,
-            COL_AUGMENTED_CANDIDATES,
         ],
         DetectionTransformOperation.FINALIZE_ENTITIES: [
             COL_TEXT,

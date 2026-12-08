@@ -28,7 +28,6 @@ from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTED_CANDIDATES,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_FINAL_ENTITIES,
@@ -98,7 +97,6 @@ def test_regex_validation_plugin_dependencies_do_not_require_downstream_results(
     )
     assert COL_REGEX_DETECTION_RESULTS in config.required_columns
     assert COL_RECONCILED_CANDIDATES not in config.required_columns
-    assert COL_AUGMENTED_CANDIDATES not in config.required_columns
 
 
 def test_detection_builder_round_trips_through_native_data_designer_config(tmp_path: Path) -> None:
@@ -176,7 +174,7 @@ def test_detection_builder_round_trips_through_native_data_designer_config(tmp_p
     )
     assert seed_validation_transform.excluded_entity_labels == []
     assert merge_transform.excluded_entity_labels == []
-    assert merge_transform.required_columns == [COL_TEXT, COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES]
+    assert merge_transform.required_columns == [COL_TEXT, COL_ADMITTED_CANDIDATES]
     assert finalize_transform.excluded_entity_labels == []
     assert finalize_transform.allowed_entity_labels is None
     assert finalize_transform.required_columns == [COL_TEXT, COL_RECONCILED_CANDIDATES]

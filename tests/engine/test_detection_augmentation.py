@@ -14,10 +14,7 @@ from pydantic import ValidationError
 from anonymizer.engine.constants import (
     AUGMENTATION_DETECTION_RESULT_ID,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTATION_ADMISSION_RESULTS,
-    COL_AUGMENTATION_ATTEMPTS,
     COL_AUGMENTATION_DETECTION_RESULT,
-    COL_AUGMENTED_CANDIDATES,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_INITIAL_TAGGED_TEXT,
@@ -47,10 +44,6 @@ from anonymizer.engine.schemas import (
     AdmissionStatus,
     AdmittedCandidate,
     AdmittedCandidates,
-    AugmentationAttemptOutcome,
-    AugmentationAttemptTrace,
-    AugmentationGroundingFailure,
-    AugmentationGroundingFailureCategory,
     AugmenterResponse,
     DetectionResult,
     EffectiveLabelPolicy,
@@ -91,37 +84,6 @@ def _ground_augmentation_items(*, canonical_text: str, source_view: SourceView, 
     return place_proposals(canonical_text=canonical_text, source_view=source_view, parsed=parsed, seed_values=())
 
 
-@pytest.mark.parametrize("category", list(AugmentationGroundingFailureCategory))
-def test_grounding_failure_categories_round_trip_as_strings(category: AugmentationGroundingFailureCategory) -> None:
-    trace = AugmentationAttemptTrace(
-        attempt_index=0,
-        outcome=AugmentationAttemptOutcome.grounding_failure,
-        failures=(AugmentationGroundingFailure(item_index=1, category=category),),
-    )
-    assert trace.model_dump(mode="json") == {
-        "attempt_index": 0,
-        "outcome": "grounding_failure",
-        "failures": [{"item_index": 1, "category": category.value}],
-    }
-    restored = AugmentationAttemptTrace.model_validate_json(trace.model_dump_json())
-    assert restored.failures[0].category is category
-
-
-def test_grounding_failure_categories_are_a_closed_set() -> None:
-    schema = AugmentationAttemptTrace.model_json_schema()
-    assert schema["$defs"]["AugmentationGroundingFailureCategory"]["enum"] == [
-        "non_verbatim_value",
-        "missing_context",
-        "non_verbatim_context",
-        "zero_contextual_matches",
-    ]
-    assert set(schema["properties"]) == {"attempt_index", "outcome", "failures"}
-    with pytest.raises(ValidationError, match="failures.0.category"):
-        AugmentationAttemptTrace.model_validate(
-            {"attempt_index": 0, "outcome": "grounding_failure", "failures": [{"item_index": 1, "category": "typo"}]}
-        )
-
-
 @pytest.mark.parametrize("extras", [{"confidence": 0.9}, {"failure_categories": ["non_verbatim_context"]}])
 def test_augmentation_parser_ignores_unknown_fields_before_grounding(extras: dict[str, Any]) -> None:
     entity = {"value": "Alice", "label": "first_name"}
@@ -132,7 +94,6 @@ def test_augmentation_parser_ignores_unknown_fields_before_grounding(extras: dic
     assert output.model_dump() == {"entities": [entity]}
     text = "Ask Alice now"
     grounded = _ground_augmentation_items(canonical_text=text, source_view=_view(text), output=output)
-    assert grounded.failures == ()
     assert len(grounded.occurrences) == 1
 
 
@@ -248,7 +209,6 @@ def test_whitespace_only_value_is_dropped_without_a_correction() -> None:
     )
     assert result.grounded_entities.entities == []
     assert result.occurrences == ()
-    assert result.failures == ()
 
 
 @pytest.mark.parametrize("excluded", [[], ["first_name"]])
@@ -270,10 +230,7 @@ def test_augmentation_publishes_its_detection_result_and_admissions(excluded: li
     assert result.source_view == _view(text)
     assert result.detection_result_id == AUGMENTATION_DETECTION_RESULT_ID
     assert AUGMENTATION_DETECTION_RESULT_ID != SEED_DETECTION_RESULT_ID
-    admissions = AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS])
     # An excluded label is dropped when the reply is parsed, so it never becomes an observation.
-    # The augmenter has no admission of its own; an excluded label is dropped when the reply is parsed.
-    assert admissions.results == ()
     assert [o.admission_route for o in result.observations] == ([] if excluded else [AdmissionRoute.llm_validation])
 
 
@@ -287,7 +244,6 @@ def test_grounding_materializes_every_exact_occurrence() -> None:
         output=output,
     )
 
-    assert result.failures == ()
     assert [(text[item.span.slice], item.span.start, item.span.end) for item in result.occurrences] == [
         ("May", 9, 12),
         ("May", 41, 44),
@@ -302,7 +258,6 @@ def test_a_value_no_tier_finds_is_unlocated_and_a_seed_value_known() -> None:
         canonical_text=text, source_view=_view(text), parsed=parse_response(output, policy=policy), seed_values={"MAY"}
     )
     assert result.occurrences == ()
-    assert result.failures == ()
     assert [(item.value, item.placement) for item in result.grounded_entities.entities] == [
         ("MAY", Placement.known),
         ("Ask now", Placement.unlocated),
@@ -316,7 +271,6 @@ def test_an_unlocated_reply_makes_one_call_and_no_observation() -> None:
     assert len(facade.calls) == 1
     assert [item["placement"] for item in result[COL_AUGMENTED_ENTITIES]["entities"]] == ["unlocated"]
     assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
-    assert [attempt["outcome"] for attempt in result[COL_AUGMENTATION_ATTEMPTS]["attempts"]] == ["success"]
 
 
 def test_ungroundable_augmentation_preserves_admitted_gliner_candidates_through_merge() -> None:
@@ -376,7 +330,6 @@ def test_out_of_scope_augmentation_label_is_dropped_at_parse_without_retry() -> 
     assert len(facade.calls) == 1
     assert result[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
     assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
-    assert AdmittedCandidates.model_validate(result[COL_AUGMENTED_CANDIDATES]).candidates == ()
 
 
 def test_merge_consumes_grounded_augmentation_candidates() -> None:

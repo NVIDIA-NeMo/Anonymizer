@@ -20,7 +20,6 @@ import pytest
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTED_CANDIDATES,
     COL_DETECTED_ENTITIES,
     COL_INITIAL_TAGGED_TEXT,
     COL_MERGED_ENTITIES,
@@ -409,15 +408,9 @@ def test_finalize_entities_does_not_require_merged_entities() -> None:
     assert result[COL_DETECTED_ENTITIES] == {"entities": []}
 
 
-@pytest.mark.parametrize("column", [COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES])
-def test_merge_requires_admitted_candidates(column: str) -> None:
-    row: dict[str, Any] = {
-        COL_TEXT: "Alice",
-        COL_ADMITTED_CANDIDATES: {"candidates": []},
-        COL_AUGMENTED_CANDIDATES: {"candidates": []},
-    }
-    del row[column]
-    with pytest.raises(KeyError, match=column):
+def test_merge_requires_admitted_candidates() -> None:
+    row: dict[str, Any] = {COL_TEXT: "Alice"}
+    with pytest.raises(KeyError, match=COL_ADMITTED_CANDIDATES):
         merge_and_build_candidates(row)
 
 

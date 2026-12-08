@@ -553,44 +553,6 @@ class PlacedProposals(BaseModel):
     ineligible: int = 0
 
 
-class AugmentationAttemptOutcome(StrEnum):
-    success = auto()
-    partial_grounding = auto()
-    grounding_failure = auto()
-
-
-class AugmentationGroundingFailureCategory(StrEnum):
-    non_verbatim_value = auto()
-    missing_context = auto()
-    non_verbatim_context = auto()
-    zero_contextual_matches = auto()
-
-
-class AugmentationGroundingFailure(FrozenStrictModel):
-    """Value-free grounding diagnostic with a one-based, attempt-local item index."""
-
-    item_index: int = Field(ge=1)
-    category: AugmentationGroundingFailureCategory
-
-
-class AugmentationAttemptTrace(FrozenStrictModel):
-    """Value-free semantic outcome for one augmenter model response.
-
-    Failed items are retried once; failures on the final attempt are dropped.
-    Item indexes refer only to their own response, not to correction identities.
-    """
-
-    attempt_index: int = Field(ge=0)
-    outcome: AugmentationAttemptOutcome
-    failures: tuple[AugmentationGroundingFailure, ...] = ()
-
-
-class AugmentationAttempts(FrozenStrictModel):
-    """Ordered semantic attempt diagnostics for one augmentation request."""
-
-    attempts: tuple[AugmentationAttemptTrace, ...] = ()
-
-
 class LatentCategory(StrEnum):
     latent_identifier = auto()
 

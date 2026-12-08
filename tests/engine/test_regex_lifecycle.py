@@ -16,8 +16,7 @@ from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTATION_ADMISSION_RESULTS,
-    COL_AUGMENTED_CANDIDATES,
+    COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_FINAL_ENTITIES,
@@ -132,7 +131,6 @@ def _admit(
 
 
 def _finalize(row: dict[str, Any], *, constrained: list[str] | None = None) -> list[dict[str, Any]]:
-    row.setdefault(COL_AUGMENTED_CANDIDATES, AdmittedCandidates().model_dump(mode="json"))
     merge_and_build_candidates(row)
     finalize_entities(row)
     return row[COL_DETECTED_ENTITIES]["entities"]
@@ -458,7 +456,7 @@ def test_augmentation_cannot_bypass_regex_only_scope(validate_matches: bool) -> 
     }
     asyncio.run(augment_row_async(**kwargs))
     # A regex-only label is dropped when the reply is parsed: no augmenter observation reaches admission.
-    assert AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS]).results == ()
+    assert DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
     assert row[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
     assert [(entity["start_position"], entity["end_position"]) for entity in _finalize(row)] == [(6, 9)]
     assert model.calls == 1
@@ -479,5 +477,5 @@ def test_disabled_augmentation_still_publishes_empty_lifecycle() -> None:
     }
     asyncio.run(augment_row_async(**kwargs))
     assert model.calls == 0
-    assert row[COL_AUGMENTED_CANDIDATES] == {"candidates": []}
+    assert DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
     assert [entity["value"] for entity in _finalize(row)] == ["ABC"]

@@ -796,7 +796,6 @@ def test_plain_augment_prompt_examples_ground_exact_source(notation: TagNotation
     assert "context" not in output_line
     assert all(set(item) == {"value", "label"} for item in json.loads(output_line.removeprefix("Output: "))["entities"])
     expected_values = ["Jane", "Doe", "Santa Clara"] if strict_labels else ["Jane", "Doe", "Santa Clara", "full-time"]
-    assert result.failures == ()
     assert [item.value for item in result.grounded_entities.entities] == expected_values
     assert [(source[item.span.slice], item.span.start, item.span.end) for item in result.occurrences] == [
         (value, source.index(value), source.index(value) + len(value)) for value in expected_values
