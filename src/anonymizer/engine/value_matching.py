@@ -70,7 +70,9 @@ class MatchMode(StrEnum):
     CASELESS = "caseless"
 
 
-_Key = NewType("_Key", str)  # a value's identity (``Matcher.key``): what ``count_values`` groups by
+MatchKey = NewType("MatchKey", str)
+"""A value's identity under one ``MatchMode`` (``Matcher.key``): what ``count_values`` groups by and
+``Leftover.key`` holds. Its text depends on the mode and is not stable across modes or releases."""
 
 
 @dataclass(frozen=True)
@@ -87,7 +89,7 @@ class Leftover:
 
     position: int | None
     value: str
-    key: _Key
+    key: MatchKey
     label: str | None
     span: Span | None
     in_source: int
@@ -135,7 +137,7 @@ def count_values(
     usable = {i: span for i, (span, _) in enumerate(entities) if span is not None}
     detected = Spans(usable.values())
     position_of: dict[Span, int] = {}  # the first entity with each span
-    own: dict[_Key, int] = {}  # the first entity whose text is each key
+    own: dict[MatchKey, int] = {}  # the first entity whose text is each key
     for i, span in usable.items():
         position_of.setdefault(span, i)
         own.setdefault(pipeline.key(source[span.slice]), i)
@@ -197,11 +199,11 @@ class Matcher(Protocol):
       overlapping matches included; no span ends right before a character that glues to the one before it.
     """
 
-    def key(self, value: str) -> _Key: ...
+    def key(self, value: str) -> MatchKey: ...
 
     def judges(self, value: str) -> bool: ...
 
-    def match(self, given: Iterable[str], source: str, output: str) -> dict[_Key, Found]: ...
+    def match(self, given: Iterable[str], source: str, output: str) -> dict[MatchKey, Found]: ...
 
 
 def matcher(mode: MatchMode) -> Matcher:
@@ -473,17 +475,17 @@ class _Pipeline:
             text = step.text(text)
         return text
 
-    def key(self, value: str) -> _Key:
+    def key(self, value: str) -> MatchKey:
         """The identity of ``value`` (``Matcher.key``): the value normalized, less surrounding whitespace."""
-        return _Key(self.normalize(value).strip())
+        return MatchKey(self.normalize(value).strip())
 
     def judges(self, value: str) -> bool:
         """Whether ``match`` builds a matcher for ``value``'s key."""
         return bool(_matchers([self.key(value)], self))
 
-    def match(self, given: Iterable[str], source: str, output: str) -> dict[_Key, Found]:
+    def match(self, given: Iterable[str], source: str, output: str) -> dict[MatchKey, Found]:
         """Each judged key's first given form and its matches in ``source`` and ``output`` (``Matcher``)."""
-        first: dict[_Key, str] = {}
+        first: dict[MatchKey, str] = {}
         for value in given:
             first.setdefault(self.key(value), value)
         matchers = _matchers(first, self)
@@ -633,11 +635,11 @@ class _KeyMatcher:
                 assert_never(self.boundary)
 
 
-def _matchers(keys: Iterable[_Key], pipeline: _Pipeline) -> dict[_Key, _KeyMatcher]:
+def _matchers(keys: Iterable[MatchKey], pipeline: _Pipeline) -> dict[MatchKey, _KeyMatcher]:
     """One matcher per distinct key, each already ``pipeline.key`` (normalizing is not idempotent: a dropped mark can
     leave marks out of canonical order, so a key is normalized once); a blank key and a one-character unspaced key get
     none. The short-code rule picks the cased view; ``_boundary`` picks the word-edge rule."""
-    matchers: dict[_Key, _KeyMatcher] = {}
+    matchers: dict[MatchKey, _KeyMatcher] = {}
     for key in set(keys) - {""}:
         cased = not pipeline.fold_case or is_short_code(key)
         needle = key if cased else key.casefold()
