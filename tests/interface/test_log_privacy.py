@@ -49,9 +49,9 @@ from anonymizer.engine.ndd.model_loader import parse_model_configs
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.logging import LoggingConfig, configure_logging
 from tests.conftest import detection_context
-from tests.engine.test_malformed_model_reply import _PROVIDER, _model, _ScriptedClient
 from tests.parity import harness
 from tests.parity.harness import Case, scripted
+from tests.scripted_models import PROVIDER, ScriptedClient, model
 
 RECORD_ID = "zqxrid"
 VALUE = "Zqxval"
@@ -80,18 +80,22 @@ def _data() -> TextRecordsInput:
 
 @pytest.fixture
 def captured(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> Generator[pytest.LogCaptureFixture]:
-    """The ``anonymizer`` logger tree at DEBUG, configured the way a user turns debug logging on."""
-    logger = logging.getLogger("anonymizer")
-    previous = logger.level
+    """The ``anonymizer`` logger tree at DEBUG, configured the way a user turns debug logging on, with the
+    ``data_designer`` logger also captured. Both loggers' handlers, level and propagate flag are restored after."""
+    loggers = [logging.getLogger(name) for name in ("anonymizer", "data_designer")]
+    saved = [(logger, list(logger.handlers), logger.level, logger.propagate) for logger in loggers]
     for name in ("_configured", "_active_config", "_anonymizer_handler"):
         monkeypatch.setattr(anonymizer_logging, name, getattr(anonymizer_logging, name))
     configure_logging(LoggingConfig.debug())
     caplog.handler.setLevel(logging.DEBUG)
-    dd_logger = logging.getLogger("data_designer")
-    dd_logger.addHandler(caplog.handler)
-    yield caplog
-    dd_logger.removeHandler(caplog.handler)
-    logger.setLevel(previous)
+    logging.getLogger("data_designer").addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        for logger, handlers, level, propagate in saved:
+            logger.handlers = handlers
+            logger.setLevel(level)
+            logger.propagate = propagate
 
 
 def _leaks(text: str, sentinels: tuple[str, ...] = SENTINELS) -> list[str]:
@@ -207,8 +211,8 @@ def test_unparseable_reply_logs_carry_no_sentinel(
     script: dict[str, list[str]] = {_DETECTOR: ['{"entities": []}'], _AUGMENTER: [_UNPARSEABLE]}
     calls: dict[str, int] = defaultdict(int)
 
-    def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> _ScriptedClient:
-        return _ScriptedClient(model_config.alias, script, calls)
+    def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> ScriptedClient:
+        return ScriptedClient(model_config.alias, script, calls)
 
     monkeypatch.setattr(client_factory, "create_model_client", create_model_client)
     selection = DetectionModelSelection(
@@ -217,12 +221,12 @@ def test_unparseable_reply_logs_carry_no_sentinel(
         entity_augmenter=_AUGMENTER,
         latent_detector=_AUGMENTER,
     )
-    adapter = NddAdapter(data_designer=DataDesigner(artifact_path=tmp_path, model_providers=[_PROVIDER]))
+    adapter = NddAdapter(data_designer=DataDesigner(artifact_path=tmp_path, model_providers=[PROVIDER]))
     frame = pd.DataFrame({COL_TEXT: [RECORDS[0][1], "Nothing to see."], RECORD_ID_COLUMN: [RECORDS[0][0], "clean"]})
     result = EntityDetectionWorkflow(adapter=adapter).detect_and_validate_entities(
         frame,
         options=Detect(gliner_threshold=0.3).resolve(),
-        context=detection_context([_model(_DETECTOR), _model(_VALIDATOR), _model(_AUGMENTER)], selection),
+        context=detection_context([model(_DETECTOR), model(_VALIDATOR), model(_AUGMENTER)], selection),
     )
 
     assert [r.step for r in result.failed_records] == ["entity-detection"]
@@ -346,6 +350,6 @@ def test_duplicate_validator_aliases_are_the_allowed_named_exception(captured: p
         latent_detector=_AUGMENTER,
     )
 
-    warning = [r for r in captured.records if "duplicate aliases" in r.getMessage()]
+    warning = [r for r in captured.records if r.name == "anonymizer.config.models" and r.levelno == logging.WARNING]
     assert len(warning) == 1 and alias in warning[0].getMessage()
     _assert_logs_clean(captured, (RECORD_ID, VALUE))
