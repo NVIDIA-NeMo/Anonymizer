@@ -381,3 +381,20 @@ def test_evidence_check_is_linear_in_a_chain_of_two_port_operations(monkeypatch:
     result = protect(p)
     assert result.outcome(t).protected
     assert calls < 200  # unmemoized: about 2**17
+
+
+def test_a_repair_past_the_operation_limit_is_over_limit_before_expansion() -> None:
+    calls = Calls()
+    g, _ = graph("Alice")
+    assert rejected(lambda: prepare(g, loop(calls, 1000))) == "over_limit"
+    assert rejected(lambda: prepare(g, loop(calls, 10**9))) == "over_limit"
+
+
+def test_the_declared_size_matches_the_expansion() -> None:
+    from anonymizer.engine.graph_core.execution import _size
+
+    calls = Calls()
+    g, _ = graph("Alice")
+    for n in (0, 1, 3):
+        w = loop(calls, n, evaluate=Workflow("ev", (find(calls), clean(calls))))
+        assert _size(w.steps) == len(prepare(g, w).names)

@@ -171,6 +171,9 @@ def _prepare(
         raise k.GraphRejection("annotation_in_protected", workflow.name)
     # A nested workflow's requirements are requirements of the invocation.
     workflow = replace(workflow, requires=tuple(dict.fromkeys(requirements(workflow))))
+    # Counted from the declarations, so a Repair's bound is checked before it is expanded.
+    if _size(workflow.steps) > limits.max_operations:
+        raise k.GraphRejection("over_limit", "max_operations")
     ops = workflow.flatten()
     # A producer read selects an operation by its flattened name, so each name must be unique.
     if duplicates := [name for name, n in Counter(name for name, _ in ops).items() if n > 1]:
@@ -245,6 +248,23 @@ class _Lowered:
     def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> k.Node:
         self.iterations.append(iteration)
         return k.Node(name, op.inputs, op.outputs, op.fn, op.scope, **kw)
+
+
+def _size(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> int:
+    """The number of operations ``steps`` flattens to, without expanding anything."""
+    n = 0
+    for step in steps:
+        if isinstance(step, Workflow):
+            n += _size(step.steps)
+        elif isinstance(step, Branch):
+            n += 1 + sum(_size(arm.steps) for _, arm in _arms(step))
+        elif isinstance(step, Repair):
+            ev = _size(step.evaluate.steps) if isinstance(step.evaluate, Workflow) else 1
+            # per repair: bound, body, evaluate and the previous round's decide
+            n += ev + step.max_iterations * (1 + _size(step.body.steps) + ev + 1)
+        else:
+            n += 1
+    return n
 
 
 def _lower(
