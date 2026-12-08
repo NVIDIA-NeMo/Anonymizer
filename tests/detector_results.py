@@ -6,7 +6,7 @@
 Many fixtures describe a detection as rows of ``final_entities`` (and optionally ``_entities_by_value`` pairs and
 ``_latent_entities``). ``as_detector_result`` turns such a frame into a ``DetectorResult`` for the input ``frame`` it
 answers, so a fixture keeps its data and returns the type the seam accepts. It is a test helper only: the product
-accepts a frame from the built-in ``EntityDetectionWorkflow`` alone.
+accepts a ``DetectorResult`` from every detector.
 """
 
 from __future__ import annotations
@@ -145,8 +145,16 @@ def returns_detector_result(detector: Mock) -> Mock:
 
 
 def builtin_stub(run: object) -> EntityDetectionWorkflow:
-    """The built-in ``EntityDetectionWorkflow`` with its ``run`` replaced by ``run`` (a callable or a ``Mock``): its
-    type is exactly the built-in class, so the seam reads its frame as the built-in detector's."""
+    """The built-in ``EntityDetectionWorkflow`` with its detection pipeline (``detect_frame``) replaced by ``run`` (a
+    callable or a ``Mock``) that returns the pipeline's frame, or a bare ``DataFrame`` taken as one with no failures.
+    The built-in ``run`` turns it into the result every detector returns; ``detector.detect_frame`` records the
+    calls."""
+    inner = run if isinstance(run, Mock) else Mock(side_effect=run)
+
+    def frame_result(frame: pd.DataFrame, *args: object, **kwargs: object) -> EntityDetectionResult:
+        returned = inner(frame, *args, **kwargs)
+        return EntityDetectionResult(returned, []) if isinstance(returned, pd.DataFrame) else returned
+
     detector = EntityDetectionWorkflow(adapter=Mock())
-    detector.run = run if isinstance(run, Mock) else Mock(side_effect=run)
+    detector.detect_frame = Mock(side_effect=frame_result)
     return detector

@@ -185,7 +185,6 @@ class LlmReplaceWorkflow:
                 filtered = _filter_replacement_map_to_input_entities(
                     raw_map=row.get(COL_REPLACEMENT_MAP),
                     parsed_entities=expected[position],
-                    record_id=str(source[RECORD_ID_COLUMN].iloc[position]),
                     reconcile_unicode_whitespace=True,
                 )
                 additions = [
@@ -221,12 +220,11 @@ class LlmReplaceWorkflow:
                     )
             pending = [position for position in pending if position in returned and missing[position]]
             if pending and attempt == 0:
+                # Counts only: with entity_labels unset, a label may be model-written text.
                 logger.warning(
-                    "Substitution maps incomplete in %d record(s); retrying %d missing pair(s) once "
-                    "(missing_by_label=%s)",
+                    "Substitution maps incomplete in %d record(s); retrying %d missing pair(s) once",
                     len(pending),
                     sum(len(missing[position]) for position in pending),
-                    dict(sorted(Counter(label for position in pending for _, label in missing[position]).items())),
                 )
 
         for position in pending:
@@ -308,7 +306,6 @@ class LlmReplaceWorkflow:
             lambda row: _filter_replacement_map_to_input_entities(
                 raw_map=row.get(COL_REPLACEMENT_MAP, {"replacements": []}),
                 parsed_entities=EntitiesByValueSchema.from_raw(row.get(entities_column, {})),
-                record_id=str(row.get("_anonymizer_record_id", "")),
             ),
             axis=1,
         )
@@ -635,7 +632,6 @@ def _filter_replacement_map_to_input_entities(
     *,
     raw_map: object,
     parsed_entities: EntitiesByValueSchema,
-    record_id: str = "",
     reconcile_unicode_whitespace: bool = False,
 ) -> dict[str, list[dict[str, str]]]:
     """Keep requested entries, optionally reconciling unambiguous Unicode spaces.
@@ -667,7 +663,7 @@ def _filter_replacement_map_to_input_entities(
             equivalent_pairs.setdefault(key, set()).add((value, label))
     filtered: list[dict[str, str]] = []
     filled: dict[tuple[str, str], str] = {}
-    reconciled_labels: Counter[str] = Counter()
+    reconciled = 0
     for replacement in parsed_map.replacements:
         key = (replacement.original, replacement.label)
         if key not in allowed_pairs:
@@ -682,7 +678,7 @@ def _filter_replacement_map_to_input_entities(
             continue
         if replacement.original != key[0]:
             replacement = replacement.model_copy(update={"original": key[0]})
-            reconciled_labels[replacement.label] += 1
+            reconciled += 1
         filled[key] = replacement.synthetic
         filtered.append(replacement.model_dump())
     if not reconcile_unicode_whitespace:
@@ -705,13 +701,9 @@ def _filter_replacement_map_to_input_entities(
                     filled[(entity.value, label)] = synthetic
                     filtered.append({"original": entity.value, "label": label, "synthetic": synthetic})
 
-    if reconciled_labels:
-        logger.debug(
-            "Replacement map reconciled Unicode whitespace for record %s; reconciled=%d (reconciled_by_label=%s)",
-            record_id or "<unknown>",
-            sum(reconciled_labels.values()),
-            dict(sorted(reconciled_labels.items())),
-        )
+    if reconciled:
+        # Count only: with entity_labels unset, a label may be model-written text.
+        logger.debug("Replacement map reconciled Unicode whitespace; reconciled=%d", reconciled)
     if logger.isEnabledFor(logging.DEBUG):
         raw_pairs = {(r.original, r.label) for r in parsed_map.replacements}
         filtered_pairs = {(f["original"], f["label"]) for f in filtered}

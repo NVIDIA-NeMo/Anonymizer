@@ -47,6 +47,7 @@ from anonymizer.engine.schemas import LatentEntitySchema
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from tests.detector_results import builtin_stub
+from tests.parity.harness import RECORDS, Case, scripted
 
 TEXTS = {"a": "Alice lives in Paris.", "b": "Bob met Alice."}
 DATA = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in TEXTS.items()])
@@ -104,14 +105,23 @@ def test_an_explicitly_passed_built_in_workflow_returns_its_frame() -> None:
     assert list(result.dataframe["text_replaced"]) == list(TEXTS.values())
 
 
-def test_a_built_in_workflow_returning_something_else_is_a_workflow_error_not_a_detector_error() -> None:
-    """Only a wiring fault can make the built-in class return anything but its frame: no user detector is at fault."""
-    with patch.object(NddAdapter, "run_workflow", side_effect=AssertionError("no model call")):
-        with pytest.raises(AnonymizerWorkflowError, match="EntityDetectionWorkflow.run returned DataFrame") as raised:
-            Anonymizer(detection_workflow=builtin_stub(lambda frame, **_: frame)).run(
-                config=AnonymizerConfig(replace=Redact()), data=DATA
-            )
-    assert not isinstance(raised.value, InvalidDetectorResultError)
+def test_a_built_in_subclass_that_inherits_run_completes() -> None:
+    """A subclass of the built-in workflow that changes nothing inherits ``run``, which returns the result every
+    detector returns: with the models scripted, it releases what the built-in class itself releases."""
+
+    class Sub(EntityDetectionWorkflow):
+        pass
+
+    data = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in RECORDS])
+    with scripted(Case("subclass", lambda: AnonymizerConfig(replace=Redact()))):
+        base = Anonymizer()
+        expected = base.run(config=AnonymizerConfig(replace=Redact()), data=data)
+        result = Anonymizer(detection_workflow=Sub(adapter=base._adapter)).run(
+            config=AnonymizerConfig(replace=Redact()), data=data
+        )
+    assert result.failed_records == expected.failed_records
+    assert list(result.dataframe["text_replaced"]) == list(expected.dataframe["text_replaced"])
+    assert list(result.dataframe["text_replaced"]) != list(result.dataframe["text"])
 
 
 @pytest.mark.parametrize("make", [_Subclass, _spec_mock], ids=["subclass", "spec-mock"])
@@ -207,6 +217,33 @@ def test_the_rendered_frame_has_every_column_later_steps_read() -> None:
         {"value": "Paris", "labels": ["city"]},
     ]
     assert cells[COL_FINAL_ENTITIES]["entities"][0]["value"] == "Alice"
+
+
+def test_the_rendered_frame_writes_entities_and_by_value_as_the_built_in_does() -> None:
+    """Every detector's frame has the built-in's shape: each entity carries ``id`` ("{label}_{start}_{end}") first,
+    the by-value view is sorted by value with sorted labels, and the detection columns follow the built-in's order."""
+    text = TEXTS["a"]
+    row = DetectorRow(
+        "a",
+        spans=(_span(text, "Paris", "city"), _span(text, "Alice", "first_name")),
+        extra_values=(("Alice", "alias"),),
+    )
+    frame = render_detector_result(_source(), DetectorResult(rows=(row,), failed=(FailedRecord("b", "detect", "x"),)))
+    cells = frame.dataframe.iloc[0]
+    assert [list(e)[0] for e in cells[COL_FINAL_ENTITIES]["entities"]] == ["id", "id"]
+    assert [e["id"] for e in cells[COL_FINAL_ENTITIES]["entities"]] == ["city_15_20", "first_name_0_5"]
+    assert cells[COL_ENTITIES_BY_VALUE]["entities_by_value"] == [
+        {"value": "Alice", "labels": ["alias", "first_name"]},
+        {"value": "Paris", "labels": ["city"]},
+    ]
+    detection = [c for c in frame.dataframe.columns if c not in _source().columns]
+    assert detection == [
+        COL_TAG_NOTATION,
+        COL_TAGGED_TEXT,
+        COL_LATENT_ENTITIES,
+        COL_FINAL_ENTITIES,
+        COL_ENTITIES_BY_VALUE,
+    ]
 
 
 # --- a spans-only custom detector through Substitute and both Rewrite routes ------------------------------------------
@@ -393,8 +430,8 @@ def test_a_built_in_substitute_run_replaces_every_repeat_with_one_map_entry() ->
 
 
 def test_the_built_in_rewrite_view_is_the_view_of_its_final_entities() -> None:
-    """Rewrite releases a missed repeat to the rewriter as before, and the view it reads is exactly the view
-    derived from the row's final entities."""
+    """The built-in detector spans a missed repeat in Rewrite too, and the view the rewriter reads is exactly the
+    view derived from the row's final entities."""
     seen: list[pd.DataFrame] = []
 
     class Stub(RewriteWorkflow):
@@ -409,7 +446,7 @@ def test_the_built_in_rewrite_view_is_the_view_of_its_final_entities() -> None:
     anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=REPEATS)
     row = seen[0].iloc[0]
     assert row[COL_ENTITIES_BY_VALUE] == _build_entities_by_value(row[COL_FINAL_ENTITIES])
-    assert all(e.get("source") != "repeat" for e in row[COL_FINAL_ENTITIES]["entities"])
+    assert any(e.get("source") == "repeat" for e in row[COL_FINAL_ENTITIES]["entities"])
 
 
 def test_a_malformed_span_raises_before_any_model_call() -> None:
@@ -456,7 +493,7 @@ def test_a_built_in_repeat_that_crosses_a_kept_span_fails_the_row() -> None:
     row with ``unspanned_value`` rather than release it."""
     data = TextRecordsInput(records=[TextRecord(id="r", text="New York University is in New York.")])
     detector = _builtin_spans(("York University", "organization", 0), ("New York", "city", 0))
-    detector.run.side_effect = _shift_new_york(detector.run.side_effect)
+    detector.detect_frame.side_effect = _shift_new_york(detector.detect_frame.side_effect)
     result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
     assert result.failed_records == [FailedRecord("r", "detect", "unspanned_value")]
     assert type(result.failed_records[0].reason) is str  # a plain string, not an enum member

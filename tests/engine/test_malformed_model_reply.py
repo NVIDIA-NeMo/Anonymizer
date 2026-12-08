@@ -889,7 +889,7 @@ def _anonymizer_run(
     seeded = _seeded_rows(rewritten_text, privacy_qa, disposition).drop(columns=[COL_TEXT])
     # The built-in detector, stubbed: its frame carries the seeded stage columns into the rewrite.
     detector = EntityDetectionWorkflow(adapter=Mock())
-    detector.run = Mock(
+    detector.detect_frame = Mock(
         side_effect=lambda frame, **_: EntityDetectionResult(
             dataframe=frame.assign(**{column: seeded[column].tolist() for column in seeded.columns}),
             failed_records=[],

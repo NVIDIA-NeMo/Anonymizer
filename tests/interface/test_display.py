@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import logging
+import sys
+from contextlib import AbstractContextManager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -449,6 +452,21 @@ def test_build_original_entities_from_map_case_insensitive() -> None:
     assert result[0].start_position == 13
 
 
+def test_build_original_entities_from_map_matches_whole_words_only() -> None:
+    from anonymizer.interface.display import _build_original_entities_from_map
+
+    result = _build_original_entities_from_map([{"original": "Al", "label": "first_name"}], "Also, al came.")
+    assert [(e.value, e.start_position) for e in result] == [("al", 6)]
+
+
+def test_build_replaced_entities_from_map_matches_whole_words_only() -> None:
+    from anonymizer.interface.display import _build_replaced_entities_from_map
+
+    replacement_map = [{"original": "Bob", "label": "first_name", "synthetic": "Tom"}]
+    result = _build_replaced_entities_from_map(replacement_map, "Tomorrow Tom left, tom too.")
+    assert [(e.value, e.start_position) for e in result] == [("Tom", 9)]
+
+
 def test_display_record_cycles_on_repeated_calls() -> None:
     preview = _make_preview(rows=2)
     assert preview._display_cycle_index == 0
@@ -845,6 +863,14 @@ def _make_rewrite_preview(metrics: dict[str, list[object]]) -> PreviewResult:
     )
 
 
+def _fake_ipython(shown: list[str]) -> AbstractContextManager[object]:
+    """A stand-in IPython whose ``display`` records the HTML, whether or not IPython is installed."""
+    display = SimpleNamespace(
+        HTML=lambda data: SimpleNamespace(data=data), display=lambda html: shown.append(html.data)
+    )
+    return patch.dict(sys.modules, {"IPython": SimpleNamespace(display=display), "IPython.display": display})
+
+
 @pytest.mark.parametrize("missing", [pd.NA, float("nan"), None], ids=["na", "nan", "none"])
 def test_display_record_says_not_available_for_a_missing_metric(missing: object) -> None:
     """A kept row with no usable evaluation response has null metrics; they are named, not left blank or ``nan``."""
@@ -852,7 +878,7 @@ def test_display_record_says_not_available_for_a_missing_metric(missing: object)
         {COL_UTILITY_SCORE: [missing], COL_LEAKAGE_MASS: [missing], COL_WEIGHTED_LEAKAGE_RATE: [missing]}
     )
     shown: list[str] = []
-    with patch("IPython.display.display", side_effect=lambda html: shown.append(html.data)):
+    with _fake_ipython(shown):
         preview.display_record(0)
 
     (html,) = shown
@@ -864,7 +890,7 @@ def test_display_record_says_not_available_for_a_missing_metric(missing: object)
 def test_display_record_omits_a_metric_the_row_lacks() -> None:
     preview = _make_rewrite_preview({COL_LEAKAGE_MASS: [0.5]})
     shown: list[str] = []
-    with patch("IPython.display.display", side_effect=lambda html: shown.append(html.data)):
+    with _fake_ipython(shown):
         preview.display_record(0)
 
     assert "<strong>Leakage:</strong> 0.50</span>" in shown[0]
@@ -891,3 +917,11 @@ def test_build_replaced_entities_uses_the_substitute_replace_applied() -> None:
     result = _build_replaced_entities(original_entities, replacement_map, original_text, "alice met Maya")
 
     assert [(e.value, e.start_position, e.end_position) for e in result] == [("alice", 0, 5), ("Maya", 10, 14)]
+
+
+def test_display_record_prints_the_html_without_ipython(capsys: pytest.CaptureFixture[str]) -> None:
+    preview = _make_rewrite_preview({COL_LEAKAGE_MASS: [0.5]})
+    with patch.dict(sys.modules, {"IPython": None, "IPython.display": None}):
+        preview.display_record(0)
+
+    assert "<strong>Leakage:</strong> 0.50</span>" in capsys.readouterr().out

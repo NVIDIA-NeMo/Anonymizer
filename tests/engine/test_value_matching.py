@@ -232,6 +232,18 @@ def test_case_variants_are_three_folded_values_with_one_count() -> None:
     ]
 
 
+def test_documented_leftover_key_examples() -> None:
+    """The examples the ``Leftover.key`` docs give (docstring, docs/concepts, CHANGELOG): under ``FOLDED`` "José" and
+    "Jose", and " Alice " and "Alice", share a key and count as one Leftover; "Alice" and "alice" do not."""
+    rule = value_matching.matcher(MatchMode.FOLDED)
+    assert rule.key("José") == rule.key("Jose")
+    assert rule.key(" Alice ") == rule.key("Alice")
+    assert rule.key("Alice") != rule.key("alice")
+    source = "José met Jose; Alice met alice."
+    leftovers = count_values(source, [], source, ["José", "Jose", " Alice ", "Alice", "alice"], mode=MatchMode.FOLDED)
+    assert sorted(x.value for x in leftovers) == [" Alice ", "José", "alice"]
+
+
 def test_every_reported_span_is_a_span_of_the_text_holding_the_value() -> None:
     """Spans stay valid where canonical reordering moves a mark ahead of the character it followed."""
     checked = 0
@@ -789,3 +801,27 @@ def test_word_edges_agree_with_the_word_pattern() -> None:
             expected = pattern.match(text, start) is not None
             assert value_matching._word_edges(text, start, start + len(key)) == expected, (key, text, start)
     assert checked > 20_000
+
+
+def test_leftover_key_type_has_a_public_name_and_is_documented() -> None:
+    """``Leftover.key`` is typed ``MatchKey`` at ``anonymizer.engine.value_matching``, and every ``Leftover`` field
+    is named where the docs list them."""
+    import dataclasses
+    import typing
+    from pathlib import Path
+
+    import anonymizer
+    from anonymizer import Leftover, MatchKey
+    from anonymizer.engine import value_matching as engine_matching
+
+    assert {"Leftover", "MatchKey"} <= set(anonymizer.__all__)
+    assert Leftover is engine_matching.Leftover and MatchKey is engine_matching.MatchKey
+
+    assert typing.get_type_hints(Leftover)["key"] is MatchKey
+    fields = [field.name for field in dataclasses.fields(Leftover)]
+    assert "key" in fields
+    docs = Path(__file__).resolve().parents[2] / "docs" / "concepts"
+    for page in ("replace.md", "replace.mdx", "rewrite.md", "rewrite.mdx"):
+        text = (docs / page).read_text(encoding="utf-8")
+        listing = text[text.index("`result.leftovers(row)` returns") :][:1200]
+        assert all(f"`{name}`" in listing for name in fields), page

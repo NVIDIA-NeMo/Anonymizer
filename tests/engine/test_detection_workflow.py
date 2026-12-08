@@ -151,7 +151,7 @@ def test_run_with_latent_detection_calls_second_workflow(
     workflow = EntityDetectionWorkflow(adapter=adapter)
     input_df = pd.DataFrame({COL_TEXT: ["Alice works in Seattle"]})
 
-    result = workflow.run(
+    result = workflow.detect_frame(
         input_df,
         options=Detect(gliner_threshold=0.5).resolve(),
         context=detection_context(
@@ -199,7 +199,7 @@ def test_run_with_latent_detection_accepts_a_result_without_positions(
     if with_ids:
         input_df[RECORD_ID_COLUMN] = ["r1", "r2"]
 
-    result = OlderResult(adapter=adapter).run(
+    result = OlderResult(adapter=adapter).detect_frame(
         input_df,
         options=Detect(gliner_threshold=0.5).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -314,7 +314,7 @@ def test_run_without_latent_detection_materializes_final_entities(
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
 
-    result = workflow.run(
+    result = workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice works in Seattle"]}),
         options=Detect(gliner_threshold=0.5).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -356,7 +356,7 @@ def test_run_with_latent_detection_merges_failures_in_order(
         ),
     ]
     workflow = EntityDetectionWorkflow(adapter=adapter)
-    result = workflow.run(
+    result = workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice works in Seattle"]}),
         options=Detect(gliner_threshold=0.5).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -395,7 +395,7 @@ def test_run_in_cancelled_frame_raises_and_skips_later_stages(
 
     with pytest.raises(AnonymizerWorkflowError):
         run_in_frame(
-            EntityDetectionWorkflow(adapter=adapter).run,
+            EntityDetectionWorkflow(adapter=adapter).detect_frame,
             pd.DataFrame({COL_TEXT: ["Alice works in Seattle"]}),
             options=Detect(gliner_threshold=0.5).resolve(),
             context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -899,7 +899,7 @@ def test_explicit_entity_labels_filter_out_of_scope_augmented_entities(
 ) -> None:
     """Augmented entities with labels outside entity_labels must be stripped from final_entities."""
     workflow, input_df, model_configs, selected_models = _detection_with_novel_augmented_label
-    result = workflow.run(
+    result = workflow.detect_frame(
         input_df,
         options=Detect(gliner_threshold=0.5, entity_labels=["hostname", "ipv4"]).resolve(),
         context=detection_context(model_configs, selected_models),
@@ -925,7 +925,7 @@ def test_default_entity_labels_preserves_novel_augmented_entities(
 ) -> None:
     """When entity_labels=None, augmented entities with novel labels must be preserved."""
     workflow, input_df, model_configs, selected_models = _detection_with_novel_augmented_label
-    result = workflow.run(
+    result = workflow.detect_frame(
         input_df,
         options=Detect(gliner_threshold=0.5).resolve(),
         context=detection_context(model_configs, selected_models),
@@ -944,7 +944,7 @@ def test_defaults_plus_non_default_examples_use_strict_augmentation(
     ],
 ) -> None:
     workflow, input_df, model_configs, selected_models = _detection_with_novel_augmented_label
-    result = workflow.run(
+    result = workflow.detect_frame(
         input_df,
         options=Detect(
             gliner_threshold=0.5,
@@ -984,7 +984,7 @@ def test_run_marks_labels_strict_only_when_entity_labels_are_given(
 
     workflow = EntityDetectionWorkflow(adapter=Mock())
     with patch.object(workflow, "detect_and_validate_entities", side_effect=detect):
-        workflow.run(
+        workflow.detect_frame(
             frame,
             options=Detect(gliner_threshold=0.5, entity_labels=entity_labels).resolve(),
             context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -1038,7 +1038,7 @@ def test_excluded_labels_are_removed_from_final_entities(
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
 
-    result = workflow.run(
+    result = workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice works at Acme, her email is alice@example.com"]}),
         options=Detect(gliner_threshold=0.5, excluded_entity_labels=["email"]).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -1074,7 +1074,7 @@ def test_excluded_labels_do_not_affect_col_detected_entities(
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
 
-    result = workflow.run(
+    result = workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice, alice@example.com"]}),
         options=Detect(gliner_threshold=0.5, excluded_entity_labels=["email"]).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -1109,7 +1109,7 @@ def test_exclusions_combined_with_allowlist_preserve_other_allowed_labels(
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
 
-    result = workflow.run(
+    result = workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice in Houston, alice@example.com"]}),
         options=Detect(
             gliner_threshold=0.5, entity_labels=["first_name", "city", "email"], excluded_entity_labels=["email"]
@@ -1133,7 +1133,7 @@ def test_excluded_labels_are_removed_from_gliner_labels(
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
 
-    workflow.run(
+    workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice"]}),
         options=Detect(
             gliner_threshold=0.5, entity_labels=["first_name", "email", "city"], excluded_entity_labels=["email"]
@@ -1188,7 +1188,7 @@ def test_detection_workflow_uses_plugin_transform_columns(
         failed_records=[],
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.run(
+    workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice"]}),
         options=Detect(gliner_threshold=0.5, excluded_entity_labels=["email"]).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -1241,7 +1241,7 @@ def test_detection_workflow_columns_are_json_serializable(
         failed_records=[],
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.run(
+    workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice"]}),
         options=Detect(gliner_threshold=0.5).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -1268,7 +1268,7 @@ def test_validation_column_is_chunked_validation_plugin(
         failed_records=[],
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.run(
+    workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice"]}),
         options=Detect(gliner_threshold=0.5).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -1307,7 +1307,7 @@ def test_validator_pool_kwargs_thread_through_to_plugin_config(
         failed_records=[],
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.run(
+    workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice"]}),
         options=Detect(
             gliner_threshold=0.5, validation_max_entities_per_call=17, validation_excerpt_window_chars=42
@@ -1360,7 +1360,7 @@ def test_pool_size_greater_than_one_emits_warning(
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
     with caplog.at_level("WARNING"):
-        workflow.run(
+        workflow.detect_frame(
             pd.DataFrame({COL_TEXT: ["Alice"]}),
             options=Detect(gliner_threshold=0.5).resolve(),
             context=detection_context(stub_detector_model_configs, selection),
@@ -1398,7 +1398,7 @@ def test_pool_size_one_does_not_emit_warning(
     )
     workflow = EntityDetectionWorkflow(adapter=adapter)
     with caplog.at_level("WARNING"):
-        workflow.run(
+        workflow.detect_frame(
             pd.DataFrame({COL_TEXT: ["Alice"]}),
             options=Detect(gliner_threshold=0.5).resolve(),
             context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
@@ -1427,7 +1427,7 @@ def test_run_without_latent_goal_runs_no_latent_workflow(
         collector = MeasurementCollector(record_hash_key="test-key")
 
         with measurement_session(collector):
-            EntityDetectionWorkflow(adapter=adapter).run(
+            EntityDetectionWorkflow(adapter=adapter).detect_frame(
                 pd.DataFrame({COL_TEXT: ["Alice"]}),
                 options=Detect().resolve(),
                 context=context,

@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
-    Literal,
     NamedTuple,
     ParamSpec,
     Protocol,
@@ -74,7 +73,7 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
-from anonymizer.engine.detection.result import place_detection_frame, render_detector_result, validate_detector_result
+from anonymizer.engine.detection.result import render_detector_result, validate_detector_result
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
@@ -113,7 +112,7 @@ from anonymizer.engine.ndd.model_loader import (
 )
 from anonymizer.engine.protection_policy import FailureReason, FailureStep
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
-from anonymizer.engine.replace.replace_runner import ReplacementWorkflow, require_detector_keyword
+from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.resolved_input import ResolvedInput
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import REWRITE_METRICS, RewriteWorkflow, routes_to_rewrite
@@ -457,8 +456,8 @@ class Anonymizer:
                 ``buffer_size`` and ``max_in_flight_tasks``.
             detection_workflow: Custom detection workflow (advanced/testing), called as
                 ``run(dataframe, *, options, context, latent_goal)``; see
-                ``anonymizer.interface.workflows``. Its ``run`` returns a ``DetectorResult`` (only the built-in
-                ``EntityDetectionWorkflow`` class itself returns a frame); a result that
+                ``anonymizer.interface.workflows``. Every detector's ``run`` returns a ``DetectorResult``,
+                the built-in ``EntityDetectionWorkflow`` and its subclasses included; a result that
                 cannot be placed against the input raises ``InvalidDetectorResultError``
                 before any model call. The span rules and the failures a record can get
                 are in "Custom detection workflows" on the detection concepts page.
@@ -509,11 +508,6 @@ class Anonymizer:
         self._adapter = NddAdapter(data_designer=self._data_designer)
         self._detection_workflow: DetectionWorkflow | EntityDetectionWorkflow = (
             detection_workflow or EntityDetectionWorkflow(adapter=self._adapter)
-        )
-        # Decided once: only the built-in class itself returns a detection frame; any other detector, its subclasses
-        # and spec mocks included, returns a ``DetectorResult``.
-        self._detector_kind: Literal["builtin", "custom"] = (
-            "builtin" if detection_workflow is None or type(detection_workflow) is EntityDetectionWorkflow else "custom"
         )
         self._replace_runner = replace_runner or ReplacementWorkflow(
             llm_workflow=LlmReplaceWorkflow(adapter=self._adapter),
@@ -819,9 +813,10 @@ class Anonymizer:
         # '__nemo_anonymizer_text_input__'). The judge prompts reference the
         # internal names, so reverse the rename before the DD call and re-apply
         # it on the result.
+        # Judges read rows by index label, so they get a 0..n-1 index; the input's labels come back by record id.
         internal_df = from_output_shape(
             _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
-        )
+        ).reset_index(drop=True)
 
         if rewrite_config is not None:
 
@@ -955,7 +950,11 @@ class Anonymizer:
                     )
                 ],
             )
-        renamed_trace = to_output_shape(_rename_output_columns(judged_df, resolved_text_column=text_column))
+        renamed_trace = to_output_shape(
+            _rename_output_columns(
+                _with_input_index(judged_df, output.trace_dataframe), resolved_text_column=text_column
+            )
+        )
         outcomes = _reported_outcomes(
             evaluation,
             internal_df,
@@ -1048,8 +1047,6 @@ class Anonymizer:
         preview_num_records: int | None,
         session: Session | None = None,
     ) -> AnonymizerResult:
-        if config.replace is not None:
-            require_detector_keyword(self._replace_runner)
         input_df = with_record_ids(resolved.dataframe)
         num_records = len(input_df)
         if preview_num_records is not None and preview_num_records != num_records:
@@ -1108,8 +1105,6 @@ class Anonymizer:
             returned: object = self._detection_workflow.run(
                 frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
             )
-            if self._detector_kind == "builtin":
-                return place_detection_frame(frame, returned)
             return render_detector_result(frame, validate_detector_result(frame, returned))
 
         def detect_then_announce(frame: pd.DataFrame) -> EntityDetectionResult:
@@ -1157,7 +1152,6 @@ class Anonymizer:
                 selected_models=self._selected_models.replace,
                 preview_num_records=preview_num_records,
                 **stable,
-                detector=self._detector_kind,
             )
             assert replace_result.detection is not None
             detected_df, detection_failures = (
@@ -1259,7 +1253,9 @@ class Anonymizer:
                 "%d record(s) failed during pipeline processing: %s.", len(all_failures), _failure_tally(all_failures)
             )
         text_col = resolved.resolved_text_column
-        renamed_trace = to_output_shape(_rename_output_columns(final_df, resolved_text_column=text_col))
+        renamed_trace = to_output_shape(
+            _rename_output_columns(_with_input_index(final_df, input_df), resolved_text_column=text_col)
+        )
         logger.info("🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures))
         record_record_metrics(
             final_df,
@@ -1491,6 +1487,18 @@ def _count_entities(df: pd.DataFrame) -> int:
     if COL_FINAL_ENTITIES not in df.columns:
         return 0
     return int(df[COL_FINAL_ENTITIES].apply(lambda raw: len(_unwrap_entities(raw))).sum())
+
+
+def _with_input_index(frame: pd.DataFrame, source: pd.DataFrame) -> pd.DataFrame:
+    """``frame`` with the index labels and name of ``source``, each row taking the label of the ``source`` row with
+    its record id. Stages return a fresh 0..n-1 index; a failed record's label is absent. ``frame`` is returned
+    unchanged when any of its rows cannot be placed by a unique id."""
+    positions = source_positions(source, frame)
+    if any(p is None for p in positions):
+        return frame
+    frame = frame.copy()
+    frame.index = source.index[list(cast("list[int]", positions))]
+    return frame
 
 
 def _rename_output_columns(df: pd.DataFrame, *, resolved_text_column: str) -> pd.DataFrame:

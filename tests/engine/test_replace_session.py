@@ -15,7 +15,7 @@ import random
 import re
 import types
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pandas as pd
@@ -496,7 +496,7 @@ def test_a_result_that_cannot_be_placed_raises_and_leaves_the_session_untouched(
 
 
 class _OldSignature(ReplacementWorkflow):
-    """Overrides ``run_with_detection`` with the signature it had before ``session`` (``detector`` included)."""
+    """Overrides ``run_with_detection`` with the signature it had before ``session``."""
 
     def run_with_detection(  # ty: ignore[invalid-method-override]
         self,
@@ -507,7 +507,6 @@ class _OldSignature(ReplacementWorkflow):
         model_configs: Any,
         selected_models: Any,
         preview_num_records: int | None = None,
-        detector: Literal["builtin", "custom"] = "builtin",
     ) -> ReplacementResult:
         return super().run_with_detection(
             dataframe,
@@ -516,7 +515,6 @@ class _OldSignature(ReplacementWorkflow):
             model_configs=model_configs,
             selected_models=selected_models,
             preview_num_records=preview_num_records,
-            detector=detector,
         )
 
 

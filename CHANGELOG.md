@@ -92,14 +92,19 @@ did not keep the id column, and `result.id_column` was `None`.
 - What to do: make the id column's values present and unique, or leave `id_column` unset.
 - Changed in: #453.
 
-**CLI errors are one line, name the flag, and exit 2 for usage errors.** An error prints as `Error: <flag>: <message>`,
-naming the flag the user typed (`--protect`, not `privacy_goal.protect`), or `ANONYMIZER_HASH_KEY` for the key, and
-never echoes the input value. A missing key prints one line naming the variable. Words left over after a flag, most
-often an unquoted value with spaces, are counted and not printed: `Error: 4 unexpected arguments after --instructions;
-quote values that contain spaces`. An unknown command is not printed either. Exit codes:
-- 2: a usage or config error, such as an unknown flag, a value a model refuses, a missing hash key, or an unsupported
-  `--output` format. It used to be 1.
-- 1: an input or I/O error, such as an unreadable source, a missing text or id column, or blank or duplicate ids.
+**CLI errors are one line, and exit 2 for usage errors.** An error prints as one `Error: <message>` line. A
+value a flag's model refuses names the flag the user typed (`--protect`, not `privacy_goal.protect`) and does not
+print the value given: `Error: --protect: String should have at least 10 characters`. Other errors may name no flag,
+and print the path, column name or output suffix they are about: `Error: --source: Input path is not a file: ...`,
+`Error: Input text column 'body2' not found.`, `Error: Unsupported output format: '.xyz'. ...`. A missing key prints
+one line naming the variable. Words left over after a flag, most often an unquoted value with spaces, are counted
+and not printed: `Error: 4 unexpected arguments after --instructions; quote values that contain spaces`.
+An unknown command is not printed either. Exit codes:
+- 2: a usage or config error, such as an unknown flag, a value a model refuses, an unsupported `--output` format, a
+  missing `--source`, or a source path that does not exist or is not a file. It used to be 1. A missing hash key, new
+  with the keyed `Hash`, also exits 2.
+- 1: an input or I/O error, such as a source file that cannot be read, a missing text or id column, or blank or
+  duplicate ids.
 - Any other error is a runtime fault: it prints a traceback and exits 1.
 - What to do: scripts that test for exit code 1 on a usage error should accept 2.
 - Changed in: #453.
@@ -246,8 +251,9 @@ methods take `options` and `context` the same way.
 - Changed in: #407, #474.
 
 **A custom `detection_workflow` returns a `DetectorResult`.** This replaces the frame with `final_entities` and
-`_entities_by_value` columns, and it applies to every detector other than the built-in `EntityDetectionWorkflow`
-class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
+`_entities_by_value` columns. Every detector returns one, the built-in `EntityDetectionWorkflow` included, so a
+subclass of it that inherits `run` works, and one that overrides `run` returns a `DetectorResult` like any other
+detector.
 - A `DetectorResult` holds one `DetectorRow(record_id, spans, extra_values, latent)` per answered input record, named
   by its `_anonymizer_record_id`, and the records the detector failed. `DetectedSpan`, `DetectorRow`,
   `DetectorResult`, `FailedRecord` (for `DetectorResult.failed`), `InvalidDetectorResultError` and `TEXT_COLUMN` (the
@@ -257,15 +263,19 @@ class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
   failed twice. Before, each case went differently: v0.6.0 worked over a returned frame as it was, without these
   checks; a return value that is not a frame, such as a dict, raised
   `AttributeError`; and a span with a null label failed its record at `replace`.
-- A record the result neither answers nor fails fails at `detect` with `dropped_output`.
+- A record the result neither answers nor fails fails at `detect` with `dropped_output`. This applies to built-in
+  detection too: a row the built-in detector drops without recording a `FailedRecord` now fails with
+  `detect/dropped_output`; before, it vanished silently.
 - The engine renders `final_entities`, `_entities_by_value`, `tagged_text` and `_latent_entities` from the result. A
-  detector-supplied text column, `tagged_text` or `source_positions` is no longer read.
+  detector-supplied text column, `tagged_text` or `source_positions` is no longer read. Each `final_entities` entry
+  carries an `id` (`"{label}_{start}_{end}"`), and `_entities_by_value` is sorted by value with sorted labels, as for
+  built-in detection.
 - Failures from a custom `detection_workflow` are named by the input record's id (the `TextRecord` id, or a
   generated id for file input), not by the returned row's index.
 - What to do: build one `DetectorRow` per input row from `dataframe["_anonymizer_record_id"]`, move each span from
   the `final_entities` dict into `DetectedSpan(start, end, label, value)`, and move any value listed only in
   `_entities_by_value` into `extra_values`. See "Custom detection workflows".
-- Changed in: #445.
+- Changed in: #445, #476.
 
 **A custom runner's `run()` must keep `_anonymizer_record_id` on every row it returns.** This applies to a
 `replace_runner` or `rewrite_runner` that overrides `run()`.
@@ -280,9 +290,11 @@ class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
 - The "Detection complete — N entities found" log line counts the final (kept) entities for every detector, the
   built-in one included. Before, it counted the built-in detector's validated entities before label filtering, and 0
   for a custom detector.
-- Built-in detection in the Replace modes now replaces a missed repeat: where a detected value occurs again, spelled the
-  same, without a span, a span with the first detected span's label is added (`"source": "repeat"` in `final_entities`),
-  and the occurrence is replaced like the others. It was released unreplaced before. The added span covers the whole
+- Built-in detection now spans a missed repeat: where a detected value occurs again, spelled the same, without a span,
+  a span with the first detected span's label is added (`"source": "repeat"` in `final_entities`, with an `id` like any
+  other span), and in the Replace modes the occurrence is replaced like the others. It was released unreplaced before.
+  The built-in detector adds the span itself before it returns, so it applies in Replace and Rewrite and on every
+  runner path, including a `replace_runner` that overrides `run()`. The added span covers the whole
   matched word, so `order #W3916020` becomes `order [REDACTED_ORDER_ID]`. A case or accent variant gets no span and
   keeps its text, so a detected name that is also a common word leaves the word alone: with `May` detected, "May said
   she may come back in May." keeps "may". Such a row stays met, and a new advisory `undetected_value_kept` (Redact,
@@ -291,19 +303,22 @@ class itself, including its subclasses and `Mock(spec=EntityDetectionWorkflow)`.
   keeps whitespace and compatibility forms as spelled, with no Unicode normalization: "Mary Jane" gets no span on "Mary
   Jane" split across two lines, "Alice" none on fullwidth "Ａlice", and "Le" none on a decomposed "Lê". A repeat that
   crosses a kept span's edge gets no span, and its row fails at `detect` with `unspanned_value`; such a row was released
-  before. Rewrite is unchanged. Known limit: an occurrence spelled exactly like the detected value is still replaced
-  when it is a different word or entity, such as the month in "May said she may come back in May." or the country in
+  before. `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span like any other span,
+  and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row with one repeat,
+  `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph Rewrite
+  `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
+  Known limit: an occurrence spelled exactly like the detected value is still replaced when it is a different word or
+  entity, such as the month in "May said she may come back in May." or the country in
   "Jordan flew to Jordan." with the name detected, because each repeat is not yet judged in its context.
-- A `replace_runner` whose `run_with_detection` override does not accept the `detector` keyword (or `**kwargs`) now
-  raises `InvalidConfigError` before detection, naming the keyword. The facade passes
-  `detector="builtin" | "custom"` on every call. With a custom detector such an override raised `TypeError` on an
-  `unspanned_check` keyword, which `detector` replaces. A `rewrite_runner` override receives no new keyword.
+- A `replace_runner` that overrides `run_with_detection` is called without a detector-kind keyword again, as before
+  #445 (plus `session` for a stable Session). With a custom detector such an override raised `TypeError` on an
+  `unspanned_check` keyword before.
 - Substitute rows gain a `placeholder_in_text` column, `True` when the replaced text keeps a placeholder substitute
   (`[SUBSTITUTE_<LABEL>_<n>]`) of the row's own replacement map. The row is not failed and stays `met`, as in Rewrite,
   where the same situation flags the row for review.
-- What to do: update log parsers that read the entity count, and make a `run_with_detection` override accept
-  `detector`. Expect more replaced text, and some failed records, with built-in detection in the Replace modes.
-- Changed in: #445, #451.
+- What to do: update log parsers that read the entity count, and drop `detector` from a `run_with_detection`
+  override. Expect more replaced text, and some failed records, with built-in detection in the Replace modes.
+- Changed in: #445, #451, #476.
 
 **Five places that rebuild a text from replacement spans now follow one rule**: local replacement, tagged text for
 prompts, the `verify-patches` check and Rewrite's baseline use `anonymizer.engine.edits`, and `assemble_regions` keeps
@@ -322,24 +337,22 @@ result:
   characters.
 - A Replace runner whose `run()` forwards to `super().run()` fails a record whose spans cross, or otherwise break the
   span contract, at `replace` with the detect step's reason (`overlapping_output_ownership` for a crossing pair). The
-  other records are replaced. Before, one such record failed the whole batch with `GraphRejection`.
+  other records are replaced.
 - Rewrite keeps the values of the spans the collapse drops in its replacement view, on every path. The disposition
   can then ask to replace an inner value, and the `replacements_applied` check counts it: a record whose rewrite
-  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). Before, the value
-  left the view with its span, and a rewrite that kept it was released as clean. The row stays ready when the outer
-  span's substitute covers every occurrence of the value.
+  keeps such a value fails that check, so its rewritten text is withheld and it is flagged (below). The row stays
+  ready when the outer span's substitute covers every occurrence of the value.
 - A Rewrite record whose final `replacements_applied` check fails has its rewritten text withheld (null), as a failed
   privacy check (`high_leak`, `leakage_within_threshold`) does, on the stock runners and on a runner whose `run()`
   forwards to the built-in one. `needs_human_review` is `True`, `trace_dataframe` keeps the candidate, and
   `leftovers(row)` raises `ValueError` for the row. On the stock runners the outcome is `not_met` with
-  `available=False`; a runner override's result carries no outcome. Before, the text was released with the flag. A
-  check that could not be assessed still flags the record without withholding the text.
+  `available=False`; a runner override's result carries no outcome. A check that could not be assessed still flags
+  the record without withholding the text.
 - Availability cost: the check matches whole words and ignores case, so a single-word value to replace that is also a
   common word (May, Will, Mark, Hope, Rose, Jordan) now withholds the record whenever the rewrite uses the word, even
-  harmlessly ("she may come"). Before, such a record was released with the flag. Values of more than one word are
-  unaffected, and `trace_dataframe` keeps the candidate.
+  harmlessly ("she may come"). Values of more than one word are unaffected, and `trace_dataframe` keeps the
+  candidate.
 - `assemble_regions` (`anonymizer.graph`) refuses a range with a `bool` or float bound as `region_out_of_bounds`.
-  Before, `True` was sliced as 1 and a float raised `TypeError`.
 - What to do: nothing for built-in detection. A custom detector or runner should return in-range, non-overlapping
   entities, and graph code should pass integer ranges.
 - Changed in: #455.
@@ -545,6 +558,33 @@ and the number of rows, never the message. v0.6.0 logged these at DEBUG.
 - What to do: nothing. Alert on the new WARNING lines if you watch for unavailable scores.
 - Changed in: #411, #420.
 
+**Replace judges score only the replacements Replace applied.** The type fidelity, relational consistency and
+attribute fidelity judges read every pair in the replacement map, including a pair whose entity is nested in another
+(Replace replaces the outer span) or whose original is at no entity span. Those pairs were never applied, so the judges
+scored text the output does not contain. Now each judge reads only the pairs Replace applied to the row; a row left
+with none (fewer than two for relational consistency) passes without a judge call.
+- What to do: nothing. Expect judge scores to change only for rows whose map holds such pairs.
+- Changed in: #TBD.
+
+**The record display highlights whole words only in its map fallback.** When a Replace row's entities do not place
+the substitutes, `display_record()` finds the map's values in the texts. It matched by substring, so "Al" was
+highlighted inside "Also" and "Tom" inside "Tomorrow". Now originals are found as whole words with case and accents
+folded, and substitutes as whole words spelled as inserted, by the package's matching rule.
+- What to do: nothing. Display only; results and scores do not change.
+- Changed in: #TBD.
+
+**The coverage judge counts only whole-word literals.** Entity coverage drops a judge-reported value that is not
+literally in the original text. It tested a case- and whitespace-folded substring, so "Ann" in "Joanne called" was
+kept and then counted as missed. Now the value must occur as a whole word, with case folded and whitespace collapsed
+and nothing else normalized (a new internal matching mode, `CASELESS`). A value of at most three characters written
+all in uppercase keeps its case, so "ID" is no longer a literal of "show an id" nor "CA" of "in ca now". The whole-word
+rule also drops a value glued to a letter or digit, such as "12" in "a12b" or "(555) 123-4567" in "call(555)
+123-4567". Values in scripts written without spaces ("田中", Thai names) still match inside a line. The check that a
+literal candidate is covered by a detected entity is still token-based, so a candidate inside a longer unspaced or
+underscore-joined detected value is still counted as missed.
+- What to do: nothing. Expect `entity_coverage` to rise for rows where the judge reported a fragment of a word.
+- Changed in: #478.
+
 ### Results
 
 **Input columns named like combined Rewrite's round columns are refused.** An input column named after an internal
@@ -557,7 +597,8 @@ returned unchanged.
 library produces holds plain JSON types (dict, list, str, int, float, bool, None), keyed by names, never by data.
 A missing value and an empty object are both `None`, never NaN, `pd.NA` or `{}`. Nested columns that came back
 as pyarrow structs, lists or maps (dtype `struct<...>[pyarrow]` and similar) now hold these Python values, with dtype
-`object`; scalar pyarrow columns keep their dtype. The user columns this affects are
+`object`; scalar pyarrow columns keep their dtype. A library column with no value in any row, which pyarrow types as
+`null`, holds `None` with dtype `object`: for example `_full_rewrite` when no rewrite response was usable. The user columns this affects are
 `final_entities`, `judge_evaluation`, `missed_entities`, `detection_invalid_entities`,
 `type_fidelity_invalid_replacements`, `relational_consistency_invalid_relations` and
 `attribute_fidelity_invalid_entities`. In `trace_dataframe`, the internal columns follow the same rule, and two
@@ -569,7 +610,7 @@ with the same values; a missing number in a numeric column reads back as NaN, as
 - What to do: `== {}` no longer matches; `is None` and `pd.isna` both work. Read label counts as
   `{r["label"]: r["count"] for r in counts or []}` instead of `json.loads(counts)`, and the entity classification
   the same way with `"classification"`.
-- Changed in: #429, and this release.
+- Changed in: #429, #479, and this release.
 
 **Trace frame columns changed.** Internal columns of `trace_dataframe`, whose names start with `_`, were added,
 removed, renamed and reordered. For example, `_augmentation_response_format` is new. In `evaluate()` traces, the
@@ -619,8 +660,9 @@ NA or NaN) shows "not available". v0.6.0 omitted the metric for `None`, and show
 **Replace previews highlight each substitute where it landed.** `display_record()` places the highlights in the
 replaced text from the edits Replace applied. Before, it searched the replaced text for each substitute and could
 highlight an earlier occurrence of the same string: in `Kim said Bob left` with `Bob` → `Kim`, it marked the first
-`Kim`. It also matched the replacement map case-insensitively, which Replace does not. The highlights in the original
-text are unchanged.
+`Kim`. It also matched the replacement map case-insensitively, which Replace does not. When those edits do not give
+the row's replaced text, such as a replaced text changed after Replace, it still falls back to searching the replaced
+text for every exact occurrence of each substitute. The highlights in the original text are unchanged.
 - What to do: nothing.
 - Changed in: #455.
 
@@ -629,34 +671,31 @@ its input only through unique record IDs. Equal row counts or equal text are no 
 - What to do: a custom detector or runner that drops or reorders rows must keep record IDs or report positions.
 - Changed in: #319.
 
-**A reused assessment no longer qualifies a changed candidate.** Before, a verifier that returned an assessment it
-had computed for an earlier candidate, in an earlier run or earlier in the same workflow, could mark a changed
-candidate `met` and release it unchecked. A required check answered by such a verdict now reports
-`stale_assessment`, and the target is `not_met` and withheld; an advisory check reports `could_not_assess` with
-cause `stale_assessment`. The next entry states which verdicts count.
-- What to do: see the next entry; verifiers now make their verdicts with `assess`.
+**A reused assessment does not qualify a changed candidate.** An assessment a verifier computed for an earlier
+candidate, in an earlier run or earlier in the same workflow, does not mark a changed candidate `met`. A required
+check answered by such a verdict reports `stale_assessment`, and the target is `not_met` and withheld; an advisory
+check reports `could_not_assess` with cause `stale_assessment`. The next entry states which verdicts count.
+- What to do: see the next entry; verifiers make their verdicts with `assess`.
 - Changed in: #462.
 
 **A graph SDK verifier reads `assess` and returns what it makes.** Every verifier declares the input
-`"assess": "assessor"` (the default inputs of `Operation.verifier` are now `{"text": "text", "assess": "assessor"}`)
+`"assess": "assessor"` (the default inputs of `Operation.verifier` are `{"text": "text", "assess": "assessor"}`)
 and returns `assess(satisfied, reason)`. A verifier without that input is rejected when its `Operation` is built,
 with `verifier_io`; so is any other operation that reads `assess`, and an output named `assess` raises
-`seed_output_reserved`. The `target` seed is no longer issued per run: it is the graph's datum again.
+`seed_output_reserved`. The `target` seed is the graph's datum.
 
-A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` now means the verdict was
+A verdict counts only if the `assess` of the same verifier call made it. `stale_assessment` means the verdict was
 not made by that `assess`: kept from an earlier run, made by another verifier, returned for another check on the same
-candidate (which used to count), or built directly with `Assessment(...)`. A verdict made by the call's `assess` now
-counts after a copy, a pickle round trip or a trip through a process-pool worker, where it used to be stale. `assess`
+candidate, or built directly with `Assessment(...)`. A verdict made by the call's `assess`
+counts after a copy, a pickle round trip or a trip through a process-pool worker. `assess`
 holds a reference to its target, not the target's text.
 
-`Anonymizer.evaluate()` reports the same advisories as before; the graph run now decides whether each judge's verdict
-counts.
+In `Anonymizer.evaluate()`, the graph run decides whether each judge's verdict counts.
 
 `assess` accepts only `True`, `False` or `None`. Any other value, such as `numpy.bool_(True)`, `1` or `"yes"`, raises
-`TypeError`, so the verifier call fails with `raised` and that message. Before, such a value was reported as a
-`failed` check, because only `satisfied is True` passes.
-- What to do: in each custom verifier, replace the `"target": "datum"` input with `"assess": "assessor"` (or add it)
-  and return `assess(ok, reason)` instead of `Assessment(ok, target, reason)`. A phase-scoped verifier receives a
+`TypeError`, so the verifier call fails with `raised` and that message.
+- What to do: in each custom verifier, declare the `"assess": "assessor"` input and return `assess(ok, reason)`.
+  A phase-scoped verifier receives a
   tuple and returns `[a(ok) for a, ok in zip(assess, oks)]`. To call a verifier function outside a run, pass
   `Assessor(target)`. Pass `bool(...)` to `assess` when the verdict comes from numpy or pandas.
 - Changed in: #469.
@@ -715,11 +754,13 @@ longer see each other's overrides and can run at the same time.
 - What to do: nothing. A context value set inside a custom runner no longer leaks back to the caller.
 - Changed in: #321, #319.
 
-**Log lines carry fewer values.** Library log lines omit entity values, label lists, model aliases and record IDs.
-The `effective detection scope` line no longer lists label names; read `result.detection_scope` instead. Per-record
-failure debug lines are gone; read `result.failed_records`. Two failure warnings, the workflow-failure warning in
-the model adapter and the entity coverage judge's "scores may be unavailable" warning, name the exception class but
-not its message, because the message can carry record content; backend class names are shortened to a neutral form.
+**Log lines carry fewer values.** Library log lines omit entity values and record IDs, and give label-level detail
+as counts without label names. The warning about duplicate validator aliases names the aliases from your
+configuration. The `effective detection scope` line no longer lists label names; read `result.detection_scope`
+instead. Per-record failure debug lines are gone; read `result.failed_records`. Two failure warnings, the
+workflow-failure warning in the model adapter and the entity coverage judge's "scores may be unavailable" warning,
+name the exception class but not its message, because the message can carry record content; backend class names are
+shortened to a neutral form.
 - What to do: update log parsers.
 - Changed in: #319.
 
@@ -758,6 +799,15 @@ causes, still raises.
 `LlmReplaceWorkflow.fold`. These records carry counts and timings only.
 - What to do: measurement tooling that expects a fixed set of stages must accept the new ones.
 - Changed in: #319, #397.
+
+**The measured leak count uses the package's matching rule.** The `original_value_leak_*` fields of a measurement
+record counted an original value found by exact substring with no letter or digit at either edge. They now use the
+matcher's folded rule (`MatchMode.FOLDED`), as `AnonymizerResult.leftovers()` does. A case, accent or invisible-format
+variant of the value now counts ("acme" for `Acme`), and so does a common word that folds to a detected name ("may"
+for `May`). A value followed by a combining mark that continues the word no longer counts ("राम" inside "रामायण").
+- What to do: expect different leak counts in measurement records; compare runs from before and after this change
+  with care.
+- Changed in: #TBD.
 
 **The CLI shows a traceback for a graph rejection.** A `GraphRejection` raised during a CLI command is not turned into
 an `Error: ...` line. It ends the command with its traceback, as a wiring fault.
@@ -803,6 +853,12 @@ These are additions and break nothing.
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
+- `Leftover`, the type `result.leftovers(row)` returns, and `MatchKey`, the type of its new `key` field, both exported
+  from `anonymizer`. `key` is the value's identity under the match mode that produced the `Leftover`, and values with
+  the same key are counted as one. It keeps case: in the folded mode `leftovers()` uses, "Alice" and "alice" are
+  separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and
+  is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
+  keyword, so the field's position (third, after `value`) breaks no caller (#478).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
@@ -819,6 +875,14 @@ These are additions and break nothing.
   `exhausted`, all defaulting to the previous values outside a Repair (#477).
 
 ## Pending changes
+
+**Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
+with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
+name. `dataframe` and `trace_dataframe` now keep the input's index labels and name,
+through `evaluate()`. A failed record's label is absent, so a default-index input whose second row fails returns
+`[0, 2]`. `outcome(row)`, `replacement_map(row)`, `leftovers(row)` and `display_record(index)` still take a row
+position, not an index label.
+- What to do: drop any `reset_index` or `set_axis` you added to realign results with the input; join on the index.
 
 **Rewrite no longer releases a replaced value followed by an accent and a joiner.** A value marked for replacement
 that the response kept with a combining accent and then a zero-width joiner after it (for example `Jose`, U+0301,
@@ -838,6 +902,14 @@ path outputs `text` (a verifier-only workflow, or an empty `Branch` arm), `prote
 and `content()` gave `None`. Such a target is now available, and every read returns its source text, once it is
 released. A target that is not released stays unavailable, so its source text is never returned (#477).
 - What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
+
+**A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
+`Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are
+decided again on a later call. A target that passed without a repair round, a workflow without a `Repair`, and a
+target withheld without entering a round (it keeps its decisions, in operation order) are unchanged. No built-in mode
+builds a `Repair`: built-in Replace, Rewrite and evaluate use a Session without a graph `Repair`, so they are
+unaffected (#477).
+- What to do: nothing; a later call decides these substitutes again.
 
 **Rejected detector results and record inputs no longer print record text.** `InvalidDetectorResultError` names a
 malformed span by its position, field and type (for example `span 0: score is float32`) instead of printing the span,

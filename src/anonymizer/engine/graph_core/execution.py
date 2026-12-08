@@ -1020,13 +1020,20 @@ def _acceptance_order(graph: ProtectionGraph) -> range:
 
 def _accept_decisions(p: PreparedProtection, state: k.State, consistent: bool, session: Session) -> SessionChanges:
     """Accept the ``decisions`` outputs of every succeeded operation, whatever the release; a cancelled or
-    inconsistent invocation accepts nothing. Order: target, then operation, then the emitted tuple."""
+    inconsistent invocation accepts nothing. Order: target, then operation, then the emitted tuple.
+
+    A target that entered a repair round (iteration 1 or later) of any Repair contributes no decisions, from any
+    step: which candidate a decision is about is not known, so its substitutes are decided again on a later call.
+    """
     if state.cancelled or not consistent:
         return SessionChanges()
     decision_outputs = [[output for output, name in node.outputs.items() if name == DECISIONS] for node in p.plan.nodes]
     found: list[tuple[Decision, str]] = []
     for u in _acceptance_order(p.graph):
-        outputs = state.rows[u].outputs
+        row = state.rows[u]
+        if any(r.bounds and row.status[r.bounds[0]] not in _NOT_ENTERED for r in p._repairs):
+            continue
+        outputs = row.outputs
         for i in sorted(outputs):
             found += [(d, p.names[i]) for output in decision_outputs[i] for d in outputs[i][output]]
     return session._accept(found)

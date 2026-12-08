@@ -10,13 +10,19 @@ import json
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pytest
 
 from anonymizer.engine.cells import is_missing, plain
 from anonymizer.engine.constants import (
     COL_DOMAIN,
     COL_ENTITY_CLASSIFICATION,
     COL_FINAL_ENTITIES,
+    COL_FULL_REWRITE,
+    COL_JUDGE_EVALUATION,
+    COL_LATENT_ENTITIES,
+    COL_PRIVACY_QA,
     COL_REPLACEMENT_APPLICATION,
+    COL_REPLACEMENT_MAP,
     COL_REPLACEMENT_MAP_FOR_PROMPT,
 )
 from anonymizer.engine.io.output_shape import from_output_shape, to_output_shape
@@ -118,3 +124,36 @@ def test_arrow_scalar_columns_keep_their_dtype_and_a_map_becomes_named_records()
     shaped = to_output_shape(frame)
     assert shaped[COL_ENTITY_CLASSIFICATION][0] == [{"label": "first_name", "classification": "direct_identifier"}]
     assert shaped["_domain_supplement"].dtype == frame["_domain_supplement"].dtype
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        COL_FULL_REWRITE,
+        f"{COL_FULL_REWRITE}__iteration_0",
+        COL_LATENT_ENTITIES,
+        COL_REPLACEMENT_MAP,
+        COL_REPLACEMENT_APPLICATION,
+        COL_ENTITY_CLASSIFICATION,
+        COL_DOMAIN,
+        COL_PRIVACY_QA,
+        COL_FINAL_ENTITIES,
+        COL_JUDGE_EVALUATION,
+    ],
+)
+def test_an_all_null_arrow_column_becomes_none_when_no_row_has_a_value(column: str) -> None:
+    """With no usable response in any row, Arrow infers the null type, which is not nested but holds no values."""
+    frame = _arrow_frame([{column: None}, {column: None}])
+    assert frame[column].dtype == pd.ArrowDtype(pa.null())
+    shaped = to_output_shape(frame)
+    assert shaped[column].dtype == object
+    assert all(cell is None for cell in shaped[column])
+
+
+def test_typed_all_null_scalar_columns_and_a_callers_null_column_keep_their_dtype() -> None:
+    schema = pa.schema([("_domain_supplement", pa.string()), ("_utility_score", pa.float64()), ("notes", pa.null())])
+    frame = _arrow_frame([dict.fromkeys(schema.names)], schema)
+    shaped = to_output_shape(frame)
+    for column in schema.names:
+        assert shaped[column].dtype == frame[column].dtype
+        assert shaped[column].iloc[0] is pd.NA

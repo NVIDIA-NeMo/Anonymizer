@@ -6,10 +6,12 @@
 Text-matching rules in the package, one place each:
 
 - Value occurrence (this module): ``MatchMode.EXACT`` for checks that edit text or fail a row (the Replace and
-  Rewrite leftover checks, ``unspanned_value``, repeat spans); ``MatchMode.FOLDED`` for advisories and audits
-  (``AnonymizerResult.leftovers()``, ``unspanned_pairs``, detection repeat labels through ``normalized``).
-- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
-  the coverage judge's literal match.
+  Rewrite leftover checks, ``unspanned_value``, repeat spans) and for finding a substitute where Replace inserted it
+  (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
+  measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
+  ``normalized``).
+- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
+  ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
   ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
 - Label identity (``anonymizer.folds.label_key``, stripped and casefolded): label scope, label examples and spans.
@@ -18,9 +20,6 @@ Text-matching rules in the package, one place each:
 Remaining value-occurrence rules outside this module, not yet routed through it:
 
 - ``engine/detection/augmentation.py:_find_exact_occurrences``: a copy of ``occurrences``.
-- ``measurement/metrics/rewrite.py:_contains_with_alnum_boundaries``: a substring with no letter or digit at
-  either edge.
-- ``interface/display.py:_build_replaced_entities_from_map``: a ``str.find`` loop, for display only.
 """
 
 from __future__ import annotations
@@ -56,21 +55,34 @@ class MatchMode(StrEnum):
     invisible format characters (``_DropIgnorables``), so "An\u00ada" matches "Ana"; a dropped zero-width space or word
     joiner still separates two words.
 
-    ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, ``unspanned_pairs`` in the detect step, and the
-    ``normalized`` label keys of detection repeats."""
+    ``CASELESS``: case folded and whitespace collapsed, whole words, nothing else normalized (no NFKD, no mark
+    stripping, no ignorable dropping), so "Jose" does not match "José"; short codes keep their case as in ``FOLDED``.
+    Its normalization is ``anonymizer.folds.value_key`` up to case (``test_folds`` checks it); it is the literal test
+    for the coverage judge's candidates.
+
+    ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, the measured leak count
+    (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
+    step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
+    inserted it, in the display's map fallback."""
 
     EXACT = "exact"
     FOLDED = "folded"
+    CASELESS = "caseless"
 
 
-_Key = NewType("_Key", str)  # a value's identity (``Matcher.key``): what ``count_values`` groups by
+MatchKey = NewType("MatchKey", str)
+"""A value's identity under one ``MatchMode`` (``Matcher.key``): what ``count_values`` groups by and
+``Leftover.key`` holds. Its text depends on the mode and is not stable across modes or releases."""
 
 
 @dataclass(frozen=True)
 class Leftover:
     """One detected value of a row, as the leftover checks count it (``count_values``).
 
-    ``value`` is the value counted, as first given, and ``key`` its identity (``Matcher.key``). ``position`` is the entity a cause names (``e<position>``): the
+    ``value`` is the value counted, as first given. ``key`` (a ``MatchKey``) is its identity under the match mode that
+    produced this ``Leftover``, and values with equal keys are counted as one. The key keeps case: in ``FOLDED``
+    "Alice" and "alice" are separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. The
+    key's text depends on the mode and is not stable across modes or releases; ``leftovers()`` uses ``FOLDED``. ``position`` is the entity a cause names (``e<position>``): the
     value's own detected span; else the first of the spans holding its matches, where a match's holder is the
     containing outermost span that starts last (``Spans.container_of``); else ``None`` (``e-``). ``label`` and
     ``span`` are that entity's, or ``None``. ``in_source`` counts the value's matches in the source,
@@ -80,7 +92,7 @@ class Leftover:
 
     position: int | None
     value: str
-    key: _Key
+    key: MatchKey
     label: str | None
     span: Span | None
     in_source: int
@@ -128,7 +140,7 @@ def count_values(
     usable = {i: span for i, (span, _) in enumerate(entities) if span is not None}
     detected = Spans(usable.values())
     position_of: dict[Span, int] = {}  # the first entity with each span
-    own: dict[_Key, int] = {}  # the first entity whose text is each key
+    own: dict[MatchKey, int] = {}  # the first entity whose text is each key
     for i, span in usable.items():
         position_of.setdefault(span, i)
         own.setdefault(pipeline.key(source[span.slice]), i)
@@ -190,11 +202,11 @@ class Matcher(Protocol):
       overlapping matches included; no span ends right before a character that glues to the one before it.
     """
 
-    def key(self, value: str) -> _Key: ...
+    def key(self, value: str) -> MatchKey: ...
 
     def judges(self, value: str) -> bool: ...
 
-    def match(self, given: Iterable[str], source: str, output: str) -> dict[_Key, Found]: ...
+    def match(self, given: Iterable[str], source: str, output: str) -> dict[MatchKey, Found]: ...
 
 
 def matcher(mode: MatchMode) -> Matcher:
@@ -466,17 +478,17 @@ class _Pipeline:
             text = step.text(text)
         return text
 
-    def key(self, value: str) -> _Key:
+    def key(self, value: str) -> MatchKey:
         """The identity of ``value`` (``Matcher.key``): the value normalized, less surrounding whitespace."""
-        return _Key(self.normalize(value).strip())
+        return MatchKey(self.normalize(value).strip())
 
     def judges(self, value: str) -> bool:
         """Whether ``match`` builds a matcher for ``value``'s key."""
         return bool(_matchers([self.key(value)], self))
 
-    def match(self, given: Iterable[str], source: str, output: str) -> dict[_Key, Found]:
+    def match(self, given: Iterable[str], source: str, output: str) -> dict[MatchKey, Found]:
         """Each judged key's first given form and its matches in ``source`` and ``output`` (``Matcher``)."""
-        first: dict[_Key, str] = {}
+        first: dict[MatchKey, str] = {}
         for value in given:
             first.setdefault(self.key(value), value)
         matchers = _matchers(first, self)
@@ -539,6 +551,8 @@ def _pipeline(mode: MatchMode) -> _Pipeline:
         case MatchMode.FOLDED:
             steps = (_Nfkd(), _DropIgnorables(), _StripMarks(), _CollapseWhitespace())
             return _Pipeline(normalizers=steps, fold_case=True)
+        case MatchMode.CASELESS:
+            return _Pipeline(normalizers=(_CollapseWhitespace(),), fold_case=True)
         case _:
             assert_never(mode)
 
@@ -624,11 +638,11 @@ class _KeyMatcher:
                 assert_never(self.boundary)
 
 
-def _matchers(keys: Iterable[_Key], pipeline: _Pipeline) -> dict[_Key, _KeyMatcher]:
+def _matchers(keys: Iterable[MatchKey], pipeline: _Pipeline) -> dict[MatchKey, _KeyMatcher]:
     """One matcher per distinct key, each already ``pipeline.key`` (normalizing is not idempotent: a dropped mark can
     leave marks out of canonical order, so a key is normalized once); a blank key and a one-character unspaced key get
     none. The short-code rule picks the cased view; ``_boundary`` picks the word-edge rule."""
-    matchers: dict[_Key, _KeyMatcher] = {}
+    matchers: dict[MatchKey, _KeyMatcher] = {}
     for key in set(keys) - {""}:
         cased = not pipeline.fold_case or is_short_code(key)
         needle = key if cased else key.casefold()

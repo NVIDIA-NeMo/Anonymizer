@@ -311,6 +311,11 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
   accepts them once, after the run, in target order: the first decision fixes a new slot, a different later one is
   ignored unless it sets `supersedes=True`, and `result.session_changes` counts what happened. A cancelled or
   inconsistent run accepts nothing; a withheld target's decisions are still accepted.
+- A target that needed a repair does not update the Session; its substitutes are decided again on a later call. A
+  target that entered a repair round of any `Repair` contributes no decisions, from any step before, inside or after
+  the loop; a `Repair` in a `Branch` arm the target did not take does not count. A target withheld without entering a
+  round keeps its decisions, in operation order. No built-in mode builds a `Repair`: built-in Replace, Rewrite and
+  evaluate use a Session without a graph `Repair`, so they are unaffected.
 - `prepare` rejects a stable Session whose workflow has no `decisions` output (`session_without_resolution`) and
   `identity_matching=True` (`session_mode_unsupported`); `protect` rejects a Session of another mode
   (`session_mismatch`) and one that another execution is using (`session_busy`). A `session=` that is not a

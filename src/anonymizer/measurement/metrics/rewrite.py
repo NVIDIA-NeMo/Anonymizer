@@ -47,11 +47,10 @@ def _original_value_leak_record_fields(
             "original_value_leak_source_entity_occurrence_label_counts": {},
         }
     output_text = str(row.get(output_column, ""))
-    leaked = [
-        entity
-        for entity in final_entities
-        if entity.get("value") and _output_contains_original_value(output_text, str(entity.get("value")))
-    ]
+    leaking = _values_in_output(
+        output_text, {str(entity.get("value")) for entity in final_entities if entity.get("value")}
+    )
+    leaked = [entity for entity in final_entities if entity.get("value") and str(entity.get("value")) in leaking]
     return {
         # v2 names make the two cardinalities explicit. Label counts are source
         # occurrence counts, so repeated spans remain visible.
@@ -64,26 +63,32 @@ def _original_value_leak_record_fields(
 
 
 def _output_contains_original_value(output_text: str, value: str) -> bool:
-    """Find a literal value only as a standalone Unicode-alphanumeric token."""
-    return _contains_with_alnum_boundaries(output_text, value)
+    """Whether ``value`` occurs in ``output_text`` (``_values_in_output`` for one value)."""
+    return value in _values_in_output(output_text, {value})
 
 
-def _contains_with_alnum_boundaries(output_text: str, value: str) -> bool:
-    start = 0
-    while True:
-        match_start = output_text.find(value, start)
-        if match_start < 0:
-            return False
-        match_end = match_start + len(value)
-        if _has_alnum_boundaries(output_text, match_start, match_end):
-            return True
-        start = match_start + 1
+def _values_in_output(output_text: str, values: set[str]) -> set[str]:
+    """The ``values`` that occur in ``output_text`` as whole words under the matcher's ``MatchMode.FOLDED`` rule.
 
+    The leak count is an audit, so it uses the rule the matching contract (``engine/value_matching.py``) gives to
+    audits and advisories, as ``AnonymizerResult.leftovers()`` does: case, accents and invisible format characters are
+    folded. The output is folded once and every judged value matched in one call. A value the matcher cannot judge (a
+    one-character key in an unspaced script) counts when it occurs at all.
+    """
+    from anonymizer.engine.value_matching import MatchMode, matcher
 
-def _has_alnum_boundaries(text: str, start: int, end: int) -> bool:
-    before_is_alnum = start > 0 and text[start - 1].isalnum()
-    after_is_alnum = end < len(text) and text[end].isalnum()
-    return not before_is_alnum and not after_is_alnum
+    rule = matcher(MatchMode.FOLDED)
+    judged = {value for value in values if value and rule.judges(value)}
+    found = rule.match(judged, "", output_text) if judged else {}
+    present: set[str] = set()
+    for value in values:
+        if value in judged:
+            hit = found.get(rule.key(value))
+            if hit is not None and hit.output:
+                present.add(value)
+        elif value and value in output_text:
+            present.add(value)
+    return present
 
 
 def _output_text_column(columns: set[str]) -> str | None:
