@@ -439,7 +439,8 @@ missed-repeat spans) is unchanged.
 `review_findings`: a list of finding names per row, empty when none. `detected_value_in_output` is a failed
 `no_detected_value_added` (level `review`), `variant_kept` a failed `undetected_value_kept` (level `note`, intended
 behaviour), and `could_not_assess` either check's `could_not_assess` (level `review`; not the row's qualification). Parquet keeps the list; CSV writes the names joined by `;`. A
-result from a custom `replace_runner` has no such column. Qualification, release and advisories are unchanged.
+result from a custom `replace_runner`, or an `evaluate()` of one, has no such column, and its `findings(row)` raises
+`IndexError`. Qualification, release and advisories are unchanged.
 - What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
   names as `Finding` members.
 - Changed in: #491.

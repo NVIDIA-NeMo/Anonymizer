@@ -114,9 +114,13 @@ class _DisplayMixin:
         ``row`` is a row position, not an index label; a Replace frame holds the same names in ``review_findings``.
 
         Raises:
-            IndexError: as ``outcome(row)`` does: ``row`` is not an output row, or this result carries no outcomes.
+            IndexError: as ``outcome(row)`` does: ``row`` is not an output row, or this result carries no outcomes;
+                or its outcomes hold no advisory checks (an ``evaluate()`` result of a custom runner's result).
         """
-        return findings_of((a.check, a.status) for a in self.outcome(row).advisories)
+        advisories = self.outcome(row).advisories
+        if not getattr(self, "_advisory_checks", True):
+            raise IndexError("This result's outcomes hold no advisory checks.")
+        return findings_of((a.check, a.status) for a in advisories)
 
     def replacement_map(self, row: int) -> tuple[Replacement, ...]:
         """The replacement map of output row ``row``; empty when the trace carries no map. Each entry's
@@ -262,6 +266,8 @@ class AnonymizerResult(_DisplayMixin):
     _outcomes: tuple[TargetOutcome, ...] | None = field(default=None, repr=False, compare=False)
     session_changes: SessionCallChanges | None = field(default=None, repr=False, compare=False)
     _outcome_ids: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    # False on an ``evaluate()`` result of a run without outcomes: its outcomes hold judges only, no advisory checks.
+    _advisory_checks: bool = field(default=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.replace_method = _without_secrets(self.replace_method)
@@ -337,6 +343,8 @@ class PreviewResult(_DisplayMixin):
     _outcomes: tuple[TargetOutcome, ...] | None = field(default=None, repr=False, compare=False)
     session_changes: SessionCallChanges | None = field(default=None, repr=False, compare=False)
     _outcome_ids: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    # False on an ``evaluate()`` result of a run without outcomes: its outcomes hold judges only, no advisory checks.
+    _advisory_checks: bool = field(default=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.replace_method = _without_secrets(self.replace_method)

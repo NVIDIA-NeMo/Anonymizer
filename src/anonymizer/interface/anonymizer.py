@@ -702,6 +702,7 @@ class Anonymizer:
                 _outcomes=result._outcomes,
                 session_changes=result.session_changes,
                 _outcome_ids=result._outcome_ids,
+                _advisory_checks=result._advisory_checks,
             )
         except KeyboardInterrupt:
             status = TaskStatusEnum.CANCELED
@@ -964,11 +965,11 @@ class Anonymizer:
             getattr(output, "_outcomes", None),  # absent on results pickled before outcomes were kept
             getattr(output, "_outcome_ids", None),
         )
-        # A result the run gave no outcomes (a custom runner's) gets no findings column from its judges alone.
+        # A result the run gave no outcomes (a custom runner's) gets no findings column from its judges alone, and
+        # neither does a re-evaluation of it, whose outcomes are the earlier judges' only.
+        advisory_checks = getattr(output, "_outcomes", None) is not None and getattr(output, "_advisory_checks", True)
         renamed_trace = _with_review_findings(
-            renamed_trace,
-            resolved_text_column=text_column,
-            outcomes=outcomes if getattr(output, "_outcomes", None) is not None else None,
+            renamed_trace, resolved_text_column=text_column, outcomes=outcomes if advisory_checks else None
         )
         result = AnonymizerResult(
             dataframe=_build_user_dataframe(
@@ -989,6 +990,7 @@ class Anonymizer:
             data_summary=data_summary,
             _outcomes=outcomes,
             _outcome_ids=record_ids(judged_df),
+            _advisory_checks=advisory_checks,
         )
         if result.failed_records:
             logger.debug("%d evaluation failed record(s).", len(result.failed_records))

@@ -2099,6 +2099,33 @@ def test_a_custom_runner_result_has_no_findings_as_it_has_no_outcomes(tmp_path: 
         run_result.findings(0)
 
 
+def test_evaluating_a_custom_runner_result_twice_still_has_no_findings(tmp_path: Path) -> None:
+    """The judge-only outcomes of a first ``evaluate()`` are not the run's advisory checks: a second ``evaluate()``
+    adds no ``review_findings`` column, and neither result reports findings that would read as clean."""
+
+    class _OverridingRunner(ReplacementWorkflow):  # overriding run() makes a result without outcomes
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
+            return super().run(dataframe, **kwargs)
+
+        def evaluate(self, dataframe: pd.DataFrame, **_: object) -> ReplacementResult:
+            return ReplacementResult(dataframe=dataframe.assign(**{COL_ENTITY_COVERAGE: 1.0}), failed_records=[])
+
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = _OverridingRunner()
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        once = anonymizer.evaluate(run_result)
+        twice = anonymizer.evaluate(once)
+
+    for evaluated in (once, twice):
+        assert "review_findings" not in evaluated.dataframe.columns
+        assert "review_findings" not in evaluated.trace_dataframe.columns
+    for evaluated in (once, twice):
+        with pytest.raises(IndexError, match="no advisory checks"):
+            evaluated.findings(0)
+
+
 @pytest.mark.parametrize("mode", list(_MODES))
 def test_evaluate_outcome_describes_the_surviving_row(tmp_path: Path, mode: str) -> None:
     anonymizer, _, data = _two_row_anonymizer(tmp_path, keep=1, record_ids=True)
