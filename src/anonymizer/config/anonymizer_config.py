@@ -248,7 +248,8 @@ class Detect(FrozenConfig):
         description=(
             "What a validator drop does to a value the augmenter proposed. 'protect' keeps a value found exactly as "
             "written with a configured label, under the augmenter's label; 'validate' lets the validator decide "
-            "every augmenter value. Under both, values found by word snapping or normalization, and labels the "
+            "every augmenter value, trading coverage for precision: a correct value the validator drops is released "
+            "with no advisory. Under both, values found by word snapping or normalization, and labels the "
             "augmenter made up, are decided by the validator."
         ),
     )

@@ -448,7 +448,7 @@ The following terms distinguish label scope from example origin:
 `Detect(augmenter_values=...)` decides what a validator drop does to a value the augmenter proposed.
 
 - `"protect"` (the default): a value found exactly as written, with one of the effective labels, stays protected under the augmenter's label even when the validator drops it; a relabel still applies, and a relabel to a label outside the scope keeps the augmenter's label. Names stay protected. The cost: an ordinary word the augmenter proposes ("May", "will") is redacted everywhere it occurs, so the default redacts more than when every value is validated.
-- `"validate"`: the validator decides every augmenter value, as it decides the detector's.
+- `"validate"`: the validator decides every augmenter value, as it decides the detector's. This trades coverage for precision: the validator can drop a correct augmenter value, and that value is then released with no advisory.
 
 Under both, a value found only by the longer-word or normalization rule, and a label the augmenter made up in permissive mode, are decided by the validator, and a value whose own label is out of scope is never kept.
 
