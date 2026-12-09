@@ -91,7 +91,17 @@ class _ScriptedClient:
 def _row(person: str, org: str, sub_person: str, sub_org: str) -> dict[str, Any]:
     return {
         COL_TEXT: f"{person} works at {org}.",
-        COL_FINAL_ENTITIES: {"entities": []},
+        COL_FINAL_ENTITIES: {
+            "entities": [
+                {"value": person, "label": "first_name", "start_position": 0, "end_position": len(person)},
+                {
+                    "value": org,
+                    "label": "organization",
+                    "start_position": len(person) + 10,
+                    "end_position": len(person) + 10 + len(org),
+                },
+            ]
+        },
         COL_REPLACED_TEXT: f"{sub_person} works at {sub_org}.",
         COL_REPLACEMENT_MAP: {
             "replacements": [

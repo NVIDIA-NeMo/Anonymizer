@@ -10,7 +10,10 @@ from string import Formatter
 from typing import Annotated, Any, Literal
 
 import cyclopts
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
+
+from anonymizer.config.base import FrozenConfig
+from anonymizer.folds import label_key, value_key
 
 
 def _normalize_replace_kind(value: Any) -> Any:
@@ -35,7 +38,7 @@ def _normalize_replace_kind(value: Any) -> Any:
 _KIND_IS_THE_SUBCOMMAND = cyclopts.Parameter(parse=False)
 
 
-class ReplaceMethodBase(BaseModel):
+class ReplaceMethodBase(FrozenConfig):
     """Shared configuration for all replacement methods."""
 
     def _render_template(self, template: str, *, text: str, label: str, **extra: str) -> str:
@@ -188,7 +191,7 @@ _NOT_A_STRING_KEY = _RejectedKey("key must be a string")
 
 def names_the_key(name: object) -> bool:
     """Whether a field name is a spelling of Hash's ``key``: any case, with or without surrounding whitespace."""
-    return isinstance(name, str) and name.strip().casefold() == "key"
+    return isinstance(name, str) and label_key(name) == "key"
 
 
 class Hash(ReplaceMethodBase):
@@ -292,9 +295,8 @@ class Hash(ReplaceMethodBase):
         if self.key is None:
             # Only a result's stored copy has no key (see ``without_key``); it never hashes.
             raise ValueError(HASH_KEY_REQUIRED_MESSAGE)
-        # Same fold as Substitute's value matching ("casefold-whitespace"): casefold, then collapse whitespace.
-        # Changing it changes every token, so keep the two in step.
-        folded = " ".join(text.casefold().split()).encode("utf-8")
+        # The Session's value fold, so a Substitute slot and a Hash token agree on what one value is.
+        folded = value_key(text).encode("utf-8")
         key = self.key.get_secret_value().encode("utf-8")
         digest = hmac.new(key, folded, hashlib.sha256).hexdigest()[: self.digest_length]
         return self._render_template(

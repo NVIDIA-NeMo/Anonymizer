@@ -1,18 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The release decisions Replace and Rewrite share: ``missed_repeat`` per mode and detector kind, and the fixed ones."""
+"""The release decisions Replace and Rewrite share: ``missed_repeat`` per mode, and the fixed ones."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import get_args
 
 import anonymizer.engine.graph_core
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.protection_policy import (
-    Detector,
     FailureReason,
     FailureStep,
     RepeatHandling,
@@ -26,7 +24,7 @@ _PROBLEM_FUNCTIONS = {"mention_problem", "span_problem"}
 
 
 def _graph_reasons() -> set[str]:
-    """The record failure reasons the graph package writes, read from its source: the reason of every ``Failed(...)``
+    """The record failure reasons the graph package writes, read from its source: the reason of every ``KFailed(...)``
     event, every code ``mention_problem`` and ``span_problem`` return, and a ``failed.get(unit, <code>)`` default."""
     found: set[str] = set()
     for path in _GRAPH_CORE.glob("*.py"):
@@ -42,7 +40,7 @@ def _graph_reasons() -> set[str]:
                 continue
             name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
             args = node.args
-            if name == "Failed" and len(args) >= 3 and isinstance(args[2], ast.Constant):
+            if name == "KFailed" and len(args) >= 3 and isinstance(args[2], ast.Constant):
                 found.add(str(args[2].value))
             if name == "get" and len(args) == 2 and isinstance(args[1], ast.Constant):
                 found.add(str(args[1].value))
@@ -51,29 +49,27 @@ def _graph_reasons() -> set[str]:
 
 # The failure reasons the code emits: the graph package's (scanned from its source), the detect step's refusal, and the
 # seam's dropped and unplaced records.
-_EMITTED_REASONS = _graph_reasons() | {"unspanned_value", "dropped_output", "unplaced_output"}
+# Rewrite's kept rows carry their failed step through ``RewriteUnavailable.reason``, not a graph string literal.
+_REWRITE_REASONS = {"disposition_unavailable", "rewrite_unavailable", "repair_unavailable"}
+_EMITTED_REASONS = _graph_reasons() | {"unspanned_value", "dropped_output", "unplaced_output"} | _REWRITE_REASONS
 
 
 def test_the_tally_knows_every_emitted_reason() -> None:
-    assert len(_graph_reasons()) == 9  # the scan finds every site
+    assert len(_graph_reasons()) == 10  # the scan finds every site
     assert set(FailureReason) == _EMITTED_REASONS
     assert _KNOWN_FAILURE_REASONS == _EMITTED_REASONS
 
 
-def test_rewrite_releases_a_missed_repeat_for_either_detector_kind() -> None:
-    """Rewrite's runners take no detector kind, so its answer must not depend on it."""
-    assert {missed_repeat("rewrite", d) for d in get_args(Detector)} == {"release"}
-
-
 def test_the_ruled_decisions() -> None:
-    assert missed_repeat("replace", "custom") == "fail"
-    assert missed_repeat("replace", "builtin") == "protect"
+    # The built-in detector spans its own missed repeats, so one rule serves every detector.
+    assert missed_repeat("replace") == "fail"
+    assert missed_repeat("rewrite") == "release"
     assert FailureReason.UNSPANNED_VALUE == "unspanned_value"
     assert FailureReason.DROPPED_OUTPUT == "dropped_output"
     assert FailureReason.UNPLACED_OUTPUT == "unplaced_output"
     assert _UNPLACED_CAUSE == "unplaced"
     assert list(ReviewFlag) == ["undetected_value_kept", "placeholder_in_text"]
-    assert list(RepeatHandling) == ["fail", "protect", "release"]
+    assert list(RepeatHandling) == ["fail", "release"]
 
 
 def test_the_members_are_plain_strings_where_they_are_read() -> None:

@@ -32,12 +32,8 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
-from anonymizer.engine.detection.result import DetectorResult, DetectorRow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, DetectorRow, _build_entities_by_value
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
 from anonymizer.interface.cli._output import write_result
 from anonymizer.interface.errors import InvalidDetectorResultError
@@ -143,7 +139,7 @@ def test_a_result_that_cannot_be_placed_raises_before_any_model_call(mode: str, 
         def run(self, dataframe: pd.DataFrame, **_: object) -> object:
             if shape == "frame":
                 out = dataframe.drop(columns=[c for c in dataframe.columns if c != COL_TEXT]).iloc[:0:-1]
-                return EntityDetectionResult(out.reset_index(drop=True), [])
+                return DetectionFrame(out.reset_index(drop=True), [])
             rows = _detected(dataframe).rows
             if shape == "unknown-id":
                 return DetectorResult(rows=(*rows[1:], DetectorRow(record_id="not-an-input-id")))
@@ -165,7 +161,7 @@ class _OverridingDetector(EntityDetectionWorkflow):
         super().__init__(adapter=Mock())
         self.calls: list[int] = []
 
-    def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:  # ty: ignore[invalid-method-override]
+    def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
         self.calls.append(len(dataframe))
         return _detected(dataframe)
 

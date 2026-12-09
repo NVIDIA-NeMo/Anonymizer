@@ -242,22 +242,8 @@ def _restart_or_raise(
     return cut_off_in_a_row
 
 
-def _generate(facade: Any, request: dict[str, Any]) -> tuple[Any, Any]:
-    """``facade.generate`` with conversation restarts that stop after repeated cut-off replies."""
-    cut_off_in_a_row = 0
-    conversation = 0
-    while True:
-        try:
-            return facade.generate(**{**request, "max_conversation_restarts": 0})
-        except (ModelGenerationValidationFailureError, ModelContextWindowExceededError) as exc:
-            cut_off_in_a_row = _restart_or_raise(
-                exc, conversation=conversation, request=request, cut_off_in_a_row=cut_off_in_a_row
-            )
-        conversation += 1
-
-
 async def _agenerate(facade: Any, request: dict[str, Any]) -> tuple[Any, Any]:
-    """Async equivalent of :func:`_generate`."""
+    """``facade.agenerate`` with conversation restarts that stop after repeated cut-off responses."""
     cut_off_in_a_row = 0
     conversation = 0
     while True:
@@ -268,38 +254,6 @@ async def _agenerate(facade: Any, request: dict[str, Any]) -> tuple[Any, Any]:
                 exc, conversation=conversation, request=request, cut_off_in_a_row=cut_off_in_a_row
             )
         conversation += 1
-
-
-def _call(
-    facade: Any, switch: _ResponseFormatSwitch | None, *, prompt: str, system_prompt: str | None, **kwargs: Any
-) -> tuple[AugmentedEntitiesSchema, ResponseFormatMode]:
-    plain = _request(recipe=_RECIPE, prompt=prompt, system_prompt=system_prompt, **kwargs)
-    if switch is None or not switch.send:
-        output, _trace = _generate(facade, plain)
-        return output, "fallback" if switch is not None and switch.fell_back else "unconstrained"
-    constrained = _request(
-        recipe=_RECIPE,
-        prompt=prompt,
-        system_prompt=system_prompt,
-        response_format=_RESPONSE_FORMAT,
-        **kwargs,
-    )
-    try:
-        output, trace = _generate(facade, constrained)
-    except _REJECTION_ERRORS as exc:
-        if not _is_response_format_rejection(exc):
-            raise
-        rejection = exc
-    else:
-        return output, switch.mode_for_reply(trace)
-    try:
-        output, _trace = _generate(facade, plain)
-    except Exception:
-        output = None
-    if output is None:  # Raised outside the handler so the original keeps its provider-error context.
-        raise rejection
-    switch.switch_off()
-    return output, "fallback"
 
 
 async def _call_async(
@@ -449,7 +403,7 @@ def _prepare_augmentation(
     allowed_entity_labels: list[str] | None,
     excluded_entity_labels: list[str],
 ) -> _PreparedAugmentation:
-    """Prepare the shared inputs for synchronous and asynchronous augmentation."""
+    """Prepare the inputs for one row's augmentation."""
     canonical_text = str(row.get(COL_TEXT, ""))
     return _PreparedAugmentation(
         prompt=_PROMPT_ENV.from_string(prompt_template).render(**row),
@@ -463,55 +417,6 @@ def _prepare_augmentation(
             allowed_labels=allowed_entity_labels,
             excluded_labels=excluded_entity_labels,
         ),
-    )
-
-
-def augment_row(
-    *,
-    row: dict[str, Any],
-    prompt_template: str,
-    model_alias: str,
-    facade: Any,
-    allowed_entity_labels: list[str] | None,
-    excluded_entity_labels: list[str],
-    system_prompt: str | None = None,
-    max_conversation_restarts: int = 0,
-    max_correction_steps: int = 0,
-    enabled: bool = True,
-    regex_constrained_entity_labels: list[str] | None = None,
-    response_format: _ResponseFormatSwitch | None = None,
-    max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
-) -> dict[str, Any]:
-    """Generate, ground, and directly admit one row's augmentation output."""
-    prepared = _prepare_augmentation(
-        row=row,
-        prompt_template=prompt_template,
-        allowed_entity_labels=allowed_entity_labels,
-        excluded_entity_labels=excluded_entity_labels,
-    )
-    if not enabled:
-        return _store_disabled_augmentation(row=row, prepared=prepared, model_alias=model_alias)
-    grounded_entities, detection_result, attempts, mode = _generate_and_ground(
-        facade=facade,
-        response_format=response_format,
-        prompt=prepared.prompt,
-        system_prompt=system_prompt,
-        canonical_text=prepared.canonical_text,
-        source_view=prepared.source_view,
-        model_alias=model_alias,
-        max_conversation_restarts=max_conversation_restarts,
-        max_correction_steps=max_correction_steps,
-        max_reply_chars=max_reply_chars,
-    )
-    return _store_augmentation_lifecycle(
-        row=row,
-        grounded_entities=grounded_entities,
-        detection_result=detection_result,
-        canonical_text=prepared.canonical_text,
-        policy=prepared.label_policy,
-        attempts=attempts,
-        regex_constrained_entity_labels=regex_constrained_entity_labels,
-        response_format_mode=mode,
     )
 
 
@@ -531,7 +436,7 @@ async def augment_row_async(
     response_format: _ResponseFormatSwitch | None = None,
     max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
 ) -> dict[str, Any]:
-    """Async equivalent of :func:`augment_row`."""
+    """Generate, ground, and directly admit one row's augmentation output."""
     prepared = _prepare_augmentation(
         row=row,
         prompt_template=prompt_template,
@@ -629,56 +534,6 @@ def _find_exact_occurrences(text: str, value: str) -> tuple[int, ...]:
             return tuple(starts)
         starts.append(start)
         cursor = start + 1
-
-
-def _generate_and_ground(
-    *,
-    facade: Any,
-    response_format: _ResponseFormatSwitch | None = None,
-    prompt: str,
-    system_prompt: str | None,
-    canonical_text: str,
-    source_view: SourceView,
-    model_alias: str,
-    max_conversation_restarts: int,
-    max_correction_steps: int,
-    max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
-) -> tuple[AugmentedEntitiesSchema, DetectionResult, AugmentationAttempts, ResponseFormatMode]:
-    repair_message = ""
-    attempts: list[AugmentationAttemptTrace] = []
-    grounded_attempts: list[_GroundedAugmentationItems] = []
-    mode: ResponseFormatMode = "unconstrained"
-    for attempt_index in range(_MAX_GROUNDING_ATTEMPTS):
-        output, attempt_mode = _call(
-            facade,
-            response_format,
-            prompt=prompt + repair_message,
-            system_prompt=system_prompt,
-            purpose=f"entity-augmentation-attempt-{attempt_index}",
-            max_conversation_restarts=max_conversation_restarts,
-            max_correction_steps=max_correction_steps,
-            max_reply_chars=max_reply_chars,
-        )
-        mode = max(mode, attempt_mode, key=_MODE_PRECEDENCE.__getitem__)
-        grounded = _ground_augmentation_items(canonical_text=canonical_text, source_view=source_view, output=output)
-        grounded_attempts.append(grounded)
-        attempts.append(
-            _trace_grounding_attempt(grounded=grounded, attempt_index=attempt_index, model_alias=model_alias)
-        )
-        if not grounded.failures:
-            break
-        if attempt_index + 1 < _MAX_GROUNDING_ATTEMPTS:
-            repair_message = _repair_message(output=output, failures=grounded.failures)
-    return (
-        *_combine_grounded_attempts(
-            grounded_attempts=grounded_attempts,
-            attempts=attempts,
-            canonical_text=canonical_text,
-            source_view=source_view,
-            model_alias=model_alias,
-        ),
-        mode,
-    )
 
 
 async def _generate_and_ground_async(

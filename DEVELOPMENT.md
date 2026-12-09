@@ -42,6 +42,11 @@ mise run deps:sync docs
 mise run deps:sync notebooks
 ```
 
+Optional engine dependencies (for example `gliner2` in the `notebooks` extra) are installed only by their profile. The
+default `dev` environment does not have them, so `mise run test` checks that the package and its default paths work
+without them. Run the tests that need one after `mise run deps:sync <profile>`. To add such a dependency, follow
+[Optional engine dependencies](STYLEGUIDE.md#optional-engine-dependencies).
+
 If you work from a fork, add the upstream remote:
 
 ```bash

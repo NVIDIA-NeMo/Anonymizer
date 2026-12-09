@@ -17,7 +17,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
-from anonymizer.engine.graph_core.kernel import register_kind
+from anonymizer.engine.graph_core.public_kernel import register_kind
 
 STAGE_DONE = register_kind("stage-done", lambda v: v is True)
 

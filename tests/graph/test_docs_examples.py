@@ -17,15 +17,15 @@ PAGES = sorted([DOCS / "graph-sdk.md", *(DOCS / "graph-sdk").glob("*.md")])
 FENCE = re.compile(r"^```(\w*)\n(.*?)^```\n", re.S | re.M)
 # Blank lines, optionally around one lead-in line such as "It prints:", between a block and its shown output.
 LEAD_IN = re.compile(r"\n*(?:[^\n`][^\n]*:\n\n*)?")
-# Every function a page passes to Operation must accept keyword arguments named after its input ports.
+# Every function a page passes to Operation must accept keyword arguments named after its inputs.
 PRELUDE = """\
 import inspect
 from anonymizer.graph import Operation
 _post_init = Operation.__post_init__
-def _check_ports(self):
+def _check_inputs(self):
     _post_init(self)
     inspect.signature(self.fn).bind(**dict.fromkeys(self.inputs))
-Operation.__post_init__ = _check_ports
+Operation.__post_init__ = _check_inputs
 """
 
 

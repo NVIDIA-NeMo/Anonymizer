@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Covering verifiers decide qualification; phase-scoped bodies feed verifiers through their own ports.
+"""Covering verifiers decide qualification; phase-scoped bodies feed verifiers through their own outputs.
 
 Only a verifier whose subject derives from the final text covers a target; evaluation judges report
 per-row verdicts without qualifying anything.
@@ -30,7 +30,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import Reason, prepare
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.interface.anonymizer import COVERAGE_METRICS, REWRITE_METRICS, _evaluate_on_graph, _Judge
 from tests.graph.helpers import graph, rejected, run
@@ -53,21 +53,21 @@ def _verifier(name: str, verdicts: dict[str, bool | None], reason: str) -> Opera
     return Operation.verifier(name, check, checks=(name,), subject=("text",))
 
 
-def _body(name: str, port: str, tag: str) -> Operation:
+def _body(name: str, output: str, tag: str) -> Operation:
     def rows(target: tuple) -> list[dict[str, str]]:
         return [{"v": f"{tag}-{i}"} for i, _ in enumerate(target)]
 
-    return Operation.per_invocation(name, rows, {"target": DATUM}, {port: METRICS}, Requests.opaque())
+    return Operation.per_invocation(name, rows, {"target": DATUM}, {output: METRICS}, Requests.opaque())
 
 
-def _reader(name: str, port: str, seen: list[str]) -> Operation:
-    """A non-covering verifier reading ``port``; the callable's parameter is named after the port it binds."""
+def _reader(name: str, input_name: str, seen: list[str]) -> Operation:
+    """A non-covering verifier reading ``input_name``; the callable's parameter is named after the input it binds."""
 
-    def check(assess: Assessor, **ports: Any) -> Assessment:
-        seen.append(ports[port]["v"])
+    def check(assess: Assessor, **inputs: Any) -> Assessment:
+        seen.append(inputs[input_name]["v"])
         return assess(True)
 
-    return Operation.verifier(name, check, {port: METRICS, "assess": ASSESSOR})
+    return Operation.verifier(name, check, {input_name: METRICS, "assess": ASSESSOR})
 
 
 def _keep(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
@@ -135,7 +135,7 @@ def test_undeclared_required_check_is_rejected_before_any_callback() -> None:
     assert calls == []
 
 
-def test_bodies_feed_verifiers_through_their_own_ports() -> None:
+def test_bodies_feed_verifiers_through_their_own_outputs() -> None:
     g, _ = graph(*TEXTS)
     own: list[str] = []
     own_second: list[str] = []
@@ -157,7 +157,7 @@ def test_bodies_feed_verifiers_through_their_own_ports() -> None:
     )
     assert own == ["one-0", "one-1", "one-2"]
     assert own_second == ["two-0", "two-1", "two-2"]
-    # a shared port name feeds the last body
+    # a shared output name feeds the last body
     assert shared == ["two-0", "two-1", "two-2"]
     assert shared_second == ["two-0", "two-1", "two-2"]
 
@@ -192,8 +192,8 @@ def test_non_covering_verdicts_never_change_qualification() -> None:
     )
     _, _, r = _evaluate_on_graph(frame, "t", [wide])
 
-    def verdicts(port: int) -> list[tuple[bool | None, str]]:
-        out = [r.state.rows[i].outputs[port]["assessment"] for i in range(3)]
+    def verdicts(index: int) -> list[tuple[bool | None, str]]:
+        out = [r.state.rows[i].outputs[index]["assessment"] for i in range(3)]
         return [(x.satisfied, x.reason) for x in out]
 
     assert [r.outcome(t).qualification for t in r.targets] == ["not_assessed"] * 3

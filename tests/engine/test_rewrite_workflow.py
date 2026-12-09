@@ -54,9 +54,11 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
-from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
+from anonymizer.engine.graph_core.kernel import run_in_frame
+from anonymizer.engine.graph_core.public_kernel import CancelToken
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.engine.prompt_utils import jinja_literal
 from anonymizer.engine.replace.llm_replace_workflow import _fold_replacement_maps
@@ -1891,7 +1893,7 @@ def test_run_reports_each_rows_protection_outcome(tmp_path: Path) -> None:
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,
-        EntityDetectionResult(
+        DetectionFrame(
             dataframe=frame.assign(**{RECORD_ID_COLUMN: ["clean", "leaky"], COL_ENTITIES_BY_VALUE: [entities] * 2}),
             failed_records=[],
             source_positions=(0, 1),
@@ -1945,7 +1947,7 @@ def _run_result(
         columns[COL_FINAL_ENTITIES] = [{"entities": spans}]
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
-        frame, EntityDetectionResult(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
+        frame, DetectionFrame(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
     )
     csv_path = tmp_path / "input.csv"
     pd.DataFrame({"text": [text]}).to_csv(csv_path, index=False)
@@ -2071,7 +2073,7 @@ def _combined_run_result(text: str, tmp_path: Path, replacement_map: dict = _PLA
     }
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
-        frame, EntityDetectionResult(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
+        frame, DetectionFrame(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
     )
     csv_path = tmp_path / "input.csv"
     pd.DataFrame({"text": [source]}).to_csv(csv_path, index=False)
@@ -2573,11 +2575,38 @@ def test_row_without_a_disposition_response_is_kept_without_text_and_flagged(
     assert outcome.qualification == "not_met"
     assert not outcome.available
     assert not outcome.protected
-    assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [("raised", "", "")]
+    assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [("disposition_unavailable", "", "")]
     assert [record.getMessage() for record in caplog.records if record.name == "anonymizer.rewrite.responses"] == [
         "Rows kept without a usable model response after their retries, by step: sensitivity disposition=1. "
         "If most rows are listed, check that step's model."
     ]
+
+
+class _NoRepairResponseAdapter(_ScriptedAdapter):
+    """The repair response never parsed: the repaired row has no next text."""
+
+    def run_workflow(self, seed: pd.DataFrame, *, workflow_name: str, **kwargs: object) -> WorkflowRunResult:
+        result = super().run_workflow(seed, workflow_name=workflow_name, **kwargs)
+        if workflow_name.startswith("rewrite-repair-"):
+            result.dataframe[COL_REWRITTEN_TEXT_NEXT] = None
+        return result
+
+
+@pytest.mark.parametrize(
+    ("adapter", "reason"),
+    [
+        (_NoDispositionResponseAdapter({"rec": 0}), "disposition_unavailable"),
+        (_NoRewriteResponseAdapter({"rec": 0}), "rewrite_unavailable"),
+        (_NoRepairResponseAdapter({"rec": 1}), "repair_unavailable"),
+    ],
+    ids=["disposition", "rewrite", "repair"],
+)
+def test_a_kept_row_without_text_names_its_failed_step(adapter: _ScriptedAdapter, reason: str, tmp_path: Path) -> None:
+    result = _run_one(adapter, tmp_path)
+    assert result.failed_records == []
+    outcome = result.outcome(0)
+    assert (outcome.terminal, outcome.reason, outcome.qualification) == ("failed", reason, "not_met")
+    assert [(r.code, r.check, r.cause) for r in outcome.reasons] == [(reason, "", "")]
 
 
 @pytest.mark.parametrize("combined", [False, True], ids=["staged", "combined"])

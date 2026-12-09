@@ -9,7 +9,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-import pandas as pd
 from data_designer.config import SkipConfig, custom_column_generator
 from data_designer.config.column_configs import CustomColumnConfig, LLMStructuredColumnConfig
 from data_designer.config.column_types import ColumnConfigT
@@ -43,7 +42,6 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
 from anonymizer.engine.ndd.model_response import step_names
@@ -67,18 +65,12 @@ from anonymizer.engine.rewrite.rewrite_generation import (
     RewriteGenerationWorkflow,
 )
 from anonymizer.engine.rewrite.rewrite_workflow import (
-    RewriteResult,
     RewriteWorkflow,
-    _apply_passthrough_defaults,
     _join_new_columns,
-    _rewrite_lowered,
     _Rows,
-    _split_rewrite_rows,
 )
 from anonymizer.engine.rewrite.sensitivity_disposition import SensitivityDispositionWorkflow
-from anonymizer.engine.row_partitioning import ROW_ORDER_COL, merge_and_reorder
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntityReplacementMapSchema
-from anonymizer.measurement import stage_timer
 
 logger = logging.getLogger("anonymizer.rewrite.combined_workflow")
 
@@ -415,6 +407,8 @@ def _finalization_column(states: list[EvaluationState]) -> CustomColumnConfig:
 class CombinedRewriteWorkflow(RewriteWorkflow):
     """Proof-of-concept rewrite workflow executed as one DataDesigner graph."""
 
+    _stage = "CombinedRewriteWorkflow.run"
+
     def __init__(self, adapter: NddAdapter) -> None:
         super().__init__(adapter)
 
@@ -508,62 +502,6 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
             repair_states=repair_states,
             internal_columns=list(dict.fromkeys(internal_columns)),
         )
-
-    def run(
-        self,
-        dataframe: pd.DataFrame,
-        *,
-        model_configs: list[ModelConfig],
-        selected_models: RewriteModelSelection,
-        replace_model_selection: ReplaceModelSelection,
-        privacy_goal: PrivacyGoal,
-        evaluation: EvaluationCriteria,
-        data_summary: str | None = None,
-        preview_num_records: int | None = None,
-        strict_entity_protection: bool = False,
-        instructions: str | None = None,
-    ) -> RewriteResult:
-        with stage_timer("CombinedRewriteWorkflow.run", input_row_count=len(dataframe)) as measurement:
-            entity_rows, passthrough_rows = _split_rewrite_rows(dataframe)
-            measurement.update(
-                entity_row_count=len(entity_rows),
-                passthrough_row_count=len(passthrough_rows),
-            )
-            if entity_rows.empty:
-                _apply_passthrough_defaults(passthrough_rows)
-                result = RewriteResult(
-                    dataframe=merge_and_reorder(passthrough_rows),
-                    failed_records=[],
-                    source_positions=tuple(sorted(passthrough_rows[ROW_ORDER_COL])),
-                )
-                measurement.update(output_row_count=len(result.dataframe), failed_record_count=0)
-                return result
-
-            rows = _Rows(entity_rows)
-            produce = self._produce(
-                rows,
-                model_configs=model_configs,
-                selected_models=selected_models,
-                replace_model_selection=replace_model_selection,
-                privacy_goal=privacy_goal,
-                evaluation=evaluation,
-                data_summary=data_summary,
-                preview_num_records=preview_num_records,
-                strict_entity_protection=strict_entity_protection,
-                instructions=instructions,
-            )
-            result = _rewrite_lowered(entity_rows, passthrough_rows, rows, produce, evaluation)
-            measurement.update(
-                output_row_count=len(result.dataframe),
-                failed_record_count=len(result.failed_records),
-            )
-            return result
-
-    def run_with_detection(
-        self, dataframe: pd.DataFrame, *, detect: Callable[[pd.DataFrame], EntityDetectionResult], **options: Any
-    ) -> RewriteResult:
-        """``RewriteWorkflow.run_with_detection`` with the combined graph; ``options`` are ``run``'s keywords."""
-        return self._run_detected(dataframe, detect, "CombinedRewriteWorkflow.run", options)
 
     def _produce(
         self,

@@ -17,7 +17,7 @@ from anonymizer.engine.graph_core.authoring import (
     Operation,
     ProtectionGraph,
 )
-from anonymizer.engine.graph_core.kernel import GraphRejection
+from anonymizer.engine.graph_core.public_kernel import GraphRejection
 from tests.graph.helpers import Recorder, run
 
 TEXT = "Alice met Bob."

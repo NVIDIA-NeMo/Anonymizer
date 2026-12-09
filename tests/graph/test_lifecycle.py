@@ -23,7 +23,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import prepare, protect
-from anonymizer.engine.graph_core.kernel import CancelToken, GraphRejection
+from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection
 from tests.graph.helpers import NAME, graph, run
 
 VAR: contextvars.ContextVar[str] = contextvars.ContextVar("lifecycle", default="unset")

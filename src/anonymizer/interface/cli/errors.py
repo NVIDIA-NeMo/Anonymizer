@@ -25,7 +25,7 @@ from cyclopts.exceptions import (
 from pydantic import ValidationError
 from rich.text import Text
 
-from anonymizer.engine.graph_core.kernel import GraphRejection
+from anonymizer.engine.graph_core.public_kernel import GraphRejection
 from anonymizer.interface.cli.params import EXIT_INPUT, EXIT_USAGE
 from anonymizer.interface.errors import AnonymizerIOError, InvalidConfigError, InvalidInputError
 

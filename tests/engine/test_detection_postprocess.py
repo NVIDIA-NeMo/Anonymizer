@@ -13,7 +13,6 @@ from anonymizer.engine.detection.postprocess import (
     build_tagged_text,
     build_validation_candidates,
     get_tag_notation,
-    group_entities_by_value,
     group_overlapping_spans,
 )
 from anonymizer.engine.spans import Span
@@ -167,31 +166,6 @@ def test_get_tag_notation_returns_xml_for_plain_text() -> None:
 
 def test_get_tag_notation_avoids_xml_for_html_text() -> None:
     assert get_tag_notation("<p>Hello <b>world</b></p>") != "xml"
-
-
-def test_group_entities_by_value_groups_labels() -> None:
-    entities = [
-        EntitySpan("a", "Alice", "first_name", 0, 5, 1.0, "detector"),
-        EntitySpan("b", "Alice", "user_name", 20, 25, 1.0, "detector"),
-    ]
-    grouped = group_entities_by_value(entities=entities)
-    assert len(grouped) == 1
-    assert grouped[0]["value"] == "Alice"
-    assert set(grouped[0]["labels"]) == {"first_name", "user_name"}
-
-
-def test_group_entities_by_value_sorts_by_value() -> None:
-    entities = [
-        EntitySpan("b", "Zara", "first_name", 0, 4, 1.0, "detector"),
-        EntitySpan("a", "Alice", "first_name", 10, 15, 1.0, "detector"),
-    ]
-    grouped = group_entities_by_value(entities=entities)
-    assert grouped[0]["value"] == "Alice"
-    assert grouped[1]["value"] == "Zara"
-
-
-def test_group_entities_by_value_empty() -> None:
-    assert group_entities_by_value(entities=[]) == []
 
 
 def test_tagged_text_drops_a_tag_past_the_end() -> None:

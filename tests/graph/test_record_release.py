@@ -21,7 +21,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
-from anonymizer.engine.graph_core.kernel import GraphRejection
+from anonymizer.engine.graph_core.public_kernel import GraphRejection
 
 # A target whose text contains "bad" is not met; every other target is met.
 CHECK = Operation.verifier(

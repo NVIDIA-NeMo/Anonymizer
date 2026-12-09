@@ -32,12 +32,13 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import (
+    DetectionFrame,
     _build_entities_by_value,
+    render_detector_result,
+    validate_detector_result,
 )
-from anonymizer.engine.detection.result import render_detector_result, validate_detector_result
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import load_default_model_selection
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
@@ -47,6 +48,7 @@ from anonymizer.engine.schemas import LatentEntitySchema
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from tests.detector_results import builtin_stub
+from tests.parity.harness import RECORDS, Case, scripted
 
 TEXTS = {"a": "Alice lives in Paris.", "b": "Bob met Alice."}
 DATA = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in TEXTS.items()])
@@ -74,11 +76,11 @@ class _SpansOnly:
         return _result(dataframe)
 
 
-def _frame_of(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _frame_of(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     out = frame.copy()
     out[COL_FINAL_ENTITIES] = [{"entities": []} for _ in range(len(out))]
     out[COL_ENTITIES_BY_VALUE] = [{"entities_by_value": []} for _ in range(len(out))]
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 class _Subclass(EntityDetectionWorkflow):
@@ -104,14 +106,23 @@ def test_an_explicitly_passed_built_in_workflow_returns_its_frame() -> None:
     assert list(result.dataframe["text_replaced"]) == list(TEXTS.values())
 
 
-def test_a_built_in_workflow_returning_something_else_is_a_workflow_error_not_a_detector_error() -> None:
-    """Only a wiring fault can make the built-in class return anything but its frame: no user detector is at fault."""
-    with patch.object(NddAdapter, "run_workflow", side_effect=AssertionError("no model call")):
-        with pytest.raises(AnonymizerWorkflowError, match="EntityDetectionWorkflow.run returned DataFrame") as raised:
-            Anonymizer(detection_workflow=builtin_stub(lambda frame, **_: frame)).run(
-                config=AnonymizerConfig(replace=Redact()), data=DATA
-            )
-    assert not isinstance(raised.value, InvalidDetectorResultError)
+def test_a_built_in_subclass_that_inherits_run_completes() -> None:
+    """A subclass of the built-in workflow that changes nothing inherits ``run``, which returns the result every
+    detector returns: with the models scripted, it releases what the built-in class itself releases."""
+
+    class Sub(EntityDetectionWorkflow):
+        pass
+
+    data = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in RECORDS])
+    with scripted(Case("subclass", lambda: AnonymizerConfig(replace=Redact()))):
+        base = Anonymizer()
+        expected = base.run(config=AnonymizerConfig(replace=Redact()), data=data)
+        result = Anonymizer(detection_workflow=Sub(adapter=base._adapter)).run(
+            config=AnonymizerConfig(replace=Redact()), data=data
+        )
+    assert result.failed_records == expected.failed_records
+    assert list(result.dataframe["text_replaced"]) == list(expected.dataframe["text_replaced"])
+    assert list(result.dataframe["text_replaced"]) != list(result.dataframe["text"])
 
 
 @pytest.mark.parametrize("make", [_Subclass, _spec_mock], ids=["subclass", "spec-mock"])
@@ -209,6 +220,33 @@ def test_the_rendered_frame_has_every_column_later_steps_read() -> None:
     assert cells[COL_FINAL_ENTITIES]["entities"][0]["value"] == "Alice"
 
 
+def test_the_rendered_frame_writes_entities_and_by_value_as_the_built_in_does() -> None:
+    """Every detector's frame has the built-in's shape: each entity carries ``id`` ("{label}_{start}_{end}") first,
+    the by-value view is sorted by value with sorted labels, and the detection columns follow the built-in's order."""
+    text = TEXTS["a"]
+    row = DetectorRow(
+        "a",
+        spans=(_span(text, "Paris", "city"), _span(text, "Alice", "first_name")),
+        extra_values=(("Alice", "alias"),),
+    )
+    frame = render_detector_result(_source(), DetectorResult(rows=(row,), failed=(FailedRecord("b", "detect", "x"),)))
+    cells = frame.dataframe.iloc[0]
+    assert [list(e)[0] for e in cells[COL_FINAL_ENTITIES]["entities"]] == ["id", "id"]
+    assert [e["id"] for e in cells[COL_FINAL_ENTITIES]["entities"]] == ["city_15_20", "first_name_0_5"]
+    assert cells[COL_ENTITIES_BY_VALUE]["entities_by_value"] == [
+        {"value": "Alice", "labels": ["alias", "first_name"]},
+        {"value": "Paris", "labels": ["city"]},
+    ]
+    detection = [c for c in frame.dataframe.columns if c not in _source().columns]
+    assert detection == [
+        COL_TAG_NOTATION,
+        COL_TAGGED_TEXT,
+        COL_LATENT_ENTITIES,
+        COL_FINAL_ENTITIES,
+        COL_ENTITIES_BY_VALUE,
+    ]
+
+
 # --- a spans-only custom detector through Substitute and both Rewrite routes ------------------------------------------
 
 
@@ -222,7 +260,7 @@ def test_a_spans_only_detector_runs_through_substitute() -> None:
         ]
         return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
 
-    anonymizer = Anonymizer(detection_workflow=_SpansOnly())  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=_SpansOnly())
     with patch.object(NddAdapter, "run_workflow", run_workflow):
         result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=DATA)
     assert result.failed_records == []
@@ -248,7 +286,7 @@ def test_a_spans_only_detector_gives_rewrite_the_columns_it_reads(combined: bool
         return runner
 
     anonymizer = Anonymizer(
-        detection_workflow=_SpansOnly(),  # ty: ignore[invalid-argument-type]
+        detection_workflow=_SpansOnly(),
         rewrite_runner=capture(RewriteWorkflow(Mock())),
         combined_rewrite_runner=capture(CombinedRewriteWorkflow(Mock())),
     )
@@ -267,7 +305,7 @@ def test_a_spans_only_detector_gives_rewrite_the_columns_it_reads(combined: bool
 
 def test_the_detection_log_line_counts_a_custom_detectors_spans(caplog: pytest.LogCaptureFixture) -> None:
     """It counted ``_detected_entities`` only, so a custom detector always logged 0 entities."""
-    anonymizer = Anonymizer(detection_workflow=_SpansOnly())  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=_SpansOnly())
     with caplog.at_level(logging.INFO, logger="anonymizer"):
         anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=DATA)
     assert "Detection complete — 3 entities found across 2 records" in caplog.text
@@ -289,7 +327,7 @@ def test_a_record_left_out_of_a_reordered_partial_result_fails_once_as_dropped_o
 
             return produce
 
-    anonymizer = Anonymizer(detection_workflow=Partial(), rewrite_runner=Stub(Mock()))  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=Partial(), rewrite_runner=Stub(Mock()))
     config = AnonymizerConfig(replace=Redact()) if mode == "replace" else AnonymizerConfig(rewrite=Rewrite())
     result = anonymizer.run(config=config, data=data)
     assert result.failed_records == [FailedRecord("B", "detect", "dropped_output")]
@@ -299,7 +337,7 @@ def test_a_record_left_out_of_a_reordered_partial_result_fails_once_as_dropped_o
 # --- identity: every row and failure carries its input record id ---------------------------------------------------
 
 
-def _frame_without_ids(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _frame_without_ids(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     return _frame_of(frame.drop(columns=[RECORD_ID_COLUMN]))
 
 
@@ -321,7 +359,7 @@ def test_a_built_in_frame_without_ids_gets_the_input_id_at_each_placed_row(mode:
 
 
 def test_a_built_in_frame_whose_ids_disagree_with_its_positions_raises() -> None:
-    def swapped(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+    def swapped(frame: pd.DataFrame, **_: object) -> DetectionFrame:
         result = _frame_of(frame)
         result.dataframe[RECORD_ID_COLUMN] = list(reversed(list(frame[RECORD_ID_COLUMN])))
         return result
@@ -343,7 +381,7 @@ def test_the_substitute_map_step_needs_the_record_id_column() -> None:
 # --- values: a built-in detector's missed repeat in Replace -------------------------------------------------------
 
 
-def _builtin_first_only(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _builtin_first_only(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     """The built-in detector spanning only the first occurrence of "Bob" and "Alice"."""
     out = frame.copy()
     entities = []
@@ -358,7 +396,7 @@ def _builtin_first_only(frame: pd.DataFrame, **_: object) -> EntityDetectionResu
         entities.append({"entities": spans})
     out[COL_FINAL_ENTITIES] = entities
     out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 REPEATS = TextRecordsInput(records=[TextRecord(id="r", text="Bob met Alice, then Bob and Alice left.")])
@@ -393,8 +431,8 @@ def test_a_built_in_substitute_run_replaces_every_repeat_with_one_map_entry() ->
 
 
 def test_the_built_in_rewrite_view_is_the_view_of_its_final_entities() -> None:
-    """Rewrite releases a missed repeat to the rewriter as before, and the view it reads is exactly the view
-    derived from the row's final entities."""
+    """The built-in detector spans a missed repeat in Rewrite too, and the view the rewriter reads is exactly the
+    view derived from the row's final entities."""
     seen: list[pd.DataFrame] = []
 
     class Stub(RewriteWorkflow):
@@ -409,7 +447,7 @@ def test_the_built_in_rewrite_view_is_the_view_of_its_final_entities() -> None:
     anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=REPEATS)
     row = seen[0].iloc[0]
     assert row[COL_ENTITIES_BY_VALUE] == _build_entities_by_value(row[COL_FINAL_ENTITIES])
-    assert all(e.get("source") != "repeat" for e in row[COL_FINAL_ENTITIES]["entities"])
+    assert any(e.get("source") == "repeat" for e in row[COL_FINAL_ENTITIES]["entities"])
 
 
 def test_a_malformed_span_raises_before_any_model_call() -> None:
@@ -423,16 +461,14 @@ def test_a_malformed_span_raises_before_any_model_call() -> None:
     adapter_calls: list[str] = []
     with patch.object(NddAdapter, "run_workflow", lambda *a, **k: adapter_calls.append("x")):
         with pytest.raises(InvalidDetectorResultError, match="malformed span"):
-            Anonymizer(detection_workflow=Malformed()).run(  # ty: ignore[invalid-argument-type]
-                config=AnonymizerConfig(rewrite=Rewrite()), data=DATA
-            )
+            Anonymizer(detection_workflow=Malformed()).run(config=AnonymizerConfig(rewrite=Rewrite()), data=DATA)
     assert adapter_calls == []
 
 
 def _builtin_spans(*spans: tuple[str, str, int]) -> Any:
     """A built-in detector returning ``(value, label, nth occurrence)`` spans for every row."""
 
-    def run(frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+    def run(frame: pd.DataFrame, **_: object) -> DetectionFrame:
         out = frame.copy()
         entities = []
         for text in out[COL_TEXT]:
@@ -448,7 +484,7 @@ def _builtin_spans(*spans: tuple[str, str, int]) -> Any:
             entities.append({"entities": found})
         out[COL_FINAL_ENTITIES] = entities
         out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
-        return EntityDetectionResult(out, [], tuple(range(len(out))))
+        return DetectionFrame(out, [], tuple(range(len(out))))
 
     return builtin_stub(run)
 
@@ -458,7 +494,7 @@ def test_a_built_in_repeat_that_crosses_a_kept_span_fails_the_row() -> None:
     row with ``unspanned_value`` rather than release it."""
     data = TextRecordsInput(records=[TextRecord(id="r", text="New York University is in New York.")])
     detector = _builtin_spans(("York University", "organization", 0), ("New York", "city", 0))
-    detector.run.side_effect = _shift_new_york(detector.run.side_effect)
+    detector.detect_frame.side_effect = _shift_new_york(detector.detect_frame.side_effect)
     result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
     assert result.failed_records == [FailedRecord("r", "detect", "unspanned_value")]
     assert type(result.failed_records[0].reason) is str  # a plain string, not an enum member
@@ -468,7 +504,7 @@ def test_a_built_in_repeat_that_crosses_a_kept_span_fails_the_row() -> None:
 def _shift_new_york(run: Any) -> Any:
     """Move the "New York" span to the second occurrence (the first is inside "New York University")."""
 
-    def shifted(frame: pd.DataFrame, **kwargs: object) -> EntityDetectionResult:
+    def shifted(frame: pd.DataFrame, **kwargs: object) -> DetectionFrame:
         result = run(frame, **kwargs)
         for cell in result.dataframe[COL_FINAL_ENTITIES]:
             for entity in cell["entities"]:
@@ -604,7 +640,7 @@ _DETECT_LOST = {
 @pytest.mark.parametrize("mutate", ["sort", "drop", "duplicate"])
 def test_a_detector_that_changes_its_frame_cannot_move_results_between_records(mutate: str) -> None:
     data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
-    result = Anonymizer(detection_workflow=_MutatingDetector(mutate)).run(  # ty: ignore[invalid-argument-type]
+    result = Anonymizer(detection_workflow=_MutatingDetector(mutate)).run(
         config=AnonymizerConfig(replace=Redact()), data=data
     )
     released = dict(zip(result.dataframe["id"], result.dataframe["text_replaced"]))
@@ -626,7 +662,7 @@ def test_a_detector_that_reorders_its_frame_gives_rewrite_each_records_own_entit
             return produce
 
     data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
-    anonymizer = Anonymizer(detection_workflow=_MutatingDetector("sort"), rewrite_runner=Stub(Mock()))  # ty: ignore[invalid-argument-type]
+    anonymizer = Anonymizer(detection_workflow=_MutatingDetector("sort"), rewrite_runner=Stub(Mock()))
     result = anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=data)
     assert result.failed_records == []
     entities = {
@@ -665,7 +701,7 @@ def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(
 
     data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
     anonymizer = Anonymizer(
-        detection_workflow=Detector(),  # ty: ignore[invalid-argument-type]
+        detection_workflow=Detector(),
         replace_runner=ReplacementWorkflow(llm_workflow=Maps()),
     )
     config = AnonymizerConfig(replace=Substitute())
@@ -707,11 +743,39 @@ def test_a_runner_that_drops_a_row_in_place_fails_that_record(mode: str) -> None
     data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
     detector = _MutatingDetector("none")
     if mode == "replace":
-        anonymizer = Anonymizer(detection_workflow=detector, replace_runner=DroppingReplace())  # ty: ignore[invalid-argument-type]
+        anonymizer = Anonymizer(detection_workflow=detector, replace_runner=DroppingReplace())
         config = AnonymizerConfig(replace=Redact())
     else:
-        anonymizer = Anonymizer(detection_workflow=detector, rewrite_runner=_DroppingRewrite(Mock()))  # ty: ignore[invalid-argument-type]
+        anonymizer = Anonymizer(detection_workflow=detector, rewrite_runner=_DroppingRewrite(Mock()))
         config = AnonymizerConfig(rewrite=Rewrite())
     result = anonymizer.run(config=config, data=data)
     assert _failures(result) == {("private", mode, "unplaced_output")}
     assert result.dataframe["id"].tolist() == ["public"]
+
+
+def test_detector_result_constructor_takes_only_rows_and_failed() -> None:
+    import inspect
+
+    assert list(inspect.signature(DetectorResult).parameters) == ["rows", "failed"]
+
+
+def test_a_detected_span_converts_to_its_entity_and_standoff() -> None:
+    span = DetectedSpan(0, 5, "first_name", "Alice", score=0.5, source="custom")
+    assert span._to_entity() == {
+        "id": "first_name_0_5",
+        "value": "Alice",
+        "label": "first_name",
+        "start_position": 0,
+        "end_position": 5,
+        "score": 0.5,
+        "source": "custom",
+    }
+    standoff = span._to_standoff("e0")
+    assert (standoff.entity_id, standoff.value, standoff.label, standoff.start_position, standoff.end_position) == (
+        "e0",
+        "Alice",
+        "first_name",
+        0,
+        5,
+    )
+    assert (standoff.score, standoff.source) == (0.5, "custom")

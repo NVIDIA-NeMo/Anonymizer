@@ -18,7 +18,7 @@ from anonymizer.engine.graph_core.authoring import (
     Operation,
     ProtectionGraph,
 )
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from tests.graph.helpers import run
 
 PERSONA = register_kind("sp28-persona", lambda v: isinstance(v, dict) and "role" in v, lambda v: len(repr(v)))
@@ -154,7 +154,7 @@ def test_kind_mismatch_is_rejected_before_retrieval() -> None:
     calls: list[str] = []
     with pytest.raises(GraphRejection) as info:
         _bind(PERSONA, [{"role": "nurse"}], calls, [], consumer="context")
-    assert info.value.code == "port_kind_mismatch"
+    assert info.value.code == "input_kind_mismatch"
     assert not calls
 
 

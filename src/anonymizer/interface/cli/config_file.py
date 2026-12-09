@@ -36,11 +36,11 @@ def _given(model: BaseModel | None) -> dict[str, Any]:
     """The fields the user set on the command line (or through the environment), nested models included. cyclopts
     builds each model from only the tokens it was given, so ``model_fields_set`` holds exactly those fields and a
     flag's default never stands in for a value from the config file."""
-    # An after-validator that fills a field also adds it to ``model_fields_set``: Rewrite fills ``privacy_goal``
-    # with ``PrivacyGoal()``. That nested model has no fields set, so it contributes an empty mapping, which the
-    # merge lays over the file's ``privacy_goal`` mapping without changing it; a file value that is not a mapping is
-    # refused by ``_check_file_fields`` before the merge could replace it. A validator that filled a plain value would
-    # replace the file's value; none does today (pinned by a test).
+    # A default (Rewrite's ``privacy_goal`` default factory) is not in ``model_fields_set``. A value given as None
+    # is, because Rewrite's before-validator turns it into ``PrivacyGoal()``; that nested model has no fields set, so
+    # it contributes an empty mapping, which the merge lays over the file's ``privacy_goal`` mapping without changing
+    # it; a file value that is not a mapping is refused by ``_check_file_fields`` before the merge could replace it. A
+    # validator that filled a plain value would replace the file's value; none does today (pinned by a test).
     # cyclopts parses the flags into partial models, and this recovers what was given. If pydantic-settings also read
     # the command line, as one more source over the file, the partial flag models and this function would go.
     if model is None:
@@ -76,11 +76,9 @@ def _drop_replaced(file: dict[str, Any], given: dict[str, Any], model: type[Base
 
 def _check_file_fields(path: Path, data: dict[str, Any], model: type[BaseModel], where: str) -> None:
     """Refuse a key the target model does not have, and a value that is not a mapping where a model is expected,
-    recursing into model-typed fields. The SDK models still ignore unknown keys; a file is checked here so that a
-    misspelt setting is not silently dropped. A model-typed value is checked before the merge because a flag for the
-    model, or the empty mapping ``_given`` reports for a model a validator filled, would replace it unseen."""
-    # extra="forbid" on the settings model reaches only its top-level keys. If the SDK models forbade unknown keys
-    # themselves, validation would refuse them at every depth and this walk would go.
+    recursing into model-typed fields. The SDK models forbid unknown keys too, but checking the file here names the
+    file and the key before the flags are merged in. A model-typed value is checked before the merge because a flag for
+    the model, or the empty mapping ``_given`` reports for a model a validator filled, would replace it unseen."""
     for key, value in data.items():
         info = model.model_fields.get(str(key))
         if info is None:

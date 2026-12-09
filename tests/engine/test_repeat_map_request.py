@@ -18,11 +18,8 @@ import pandas as pd
 from anonymizer.config.anonymizer_config import AnonymizerConfig, TextRecord, TextRecordsInput
 from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.schemas import EntitiesByValueSchema
 from anonymizer.interface.anonymizer import Anonymizer
@@ -31,7 +28,7 @@ WIDE, SHORT = "credit card ending in 1065", "1065"
 TEXT = f"Paid with your {WIDE}. Receipt: refund to {WIDE} today."
 
 
-def _detect(self: object, frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _detect(self: object, frame: pd.DataFrame, **_: object) -> DetectionFrame:
     first = TEXT.index(WIDE)
     short = TEXT.rindex(SHORT)
     spans = [
@@ -41,7 +38,7 @@ def _detect(self: object, frame: pd.DataFrame, **_: object) -> EntityDetectionRe
     out = frame.copy()
     out[COL_FINAL_ENTITIES] = [{"entities": spans}] * len(out)
     out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value({"entities": spans})] * len(out)
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 def _map_model(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
@@ -66,7 +63,10 @@ def _map_model(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResul
 def test_a_repeat_span_that_absorbs_a_kept_span_keeps_its_value_in_the_map_request() -> None:
     data = TextRecordsInput(records=[TextRecord(id="r", text=TEXT)])
     # The default built-in detector, with its run scripted (an explicit detector was "custom" on older trees).
-    with patch.object(NddAdapter, "run_workflow", _map_model), patch.object(EntityDetectionWorkflow, "run", _detect):
+    with (
+        patch.object(NddAdapter, "run_workflow", _map_model),
+        patch.object(EntityDetectionWorkflow, "detect_frame", _detect),
+    ):
         result = Anonymizer().run(config=AnonymizerConfig(replace=Substitute()), data=data)
     assert result.failed_records == []
     released = result.dataframe["text_replaced"].iloc[0]
@@ -74,7 +74,7 @@ def test_a_repeat_span_that_absorbs_a_kept_span_keeps_its_value_in_the_map_reque
     assert released.count("credit card ending in 4492") == 2
 
 
-def _detect_nested(self: object, frame: pd.DataFrame, **_: object) -> EntityDetectionResult:
+def _detect_nested(self: object, frame: pd.DataFrame, **_: object) -> DetectionFrame:
     """The phrase spanned only at its second occurrence, with "1065" nested inside it (the detector's own collapse
     drops it, so it is never kept); the first phrase is a missed repeat."""
     second = TEXT.rindex(WIDE)
@@ -86,7 +86,7 @@ def _detect_nested(self: object, frame: pd.DataFrame, **_: object) -> EntityDete
     out = frame.copy()
     out[COL_FINAL_ENTITIES] = [{"entities": spans}] * len(out)
     out[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value({"entities": spans})] * len(out)
-    return EntityDetectionResult(out, [], tuple(range(len(out))))
+    return DetectionFrame(out, [], tuple(range(len(out))))
 
 
 def test_a_nested_value_seen_only_inside_a_missed_repeat_stays_in_the_map_request() -> None:
@@ -95,7 +95,7 @@ def test_a_nested_value_seen_only_inside_a_missed_repeat_stays_in_the_map_reques
     data = TextRecordsInput(records=[TextRecord(id="r", text=TEXT)])
     with (
         patch.object(NddAdapter, "run_workflow", _map_model),
-        patch.object(EntityDetectionWorkflow, "run", _detect_nested),
+        patch.object(EntityDetectionWorkflow, "detect_frame", _detect_nested),
     ):
         result = Anonymizer().run(config=AnonymizerConfig(replace=Substitute()), data=data)
     assert result.failed_records == []

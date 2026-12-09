@@ -21,7 +21,7 @@ from data_designer.engine.models.clients.types import AssistantMessage, ChatComp
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.replace_strategies import Redact, Substitute
-from anonymizer.engine.detection.detect_step import _repeat_spans
+from anonymizer.engine.detection.repeat_spans import repeat_spans
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
 from anonymizer.engine.value_matching import normalized
 from anonymizer.interface.anonymizer import Anonymizer
@@ -203,7 +203,7 @@ def test_a_repeat_span_never_splits_a_letter_from_its_mark() -> None:
     kept = EntitiesSchema(
         entities=[EntitySchema(value="Le", label="last_name", start_position=start, end_position=start + 2)]
     )
-    assert _repeat_spans(text, kept, ["Le"], {"Le": "last_name"}) == []
+    assert repeat_spans(text, kept, ["Le"], {"Le": "last_name"}) == []
 
     text = unicodedata.normalize("NFD", "Ông Lê nói về Lê.")
     value = unicodedata.normalize("NFD", "Lê")
@@ -211,7 +211,7 @@ def test_a_repeat_span_never_splits_a_letter_from_its_mark() -> None:
     kept = EntitiesSchema(
         entities=[EntitySchema(value=value, label="last_name", start_position=start, end_position=start + len(value))]
     )
-    added = _repeat_spans(text, kept, [value], {normalized(value): "last_name"})
+    added = repeat_spans(text, kept, [value], {normalized(value): "last_name"})
     assert [(a.start_position, a.end_position) for a in added] == [
         (text.rindex(value), text.rindex(value) + len(value))
     ]
@@ -229,7 +229,20 @@ def test_a_repeat_span_never_splits_a_letter_from_its_mark() -> None:
 def test_an_unspaced_or_marked_script_repeat_keeps_its_span(text: str, value: str, label: str) -> None:
     """A Thai name ends in a combining mark and a Devanagari name may too: its exact repeat still gets a span."""
     kept = EntitiesSchema(entities=[EntitySchema(value=value, label=label, start_position=0, end_position=len(value))])
-    added = _repeat_spans(text, kept, [value], {normalized(value): label})
+    added = repeat_spans(text, kept, [value], {normalized(value): label})
     assert [(a.start_position, a.end_position) for a in added] == [
         (text.rindex(value), text.rindex(value) + len(value))
+    ]
+
+
+def test_a_repeat_inside_an_added_repeat_span_is_spanned_too() -> None:
+    """Containment is symmetric: a repeat inside an earlier added span does not cross it, as one containing a kept
+    span does not, so the inner repeat is spanned too and the collapse keeps the outer one."""
+    text = "Ana Lee met Bo. Ana Lee left."
+    kept = EntitiesSchema(entities=[EntitySchema(value="Ana Lee", label="full_name", start_position=0, end_position=7)])
+    labels = {normalized("Ana Lee"): "full_name", normalized("Lee"): "last_name"}
+    added = repeat_spans(text, kept, ["Ana Lee", "Lee"], labels)
+    assert [(e.start_position, e.end_position, e.label) for e in added] == [
+        (16, 23, "full_name"),
+        (20, 23, "last_name"),
     ]

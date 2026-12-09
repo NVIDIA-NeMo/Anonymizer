@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import logging
+import sys
 from unittest.mock import Mock
 
 import pytest
 
-from anonymizer.logging import LoggingConfig, configure_logging
+from anonymizer.logging import LoggingConfig, _EchoedInputFilter, configure_logging
 
 
 @pytest.mark.parametrize(
@@ -68,3 +69,27 @@ def test_user_config_survives_anonymizer_init() -> None:
     configure_logging(LoggingConfig.debug())
     Anonymizer(detection_workflow=Mock(), replace_runner=Mock())
     assert logging.getLogger("anonymizer").level == logging.DEBUG
+
+
+def test_echoed_input_filter_keeps_the_record_and_replaces_only_the_input() -> None:
+    """The filter keys on pydantic's ``input_value=`` field, in any sentence and in a logged traceback."""
+    message = "Any wording: 1 validation error [type=missing, input_value={'value': 'secret'}, input_type=dict] tail"
+    try:
+        raise ValueError("boom [type=x, input_value='secret2', input_type=str]")
+    except ValueError:
+        exc_info = sys.exc_info()
+    record = logging.LogRecord("data_designer.x", logging.WARNING, __file__, 1, "%s", (message,), exc_info)
+
+    assert _EchoedInputFilter().filter(record) is True
+    text = logging.Formatter("%(message)s").format(record)
+    assert "secret" not in text
+    assert "Any wording: 1 validation error [type=missing, input_value=<omitted>, input_type=dict] tail" in text
+    assert "input_value=<omitted>, input_type=str" in text
+
+
+def test_echoed_input_filter_replaces_an_input_that_contains_the_input_type_marker() -> None:
+    message = "x [type=missing, input_value={'a': 'SECRET1, input_type=str] SECRETTAIL'}, input_type=dict] tail"
+    record = logging.LogRecord("data_designer.x", logging.WARNING, __file__, 1, message, None, None)
+
+    _EchoedInputFilter().filter(record)
+    assert record.getMessage() == "x [type=missing, input_value=<omitted>, input_type=dict] tail"

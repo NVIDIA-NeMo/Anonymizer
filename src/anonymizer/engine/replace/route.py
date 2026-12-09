@@ -12,7 +12,7 @@ canonical result without rerunning work; Annotate output is an annotation result
 
 Substitute runs as one invocation. Its phase-scoped ``substitute-map`` step makes one ``LlmReplaceWorkflow`` call
 over the whole frame (DataDesigner batches it) and returns each row's replacement map; a row DataDesigner dropped gets
-no map and fails at that step. ``replace`` then reads the map from its ``replacement_map`` port, and the patch verifier
+no map and fails at that step. ``replace`` then reads the map from its ``replacement_map`` input, and the patch verifier
 runs per row.
 """
 
@@ -24,7 +24,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from itertools import repeat
-from typing import Any, Literal
+from typing import Any
 
 import pandas as pd
 
@@ -40,7 +40,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.authoring import (
     ASSESSOR,
@@ -197,7 +197,7 @@ def _substitute_map_step(
 ) -> Operation:
     """One ``generate_validated_maps`` call over ``frame(target)``'s frame and the target each of its rows belongs to.
 
-    Under a stable Session, each row's decisions go out on its target's ``decisions`` port."""
+    Under a stable Session, each row's decisions go out on its target's ``decisions`` output."""
 
     def generate_maps(target: tuple[Datum, ...], session: tuple[SessionView, ...]) -> list[dict[str, Any] | None]:
         source, owners = frame(target)
@@ -245,12 +245,11 @@ def _substitute_map_step(
 def run_replace_pipeline(
     dataframe: pd.DataFrame,
     *,
-    detect: Callable[[pd.DataFrame], EntityDetectionResult],
+    detect: Callable[[pd.DataFrame], DetectionFrame],
     replace_method: LocalReplaceMethod | Substitute,
     llm_workflow: LlmReplaceWorkflow | None,
     map_arguments: dict[str, Any],
     session: Session | None = None,
-    detector: Literal["builtin", "custom"] = "builtin",
 ) -> ReplacementResult:
     """Run ``detect``, the Substitute map step and the per-target replace and verify as one invocation.
 
@@ -261,11 +260,11 @@ def run_replace_pipeline(
     scope = GraphScope()
     graph = ProtectionGraph(scope, tuple(scope.datum(cell_text(text)) for text in dataframe[COL_TEXT]))
     state = DetectState()
-    failures, detected, owners, elapsed = state.failures, state.detected, state.owners, state.elapsed
+    failures, elapsed = state.failures, state.elapsed
     malformed: list[FailedRecord] = []
     placeholders: Counter[str] = Counter()
 
-    def detect_replaceable(frame: pd.DataFrame) -> EntityDetectionResult:
+    def detect_replaceable(frame: pd.DataFrame) -> DetectionFrame:
         """``detect``, less the rows whose entity payload is malformed; those fail at ``replace``."""
         result = detect(frame)
         kept, failed = _drop_malformed_entities(result.dataframe.reset_index(drop=True))
@@ -275,7 +274,7 @@ def run_replace_pipeline(
         positions = result.source_positions and tuple(result.source_positions[i] for i in kept.index)
         return dataclasses.replace(result, dataframe=kept.reset_index(drop=True), source_positions=positions)
 
-    detect_op = detect_step(dataframe, detect_replaceable, state, repeats=missed_repeat("replace", detector))
+    detect_op = detect_step(dataframe, detect_replaceable, state, repeats=missed_repeat("replace"))
     tracker = ProgressTracker(total=len(graph.targets), label="Replacement")
     map_step = build_map = None
     if isinstance(replace_method, Substitute):
@@ -286,7 +285,7 @@ def run_replace_pipeline(
             replace_method,
             map_arguments,
             failures,
-            lambda target: _ready_rows(detected[0].dataframe, owners, target),
+            lambda target: _ready_rows(state.detection.frame.dataframe, state.detection.owners, target),
             placeholders,
         )
     else:
@@ -310,12 +309,13 @@ def run_replace_pipeline(
     call_on_empty_input(graph, detect_op)
     targets = [d for d in graph.targets if result.outcome(d).available]
     available = set(targets)
-    row_of = {datum: row for row, datum in enumerate(owners)}
-    frame = detected[0].dataframe
+    detection = state.detection
+    row_of = {datum: row for row, datum in enumerate(detection.owners)}
+    frame = detection.frame.dataframe
     # A returned row with no output is a failed record; ``missing_output`` rows were reported by their own step.
     for a in result.attempts:
         if a.status == "failed" and a.reason != "missing_output" and a.target in row_of and a.target not in available:
-            failures.append(FailedRecord(state.rows[a.target].record_id, a.operation, a.reason))
+            failures.append(FailedRecord(detection.rows[row_of[a.target]].record_id, a.operation, a.reason))
     output_df = frame.iloc[[row_of[d] for d in targets]].reset_index(drop=True)
     output_df[COL_REPLACEMENT_MAP] = [result.value(d, "replacement_map") for d in targets]
     if map_step:
@@ -333,15 +333,15 @@ def run_replace_pipeline(
         "ReplacementWorkflow.run",
         elapsed_sec=replace_elapsed,
         strategy=type(replace_method).__name__,
-        input_row_count=len(detected[0].dataframe),
+        input_row_count=len(frame),
         output_row_count=len(output_df),
-        failed_record_count=len(failures) - len(detected[0].failed_records),
+        failed_record_count=len(failures) - len(detection.frame.failed_records),
     )
     outcomes = tuple(result.outcome(d) for d in targets)
     return ReplacementResult(
         dataframe=output_df,
         failed_records=failures,
-        detection=detected[0],
+        detection=detection.frame,
         detection_elapsed=elapsed[0],
         outcomes=outcomes,
         session_changes=result.session_changes,
@@ -384,7 +384,7 @@ def _protect_rows(
     """Run ``replace`` then the patch verifier over every lowered row.
 
     ``replace`` applies the row's accepted ``mentions``. Each row's map comes from ``map_step``'s
-    ``replacement_map`` port when there is one, else from ``build_map`` over those mentions; ``detect_op``, when
+    ``replacement_map`` input when there is one, else from ``build_map`` over those mentions; ``detect_op``, when
     given, runs first and supplies the mentions the graph does not declare. ``session`` goes to ``prepare`` and
     ``protect``; under a stable one, a local ``build_map`` decides nothing, so ``replace`` returns no decisions.
     """
