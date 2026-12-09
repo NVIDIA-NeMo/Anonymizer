@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import os
 import socket
 import sys
+import weakref
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -206,3 +210,133 @@ def test_launch_ownership_is_not_found_without_a_launch_token(monkeypatch: pytes
     client = TestClient(server.app, raise_server_exceptions=False)
     response = client.get(server.LAUNCH_OWNERSHIP_PATH, headers={server.LAUNCH_OWNERSHIP_HEADER: ""})
     assert (response.status_code, response.json()) == (404, {"detail": "not found"})
+
+
+_SECRET_TEXT = "Alice Smith keeps the ledger at 12 Quay Street"
+
+
+class OutOfMemoryError(RuntimeError):
+    """Stands in for torch's out-of-memory error, which the server matches by class name."""
+
+
+class _Activation:
+    """A weakref-able stand-in for the tensors alive in the failing forward pass."""
+
+
+def _split_words(text: str, lower: bool = True) -> Iterator[tuple[str, int, int]]:
+    start = 0
+    for word in text.split():
+        start = text.index(word, start)
+        yield word.lower() if lower else word, start, start + len(word)
+        start += len(word)
+
+
+class _FailingModel:
+    def __init__(self, make_error: Callable[[], Exception]) -> None:
+        self.make_error = make_error
+        self.processor = SimpleNamespace(word_splitter=_split_words)
+        self.activations: list[weakref.ref[_Activation]] = []
+
+    def batch_extract_entities(self, texts: list[str], labels: list[str], **options: object) -> list[object]:
+        activation = _Activation()
+        self.activations.append(weakref.ref(activation))
+        raise self.make_error()  # Not bound to a local: real model code holds no reference to its own error.
+
+
+_ERRORS: list[tuple[str, Callable[[], Exception], int]] = [
+    ("cuda", lambda: OutOfMemoryError("CUDA out of memory. Tried to allocate 2.51 GiB"), 503),
+    (
+        "cpu-allocator",
+        lambda: RuntimeError(
+            "[enforce fail at alloc_cpu.cpp:121] data. DefaultCPUAllocator: can't allocate memory: "
+            "you tried to allocate 2696462336 bytes. Error code 12 (Cannot allocate memory)"
+        ),
+        503,
+    ),
+    ("other", lambda: RuntimeError("boom"), 500),
+    ("invalid", lambda: ValueError("Unexpected GLiNER2 batch result shape."), 422),
+]
+
+
+@pytest.mark.parametrize(
+    ("make_error", "status"), [(make, status) for _, make, status in _ERRORS], ids=[e[0] for e in _ERRORS]
+)
+def test_failed_detection_frees_its_memory_and_answers_without_request_text(
+    monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception], status: int
+) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    model = _FailingModel(make_error)
+    loaded = LoadedModel(model=cast(Any, model), device="cpu", dtype="float32", attention="standard")
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with (
+            patch.object(server, "resolve_device", return_value="cpu"),
+            patch.object(server, "load_model", return_value=loaded),
+            patch.object(server, "_release_device_memory", create=True) as release,
+            patch.object(server, "detector", server.BatchDetector()),
+            TestClient(server.app, raise_server_exceptions=False) as client,
+        ):
+            response = client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": _SECRET_TEXT}], "labels": ["first_name"]},
+            )
+            assert response.status_code == status
+            assert _SECRET_TEXT not in response.text
+            assert "Alice" not in response.text
+            assert len(model.activations) == 1
+            assert model.activations[0]() is None, "the failing frame's activations outlived the request"
+            detail = response.json()["detail"]
+            if status == 503:
+                assert "memory" in detail
+                release.assert_called_once_with("cpu")
+            else:
+                release.assert_not_called()
+            if status == 500:
+                assert "RuntimeError" in detail
+                assert "boom" not in detail
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("make_error", [make for _, make, _ in _ERRORS], ids=[e[0] for e in _ERRORS])
+def test_dispatch_gives_futures_a_fresh_exception_without_a_traceback(make_error: Callable[[], Exception]) -> None:
+    raised: list[Exception] = []
+
+    def make_and_record() -> Exception:
+        error = make_error()
+        raised.append(error)  # Held on purpose, to compare identity; this test does not check memory.
+        return error
+
+    model = _FailingModel(make_and_record)
+
+    async def run_dispatch() -> BaseException | None:
+        detector = server.BatchDetector()
+        future: asyncio.Future[list[GlinerEntity]] = asyncio.get_running_loop().create_future()
+        params = server.DetectParams(
+            labels=("first_name",),
+            threshold=0.3,
+            chunk_length=128,
+            overlap=32,
+            flat_ner=False,
+            inference_batch_size=8,
+        )
+        try:
+            with patch.object(server, "_release_device_memory", create=True):
+                await detector._dispatch(
+                    [server.DetectJob(text=_SECRET_TEXT, params=params, future=future)],
+                    cast(Any, model),
+                )
+        finally:
+            detector._executor.shutdown(wait=True)
+        return future.exception()
+
+    failure = asyncio.run(run_dispatch())
+
+    assert failure is not None
+    assert len(raised) == 1
+    assert failure is not raised[0]
+    assert raised[0].__traceback__ is not None
+    assert failure.__traceback__ is None
+    assert _SECRET_TEXT not in str(failure)

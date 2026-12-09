@@ -31,6 +31,8 @@ try:
         MODEL_REVISION,
         GLiNER2Like,
         LoadedModel,
+        _is_out_of_memory,
+        _release_device_memory,
         detect_entities_for_texts,
         load_model,
         resolve_device,
@@ -45,6 +47,8 @@ try:
         DetectionContent,
         DetectionRequest,
         DetectionResponse,
+        DetectorOutOfMemory,
+        Device,
         GlinerEntity,
         ModelCard,
         ModelList,
@@ -55,6 +59,8 @@ except ImportError:  # Direct execution inside the isolated server environment.
         MODEL_REVISION,
         GLiNER2Like,
         LoadedModel,
+        _is_out_of_memory,
+        _release_device_memory,
         detect_entities_for_texts,
         load_model,
         resolve_device,
@@ -69,6 +75,8 @@ except ImportError:  # Direct execution inside the isolated server environment.
         DetectionContent,
         DetectionRequest,
         DetectionResponse,
+        DetectorOutOfMemory,
+        Device,
         GlinerEntity,
         ModelCard,
         ModelList,
@@ -108,6 +116,19 @@ class DetectJob:
     future: asyncio.Future[list[GlinerEntity]]
 
 
+class DetectorFailed(RuntimeError):
+    """Detection failed with an error other than memory or invalid input; names only the error class."""
+
+
+def _fresh_failure(exc: Exception, texts: int) -> Exception:
+    """Return a new, never-raised exception for waiting requests, so none holds the failing frames."""
+    if _is_out_of_memory(exc):
+        return DetectorOutOfMemory(texts=texts)
+    if isinstance(exc, ValueError):
+        return ValueError(str(exc))
+    return DetectorFailed(f"GLiNER2 detection failed ({type(exc).__name__})")
+
+
 class BatchDetector:
     """Coalesce requests and serialize model access through one worker."""
 
@@ -117,8 +138,10 @@ class BatchDetector:
         self._queue: asyncio.Queue[DetectJob | None] = asyncio.Queue()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gliner2-infer")
         self._worker_task: asyncio.Task[None] | None = None
+        self._device: Device = "cpu"
 
-    def start(self, model: GLiNER2Like) -> None:
+    def start(self, model: GLiNER2Like, device: Device = "cpu") -> None:
+        self._device = device
         self._worker_task = asyncio.create_task(self._worker(model))
 
     async def stop(self) -> None:
@@ -140,21 +163,28 @@ class BatchDetector:
             first = await self._queue.get()
             if first is None:
                 return
-            jobs = [first]
-            deadline = asyncio.get_running_loop().time() + self._wait_seconds
-            while len(jobs) < self._max_requests:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    break
-                try:
-                    job = await asyncio.wait_for(self._queue.get(), timeout=remaining)
-                except TimeoutError:
-                    break
-                if job is None:
-                    await self._queue.put(None)
-                    break
-                jobs.append(job)
+            jobs = await self._collect(first)
+            del first
             await self._dispatch(jobs, model)
+            # Drop the batch before waiting for the next one, so no text or future outlives its request.
+            del jobs
+
+    async def _collect(self, first: DetectJob) -> list[DetectJob]:
+        jobs = [first]
+        deadline = asyncio.get_running_loop().time() + self._wait_seconds
+        while len(jobs) < self._max_requests:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                job = await asyncio.wait_for(self._queue.get(), timeout=remaining)
+            except TimeoutError:
+                break
+            if job is None:
+                await self._queue.put(None)
+                break
+            jobs.append(job)
+        return jobs
 
     async def _dispatch(self, jobs: list[DetectJob], model: GLiNER2Like) -> None:
         grouped: dict[DetectParams, list[DetectJob]] = {}
@@ -178,13 +208,24 @@ class BatchDetector:
                     ),
                 )
             except Exception as exc:
-                for job in group:
+                # Never hand the original to the futures: its traceback frames reach the futures and the model's
+                # activations, a reference cycle that holds device memory until a full garbage collection.
+                failure = _fresh_failure(exc, len(group))
+                if isinstance(failure, DetectorOutOfMemory):
+                    # Pass strings only: a stored log record must not keep the exception alive.
+                    logger.error("GLiNER2 detection ran out of memory: %s: %s", type(exc).__name__, str(exc))
+                else:
+                    logger.error("GLiNER2 detection failed: %s", type(exc).__name__)
+            else:
+                for job, entities in zip(group, results, strict=True):
                     if not job.future.done():
-                        job.future.set_exception(exc)
+                        job.future.set_result(entities)
                 continue
-            for job, entities in zip(group, results, strict=True):
+            if isinstance(failure, DetectorOutOfMemory):
+                _release_device_memory(self._device)
+            for job in group:
                 if not job.future.done():
-                    job.future.set_result(entities)
+                    job.future.set_exception(failure)
 
 
 detector = BatchDetector()
@@ -202,7 +243,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
         dtype=os.getenv(DTYPE_ENV, "auto"),
         attention=os.getenv(ATTENTION_ENV, "auto"),
     )
-    detector.start(loaded.model)
+    detector.start(loaded.model, loaded.device)
     logger.info(
         "Local GLiNER2 is ready: device=%s dtype=%s attention=%s",
         loaded.device,
@@ -267,8 +308,12 @@ async def chat_completions(request: Request) -> DetectionResponse:
     )
     try:
         entities = await detector.detect(detection.text(), params)
+    except DetectorOutOfMemory as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except DetectorFailed as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from None
     content = json.dumps(DetectionContent.from_entities(entities).model_dump())
     return DetectionResponse(
         id=f"chatcmpl-{uuid.uuid4().hex[:12]}",
