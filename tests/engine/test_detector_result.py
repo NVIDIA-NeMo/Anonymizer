@@ -497,12 +497,25 @@ def test_a_built_in_repeat_that_straddles_a_kept_span_is_protected_as_their_unio
     detector.detect_frame.side_effect = _shift_new_york(detector.detect_frame.side_effect)
     result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
     assert result.failed_records == []
-    spans = result.dataframe["final_entities"].iloc[0]["entities"]
+    spans = sorted(result.dataframe["final_entities"].iloc[0]["entities"], key=lambda e: e["start_position"])
     assert [(e["value"], e["label"], e["source"]) for e in spans] == [
         ("New York University", "organization", "repeat"),
         ("New York", "city", "detector"),
     ]
     assert "New York" not in result.dataframe["text_replaced"].iloc[0]
+
+
+def test_a_custom_detectors_straddling_repeat_still_fails_the_row() -> None:
+    """The union is the built-in detector's: a custom detector gets no repeat spans, so the same text fails."""
+
+    class Custom:
+        def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
+            spans = (DetectedSpan(4, 19, "organization", "York University"), DetectedSpan(26, 34, "city", "New York"))
+            return DetectorResult(rows=tuple(DetectorRow(i, spans=spans) for i in dataframe[RECORD_ID_COLUMN]))
+
+    data = TextRecordsInput(records=[TextRecord(id="r", text="New York University is in New York.")])
+    result = Anonymizer(detection_workflow=Custom()).run(config=AnonymizerConfig(replace=Redact()), data=data)
+    assert result.failed_records == [FailedRecord("r", "detect", "unspanned_value")]
 
 
 F075 = (
@@ -524,7 +537,7 @@ def test_a_repeated_phrase_with_a_different_extent_no_longer_withholds_the_recor
     data = TextRecordsInput(records=[TextRecord(id="r", text=F075)])
     result = Anonymizer(detection_workflow=_f075_detector()).run(config=AnonymizerConfig(replace=Redact()), data=data)
     assert result.failed_records == []
-    spans = result.dataframe["final_entities"].iloc[0]["entities"]
+    spans = sorted(result.dataframe["final_entities"].iloc[0]["entities"], key=lambda e: e["start_position"])
     assert [(e["value"], e["source"]) for e in spans] == [(F075_UNION, "repeat"), ("the Convention", "detector")]
     assert "Convention" not in result.dataframe["text_replaced"].iloc[0]
 
@@ -583,11 +596,10 @@ def test_a_rewrite_row_receives_the_merged_repeat_as_a_span() -> None:
         config=AnonymizerConfig(rewrite=Rewrite()), data=data
     )
     row = seen[0].iloc[0]
-    spans = row[COL_FINAL_ENTITIES]["entities"]
+    spans = sorted(row[COL_FINAL_ENTITIES]["entities"], key=lambda e: e["start_position"])
     assert [(e["value"], e["source"]) for e in spans] == [(F075_UNION, "repeat"), ("the Convention", "detector")]
     values = {entry["value"] for entry in row[COL_ENTITIES_BY_VALUE]["entities_by_value"]}
-    assert {F075_UNION, "the Convention", "Convention for the Protection of Human Rights"} <= values
-    assert row[COL_ENTITIES_BY_VALUE] == _build_entities_by_value(row[COL_FINAL_ENTITIES])
+    assert values == {F075_UNION, "the Convention", "Convention for the Protection of Human Rights"}
 
 
 def _shift_new_york(run: Any) -> Any:

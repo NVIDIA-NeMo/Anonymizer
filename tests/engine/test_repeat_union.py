@@ -90,10 +90,10 @@ def test_a_cover_that_straddles_an_earlier_cover_absorbs_its_original_parts() ->
 
 
 def test_equal_length_parts_take_the_smaller_label_key() -> None:
-    text = "Ann Lee Jo. Lee Jo."
+    text = "Ann Lee Joe. Lee Joe."
     kept = _kept(text, ("Ann Lee", "last_name", 0))
-    labels = {"Ann Lee": "last_name", "Lee Jo": "first_name"}
-    assert _outermost(text, kept, labels)[0] == ("Ann Lee Jo", "first_name")
+    labels = {"Ann Lee": "last_name", "Lee Joe": "first_name"}
+    assert _outermost(text, kept, labels)[0] == ("Ann Lee Joe", "first_name")
 
 
 def test_an_unspaced_script_repeat_straddling_a_kept_span_is_unioned() -> None:

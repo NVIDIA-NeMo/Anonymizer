@@ -197,6 +197,16 @@ augmenter stops restarting and fails the record with the max_tokens reason, inst
   limit was degenerate output, such as repeated closing brackets or whitespace.
 - Changed in: #466.
 
+**A built-in repeat that straddles a kept span is protected as their union.** The built-in detector spans each missed
+repeat of a value it reported. An occurrence that straddled a kept span (as "the Convention" straddles "Convention for
+the Protection of Human Rights" in "of the Convention for the Protection of Human Rights") used to get no span, and
+Replace failed the whole record at `detect` with `unspanned_value`; in a long document one such repeat withheld it.
+Now one span covers the occurrence and every span it straddles, labelled with the label of its longest part, and the
+record is not failed. In Substitute the union is an ordinary detected value with its own replacement; in Rewrite the
+rewriter receives it as a span, and the parts' values stay in the replacement view.
+- What to do: nothing. A custom detector's straddling repeat still fails the record with `unspanned_value`.
+- Changed in: this pull request.
+
 **Detector spans are checked against the text.** A custom detector's spans must be half-open, inside the text,
 non-empty, labelled, and equal to the text they cover. v0.6.0 Replace skipped a span that broke these rules, or that
 overlapped an earlier span, and left any of its text that no earlier span covered in the output. Now:
