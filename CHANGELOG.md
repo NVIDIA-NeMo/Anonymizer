@@ -13,8 +13,8 @@ v1.0.0 may break compatibility with v0.6.0. Each entry says what changed, where 
 
 **Config models are immutable.** `AnonymizerConfig`, `Detect`, `Rewrite`, `PrivacyGoal`, `Substitute`, `Redact`,
 `Annotate`, `Hash`, `RegexLimits`, `BuiltinRegex` and `RegexRule` are frozen: assigning a field raises a
-`ValidationError` that holds no input (see "Validation errors hold no input"). v0.6.0 accepted the assignment. The models still
-pickle.
+`ValidationError` that holds no input (see "Validation errors hold no input"). v0.6.0 accepted the assignment. The
+models still pickle.
 - What to do: build a new model, or use `model_copy(update={...})`.
 - Changed in: #407, #474.
 
@@ -937,18 +937,17 @@ includes the input value.
 - What to do: find the rejected span by its position in the row; scores must still be `int` or `float`.
 
 **Validation errors hold no input.** A `ValidationError` from `AnonymizerConfig`, `Detect`, `Rewrite`, `PrivacyGoal`,
-`Substitute`, `Redact`, `Annotate`, `Hash`, `RegexLimits`, `BuiltinRegex`, `RegexRule`, `AnonymizerInput`,
-`TextRecord`, `TextRecordsInput`, `EvaluateConfig`, `NativeGliner`, `GlinerEndpoint` or a latent entity holds no
-input, whether raised on construction, `model_validate`, `model_validate_json`, `model_validate_strings`, assignment
-to a frozen field, or validation as a field of another model. Its `input` is None in `errors()` and `json()`, and its
-text, `repr`, `args` and pickled form hold none of the values given. Before, `str()` hid the input but `errors()`,
-`json()` and a pickled error kept it, and assigning a frozen field kept the assigned value, a Hash key included;
-`NativeGliner` and `GlinerEndpoint` printed the input in `str()` too, and an endpoint URL can hold credentials, so
-`GlinerEndpoint`'s `repr` and `str` no longer show its `url`. The
-error still names fields, list positions and mapping keys, an unknown field's name among them; a message may name an
-entity label, a template placeholder, or the input path or URL scheme. A Redact template that does not render no
-longer quotes the template in its message. JSON that does not parse is covered for these classes' own
-`model_validate_json`, not when given to a `TypeAdapter` or another model.
+`Substitute`, `Redact`, `Annotate`, `Hash`, `RegexLimits`, `BuiltinRegex`, `RegexRule`, `AnonymizerInput`, `TextRecord`,
+`TextRecordsInput`, `EvaluateConfig`, `NativeGliner`, `GlinerEndpoint` or a latent entity holds no input, whether raised
+on construction, `model_validate`, `model_validate_json`, `model_validate_strings`, assignment to a frozen field, or
+validation as a field of another model. Its `input` is None in `errors()` and `json()`, and its text, `repr`, `args` and
+pickled form hold none of the values given. Before, `str()` hid the input but `errors()`, `json()` and a pickled error
+kept it, and assigning a frozen field kept the assigned value, a Hash key included; `NativeGliner` and `GlinerEndpoint`
+printed the input in `str()` too, and an endpoint URL can hold credentials, so `GlinerEndpoint`'s `repr` and `str` no
+longer show its `url`. The error still names fields, list positions and mapping keys, an unknown field's name among
+them; a message may name an entity label, a template placeholder, or the input path or URL scheme. A Redact template
+that does not render no longer quotes the template in its message. JSON that does not parse is covered for these
+classes' own `model_validate_json`, not when given to a `TypeAdapter` or another model (#494).
 - What to do: code that read `input` from these errors should use the value it passed.
 
 **DataDesigner warnings no longer print the rejected model reply.** A DataDesigner warning about a reply that failed
