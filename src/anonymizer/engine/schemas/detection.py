@@ -361,6 +361,8 @@ class AdmittedCandidate(Positioned, FrozenStrictModel):
     accepted_origins: tuple[AcceptedOrigin, ...] = ()
     native_scores: tuple[NativeScore, ...] = ()
     has_fallback_protection: bool
+    protect_only: bool = False
+    """Admitted only because ``augmenter_values="protect"`` kept a value the validator would not have kept."""
 
     @property
     def has_explicit_acceptance(self) -> bool:
