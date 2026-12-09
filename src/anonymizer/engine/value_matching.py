@@ -713,8 +713,8 @@ class FoldedValues:
     the longest indexed run tuple, and every substring of the folded text at each length of the second index; each hit is
     confirmed with the ``FOLDED`` matcher. A text with a zero-width space or word joiner (dropped by the fold, but a
     word edge for the matcher) is instead searched by every substring at each length of any value's folded key. The
-    cost of ``holds`` grows with the text's length, the longest run tuple and the number of distinct key lengths, not
-    with the number of values."""
+    cost of ``holds`` grows with the text's length times the square of the longest run tuple, plus the text's length
+    times the number of distinct key lengths when it holds such a character, not with the number of values."""
 
     def __init__(self, values: Iterable[str]) -> None:
         pipeline = _PIPELINES[MatchMode.FOLDED]
