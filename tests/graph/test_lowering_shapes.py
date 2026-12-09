@@ -152,6 +152,10 @@ SHAPES: dict[str, tuple[Workflow, tuple[str, ...]]] = {
         Workflow("w", (_repair("r", 0),)),
         ("r/0/find", "r/0/clean"),
     ),
+    "repair_in_repair_body": (
+        Workflow("w", (_repair("outer", 1, body=(_repair("inner", 1),)),)),
+        _rounds("outer", 1, ("find", "clean"), body=_rounds("inner", 1, ("find", "clean"))),
+    ),
 }
 
 
@@ -178,6 +182,34 @@ def test_the_operation_limit_admits_exactly_the_expansion(shape: str) -> None:
     with pytest.raises(GraphRejection) as info:
         prepare(g, w, limits=Limits(max_operations=len(names) - 1))
     assert (info.value.code, info.value.detail) == ("over_limit", "max_operations")
+
+
+def test_nested_requirements_keep_declared_order_at_every_level() -> None:
+    """The invocation's requirements are the outer workflow's, then each nested workflow's own before those nested
+    in it, siblings and arms in declared order; a repeated check keeps its first place."""
+    deeper = Workflow("deeper", (_text("d"),), requires=("r3", "r1"))
+    inner = Workflow("inner", (_text("i"), deeper), requires=("r2",))
+    branch = Branch(
+        "b",
+        _pick("pick", "x"),
+        {
+            "x": Workflow("xw", (Workflow("xin", (_text("x"),), requires=("r5",)),), requires=("r4",)),
+            "y": Workflow("yw", (_text("y"),), requires=("r6", "r2")),
+        },
+    )
+    repair = _repair(
+        "r",
+        1,
+        body=(Workflow("fix", (_text("redact"),), requires=("r8",)),),
+        evaluate=Workflow("ev", (_find(), _clean()), requires=("r9",)),
+    )
+    g, _ = graph("x")
+    with pytest.raises(GraphRejection) as info:
+        prepare(g, Workflow("w", (inner, branch, repair, _text("last")), requires=("r0",)))
+    assert (info.value.code, info.value.detail) == (
+        "required_check_not_final",
+        "r0, r2, r3, r1, r4, r5, r6, r8, r9",
+    )
 
 
 # ---------------------------------------------------------------- rejection order
