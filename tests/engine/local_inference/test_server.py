@@ -277,6 +277,7 @@ def test_failed_detection_frees_its_memory_and_answers_without_request_text(
         with (
             patch.object(server, "resolve_device", return_value="cpu"),
             patch.object(server, "load_model", return_value=loaded),
+            patch.object(server, "build_budget", return_value=None),
             patch.object(server, "_release_device_memory", create=True) as release,
             patch.object(server, "detector", server.BatchDetector()),
             TestClient(server.app, raise_server_exceptions=False) as client,
@@ -372,6 +373,7 @@ def _serving(model: object) -> Generator[TestClient]:
     with (
         patch.object(server, "resolve_device", return_value="cpu"),
         patch.object(server, "load_model", return_value=loaded),
+        patch.object(server, "build_budget", return_value=None),
         patch.object(server, "_release_device_memory", create=True),
         patch.object(server, "detector", server.BatchDetector()),
         TestClient(server.app, raise_server_exceptions=False) as client,
