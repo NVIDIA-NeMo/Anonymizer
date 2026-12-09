@@ -897,6 +897,7 @@ server holding that memory, and later requests could fail until a restart. The s
 answers 503 with a message that says it ran out of memory; only requests batched with it are affected. Other
 detection failures answer 500 naming only the error class; invalid input still answers 422.
 - What to do: nothing; retry the request, or lower `batch_size`.
+- Changed in: #501.
 
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
