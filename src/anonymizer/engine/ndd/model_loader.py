@@ -431,7 +431,7 @@ def _validate_raw_model_configs_have_provider(parsed: dict[str, Any]) -> None:
         )
 
 
-# A string value longer than this also counts as quoted when a message holds any run of this many of its characters.
+# A string value at least this long also counts as quoted when a message holds any run of this many of its characters.
 _FRAGMENT = 8
 
 
@@ -460,12 +460,12 @@ def _scalar_texts(given: object) -> set[str]:
 
 def _quotes_any(message: str, texts: set[str]) -> bool:
     """Whether ``message`` holds one of ``texts`` as a whole token (not inside a word or a longer number), or any
-    ``_FRAGMENT``-character run of a longer one."""
+    ``_FRAGMENT``-character run of one at least that long."""
     folded = value_key(message)
     for text in texts:
         if re.search(rf"(?<!\w)(?<!\d\.){re.escape(text)}(?!\w)(?!\.\d)", folded):
             return True
-        if len(text) > _FRAGMENT and any(text[i : i + _FRAGMENT] in folded for i in range(len(text) - _FRAGMENT + 1)):
+        if len(text) >= _FRAGMENT and any(text[i : i + _FRAGMENT] in folded for i in range(len(text) - _FRAGMENT + 1)):
             return True
     return False
 
@@ -475,7 +475,7 @@ def _describe_validation_error(exc: ValidationError, given: object) -> str:
 
     pydantic's built-in messages are shown as they are. A validator's own message (``value_error``,
     ``assertion_error``) is shown only when it holds none of the scalar values in ``given``, matched as whole tokens
-    after folding, or any 8-character run of a longer string; otherwise its error type is shown. ``given`` is every
+    after folding, or any 8-character run of a string at least 8 long; otherwise its error type is shown. ``given`` is every
     entry, not just the failing one, since DataDesigner does not say which entry failed. The rule fails closed on a
     coincidence (``temperature: 0.0`` hides a range message that prints ``0.0``), and it has a limit: a value printed
     in another spelling, such as ``1e-05`` as ``0.00001``, is not matched.

@@ -832,3 +832,15 @@ def test_validator_message_quoting_a_value_shows_the_error_type(quoted: str) -> 
         ],
     )
     assert _describe_validation_error(exc, given) == "inference_parameters: value_error"
+
+
+def test_a_value_in_another_entry_also_hides_the_message() -> None:
+    # DataDesigner does not say which entry failed, so every entry's values count: 2.0 in the second entry is in the
+    # first entry's range message.
+    raw = (
+        _ENTRY.format(alias="a")
+        + "    inference_parameters: {temperature: 3.0}\n"
+        + "  - alias: b\n    model: m\n    provider: nvidia\n    inference_parameters: {temperature: 2.0}\n"
+    )
+    with pytest.raises(ValueError, match=r"^Invalid model config: inference_parameters: value_error$"):
+        parse_model_configs(raw)
