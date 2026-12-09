@@ -205,7 +205,7 @@ so the same parts give the same label wherever they repeat, and the occurrence i
 ordinary detected value with its own replacement; in Rewrite the rewriter receives it as a span, and the parts' values
 stay in the replacement view.
 - What to do: nothing. A custom detector's straddling repeat still fails the record with `unspanned_value`.
-- Changed in: this pull request.
+- Changed in: #493.
 
 **Detector spans are checked against the text.** A custom detector's spans must be half-open, inside the text,
 non-empty, labelled, and equal to the text they cover. v0.6.0 Replace skipped a span that broke these rules, or that
