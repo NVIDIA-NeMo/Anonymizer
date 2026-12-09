@@ -198,45 +198,26 @@ def _prepare(
     partial_release: bool = False,
 ) -> PreparedProtection:
     limits = limits or Limits()
-
-    def nested(w: Workflow) -> tuple[Workflow, ...]:
-        return tuple(
-            x
-            for s in w.steps
-            for x in (
-                (s,)
-                if isinstance(s, Workflow)
-                else (a for _, a in _arms(s))
-                if isinstance(s, Branch)
-                else (s.body, *((s.evaluate,) if isinstance(s.evaluate, Workflow) else ()))
-                if isinstance(s, Repair)
-                else ()
-            )
-        )
-
-    def requirements(w: Workflow) -> tuple[str, ...]:
-        return (*w.requires, *(c for s in nested(w) for c in requirements(s)))
-
-    def annotates(w: Workflow) -> bool:
-        return any(s.release != "protected" or annotates(s) for s in nested(w))
-
+    # Pass 1, the declared tree without expansion.
+    declared = _declared(workflow.steps)
     # A nested annotation keeps source text; releasing it as protected would drop that restriction. Any nested
     # release other than "protected" is refused, so a misspelled one cannot slip through.
-    if workflow.release == "protected" and annotates(workflow):
+    if workflow.release == "protected" and declared.annotates:
         raise GraphRejection("annotation_in_protected", workflow.name)
     # A nested workflow's requirements are requirements of the invocation.
-    workflow = replace(workflow, requires=tuple(dict.fromkeys(requirements(workflow))))
+    workflow = replace(workflow, requires=tuple(dict.fromkeys((*workflow.requires, *declared.requires))))
     # Counted from the declarations, so a Repair's bound is checked before it is expanded.
-    if _size(workflow.steps) > limits.max_operations:
+    if declared.size > limits.max_operations:
         raise GraphRejection("over_limit", "max_operations")
-    ops = workflow.flatten()
-    # A producer read selects an operation by its flattened name, so each name must be unique.
-    if duplicates := [name for name, n in Counter(name for name, _ in ops).items() if n > 1]:
-        raise GraphRejection("duplicate_operation_name", ", ".join(duplicates))
-    # Lowering only builds the plan's items; it runs nothing and reads no callable.
+    # Pass 2, the expansion: the plan's items and a LoweredNode per node, with the names of ``Workflow.flatten``.
+    # Lowering only builds them; it runs nothing and reads no callable.
     lowered = _Lowered()
     items = _lower(workflow.steps, "", lowered)
     lowered_nodes = tuple(lowered.nodes)
+    ops = _operations(lowered_nodes)
+    # A producer read selects an operation by its flattened name, so each name must be unique.
+    if duplicates := [name for name, n in Counter(name for name, _ in ops).items() if n > 1]:
+        raise GraphRejection("duplicate_operation_name", ", ".join(duplicates))
     admitted = frozenset(name for name, _ in ops) if capabilities is None else frozenset(capabilities)
     # A Repair's synthetic ``bound`` nodes run no caller code, so they need no capability. Their names come from
     # the Repair declarations, and no caller operation can take one (``duplicate_operation_name``).
@@ -251,8 +232,8 @@ def _prepare(
         raise GraphRejection("over_request_budget")
     plan = compile_sequence(items, {**SEEDS, "context": _context_kind(graph)})
     nodes = plan.nodes
-    if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # flatten and lowering must agree
-        raise RuntimeError("lowered nodes differ from the flattened workflow")
+    if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # node indices align with ``nodes``
+        raise RuntimeError("compiled nodes differ from the lowered nodes")
     finals = sorted(_versions(plan.exits["text"]))
     for i in finals:
         if i >= 0 and nodes[i].outputs["text"] != TEXT:
@@ -307,21 +288,48 @@ class _Lowered:
         return KNode(name, op.inputs, op.outputs, op.fn, op.scope, **kw)
 
 
-def _size(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> int:
-    """The number of operations ``steps`` flattens to, without expanding anything."""
-    n = 0
+class _Declared(NamedTuple):
+    """What the declared tree says before expansion."""
+
+    size: int  # the number of operations it flattens to
+    requires: tuple[str, ...]  # nested workflows' requirements, in declared order, each nested after its outer
+    annotates: bool  # some nested workflow's release is not "protected"
+
+
+def _declared(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> _Declared:
+    """One walk of the declared steps, expanding nothing."""
+    size, requires, annotates = 0, list[str](), False
     for step in steps:
         if isinstance(step, Workflow):
-            n += _size(step.steps)
+            nested: tuple[Workflow, ...] = (step,)
         elif isinstance(step, Branch):
-            n += 1 + sum(_size(arm.steps) for _, arm in _arms(step))
+            nested = tuple(arm for _, arm in _arms(step))
         elif isinstance(step, Repair):
-            ev = _size(step.evaluate.steps) if isinstance(step.evaluate, Workflow) else 1
-            # per repair: bound, body, evaluate and the previous round's decide
-            n += ev + step.max_iterations * (1 + _size(step.body.steps) + ev + 1)
+            nested = (step.body, *((step.evaluate,) if isinstance(step.evaluate, Workflow) else ()))
         else:
-            n += 1
-    return n
+            size += 1
+            continue
+        inner = [_declared(w.steps) for w in nested]
+        for w, d in zip(nested, inner):
+            requires += (*w.requires, *d.requires)
+            annotates = annotates or w.release != "protected" or d.annotates
+        if isinstance(step, Repair):
+            ev = inner[1].size if len(inner) > 1 else 1
+            # per repair: bound, body, evaluate and the previous round's decide
+            size += ev + step.max_iterations * (1 + inner[0].size + ev + 1)
+        else:
+            size += (1 if isinstance(step, Branch) else 0) + sum(d.size for d in inner)
+    return _Declared(size, tuple(requires), annotates)
+
+
+def _size(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> int:
+    """The number of operations ``steps`` flattens to, without expanding anything."""
+    return _declared(steps).size
+
+
+def _operations(nodes: tuple[LoweredNode, ...]) -> _Flattened:
+    """``(name, operation)`` per node, as ``Workflow.flatten`` gives them."""
+    return tuple((n.name, n.op) for n in nodes)
 
 
 def _lower(
@@ -891,7 +899,7 @@ def protect(
     """
     if not isinstance(prepared, PreparedProtection) or prepared.seal != _seal(prepared):
         raise GraphRejection("not_prepared")
-    _admit(prepared.graph, prepared.workflow.flatten(), prepared.limits, prepared.capabilities)
+    _admit(prepared.graph, _operations(prepared._nodes), prepared.limits, prepared.capabilities)
     if _session_mode(session) != prepared.session_mode:
         raise GraphRejection("session_mismatch")
     # Without a Session, a fresh private off/off one: nothing else can hold it, and it accepts nothing.
