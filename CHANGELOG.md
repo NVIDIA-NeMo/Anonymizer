@@ -442,7 +442,7 @@ behaviour), and `could_not_assess` either check's `could_not_assess` (level `rev
 result from a custom `replace_runner` has no such column. Qualification, release and advisories are unchanged.
 - What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
   names as `Finding` members.
-- Changed in: this pull request.
+- Changed in: #491.
 
 ### Rewrite
 
@@ -878,7 +878,7 @@ These are additions and break nothing.
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
 - `result.findings(row)` on `run()` and `preview()` results, and `Finding`, the `StrEnum` it returns, exported from
-  `anonymizer`. Each member has a `level`, `"review"` or `"note"` (this pull request).
+  `anonymizer`. Each member has a `level`, `"review"` or `"note"` (#491).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
 - `Leftover`, the type `result.leftovers(row)` returns, and `MatchKey`, the type of its new `key` field, both exported
   from `anonymizer`. `key` is the value's identity under the match mode that produced the `Leftover`, and values with
