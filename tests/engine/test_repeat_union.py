@@ -101,3 +101,28 @@ def test_an_unspaced_script_repeat_straddling_a_kept_span_is_unioned() -> None:
     kept = _kept(text, ("明天", "date", 0), ("王小明", "first_name", 1))
     labels = {"明天": "date", "王小明": "first_name"}
     assert _outermost(text, kept, labels) == [("王小明天", "first_name")]
+
+
+_STRADDLE_CHAIN = "Lee Mary York Mary met Ann. Lee Mary York Mary left."
+_STRADDLE_CHAIN_LABELS = {"York Mary": "city", "Lee Mary York": "first_name", "Mary York Mary": "organization"}
+
+
+def test_the_union_label_counts_an_occurrence_processed_after_its_cover_formed() -> None:
+    """At the first position "Mary York Mary" lies inside the cover "Lee Mary York" and the kept "York Mary" make; at
+    the second it is one of three occurrences. It is the longest part both times, so both unions are organizations."""
+    kept = _kept(_STRADDLE_CHAIN, ("York Mary", "city", 0))
+    assert set(_outermost(_STRADDLE_CHAIN, kept, _STRADDLE_CHAIN_LABELS)) == {("Lee Mary York Mary", "organization")}
+
+
+def test_identical_covers_get_one_label() -> None:
+    kept = _kept(_STRADDLE_CHAIN, ("York Mary", "city", 0))
+    added = repeat_spans(
+        _STRADDLE_CHAIN,
+        kept,
+        list(_STRADDLE_CHAIN_LABELS),
+        {normalized(v): label for v, label in _STRADDLE_CHAIN_LABELS.items()},
+    )
+    by_extent: dict[tuple[int, int], set[str]] = {}
+    for a in added:
+        by_extent.setdefault((a.start_position, a.end_position), set()).add(a.label)
+    assert all(len(labels) == 1 for labels in by_extent.values()), by_extent

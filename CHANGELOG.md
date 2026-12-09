@@ -199,11 +199,11 @@ augmenter stops restarting and fails the record with the max_tokens reason, inst
 
 **A built-in repeat that straddles a kept span is protected as their union.** The built-in detector spans each missed
 repeat of a value it reported. An occurrence that straddled a kept span (as "the Convention" straddles "Convention for
-the Protection of Human Rights" in "of the Convention for the Protection of Human Rights") used to get no span, and
-Replace failed the whole record at `detect` with `unspanned_value`; in a long document one such repeat withheld it.
-Now one span covers the occurrence and every span it straddles, labelled with the label of its longest part, and the
-record is not failed. In Substitute the union is an ordinary detected value with its own replacement; in Rewrite the
-rewriter receives it as a span, and the parts' values stay in the replacement view.
+the Protection of Human Rights" in "of the Convention for the Protection of Human Rights") was released unreplaced in
+v0.6.0. Now one span covers the occurrence and every span it straddles, labelled with the label of its longest part,
+so the same text gets the same label wherever it repeats, and the occurrence is replaced. In Substitute the union is an
+ordinary detected value with its own replacement; in Rewrite the rewriter receives it as a span, and the parts' values
+stay in the replacement view.
 - What to do: nothing. A custom detector's straddling repeat still fails the record with `unspanned_value`.
 - Changed in: this pull request.
 
@@ -321,11 +321,11 @@ detector.
   the detected spans, counted with case and accents folded; `result.leftovers(row)` shows the count. The exact match
   keeps whitespace and compatibility forms as spelled, with no Unicode normalization: "Mary Jane" gets no span on "Mary
   Jane" split across two lines, "Alice" none on fullwidth "Ａlice", and "Le" none on a decomposed "Lê". A repeat that
-  crosses a kept span's edge gets no span, and its row fails at `detect` with `unspanned_value`; such a row was released
-  before. `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span like any other span,
-  and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row with one repeat,
-  `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph Rewrite
-  `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
+  crosses a kept span's edge is protected as their union (see "A built-in repeat that straddles a kept span is
+  protected as their union"). `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span
+  like any other span, and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row
+  with one repeat, `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph
+  Rewrite `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
   Known limit: an occurrence spelled exactly like the detected value is still replaced when it is a different word or
   entity, such as the month in "May said she may come back in May." or the country in
   "Jordan flew to Jordan." with the name detected, because each repeat is not yet judged in its context.
@@ -407,7 +407,7 @@ a span or in `extra_values`, occurs in the text outside every kept span. That in
 without a span, and a value that crosses two spans. Replace changes spans only, so v0.6.0 returned such a value
 unreplaced. An occurrence is a whole word spelled exactly as reported: a case or accent variant ("may" for a reported
 `May`, "hạn" for `Hàn`) does not fail the row. Built-in detection protects such a repeat instead: Replace adds a span
-there (see "Detection contract"), and a repeat that crosses a kept span's edge fails the row with `unspanned_value`.
+there (see "Detection contract"), and a repeat that crosses a kept span's edge is protected as their union.
 - What to do: report a span for each occurrence, or read `failed_records`.
 - Changed in: #432, #451.
 

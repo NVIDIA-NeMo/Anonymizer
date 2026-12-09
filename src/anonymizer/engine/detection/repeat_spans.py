@@ -38,6 +38,37 @@ def _union_label(parts: list[_Part]) -> str:
     return min(parts, key=lambda p: (p[0] - p[1], p[2]))[2]
 
 
+def _cover_labels(originals: list[_Part]) -> dict[tuple[int, int], str]:
+    """The label of each union, by its extent: the originals (kept spans and occurrences) are grouped into connected
+    sets by straddle, and each set of more than one takes the label of its longest member over its cover; sets with
+    the same cover, and an original whose extent is such a cover, share one label.
+    Independent of the order the occurrences are processed in."""
+    parent = list(range(len(originals)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, (a_start, a_end, _) in enumerate(originals):
+        for j in range(i + 1, len(originals)):
+            b_start, b_end, _ = originals[j]
+            if relation(Span(a_start, a_end), Span(b_start, b_end)).straddling:
+                parent[root(i)] = root(j)
+    groups: dict[int, list[_Part]] = {}
+    for i, part in enumerate(originals):
+        groups.setdefault(root(i), []).append(part)
+    members: dict[tuple[int, int], list[_Part]] = {}
+    for group in groups.values():
+        if len(group) > 1:
+            members.setdefault((min(p[0] for p in group), max(p[1] for p in group)), []).extend(group)
+    for group in groups.values():
+        if len(group) == 1 and (group[0][0], group[0][1]) in members:
+            members[(group[0][0], group[0][1])].extend(group)
+    return {extent: _union_label(group) for extent, group in members.items()}
+
+
 def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dict[str, str]) -> list[EntitySchema]:
     """A labelled span (``source="repeat"``) at each occurrence of a reported value outside every kept span.
 
@@ -47,7 +78,8 @@ def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dic
     span is added, and the collapse keeps the outer span. An occurrence that straddles one is added as their union:
     the cover of the occurrence and every span it straddles, widened until no kept or added span straddles the
     cover. The union takes the label of its longest original part (an occurrence or a kept span, never an earlier
-    union; between parts of equal length, the smaller label key), so the same text gets the same label whichever
+    union; between parts of equal length, the smaller label key), counted over the whole connected set of parts and
+    shared by every union with the same cover (``_cover_labels``), so the same text gets the same label whichever
     part comes first. The collapse then drops the parts, and the detect step keeps their values in the by-value view.
     ``labels`` stay keyed by the folded ``normalized`` value (``first_labels``), so an exact repeat can take the label
     of a case or accent variant the detector returned first."""
@@ -66,11 +98,10 @@ def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dic
     for value in distinct:
         if not rule.judges(value):
             found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
+    occurrences = [(s, e, labels[normalized(v)]) for s, e, v in sorted(set(found)) if labels.get(normalized(v))]
+    cover_labels = _cover_labels([part for _, [part] in taken] + occurrences)
     added: list[EntitySchema] = []
-    for start, end, value in sorted(set(found)):
-        label = labels.get(normalized(value))
-        if not label:
-            continue
+    for start, end, label in occurrences:
         cover, parts = Span(start, end), [(start, end, label)]
         while hit := [t for t in taken if relation(cover, t[0]).straddling]:
             for span, absorbed in hit:
@@ -79,10 +110,14 @@ def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dic
         # The record is to be withheld when a union would cross JSON syntax, a field boundary or a region boundary.
         # The built-in detector spans one plain text column, which has none of these, so there is nothing to check.
         taken.append((cover, parts))
+        # A union formed part-way (inside a larger one, which the collapse keeps) is emitted as the occurrence alone,
+        # so every emitted union is a whole connected set and carries its set's label.
+        if (cover.start, cover.end) not in cover_labels:
+            cover = Span(start, end)
         added.append(
             EntitySchema(
                 value=text[cover.start : cover.end],
-                label=_union_label(parts),
+                label=cover_labels.get((cover.start, cover.end), label),
                 start_position=cover.start,
                 end_position=cover.end,
                 source="repeat",
