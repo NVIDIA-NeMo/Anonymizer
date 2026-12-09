@@ -18,6 +18,7 @@ users read its lines in the same stream as the library's.
 from __future__ import annotations
 
 import logging
+import pickle
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Generator
@@ -29,6 +30,7 @@ import pytest
 from data_designer.config.models import ModelConfig
 from data_designer.engine.models.clients import factory as client_factory
 from data_designer.interface.data_designer import DataDesigner
+from pydantic import ValidationError
 
 from anonymizer import DetectedSpan, DetectorResult, DetectorRow, InvalidDetectorResultError
 from anonymizer import logging as anonymizer_logging
@@ -118,13 +120,15 @@ def _assert_logs_clean(
 
 
 def _assert_exception_clean(exc: BaseException, sentinels: tuple[str, ...] = SENTINELS) -> None:
-    texts = [str(exc), repr(exc)]
-    errors = getattr(exc, "errors", None)
-    if callable(errors):
-        texts.append(repr(errors()))
-    cause = exc.__cause__ or exc.__context__
-    if cause is not None:
-        texts += [str(cause), repr(cause)]
+    texts: list[str] = []
+    seen: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and current not in seen:  # the whole cause/context chain
+        seen.append(current)
+        texts += [str(current), repr(current)]
+        if isinstance(current, ValidationError):
+            texts += [repr(current.errors()), current.json(), repr(pickle.loads(pickle.dumps(current)).errors())]
+        current = current.__cause__ or current.__context__
     leaking = [t[:200] for t in texts if _leaks(t, sentinels)]
     assert not leaking, f"sentinel in {type(exc).__name__} text: {leaking}"
 

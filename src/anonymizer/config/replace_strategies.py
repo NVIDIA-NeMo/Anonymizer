@@ -106,14 +106,17 @@ class Redact(ReplaceMethodBase):
             try:
                 rendered = value.format(label="label")
             except (ValueError, IndexError, KeyError) as exc:
-                raise ValueError(f"Invalid redaction template {value!r}: {exc}") from exc
+                # Python's own text quotes the format spec, which is part of the template.
+                raise ValueError(
+                    f"Invalid redaction template: it does not render for a label ({type(exc).__name__})"
+                ) from None
             cls._require_nonempty(rendered, value)
         return value
 
     @staticmethod
     def _require_nonempty(rendered: str, template: str) -> str:
         if rendered == "":
-            raise ValueError(f"Redaction template {template!r} must produce a nonempty replacement")
+            raise ValueError("Redaction template must produce a nonempty replacement")
         return rendered
 
     def replace(self, text: str, label: str) -> str:
@@ -216,8 +219,8 @@ class Hash(ReplaceMethodBase):
         "unkeyed digests of low-entropy values are reversible, so there is no unkeyed mode.",
     )
 
-    # Every check below is field-level, or sees input without the key: ``hide_input_in_errors`` hides input only
-    # from ``str(error)``, and a model-level error would carry the whole input, key included, in ``errors()``.
+    # Every check below is field-level, or sees input without the key. HiddenInputModel drops the input from every
+    # error, but a validator's own message is still text: none of these may quote the key.
 
     @model_validator(mode="before")
     @classmethod

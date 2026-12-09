@@ -11,9 +11,9 @@ from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import cyclopts
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from anonymizer.config.base import FrozenConfig
+from anonymizer.config.base import FrozenConfig, HiddenInputModel
 from anonymizer.config.entity_labels import (
     in_label_scope,
     label_keys,
@@ -88,7 +88,7 @@ def infer_input_source_suffix(value: str) -> str:
     return Path(value).suffix.lower()
 
 
-class AnonymizerInput(BaseModel):
+class AnonymizerInput(HiddenInputModel):
     """Input source definition for the anonymizer pipeline.
 
     Format is inferred from the file extension of a local path or HTTP(S) URL.
@@ -124,7 +124,7 @@ class AnonymizerInput(BaseModel):
         return value
 
 
-class TextRecord(BaseModel):
+class TextRecord(HiddenInputModel):
     """One in-memory text record to anonymize. Keys other than `id` and `text` are ignored."""
 
     model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
@@ -133,7 +133,7 @@ class TextRecord(BaseModel):
     text: str = Field(description="Text to anonymize.")
 
 
-class TextRecordsInput(BaseModel):
+class TextRecordsInput(HiddenInputModel):
     """Ordered in-memory text records and their dataset context."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -530,7 +530,7 @@ class AnonymizerConfig(FrozenConfig):
         return self
 
 
-class EvaluateConfig(BaseModel):
+class EvaluateConfig(HiddenInputModel):
     """Optional knobs for :meth:`Anonymizer.evaluate`.
 
     Reserved for genuinely evaluation-specific configuration — metric selection,

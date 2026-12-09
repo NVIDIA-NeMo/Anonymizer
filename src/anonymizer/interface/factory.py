@@ -13,8 +13,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from data_designer.config.models import ChatCompletionInferenceParams, ModelConfig, ModelProvider
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 
+from anonymizer.config.base import HiddenInputModel
 from anonymizer.engine.local_inference.gliner2 import MODEL_ID
 from anonymizer.engine.local_inference.gliner2.contract import (
     DEFAULT_CHUNK_LENGTH,
@@ -41,7 +42,7 @@ NATIVE_DETECTION_DEFAULTS: Mapping[str, int] = MappingProxyType(
 )
 
 
-class NativeGliner(BaseModel):
+class NativeGliner(HiddenInputModel):
     """Request the library-managed native GLiNER2 runtime."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -51,7 +52,7 @@ class NativeGliner(BaseModel):
     attention: AttentionRequest = "auto"
 
 
-class GlinerEndpoint(BaseModel):
+class GlinerEndpoint(HiddenInputModel):
     """Connect to an already-managed GLiNER-compatible HTTP endpoint."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
