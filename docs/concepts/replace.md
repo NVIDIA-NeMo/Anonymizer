@@ -48,7 +48,7 @@ do, and placeholders are numbered across the Session.
 Redact, Hash, Substitute and Annotate results have a `review_findings` column in `dataframe` and `trace_dataframe`:
 a list of the names of what the row's advisory checks found (see [Findings](#findings)), empty when they found
 nothing. A Parquet file keeps the list; a CSV file writes the names joined by `;`, and an empty cell for none. A
-result from a custom `replace_runner`, which carries no outcomes, has no such column.
+result from a custom `replace_runner`, which carries no outcomes, or an `evaluate()` of one, has no such column.
 
 Substitute results have a `placeholder_in_text` column. It is `True` when a row's replaced text keeps one of the
 `[SUBSTITUTE_<LABEL>_<n>]` placeholders of that row's own replacement map, so the row needs a reader. It is not a
@@ -333,4 +333,5 @@ the row's qualification or release.
 | `variant_kept` | `undetected_value_kept` is `failed` | `note` | A variant of a detected value outside the spans is kept, as intended. |
 | `could_not_assess` | either is `could_not_assess` | `review` | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
 
-`findings(row)` raises `IndexError` where `outcome(row)` does.
+`findings(row)` raises `IndexError` where `outcome(row)` does, and on an `evaluate()` of a result from a custom
+`replace_runner` or `rewrite_runner`, whose outcomes hold no advisory checks.
