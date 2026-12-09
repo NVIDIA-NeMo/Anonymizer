@@ -8,6 +8,7 @@ from enum import StrEnum, auto
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from anonymizer.config.base import HiddenInputModel
 from anonymizer.engine.schemas.shared import _parse_raw_wrapper
 from anonymizer.engine.spans import Positioned, Span
 
@@ -537,7 +538,7 @@ class LatentConfidence(StrEnum):
     medium = auto()
 
 
-class LatentEntitySchema(BaseModel):
+class LatentEntitySchema(HiddenInputModel):
     model_config = ConfigDict(hide_input_in_errors=True)  # its fields hold record text
 
     category: LatentCategory

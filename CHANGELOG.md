@@ -13,8 +13,8 @@ v1.0.0 may break compatibility with v0.6.0. Each entry says what changed, where 
 
 **Config models are immutable.** `AnonymizerConfig`, `Detect`, `Rewrite`, `PrivacyGoal`, `Substitute`, `Redact`,
 `Annotate`, `Hash`, `RegexLimits`, `BuiltinRegex` and `RegexRule` are frozen: assigning a field raises a
-`ValidationError`, and the error does not repeat the assigned value. v0.6.0 accepted the assignment. The models still
-pickle.
+`ValidationError` that holds no input (see "Validation errors hold no input"). v0.6.0 accepted the assignment. The
+models still pickle.
 - What to do: build a new model, or use `model_copy(update={...})`.
 - Changed in: #407, #474.
 
@@ -931,9 +931,24 @@ unaffected (#477).
 
 **Rejected detector results and record inputs no longer print record text.** `InvalidDetectorResultError` names a
 malformed span by its position, field and type (for example `span 0: score is float32`) instead of printing the span,
-and names an unknown record id by its type. Validation errors from `TextRecord`, `TextRecordsInput` and a latent entity,
-and the error for a malformed local GLiNER entity, no longer include the input value.
+and names an unknown record id by its type. Validation errors from `TextRecord`, `TextRecordsInput` and a latent entity
+hold no input (see "Validation errors hold no input"), and the error for a malformed local GLiNER entity no longer
+includes the input value.
 - What to do: find the rejected span by its position in the row; scores must still be `int` or `float`.
+
+**Validation errors hold no input.** A `ValidationError` from `AnonymizerConfig`, `Detect`, `Rewrite`, `PrivacyGoal`,
+`Substitute`, `Redact`, `Annotate`, `Hash`, `RegexLimits`, `BuiltinRegex`, `RegexRule`, `AnonymizerInput`, `TextRecord`,
+`TextRecordsInput`, `EvaluateConfig`, `NativeGliner`, `GlinerEndpoint` or a latent entity holds no input, whether raised
+on construction, `model_validate`, `model_validate_json`, `model_validate_strings`, assignment to a frozen field, or
+validation as a field of another model. Its `input` is None in `errors()` and `json()`, and its text, `repr`, `args` and
+pickled form hold none of the values given. Before, `str()` hid the input but `errors()`, `json()` and a pickled error
+kept it, and assigning a frozen field kept the assigned value, a Hash key included; `NativeGliner` and `GlinerEndpoint`
+printed the input in `str()` too, and an endpoint URL can hold credentials, so `GlinerEndpoint`'s `repr` and `str` no
+longer show its `url`. The error still names fields, list positions and mapping keys, an unknown field's name among
+them; a message may name an entity label, a template placeholder, or the input path or URL scheme. A Redact template
+that does not render no longer quotes the template in its message. JSON that does not parse is covered for these
+classes' own `model_validate_json`, not when given to a `TypeAdapter` or another model (#494).
+- What to do: code that read `input` from these errors should use the value it passed.
 
 **DataDesigner warnings no longer print the rejected model reply.** A DataDesigner warning about a reply that failed
 validation, shown on the library's stderr handler, quoted pydantic's `input_value=...`, which holds entity values and
@@ -946,7 +961,9 @@ read raised PyYAML's error, which quotes the offending line (for example an `api
 raised DataDesigner's `InvalidFileFormatError`, which quotes a tag or alias token from the file; and an entry that did
 not validate raised pydantic's `ValidationError`, which quotes the entry's values. All now raise a `ValueError` (an
 `InvalidConfigError` from `Anonymizer()`) that gives the file name for a file, the line and column where the problem
-starts and the YAML error class, or each field path and its problem, for example
+starts and the YAML error class, or each field path and its problem: pydantic's message, or a validator's own message
+when it holds none of the values in the entries (otherwise its error type, such as `value_error`), for example
+`Invalid model config: inference_parameters: temperature defined in model config must be between 0.0 and 2.0` or
 `Invalid model config: model: Field required; api_key: Extra inputs are not permitted`. None of these errors carries
 the original as its cause or context. `model_providers`, as a YAML string or file, follows the same rules: a YAML
 error gives the position and error class, and an invalid provider entry raises `Invalid model provider: ...` with
