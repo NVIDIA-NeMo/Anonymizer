@@ -81,7 +81,7 @@ class Prefer:
     kind: Literal["prefer"] = "prefer"
 
 
-Policy = Strict | Prefer
+EditPolicy = Strict | Prefer
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +191,7 @@ class Edits(Sequence[Edit]):
         return Edits, (self.source, self._edits)
 
     @classmethod
-    def admit(cls, source: str, edits: Iterable[Edit], policy: Policy) -> tuple[Edits, tuple[Rejected, ...]]:
+    def admit(cls, source: str, edits: Iterable[Edit], policy: EditPolicy) -> tuple[Edits, tuple[Rejected, ...]]:
         """The edits that stand under ``policy``, and the rest with their reason, in input order.
 
         An edit reaching past the end of ``source`` is rejected (``out_of_bounds``). Among the others, each group of
