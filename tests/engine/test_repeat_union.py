@@ -6,13 +6,17 @@ labelled with the label of the cover's longest original part, ties broken by the
 
 from __future__ import annotations
 
+import itertools
+import random
 import tracemalloc
 
 import pytest
 
+import anonymizer.engine.detection.repeat_spans as module
 from anonymizer.engine.detection.repeat_spans import repeat_spans
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
-from anonymizer.engine.value_matching import normalized
+from anonymizer.engine.spans import Span, Spans, relation
+from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, normalized, plain_outside
 
 
 def _kept(text: str, *spans: tuple[str, str, int]) -> EntitiesSchema:
@@ -143,3 +147,101 @@ def test_overlapping_repeats_do_bounded_work() -> None:
         tracemalloc.stop()
     assert len(added) == 26
     assert peak < 5_000_000
+
+
+def test_a_row_with_no_missed_repeat_compares_no_spans(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    real = module.relation
+    monkeypatch.setattr(module, "relation", lambda a, b: calls.append(1) or real(a, b))
+    words = [f"Name{i}" for i in range(200)]
+    text = " ".join(words)
+    entities, at = [], 0
+    for word in words:
+        entities.append(EntitySchema(value=word, label="first_name", start_position=at, end_position=at + len(word)))
+        at += len(word) + 1
+    assert (
+        repeat_spans(text, EntitiesSchema(entities=entities), words, {normalized(w): "first_name" for w in words}) == []
+    )
+    assert calls == []
+
+
+def _reference_repeat_spans(
+    text: str, kept: EntitiesSchema, values: list[str], labels: dict[str, str]
+) -> list[tuple[str, str, int, int]]:
+    """The repeat step before the sorted lookups: every pair of originals, and every taken span per cover."""
+    distinct = [v for v in dict.fromkeys(values) if v]
+    spans = entity_spans(text, kept.entities)
+    detected = Spans(span for span, _ in spans if span is not None)
+    taken = [span for span, _ in spans if span is not None]
+    originals = [(span.start, span.end, label) for span, label in spans if span is not None]
+    found = []
+    for leftover in count_values(text, spans, "", distinct, mode=MatchMode.EXACT):
+        found.extend((u.start, u.end, leftover.value) for u in leftover.undetected_spans)
+    for value in distinct:
+        if not matcher(MatchMode.EXACT).judges(value):
+            found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
+    occurrences = [(s, e, labels[normalized(v)]) for s, e, v in sorted(set(found)) if labels.get(normalized(v))]
+    parts = originals + occurrences
+    groups = [{i} for i in range(len(parts))]
+    for i, j in itertools.combinations(range(len(parts)), 2):
+        if relation(Span(*parts[i][:2]), Span(*parts[j][:2])).straddling and groups[i] is not groups[j]:
+            merged = groups[i] | groups[j]
+            for k in merged:
+                groups[k] = merged
+    members: dict[tuple[int, int], list] = {}
+    for group in {id(g): g for g in groups}.values():
+        if len(group) > 1:
+            extent = (min(parts[k][0] for k in group), max(parts[k][1] for k in group))
+            members.setdefault(extent, []).extend(parts[k] for k in group)
+    for group in {id(g): g for g in groups}.values():
+        (k,) = group if len(group) == 1 else (None,)
+        if k is not None and parts[k][:2] in members:
+            members[parts[k][:2]].append(parts[k])
+    cover_labels = {x: min(g, key=lambda p: (p[0] - p[1], p[2]))[2] for x, g in members.items()}
+    added: list[tuple[str, str, int, int]] = []
+    for start, end, label in occurrences:
+        cover = Span(start, end)
+        while hit := [t for t in taken if relation(cover, t).straddling]:
+            cover = Span(min(cover.start, *(t.start for t in hit)), max(cover.end, *(t.end for t in hit)))
+        taken.append(cover)
+        if (cover.start, cover.end) not in cover_labels:
+            cover = Span(start, end)
+        extent = (cover.start, cover.end)
+        added.append((text[cover.start : cover.end], cover_labels.get(extent, label), *extent))
+    return added
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_the_sorted_lookups_match_the_brute_force_step(seed: int) -> None:
+    """Random text of a few short words, with nested, straddling and repeated kept spans."""
+    rng = random.Random(seed)
+    words = [rng.choice(["Ann", "Bo", "Ann Bo", "Cy", "x"]) for _ in range(rng.randint(3, 30))]
+    text = " ".join(words)
+    entities = []
+    for _ in range(rng.randint(1, 8)):
+        start = rng.randint(0, len(text) - 1)
+        end = min(len(text), start + rng.randint(1, 12))
+        entities.append(
+            EntitySchema(value=text[start:end], label=rng.choice("ab"), start_position=start, end_position=end)
+        )
+    kept = EntitiesSchema(entities=entities)
+    values = [e.value for e in entities] + rng.sample(["Ann", "Bo", "Ann Bo", "Cy"], 2)
+    labels = {normalized(v): rng.choice("abc") for v in values}
+    got = [(a.value, a.label, a.start_position, a.end_position) for a in repeat_spans(text, kept, values, labels)]
+    assert got == _reference_repeat_spans(text, kept, values, labels)
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_crossing_lookup_matches_brute_force(seed: int) -> None:
+    rng = random.Random(seed)
+    spans = []
+    for _ in range(rng.randint(0, 25)):
+        start = rng.randint(0, 40)
+        spans.append(Span(start, start + rng.randint(1, 12)))
+    index = Spans(spans)
+    for _ in range(20):
+        start = rng.randint(0, 45)
+        probe = Span(start, start + rng.randint(1, 15))
+        assert sorted(set(index.crossing(probe)), key=lambda s: (s.start, s.end)) == [
+            s for s in index if relation(probe, s).straddling
+        ]

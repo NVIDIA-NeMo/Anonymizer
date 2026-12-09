@@ -11,9 +11,12 @@ a custom detector gets no repeat spans, so its straddling repeat still fails the
 
 from __future__ import annotations
 
+from bisect import insort
+from operator import attrgetter
+
 from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.engine.schemas.detection import EntitySchema
-from anonymizer.engine.spans import Span, Spans, relation
+from anonymizer.engine.spans import Span, Spans, relation, straddlers
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, normalized, plain_outside
 
 
@@ -31,6 +34,8 @@ def first_labels(returned: list[EntitySchema], pairs: list[tuple[str, list[str]]
 
 
 _Part = tuple[int, int, str]
+_BY_START = attrgetter("start", "end")
+_BY_END = attrgetter("end", "start")
 
 
 def _union_label(parts: list[_Part]) -> str:
@@ -51,9 +56,14 @@ def _cover_labels(originals: list[_Part]) -> dict[tuple[int, int], str]:
             i = parent[i]
         return i
 
-    for i, (a_start, a_end, _) in enumerate(originals):
-        for j in range(i + 1, len(originals)):
+    # Sweep in start order: only a span starting before ``a`` ends can straddle it.
+    order = sorted(range(len(originals)), key=lambda k: originals[k][0])
+    for n, i in enumerate(order):
+        a_start, a_end, _ = originals[i]
+        for j in order[n + 1 :]:
             b_start, b_end, _ = originals[j]
+            if b_start >= a_end:
+                break
             if relation(Span(a_start, a_end), Span(b_start, b_end)).straddling:
                 parent[root(i)] = root(j)
     groups: dict[int, list[_Part]] = {}
@@ -95,17 +105,23 @@ def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dic
         if not rule.judges(value):
             found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
     occurrences = [(s, e, labels[normalized(v)]) for s, e, v in sorted(set(found)) if labels.get(normalized(v))]
+    if not occurrences:
+        return []
     cover_labels = _cover_labels(kept_parts + occurrences)
-    # The kept and added spans; a union's label comes from ``cover_labels``, so only its extent is kept.
-    taken: list[Span] = [Span(s, e) for s, e, _ in kept_parts]
+    # The kept spans, and the added spans in two sorted lists; a union's label comes from ``cover_labels``, so only
+    # its extent is kept.
+    kept_spans = Spans(Span(s, e) for s, e, _ in kept_parts)
+    added_by_start: list[Span] = []
+    added_by_end: list[Span] = []
     added: list[EntitySchema] = []
     for start, end, label in occurrences:
         cover = Span(start, end)
-        while hit := [t for t in taken if relation(cover, t).straddling]:
+        while hit := kept_spans.crossing(cover) + straddlers(added_by_start, added_by_end, cover):
             cover = Span(min(cover.start, *(t.start for t in hit)), max(cover.end, *(t.end for t in hit)))
         # The record is to be withheld when a union would cross JSON syntax, a field boundary or a region boundary.
         # The built-in detector spans one plain text column, which has none of these, so there is nothing to check.
-        taken.append(cover)
+        insort(added_by_start, cover, key=_BY_START)
+        insort(added_by_end, cover, key=_BY_END)
         # A union formed part-way (inside a larger one, which the collapse keeps) is emitted as the occurrence alone,
         # so every emitted union is a whole connected set and carries its set's label.
         if (cover.start, cover.end) not in cover_labels:
