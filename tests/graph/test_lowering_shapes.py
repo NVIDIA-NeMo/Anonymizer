@@ -22,7 +22,7 @@ from anonymizer.engine.graph_core.authoring import (
     Requests,
     Workflow,
 )
-from anonymizer.engine.graph_core.execution import _size, prepare
+from anonymizer.engine.graph_core.execution import PreparedProtection, _size, prepare
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.graph_core.session import Session
 from tests.graph.helpers import graph, rejected
@@ -55,7 +55,13 @@ def _decide() -> Operation:
     return Operation("decide", lambda findings: "pass", inputs={"findings": FINDINGS}, outputs={"arm": "arm"})
 
 
-def _repair(name: str, n: int, *, body: tuple = (), evaluate: Operation | Workflow | None = None) -> Repair:
+def _repair(
+    name: str,
+    n: int,
+    *,
+    body: tuple[Operation | Workflow | Branch | Repair, ...] = (),
+    evaluate: Operation | Workflow | None = None,
+) -> Repair:
     ev = evaluate if evaluate is not None else Workflow("ev", (_find(), _clean()))
     return Repair(name, Workflow("body", body or (_text("redact"),)), ev, _decide(), n)
 
@@ -194,7 +200,7 @@ ORDER: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def _attempt(present: frozenset[str], calls: list[str]) -> Any:
+def _attempt(present: frozenset[str], calls: list[str]) -> PreparedProtection:
     """Prepare a two-target workflow carrying each defect in ``present``."""
     g, _ = graph("a", "b")
 

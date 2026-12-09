@@ -101,27 +101,36 @@ def _verdict(name: str, checks: tuple[str, ...], fn: Any) -> Operation:
     return Operation.verifier(name, fn, checks=checks, subject=("text",))
 
 
+def _source_verifier(name: str, check: str) -> Operation:
+    """A verifier about the source text, answering ``check``."""
+    return Operation.verifier(
+        name,
+        lambda source, assess: assess(True),
+        {"source": "text", "assess": "assessor"},
+        checks=(check,),
+        subject=("source",),
+    )
+
+
 def _several_causes() -> Workflow:
     """A target that takes the ``keep`` arm, fails one check, cannot be assessed on two, carries a stale verdict on
-    one and has no verdict for one; the required checks are listed in an order unlike the verifiers'.
+    one and has no verdict for two; the required checks are listed in an order unlike the verifiers'.
 
-    ``c6`` is answered for the source text by ``v_src``, which reads ``source`` but runs only on the ``rewrite`` arm:
-    admission counts it, and a target on ``keep`` reaches reconciliation without its verdict."""
+    ``c6`` and ``c0`` are answered for the source text by ``v_src`` and ``v_src0``, which read ``source`` but run only
+    on the ``rewrite`` arm: admission counts them, and a target on ``keep`` reaches reconciliation without their
+    verdicts. ``c0`` is required by the ``rewrite`` arm's workflow, so the declared order is ``c6, c5, c4, c3, c2,
+    c1, c0``: missing checks come out ``c6, c0``, unlike both sorted order and nested-first order."""
     kept: dict[str, Assessor] = {}
 
     def keep(text: str, assess: Assessor) -> Assessment:
         kept["assess"] = assess
         return assess(True)
 
-    src = Operation.verifier(
-        "v_src",
-        lambda source, assess: assess(True),
-        {"source": "text", "assess": "assessor"},
-        checks=("c6",),
-        subject=("source",),
-    )
+    redact = Operation("redact", lambda text: text.replace(NAME, "[NAME]"))
     rewrite = Workflow(
-        "rw", (Operation("redact", lambda text: text.replace(NAME, "[NAME]")), src, _verdict("v6", ("c6",), keep))
+        "rw",
+        (redact, _source_verifier("v_src", "c6"), _source_verifier("v_src0", "c0"), _verdict("v6", ("c6", "c0"), keep)),
+        requires=("c0",),
     )
     route = Branch(
         "route",
@@ -149,6 +158,7 @@ def test_reasons_follow_verifier_order_then_missing_checks_in_required_order() -
         Reason("could_not_assess", "c3", "v_unsure", "no_model"),
         Reason("stale_assessment", "c5", "v_stale"),
         Reason("missing", "c6"),
+        Reason("missing", "c0"),
     )
     assert o.reason == "missing"
 
@@ -165,21 +175,23 @@ def test_an_inconsistent_invocation_appends_its_reason_last() -> None:
         "could_not_assess",
         "stale_assessment",
         "missing",
+        "missing",
         "inconsistent_invocation",
     ]
     assert o.reason == "inconsistent_invocation"
     assert result.summary().reasons == (("inconsistent_invocation", 1),)
 
 
-def test_a_failed_target_has_its_failure_then_the_inconsistency_and_no_check_reasons() -> None:
-    def op(text: str) -> str:
-        if text == "a":
-            raise ValueError("boom")
-        return text
+def _raise_on_a(text: str) -> str:
+    if text == "a":
+        raise ValueError("boom")
+    return text
 
+
+def test_a_failed_target_has_its_failure_then_the_inconsistency_and_no_check_reasons() -> None:
     unattributed = Operation.verifier("v", lambda text, assess: Assessment(True), checks=("c",), subject=("text",))
     g, (a, b) = graph("a", "b")
-    result = protect(prepare(g, Workflow("w", (Operation("op", op), unattributed), requires=("c",))))
+    result = protect(prepare(g, Workflow("w", (Operation("op", _raise_on_a), unattributed), requires=("c",))))
     assert result.outcome(a).reasons == (Reason("raised"), Reason("inconsistent_invocation"))
     # An unattributed verdict still answers its check; only the inconsistency is reported.
     assert result.outcome(b).reasons == (Reason("inconsistent_invocation"),)

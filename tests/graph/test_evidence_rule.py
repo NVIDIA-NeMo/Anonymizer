@@ -21,7 +21,7 @@ from anonymizer.engine.graph_core.authoring import (
     Operation,
     Workflow,
 )
-from anonymizer.engine.graph_core.execution import Reason, prepare, protect
+from anonymizer.engine.graph_core.execution import PreparedProtection, Reason, prepare, protect
 from tests.graph.helpers import NAME, graph, rejected
 
 ASSESS = {"assess": "assessor"}
@@ -36,6 +36,11 @@ def _verifier(name: str, reads: str = "text", checks: tuple[str, ...] | None = N
     return Operation.verifier(
         name, fn, {reads: "text", **ASSESS}, checks=(name,) if checks is None else checks, subject=(reads,)
     )
+
+
+def _covered(p: PreparedProtection) -> set[str]:
+    """The names of the verifiers admission counts for some final candidate (``covering_verifiers``)."""
+    return {p.names[i] for i in p.covering_verifiers}
 
 
 def _redact(name: str = "redact") -> Operation:
@@ -67,7 +72,7 @@ def _counted(result: Any, target: Any) -> set[str]:
 def test_admission_counts_each_verifier_about_some_paths_final_candidate() -> None:
     g, _ = graph("plain")
     p = prepare(g, _two_paths())
-    assert {p.names[i] for i in p.covering_verifiers} == {
+    assert _covered(p) == {
         "v_pre",
         "route/keep/v_keep",
         "route/rewrite/v_in",
@@ -92,14 +97,14 @@ def test_admission_counts_a_verifier_no_path_can_count() -> None:
     result = protect(prepare(g, _two_paths()))
     p = result.prepared
     counted = _counted(result, keep) | _counted(result, rewrite)
-    assert counted < {p.names[i] for i in p.covering_verifiers}
-    assert {p.names[i] for i in p.covering_verifiers} - counted == {"route/rewrite/v_src"}
+    assert counted < _covered(p)
+    assert _covered(p) - counted == {"route/rewrite/v_src"}
 
 
 def test_a_required_check_only_an_off_path_verifier_answers_is_rejected() -> None:
     """``v_src`` answers for the source text but not for ``redact``'s, the rewrite path's final candidate."""
     g, _ = graph("plain")
-    w = Workflow("w", _two_paths().steps, requires=("route/rewrite/v_src",))
+    w = Workflow("w", _two_paths().steps, requires=("v_src",))
     assert rejected(lambda: prepare(g, w)) == "required_check_not_final"
 
 
@@ -122,7 +127,7 @@ def test_any_output_of_a_text_operation_is_about_the_text_it_emits(note_from_sou
     g, (a,) = graph(f"{NAME} wrote")
     w = Workflow("w", (_with_note(note_from_source), _verifier("v", reads="note")), requires=("v",))
     result = protect(prepare(g, w))
-    assert result.prepared.covering_verifiers == frozenset({1})
+    assert _covered(result.prepared) == {"v"}
     o = result.outcome(a)
     if note_from_source:
         assert (o.protected, o.reasons) == (False, (Reason("failed", "v", "v"),))
@@ -140,8 +145,12 @@ def test_the_interim_rule_holds_on_a_branch_path() -> None:
     )
     result = protect(prepare(g, Workflow("w", (route, _verifier("v", reads="text")), requires=("v",))))
     p = result.prepared
-    assert {p.names[i] for i in p.covering_verifiers} == {"route/x/v", "v"}
+    assert _covered(p) == {"route/x/v", "v"}
     assert result.outcome(a).reasons == (Reason("failed", "v", "route/x/v"),)
+
+
+def _summary(reads: str) -> Operation:
+    return Operation(f"sum_{reads}", lambda **kw: kw[reads], inputs={reads: "text"}, outputs={"note": "text"})
 
 
 def test_an_output_of_another_operation_is_about_what_it_read() -> None:
@@ -149,12 +158,9 @@ def test_an_output_of_another_operation_is_about_what_it_read() -> None:
     about it, a summary of the source text is not."""
     g, (a,) = graph(f"{NAME} wrote")
 
-    def summary(reads: str) -> Operation:
-        return Operation(f"sum_{reads}", lambda **kw: kw[reads], inputs={reads: "text"}, outputs={"note": "text"})
-
-    ok = Workflow("w", (_redact(), summary("text"), _verifier("v", reads="note")), requires=("v",))
+    ok = Workflow("w", (_redact(), _summary("text"), _verifier("v", reads="note")), requires=("v",))
     assert protect(prepare(g, ok)).protected == {a: "[NAME] wrote"}
-    off = Workflow("w", (_redact(), summary("source"), _verifier("v", reads="note")), requires=("v",))
+    off = Workflow("w", (_redact(), _summary("source"), _verifier("v", reads="note")), requires=("v",))
     assert rejected(lambda: prepare(g, off)) == "required_check_not_final"
 
 
@@ -189,6 +195,6 @@ def test_an_advisory_verdict_with_no_target_makes_the_invocation_inconsistent() 
     g, (a,) = graph("plain")
     stray = Operation.verifier("stray", lambda text, assess: Assessment(True))
     result = protect(prepare(g, Workflow("w", (_verifier("v"), stray), requires=("v",))))
-    assert result.prepared.covering_verifiers == frozenset({0})
+    assert _covered(result.prepared) == {"v"}
     assert not result.consistent
     assert result.outcome(a).reasons == (Reason("inconsistent_invocation"),)
