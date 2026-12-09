@@ -894,8 +894,8 @@ These are additions and break nothing.
 
 **The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the
 server holding that memory, and later requests could fail until a restart. The server now releases the memory and
-answers 503 with a message that says it ran out of memory; only the request that failed is affected. Other detection
-failures answer 500 naming only the error class; invalid input still answers 422.
+answers 503 with a message that says it ran out of memory; only requests batched with it are affected. Other
+detection failures answer 500 naming only the error class; invalid input still answers 422.
 - What to do: nothing; retry the request, or lower `batch_size`.
 
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash

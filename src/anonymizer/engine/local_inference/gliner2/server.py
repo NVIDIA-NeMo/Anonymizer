@@ -13,12 +13,14 @@ import os
 import secrets
 import socket
 import time
+import traceback
 import uuid
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -120,7 +122,7 @@ class DetectorFailed(RuntimeError):
     """Detection failed with an error other than memory or invalid input; names only the error class."""
 
 
-def _fresh_failure(exc: Exception, texts: int) -> Exception:
+def _fresh_failure(exc: BaseException, texts: int) -> Exception:
     """Return a new, never-raised exception for waiting requests, so none holds the failing frames."""
     if _is_out_of_memory(exc):
         return DetectorOutOfMemory(texts=texts)
@@ -140,7 +142,7 @@ class BatchDetector:
         self._worker_task: asyncio.Task[None] | None = None
         self._device: Device = "cpu"
 
-    def start(self, model: GLiNER2Like, device: Device = "cpu") -> None:
+    def start(self, model: GLiNER2Like, device: Device) -> None:
         self._device = device
         self._worker_task = asyncio.create_task(self._worker(model))
 
@@ -156,7 +158,11 @@ class BatchDetector:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[list[GlinerEntity]] = loop.create_future()
         await self._queue.put(DetectJob(text=text, params=params, future=future))
-        return await future
+        try:
+            return await future
+        finally:
+            # A failure's traceback holds this frame; without the future here, it cannot cycle back to the text.
+            del future
 
     async def _worker(self, model: GLiNER2Like) -> None:
         while True:
@@ -207,7 +213,9 @@ class BatchDetector:
                         inference_batch_size=params.inference_batch_size,
                     ),
                 )
-            except Exception as exc:
+            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:  # Model-side panics derive from BaseException; keep the worker alive.
                 # Never hand the original to the futures: its traceback frames reach the futures and the model's
                 # activations, a reference cycle that holds device memory until a full garbage collection.
                 failure = _fresh_failure(exc, len(group))
@@ -215,14 +223,16 @@ class BatchDetector:
                     # Pass strings only: a stored log record must not keep the exception alive.
                     logger.error("GLiNER2 detection ran out of memory: %s: %s", type(exc).__name__, str(exc))
                 else:
-                    logger.error("GLiNER2 detection failed: %s", type(exc).__name__)
+                    frames = traceback.StackSummary.extract(traceback.walk_tb(exc.__traceback__), lookup_lines=False)
+                    where = ", ".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in frames)
+                    logger.error("GLiNER2 detection failed: %s at %s", type(exc).__name__, where)
             else:
                 for job, entities in zip(group, results, strict=True):
                     if not job.future.done():
                         job.future.set_result(entities)
                 continue
             if isinstance(failure, DetectorOutOfMemory):
-                _release_device_memory(self._device)
+                await loop.run_in_executor(self._executor, _release_device_memory, self._device)
             for job in group:
                 if not job.future.done():
                     job.future.set_exception(failure)

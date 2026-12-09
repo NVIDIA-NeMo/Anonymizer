@@ -10,14 +10,18 @@ import json
 import os
 import socket
 import sys
+import threading
+import types
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request as StarletteRequest
 
 from anonymizer.engine.local_inference.gliner2 import MODEL_ID, MODEL_REVISION, server
 from anonymizer.engine.local_inference.gliner2.backend import LoadedModel
@@ -340,3 +344,106 @@ def test_dispatch_gives_futures_a_fresh_exception_without_a_traceback(make_error
     assert raised[0].__traceback__ is not None
     assert failure.__traceback__ is None
     assert _SECRET_TEXT not in str(failure)
+
+
+class _Panic(BaseException):
+    """Stands in for a model-side panic (such as a Rust panic) that does not derive from Exception."""
+
+
+class _FlakyModel:
+    """Fails on its first call with ``make_error``, then returns empty results."""
+
+    def __init__(self, make_error: Callable[[], BaseException]) -> None:
+        self.make_error = make_error
+        self.processor = SimpleNamespace(word_splitter=_split_words)
+        self.activations: list[weakref.ref[_Activation]] = []
+
+    def batch_extract_entities(self, texts: list[str], labels: list[str], **options: object) -> list[object]:
+        activation = _Activation()
+        self.activations.append(weakref.ref(activation))
+        if len(self.activations) == 1:
+            raise self.make_error()
+        return [{"entities": {}} for _ in texts]
+
+
+@contextmanager
+def _serving(model: object) -> Generator[TestClient]:
+    loaded = LoadedModel(model=cast(Any, model), device="cpu", dtype="float32", attention="standard")
+    with (
+        patch.object(server, "resolve_device", return_value="cpu"),
+        patch.object(server, "load_model", return_value=loaded),
+        patch.object(server, "_release_device_memory", create=True),
+        patch.object(server, "detector", server.BatchDetector()),
+        TestClient(server.app, raise_server_exceptions=False) as client,
+    ):
+        yield client
+
+
+@contextmanager
+def _gc_disabled() -> Generator[None]:
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _post(client: TestClient, text: str, timeout: float = 10.0) -> int:
+    """Post one detection request; fail instead of hanging when the server never answers."""
+    statuses: list[int] = []
+    body = {"messages": [{"role": "user", "content": text}], "labels": ["first_name"]}
+    thread = threading.Thread(
+        target=lambda: statuses.append(client.post("/v1/chat/completions", json=body).status_code), daemon=True
+    )
+    thread.start()
+    thread.join(timeout)
+    assert statuses, "the server did not answer"
+    return statuses[0]
+
+
+def _frames_holding(text: str) -> list[str]:
+    here = sys._getframe()
+    return [
+        obj.f_code.co_name
+        for obj in gc.get_objects()
+        if isinstance(obj, types.FrameType) and obj is not here and text in obj.f_locals.values()
+    ]
+
+
+def test_failed_request_leaves_no_frame_holding_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    marker = "Marker Quokka at 7 Lantern Row"
+    model = _FailingModel(lambda: RuntimeError("boom"))
+    with _gc_disabled(), _serving(model) as client:
+        assert _post(client, marker) == 500
+        assert _frames_holding(marker) == []
+        assert not any(isinstance(obj, StarletteRequest) for obj in gc.get_objects())
+
+
+def test_model_panic_answers_500_and_the_worker_keeps_serving(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    model = _FlakyModel(lambda: _Panic("panicked"))
+    with _gc_disabled(), _serving(model) as client:
+        assert _post(client, "Alice Smith") == 500
+        assert model.activations[0]() is None
+        assert _post(client, "Bob Jones") == 200
+
+
+def test_worker_holds_no_job_after_a_successful_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    jobs: list[weakref.ref[server.DetectJob]] = []
+
+    class RecordingJob(server.DetectJob):
+        def __init__(self, **fields: Any) -> None:
+            super().__init__(**fields)
+            jobs.append(weakref.ref(self))
+
+    model = _FlakyModel(lambda: RuntimeError("first call only"))
+    with _gc_disabled(), patch.object(server, "DetectJob", RecordingJob), _serving(model) as client:
+        assert _post(client, "Alice Smith") == 500
+        assert _post(client, "Bob Jones") == 200
+        assert len(jobs) == 2
+        assert [job() for job in jobs] == [None, None]
