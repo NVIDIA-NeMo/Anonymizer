@@ -456,3 +456,27 @@ def test_a_failing_memory_release_still_answers_and_keeps_the_worker(monkeypatch
         with patch.object(server, "_release_device_memory", side_effect=RuntimeError("sticky device error")):
             assert _post(client, "Alice Smith") == 503
         assert _post(client, "Bob Jones") == 200
+
+
+def test_each_waiting_request_gets_its_own_exception_object() -> None:
+    async def run_dispatch() -> list[BaseException | None]:
+        detector = server.BatchDetector()
+        loop = asyncio.get_running_loop()
+        futures = [loop.create_future() for _ in range(3)]
+        params = server.DetectParams(
+            labels=("first_name",),
+            threshold=0.3,
+            chunk_length=384,
+            overlap=128,
+            flat_ner=False,
+            inference_batch_size=8,
+        )
+        jobs = [server.DetectJob(text=f"text {i}", params=params, future=future) for i, future in enumerate(futures)]
+        with patch.object(server, "detect_entities_for_texts", side_effect=RuntimeError("boom")):
+            await detector._dispatch(jobs, cast(Any, object()))
+        detector._executor.shutdown(wait=True)
+        return [future.exception() for future in futures]
+
+    errors = asyncio.run(run_dispatch())
+    assert len({id(error) for error in errors}) == 3
+    assert all(isinstance(error, server.DetectorFailed) for error in errors)

@@ -122,6 +122,13 @@ class DetectorFailed(RuntimeError):
     """Detection failed with an error other than memory or invalid input; names only the error class."""
 
 
+def _copy_failure(failure: Exception) -> Exception:
+    """Return an equal, never-raised copy, so each waiting request gets its own exception object."""
+    if isinstance(failure, DetectorOutOfMemory):
+        return DetectorOutOfMemory(texts=failure.texts)
+    return type(failure)(*failure.args)
+
+
 def _fresh_failure(exc: BaseException, texts: int) -> Exception:
     """Return a new, never-raised exception for waiting requests, so none holds the failing frames."""
     if _is_out_of_memory(exc):
@@ -239,7 +246,7 @@ class BatchDetector:
                     logger.error("GLiNER2 memory release failed: %s", type(release_error).__name__)
             for job in group:
                 if not job.future.done():
-                    job.future.set_exception(failure)
+                    job.future.set_exception(_copy_failure(failure))
 
 
 detector = BatchDetector()
