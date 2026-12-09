@@ -90,6 +90,19 @@ class _RepairRecord(NamedTuple):
     start: int
 
 
+@dataclass(frozen=True)
+class LoweredNode:
+    """One node of the lowered plan, at its index in ``plan.nodes``: what admission, the result accessors and
+    reconciliation read per node, recorded once by lowering instead of in parallel tuples."""
+
+    index: int
+    name: str  # the flattened name, as in ``Workflow.flatten``
+    op: Operation
+    iteration: int = 0  # the Repair iteration; 0 outside a Repair
+    repair: str | None = None  # the full name of the innermost enclosing Repair
+    synthetic: bool = False  # a Repair's ``bound`` node: runs no caller code, so it needs no capability
+
+
 SEEDS = {
     "text": TEXT,
     "source": TEXT,
@@ -131,9 +144,12 @@ class PreparedProtection:
     seal: str = field(default="", repr=False)
     session_mode: SessionMode = SessionMode()
     partial_release: bool = False
-    # Per node its iteration (0 outside a Repair); per Repair its record (_RepairRecord: name, bound, bound nodes, start).
+    # Per node its iteration (0 outside a Repair, as in ``_nodes``); per Repair its record (_RepairRecord: name, bound,
+    # bound nodes, start).
     _iterations: tuple[int, ...] = field(default=(), repr=False)
     _repairs: tuple[_RepairRecord, ...] = field(default=(), repr=False)
+    # One LoweredNode per plan node, in node order.
+    _nodes: tuple[LoweredNode, ...] = field(default=(), repr=False, compare=False)
 
     def summary(self) -> InspectionSummary:
         return InspectionSummary(self.names, len(self.graph.targets), self.planned_requests)
@@ -220,10 +236,11 @@ def _prepare(
     # Lowering only builds the plan's items; it runs nothing and reads no callable.
     lowered = _Lowered()
     items = _lower(workflow.steps, "", lowered)
+    lowered_nodes = tuple(lowered.nodes)
     admitted = frozenset(name for name, _ in ops) if capabilities is None else frozenset(capabilities)
     # A Repair's synthetic ``bound`` nodes run no caller code, so they need no capability. Their names come from
     # the Repair declarations, and no caller operation can take one (``duplicate_operation_name``).
-    admitted |= lowered.bounds
+    admitted |= {n.name for n in lowered_nodes if n.synthetic}
     _admit(graph, ops, limits, admitted)
     if mode.stable_replacements and not any(DECISIONS in op.outputs.values() for _, op in ops):
         raise GraphRejection("session_without_resolution")
@@ -264,8 +281,9 @@ def _prepare(
         admitted,
         final_text,
         session_mode=mode,
-        _iterations=tuple(lowered.iterations),
+        _iterations=tuple(n.iteration for n in lowered_nodes),
         _repairs=tuple(lowered.repairs),
+        _nodes=lowered_nodes,
         partial_release=partial_release,
     )
     return replace(prepared, seal=_seal(prepared))
@@ -277,15 +295,15 @@ def _arms(b: Branch) -> _Arms:
 
 @dataclass
 class _Lowered:
-    """What lowering records beside the kernel items: each node's iteration, and per Repair its name, bound and
-    the index of each iteration's ``bound`` node (iterations 1 and later)."""
+    """What lowering records beside the kernel items: a ``LoweredNode`` per node, and per Repair its record."""
 
-    iterations: list[int] = field(default_factory=list)
+    nodes: list[LoweredNode] = field(default_factory=list)
     repairs: list[_RepairRecord] = field(default_factory=list)
-    bounds: set[str] = field(default_factory=set)  # the names of the synthetic bound nodes
 
-    def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> KNode:
-        self.iterations.append(iteration)
+    def node(
+        self, name: str, op: Operation, iteration: int, repair: str | None, synthetic: bool = False, **kw: Any
+    ) -> KNode:
+        self.nodes.append(LoweredNode(len(self.nodes), name, op, iteration, repair, synthetic))
         return KNode(name, op.inputs, op.outputs, op.fn, op.scope, **kw)
 
 
@@ -307,23 +325,28 @@ def _size(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> int:
 
 
 def _lower(
-    steps: tuple[Operation | Workflow | Branch | Repair, ...], prefix: str, acc: _Lowered, iteration: int = 0
+    steps: tuple[Operation | Workflow | Branch | Repair, ...],
+    prefix: str,
+    acc: _Lowered,
+    iteration: int = 0,
+    repair: str | None = None,
 ) -> tuple[KNode | KBranch | KScope, ...]:
     """Kernel items in the order and with the names of ``Workflow.flatten``."""
     out: list[KNode | KBranch | KScope] = []
     for step in steps:
         if isinstance(step, Workflow):
-            out.extend(_lower(step.steps, f"{prefix}{step.name}/", acc, iteration))
+            out.extend(_lower(step.steps, f"{prefix}{step.name}/", acc, iteration, repair))
         elif isinstance(step, Branch):
-            select = acc.node(f"{prefix}{step.name}/{step.select.name}", step.select, iteration)
+            select = acc.node(f"{prefix}{step.name}/{step.select.name}", step.select, iteration, repair)
             arms = tuple(
-                (key, _lower(arm.steps, f"{prefix}{step.name}/{key}/", acc, iteration)) for key, arm in _arms(step)
+                (key, _lower(arm.steps, f"{prefix}{step.name}/{key}/", acc, iteration, repair))
+                for key, arm in _arms(step)
             )
             out.append(KBranch(select, arms, step.outputs))
         elif isinstance(step, Repair):
             out.extend(_lower_repair(step, prefix, acc))
         else:
-            out.append(acc.node(f"{prefix}{step.name}", step, iteration))
+            out.append(acc.node(f"{prefix}{step.name}", step, iteration, repair))
     return tuple(out)
 
 
@@ -332,28 +355,28 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[KNode | KBranch
     ``repair`` (the next round). ``text`` and ``findings`` leave each branch, and the whole loop is one scope, so
     nothing else any round produces (round 0 included) is bound after it."""
     bounds: list[int] = []
+    name = f"{prefix}{r.name}"
 
     def round_(i: int) -> list[KNode | KBranch | KScope]:
         at = f"{prefix}{r.name}/{i}/"
         items: list[KNode | KBranch | KScope] = []
         if i:
-            bounds.append(len(acc.iterations))
-            acc.bounds.add(f"{at}bound")
-            items.append(acc.node(f"{at}bound", r.bound(i), i))
-            items.extend(_lower(r.body.steps, at, acc, i))
+            bounds.append(len(acc.nodes))
+            items.append(acc.node(f"{at}bound", r.bound(i), i, name, synthetic=True))
+            items.extend(_lower(r.body.steps, at, acc, i, name))
         if isinstance(r.evaluate, Workflow):
-            items.extend(_lower(r.evaluate.steps, at, acc, i))
+            items.extend(_lower(r.evaluate.steps, at, acc, i, name))
         else:
-            items.append(acc.node(f"{at}{r.evaluate.name}", r.evaluate, i))
+            items.append(acc.node(f"{at}{r.evaluate.name}", r.evaluate, i, name))
         if i < r.max_iterations:
-            decide = acc.node(f"{at}{r.decide.name}", r.decide, i)
+            decide = acc.node(f"{at}{r.decide.name}", r.decide, i, name)
             arms = (("pass", ()), ("repair", tuple(round_(i + 1))))
             items.append(KBranch(decide, arms, ("text", r.findings)))
         return items
 
-    start = len(acc.iterations)  # round 0's first node: dispatched only for a target that enters the loop
+    start = len(acc.nodes)  # round 0's first node: dispatched only for a target that enters the loop
     items = round_(0)
-    acc.repairs.append(_RepairRecord(f"{prefix}{r.name}", r.max_iterations, tuple(bounds), start))
+    acc.repairs.append(_RepairRecord(name, r.max_iterations, tuple(bounds), start))
     return [KScope(tuple(items), ("text", r.findings))]
 
 
@@ -730,7 +753,7 @@ class ProtectionResult:
                 cast(AttemptStatus, e.status.value),
                 e.reason,
                 e.ref,
-                self.prepared._iterations[e.node],
+                self.prepared._nodes[e.node].iteration,
             )
             for e in self.state.entries
         )
@@ -753,8 +776,8 @@ class ProtectionResult:
             failed = bool(row.closed) or KStatus.FAILED in row.status
             stopped = KStatus.CANCELLED if self.state.cancelled and not failed else KStatus.BLOCKED
             ledger += [
-                (d, name, (stopped if s == KStatus.PENDING else s).value, it)
-                for name, s, it in zip(self.prepared.names, row.status, self.prepared._iterations)
+                (d, n.name, (stopped if s == KStatus.PENDING else s).value, n.iteration)
+                for n, s in zip(self.prepared._nodes, row.status)
             ]
         return tuple(ledger) if iterations else tuple(e[:3] for e in ledger)
 
@@ -776,7 +799,7 @@ class ProtectionResult:
     def summary(self) -> InspectionSummary:
         p = self.prepared
         dispatched = {e.node for e in self.state.entries}
-        silent = all(p.workflow.flatten()[i][1].requests.bound == "none" for i in dispatched)
+        silent = all(p._nodes[i].op.requests.bound == "none" for i in dispatched)
         zero_or_unknown = Count(0 if silent else None, "exact" if silent else "unknown")
         retrieved = sum(r.status != "not_started" for r in self.retrievals)
         binding = Count(retrieved)
@@ -817,14 +840,14 @@ class ProtectionResult:
     def _observed_requests(self) -> tuple[Count, int]:
         """The reported sum: exact when every dispatched step declared ``none`` or reported (an invocation step
         once), a lower bound when only some reported, unknown when none did; and the sum itself."""
-        ops = self.prepared.workflow.flatten()
+        nodes = self.prepared._nodes
         total, covered, reported = 0, True, False
         for node in {e.node for e in self.state.entries}:
             entries = [e for e in self.state.entries if e.node == node]
             reports = [e.observed_requests for e in entries if e.observed_requests is not None]
             total += sum(reports)
             reported = reported or bool(reports)
-            _, op = ops[node]
+            op = nodes[node].op
             needed = 1 if op.scope == "phase_scoped" else len(entries)
             covered = covered and (op.requests.bound == "none" or len(reports) >= needed)
         if covered:
@@ -1023,7 +1046,7 @@ def _assessing(p: PreparedProtection, run: str) -> KPlan:
 
         def call(**inputs: Any) -> Any:
             seed = inputs["assess"]
-            it = p._iterations[index]
+            it = p._nodes[index].iteration
             inputs["assess"] = tuple(a._issued(run, index, it) for a in seed) if phase else seed._issued(run, index, it)
             raw = node.impl(**inputs)
             if phase and isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
@@ -1156,9 +1179,9 @@ def _reconcile(
     """
     g = p.graph
     requires = p.workflow.requires
-    checks_of = [[c for c in op.checks if c in requires] for _, op in p.workflow.flatten()]
-    advisory_of = [[c for c in op.checks if c not in requires] for _, op in p.workflow.flatten()]
-    subject_of = [op.subject for _, op in p.workflow.flatten()]
+    checks_of = [[c for c in n.op.checks if c in requires] for n in p._nodes]
+    advisory_of = [[c for c in n.op.checks if c not in requires] for n in p._nodes]
+    subject_of = [n.op.subject for n in p._nodes]
     advice: list[tuple[Advisory, ...]] = []
     consistent = True
     verdicts: list[tuple[Terminal, Qualification, list[Reason]]] = []
@@ -1191,7 +1214,7 @@ def _reconcile(
                 continue
             status = "passed" if a.satisfied is True else "could_not_assess" if a.satisfied is None else "failed"
             cause = "" if status == "passed" else a.reason
-            if a.target == d and not _fresh(a, d, run, i, p._iterations[i]):
+            if a.target == d and not _fresh(a, d, run, i, p._nodes[i].iteration):
                 status, cause = "could_not_assess", "stale_assessment"
             found += [Advisory(c, p.names[i], status, cause) for c in advisory_of[i]]
         advice.append(tuple(found))
@@ -1208,7 +1231,7 @@ def _reconcile(
                     continue
                 name, checks = p.names[i], checks_of[i]
                 covered.update(checks)
-                if a.target == d and not _fresh(a, d, run, i, p._iterations[i]):
+                if a.target == d and not _fresh(a, d, run, i, p._nodes[i].iteration):
                     reasons += [Reason("stale_assessment", c, name) for c in checks]
                 elif a.satisfied is None:
                     reasons += [Reason("could_not_assess", c, name, a.reason) for c in checks]
