@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 from data_designer.config.models import ModelConfig, ModelProvider
+from pydantic import ValidationError
 
 from anonymizer.config.models import (
     DetectionModelSelection,
@@ -15,6 +16,7 @@ from anonymizer.config.models import (
 from anonymizer.engine.ndd.model_loader import (
     DEFAULT_CONFIG_DIR,
     WorkflowName,
+    _describe_validation_error,
     _merge_selections,
     get_model_alias,
     load_default_model_providers,
@@ -747,3 +749,86 @@ class TestValidateAliasReferencesHandlesValidatorPool:
         )
         with pytest.raises(ValueError, match=r"entity_validator\[1\].*missing-one"):
             validate_model_alias_references(stub_known_model_configs, selected_models)
+
+
+# --- validator messages in model-config errors ---------------------------------------------------------------------
+
+_FAKE_KEY = "sk-test-not-a-real-key"
+_ENTRY = "model_configs:\n  - alias: {alias}\n    model: m\n    provider: nvidia\n"
+_RANGE = "inference_parameters: temperature defined in model config must be between 0.0 and 2.0"
+
+
+@pytest.mark.parametrize(
+    ("extra", "alias", "expected"),
+    [
+        pytest.param("    inference_parameters: {temperature: 3.0}\n", "a", _RANGE, id="temperature"),
+        pytest.param(
+            "    inference_parameters: {top_p: 1.5}\n",
+            "a",
+            "inference_parameters: top_p defined in model config must be between 0.0 and 1.0",
+            id="top_p",
+        ),
+        pytest.param(
+            "    inference_parameters: {max_tokens: -5}\n",
+            "a",
+            "inference_parameters.max_tokens: Input should be greater than or equal to 1",
+            id="built-in-message",
+        ),
+        pytest.param(
+            "    inference_parameters: {top_p: {distribution_type: uniform, params: {low: 0.9, high: 0.1}}}\n",
+            "a",
+            "inference_parameters.top_p.UniformDistribution.params: `low` must be less than `high`",
+            id="uniform",
+        ),
+        pytest.param(
+            f"    api_key: {_FAKE_KEY}\n    inference_parameters: {{temperature: 3.0}}\n",
+            "a",
+            f"{_RANGE}; api_key: Extra inputs are not permitted",
+            id="api-key-in-entry",
+        ),
+        pytest.param("    inference_parameters: {temperature: 3.0}\n", _FAKE_KEY, _RANGE, id="api-key-as-alias"),
+        # A value of the entry that appears in the message hides it: the cost of the rule, pinned.
+        pytest.param(
+            "    inference_parameters: {temperature: 0.0, top_p: 1.5}\n",
+            "a",
+            "inference_parameters: value_error",
+            id="coincidence-value",
+        ),
+        pytest.param(
+            "    inference_parameters: {temperature: 3.0}\n",
+            "temperature",
+            "inference_parameters: value_error",
+            id="coincidence-alias",
+        ),
+        # 2 is not 2.0: a value matches only as a whole token.
+        pytest.param(
+            "    inference_parameters: {max_parallel_requests: 2, temperature: 3.0}\n", "a", _RANGE, id="near-miss"
+        ),
+    ],
+)
+def test_model_config_error_shows_validator_messages_without_values(extra: str, alias: str, expected: str) -> None:
+    with pytest.raises(ValueError) as raised:
+        parse_model_configs(_ENTRY.format(alias=alias) + extra)
+    message = str(raised.value)
+    assert expected in message
+    assert _FAKE_KEY not in message
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+
+
+# No DataDesigner 1.0.0 validator prints a value. These rows stand for one that would: if an upgrade starts quoting a
+# value, the rows above change.
+@pytest.mark.parametrize("quoted", [_FAKE_KEY, _FAKE_KEY[:8]], ids=["whole-key", "first-8-characters"])
+def test_validator_message_quoting_a_value_shows_the_error_type(quoted: str) -> None:
+    given = {"model_configs": [{"alias": "a", "inference_parameters": {"extra_body": {"token": _FAKE_KEY}}}]}
+    exc = ValidationError.from_exception_data(
+        "ModelConfig",
+        [
+            {
+                "type": "value_error",
+                "loc": ("inference_parameters",),
+                "input": None,
+                "ctx": {"error": ValueError(f"bad token {quoted}")},
+            }
+        ],
+    )
+    assert _describe_validation_error(exc, given) == "inference_parameters: value_error"

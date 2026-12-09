@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum, auto
 from pathlib import Path
@@ -18,6 +20,7 @@ from anonymizer.config.models import (
     ReplaceModelSelection,
     RewriteModelSelection,
 )
+from anonymizer.folds import value_key
 
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[2] / "config" / "default_model_configs"
 
@@ -69,7 +72,7 @@ def parse_model_configs(raw: str | Path | None) -> ParsedModelConfigs:
     try:
         model_configs = load_model_configs(parsed)  # ty: ignore[invalid-argument-type]
     except ValidationError as exc:
-        problem = _describe_validation_error(exc)
+        problem = _describe_validation_error(exc, parsed)
     if problem:
         raise ValueError(f"Invalid model config: {problem}")
     return ParsedModelConfigs(
@@ -129,7 +132,7 @@ def parse_model_providers(raw: list[ModelProvider] | str | Path | None) -> list[
     try:
         return [ModelProvider.model_validate(provider) for provider in raw_providers]
     except ValidationError as exc:
-        problem = _describe_validation_error(exc)
+        problem = _describe_validation_error(exc, raw_providers)
     raise ValueError(f"Invalid model provider: {problem}")
 
 
@@ -428,13 +431,63 @@ def _validate_raw_model_configs_have_provider(parsed: dict[str, Any]) -> None:
         )
 
 
-def _describe_validation_error(exc: ValidationError) -> str:
-    """Each error's field path and problem, never the input: an entry can hold an API key."""
+# A string value longer than this also counts as quoted when a message holds any run of this many of its characters.
+_FRAGMENT = 8
+
+
+def _scalar_texts(given: object) -> set[str]:
+    """Every scalar value in ``given`` as a message could print it, folded with ``value_key``: a string as written, a
+    number in Python's spelling (a whole float also as an int), a bool as true or false. Mapping keys are names."""
+    texts: set[str] = set()
+    stack = [given]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Mapping):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif isinstance(item, bool):
+            texts.add(value_key(str(item)))
+        elif isinstance(item, float):
+            texts.add(repr(item))
+            if item.is_integer():
+                texts.add(str(int(item)))
+        elif isinstance(item, (int, str)):
+            if text := value_key(str(item)):
+                texts.add(text)
+    return texts
+
+
+def _quotes_any(message: str, texts: set[str]) -> bool:
+    """Whether ``message`` holds one of ``texts`` as a whole token (not inside a word or a longer number), or any
+    ``_FRAGMENT``-character run of a longer one."""
+    folded = value_key(message)
+    for text in texts:
+        if re.search(rf"(?<!\w)(?<!\d\.){re.escape(text)}(?!\w)(?!\.\d)", folded):
+            return True
+        if len(text) > _FRAGMENT and any(text[i : i + _FRAGMENT] in folded for i in range(len(text) - _FRAGMENT + 1)):
+            return True
+    return False
+
+
+def _describe_validation_error(exc: ValidationError, given: object) -> str:
+    """Each error's field path and problem, never the input: an entry can hold an API key.
+
+    pydantic's built-in messages are shown as they are. A validator's own message (``value_error``,
+    ``assertion_error``) is shown only when it holds none of the scalar values in ``given``, matched as whole tokens
+    after folding, or any 8-character run of a longer string; otherwise its error type is shown. ``given`` is every
+    entry, not just the failing one, since DataDesigner does not say which entry failed. The rule fails closed on a
+    coincidence (``temperature: 0.0`` hides a range message that prints ``0.0``), and it has a limit: a value printed
+    in another spelling, such as ``1e-05`` as ``0.00001``, is not matched.
+    """
+    texts = _scalar_texts(given)
     parts = []
     for item in exc.errors(include_input=False, include_url=False, include_context=False):
         where = ".".join(str(part) for part in item["loc"]) or "value"
-        # A validator's own message may quote the value; pydantic's built-in messages do not.
-        problem = item["type"] if item["type"] in ("value_error", "assertion_error") else item["msg"]
+        problem = item["msg"]
+        if item["type"] in ("value_error", "assertion_error"):
+            own = problem.removeprefix("Value error, ").removeprefix("Assertion failed, ")
+            problem = item["type"] if _quotes_any(own, texts) else own
         parts.append(f"{where}: {problem}")
     return "; ".join(parts)
 

@@ -961,7 +961,9 @@ read raised PyYAML's error, which quotes the offending line (for example an `api
 raised DataDesigner's `InvalidFileFormatError`, which quotes a tag or alias token from the file; and an entry that did
 not validate raised pydantic's `ValidationError`, which quotes the entry's values. All now raise a `ValueError` (an
 `InvalidConfigError` from `Anonymizer()`) that gives the file name for a file, the line and column where the problem
-starts and the YAML error class, or each field path and its problem, for example
+starts and the YAML error class, or each field path and its problem: pydantic's message, or a validator's own message
+when it holds none of the values in the entries (otherwise its error type, such as `value_error`), for example
+`Invalid model config: inference_parameters: temperature defined in model config must be between 0.0 and 2.0` or
 `Invalid model config: model: Field required; api_key: Extra inputs are not permitted`. None of these errors carries
 the original as its cause or context. `model_providers`, as a YAML string or file, follows the same rules: a YAML
 error gives the position and error class, and an invalid provider entry raises `Invalid model provider: ...` with
