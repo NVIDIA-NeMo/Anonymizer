@@ -15,10 +15,12 @@ _INPUT_CONTEXT = {"union_tag_invalid": ("tag",)}
 def _bare(error: BaseException) -> BaseException:
     """A copy of a validator's exception with its message only: no cause, context or traceback, whose frames and
     chained exceptions can hold the value it was checking."""
+    # The base type, not a subclass whose constructor could rewrite its argument or raise.
+    base = AssertionError if isinstance(error, AssertionError) else ValueError
     try:
-        bare = type(error)(str(error))
-    except Exception:  # a type that cannot be built from its message alone
-        bare = ValueError(str(error))
+        bare = base(str(error))
+    except Exception:  # a __str__ that raises
+        bare = base()
     bare.__suppress_context__ = True
     return bare
 
@@ -57,15 +59,9 @@ def _hide_inputs(data: Any, handler: Any) -> Any:
     raise problem  # outside the except, so it has no __context__
 
 
-# A union names each member by its outermost validator. The wrapper's label, mapped to the label the member had
-# without it: its class name, or the name of its outermost model validator.
+# A union names each member by its outermost validator. The wrapper's label, mapped to the member's class name: the
+# same whatever order the schemas are built in.
 _MEMBER_LABELS: dict[str, str] = {}
-
-
-def _member_label(cls: type, schema: Any) -> str:
-    if schema.get("type") == "function-after":
-        return f"function-after[{schema['function']['function'].__name__}()]"
-    return cls.__name__
 
 
 class HiddenInputModel(BaseModel):
@@ -96,9 +92,9 @@ class HiddenInputModel(BaseModel):
         def hide_inputs(data: Any, handler: Any) -> Any:
             return _hide_inputs(data, handler)
 
-        # A name of its own, so the wrapper's union label maps back to the one the class had without it.
+        # A name of its own, so the wrapper's union label maps back to the class name.
         hide_inputs.__name__ = f"hide_inputs_{cls.__module__}.{cls.__qualname__}"
-        _MEMBER_LABELS[f"function-wrap[{hide_inputs.__name__}()]"] = _member_label(cls, schema)
+        _MEMBER_LABELS[f"function-wrap[{hide_inputs.__name__}()]"] = cls.__name__
         return core_schema.no_info_wrap_validator_function(hide_inputs, schema, ref=ref)
 
     @classmethod

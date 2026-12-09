@@ -258,6 +258,24 @@ def test_union_members_keep_their_class_names_in_the_location() -> None:
     ]
 
 
+def test_union_labels_map_to_class_names_whatever_the_build_order() -> None:
+    from anonymizer.config.base import _MEMBER_LABELS
+
+    def label(cls: type) -> str:
+        return _MEMBER_LABELS[f"function-wrap[hide_inputs_{cls.__module__}.{cls.__qualname__}()]"]
+
+    hidden = sorted(
+        (cls for cls in _anonymizer_models() if issubclass(cls, HiddenInputModel)), key=lambda c: c.__qualname__
+    )
+    for cls in hidden:
+        TypeAdapter(cls)
+        assert label(cls) == cls.__name__
+        member: Any = cls  # a runtime type, built into containers below
+        TypeAdapter(list[member] | None)
+        create_model(f"Holder{cls.__name__}", inner=(member | None, None), many=(dict[str, member], {}))
+        assert label(cls) == cls.__name__
+
+
 def test_location_keeps_list_positions() -> None:
     with pytest.raises(ValidationError) as raised:
         TextRecordsInput(records=[{"id": "1", "text": "t"}, {"id": "2", "text": [S]}])
