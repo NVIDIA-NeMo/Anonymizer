@@ -688,7 +688,7 @@ def is_short_code(value: str) -> bool:
 # --- Word runs and a set of values searched together -----------------------------------------------------------------
 
 _RUN = regex.compile(_WORD + "+")
-_HAN_KANA = regex.compile(r"[\p{Han}\p{Hiragana}\p{Katakana}\u30fc]+")
+_HAN = regex.compile(r"\p{Han}+")
 
 
 def _runs(text: str) -> list[str]:
@@ -698,35 +698,41 @@ def _runs(text: str) -> list[str]:
 def word_runs(value: str) -> int:
     """How many words ``value`` has under the ``FOLDED`` whole-word rule: the maximal runs of ``_WORD`` characters (a
     letter, mark or number; an underscore, hyphen or apostrophe separates) in its ``FOLDED`` key, with a run of three
-    or more Han or Kana characters counted as two (a family and a given name written without a space). "Ruiz-Castillo"
-    and "J. Smith" have two, "山田太郎" two, "太郎" one."""
-    return sum(
-        2 if len(run) >= 3 and _HAN_KANA.fullmatch(run) else 1 for run in _runs(_PIPELINES[MatchMode.FOLDED].key(value))
-    )
+    or more Han characters counted as two (a family and a given name written without a space). "Ruiz-Castillo",
+    "J. Smith", "山田太郎" and "マイケル・ジョーダン" have two; "太郎" and "マイケル" one."""
+    key = _PIPELINES[MatchMode.FOLDED].key(value)
+    return sum(2 if len(run) >= 3 and _HAN.fullmatch(run) else 1 for run in _runs(key))
 
 
 class FoldedValues:
     """A set of values searched together under ``MatchMode.FOLDED``: ``holds(text)`` says whether any of them occurs
     in ``text`` exactly as ``count_values(..., mode=MatchMode.FOLDED)`` would count it.
 
-    Each value is indexed by its key's casefolded word runs; ``holds`` looks up every window of the text's runs up to
-    the longest value's length and confirms a hit with the ``FOLDED`` matcher. A value whose key holds an unspaced
-    script character (matched inside a word), and every value when the text has a dropped word break
-    (``_word_edges_at_breaks``), is confirmed with the matcher directly. The cost of ``holds`` does not grow with the
-    number of values."""
+    A value is indexed by its folded key's word runs, or, when the key holds an unspaced-script character or no word
+    character at all ("****"), by the folded key itself. ``holds`` looks up every window of the text's word runs up to
+    the longest indexed run tuple, and every substring of the folded text at each length of the second index; each hit is
+    confirmed with the ``FOLDED`` matcher. A text with a zero-width space or word joiner (dropped by the fold, but a
+    word edge for the matcher) is instead searched by every substring at each length of any value's folded key. The
+    cost of ``holds`` grows with the text's length, the longest run tuple and the number of distinct key lengths, not
+    with the number of values."""
 
     def __init__(self, values: Iterable[str]) -> None:
         pipeline = _PIPELINES[MatchMode.FOLDED]
         self.values: tuple[str, ...] = tuple(dict.fromkeys(v for v in values if pipeline.judges(v)))
         self._windows: dict[tuple[str, ...], list[str]] = {}
-        self._unspaced: list[str] = []
+        self._needles: dict[str, list[str]] = {}
+        self._keys: dict[str, list[str]] = {}  # every value by its folded key, for a text with a dropped word break
         for value in self.values:
-            key = pipeline.key(value)
-            if any(_unspaced(c) for c in key):
-                self._unspaced.append(value)
+            folded = pipeline.views(pipeline.key(value)).folded.text
+            self._keys.setdefault(folded, []).append(value)
+            runs = tuple(_runs(folded))
+            if not runs or any(_unspaced(c) for c in folded):
+                self._needles.setdefault(folded, []).append(value)
             else:
-                self._windows.setdefault(tuple(_runs(pipeline.views(key).folded.text)), []).append(value)
+                self._windows.setdefault(runs, []).append(value)
         self._widest = max(map(len, self._windows), default=0)
+        self._lengths = sorted({len(needle) for needle in self._needles})
+        self._key_lengths = sorted({len(key) for key in self._keys})
 
     def __bool__(self) -> bool:
         return bool(self.values)
@@ -736,13 +742,23 @@ class FoldedValues:
         if not self.values:
             return False
         pipeline = _PIPELINES[MatchMode.FOLDED]
-        view = pipeline.views(text).folded
-        candidates = list(self._unspaced)
-        if view.breaks:
-            candidates = list(self.values)
+        folded = pipeline.views(text).folded.text
+        candidates: list[str] = []
+        if any(c in _BREAKS for c in text):  # a dropped break is a word edge the folded text no longer shows
+            candidates.extend(_substrings(folded, self._keys, self._key_lengths))
         else:
-            runs = _runs(view.text)
+            runs = _runs(folded)
             for start in range(len(runs)):
                 for end in range(start + 1, min(start + self._widest, len(runs)) + 1):
                     candidates.extend(self._windows.get(tuple(runs[start:end]), ()))
-        return any(found.source for found in pipeline.match(candidates, text, "").values()) if candidates else False
+            candidates.extend(_substrings(folded, self._needles, self._lengths))
+        if not candidates:
+            return False
+        return any(found.source for found in pipeline.match(dict.fromkeys(candidates), text, "").values())
+
+
+def _substrings(text: str, index: dict[str, list[str]], lengths: Sequence[int]) -> Iterator[str]:
+    """The values ``index`` holds under each substring of ``text`` of one of ``lengths``."""
+    for size in lengths:
+        for start in range(len(text) - size + 1):
+            yield from index.get(text[start : start + size], ())

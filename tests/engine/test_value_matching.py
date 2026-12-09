@@ -841,6 +841,9 @@ def test_leftover_key_type_has_a_public_name_and_is_documented() -> None:
         ("José-María", 2),
         ("山田太郎", 2),
         ("太郎", 1),
+        ("健太郎", 2),
+        ("マイケル", 1),
+        ("マイケル・ジョーダン", 2),
         ("สมชาย ใจดี", 2),
         ("carol@example.com", 3),
         ("", 0),
@@ -850,7 +853,7 @@ def test_word_runs_counts_the_folded_words(value: str, runs: int) -> None:
     assert word_runs(value) == runs
 
 
-_SET_VALUES = ["Erin Quill", "carol@example.com", "O'Brien", "W3916020", "山田太郎", "ID", "José Ruiz"]
+_SET_VALUES = ["Erin Quill", "carol@example.com", "O'Brien", "W3916020", "山田太郎", "ID", "José Ruiz", "****", "---"]
 _SET_TEXTS = [
     "Zed Erin Quill",
     "zed erin  quill.",

@@ -319,10 +319,8 @@ class LlmReplaceWorkflow:
         # Input positions of the rows that came back, in output order: the rows the LLM dropped are absent.
         positions = tuple(sorted((*passthrough_rows[ROW_ORDER_COL], *output_df[ROW_ORDER_COL])))
         combined = merge_and_reorder(output_df, passthrough_rows)
-        identifiers = _call_identifiers(dataframe, parsed_entities.tolist())
-        combined[COL_REPLACEMENT_MAP], _, _ = _fold_frame(
-            combined, entities_column, consistency, identifiers=identifiers
-        )
+        # Rewrite's map: no call-wide identifier set (the fold refuses only the record's own values here).
+        combined[COL_REPLACEMENT_MAP], _, _ = _fold_frame(combined, entities_column, consistency)
         return LlmReplaceResult(
             dataframe=combined.drop(columns=list(_INTERNAL_COLUMNS), errors="ignore"),
             failed_records=run_result.failed_records,

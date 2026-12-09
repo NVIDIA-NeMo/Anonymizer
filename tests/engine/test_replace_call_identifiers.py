@@ -7,13 +7,22 @@ from another record and a quasi-identifier stay usable."""
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 
-from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_TEXT
+from anonymizer.config.models import ReplaceModelSelection
+from anonymizer.engine.constants import (
+    COL_ENTITIES_BY_VALUE,
+    COL_FINAL_ENTITIES,
+    COL_REPLACEMENT_MAP,
+    COL_TEXT,
+    RECORD_ID_COLUMN,
+)
 from anonymizer.engine.graph_core.session import Session
-from anonymizer.engine.replace.llm_replace_workflow import _call_identifiers, _identifying
+from anonymizer.engine.ndd.adapter import WorkflowRunResult
+from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow, _call_identifiers, _identifying
 from anonymizer.engine.schemas import EntitiesByValueSchema
 from tests.engine import test_replace_session as trs
 from tests.engine.test_replace_session import _protect
@@ -106,6 +115,10 @@ def test_another_records_title_is_kept(tmp_path: Path, monkeypatch: pytest.Monke
         ("jdoe_42", "user_name", True),
         ("W3916020", "order_id", True),
         ("Dr.", "title", False),
+        ("マイケル", "first_name", False),
+        ("マイケル・ジョーダン", "first_name", True),
+        ("type 2 diabetes", "medical_condition", True),
+        ("****", "password", True),
         ("Sofia Hernandez", "full_name", True),
         ("New York City", "city", False),
         ("Acme Holdings", "company_name", False),
@@ -128,3 +141,60 @@ def test_composed_names_join_a_first_and_a_last_name_with_only_whitespace_betwee
         {"entities_by_value": [{"value": v, "labels": [label]} for v, label in names]}
     )
     assert _call_identifiers(frame, [by_value]) == ("Erin  Quill", "Bo Day")
+
+
+def test_a_records_own_first_and_last_name_is_refused_as_another_values_substitute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _labels(monkeypatch, {"Erin": "first_name", "Quill": "last_name"})
+    proposals = {"Erin": "Zed", "Quill": "Stone", "Bob": "Erin Quill"}
+    output = _protect(tmp_path, ["Erin Quill met Bob."], proposals)
+    assert list(output["text_replaced"]) == ["Zed Stone met [SUBSTITUTE_FIRST_NAME_1]."]
+
+
+def test_a_held_substitute_that_is_another_records_identifier_falls_back_within_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _labels(monkeypatch, {"Erin Quill": "first_name"})
+    session = Session(stable_replacements=True)
+    first = _protect(tmp_path, ["Alice lives here."], {"Alice": "Erin Quill"}, session)
+    second = _protect(
+        tmp_path, ["Alice is back.", "Erin Quill is new."], {"Alice": "Fay", "Erin Quill": "Gus Hale"}, session
+    )
+    third = _protect(tmp_path, ["Alice again."], {"Alice": "Hal"}, session)
+    assert list(first["text_replaced"]) == ["Erin Quill lives here."]
+    assert list(second["text_replaced"]) == ["Fay is back.", "Gus Hale is new."]
+    # Across calls the held substitute is still reused: a later call has no record holding "Erin Quill".
+    assert list(third["text_replaced"]) == ["Erin Quill again."]
+
+
+def test_rewrites_map_only_path_does_not_use_the_call_set() -> None:
+    texts = ["Alice lives here.", "Erin Quill lives here."]
+    pairs = [("Alice", "first_name"), ("Erin Quill", "first_name")]
+    frame = pd.DataFrame(
+        {
+            RECORD_ID_COLUMN: ["r0", "r1"],
+            COL_TEXT: texts,
+            COL_FINAL_ENTITIES: [
+                {"entities": [{"value": v, "label": label, "start_position": 0, "end_position": len(v)}]}
+                for v, label in pairs
+            ],
+            COL_ENTITIES_BY_VALUE: [{"entities_by_value": [{"value": v, "labels": [label]}]} for v, label in pairs],
+        }
+    )
+    proposals = {"Alice": "Erin Quill", "Erin Quill": "Bob"}
+
+    def generate(df: pd.DataFrame, **_: object) -> WorkflowRunResult:
+        out = df.copy()
+        out[COL_REPLACEMENT_MAP] = [
+            {"replacements": [{"original": v, "label": "first_name", "synthetic": proposals[v]}]}
+            for v in ("Alice" if t.startswith("Alice") else "Erin Quill" for t in out[COL_TEXT])
+        ]
+        return WorkflowRunResult(dataframe=out, failed_records=[])
+
+    adapter = Mock()
+    adapter.run_workflow.side_effect = generate
+    selection = ReplaceModelSelection(replacement_generator="stub")
+    result = LlmReplaceWorkflow(adapter=adapter).generate_map_only(frame, model_configs=[], selected_models=selection)
+    synthetics = [m["replacements"][0]["synthetic"] for m in result.dataframe[COL_REPLACEMENT_MAP]]
+    assert synthetics == ["Erin Quill", "Bob"]
