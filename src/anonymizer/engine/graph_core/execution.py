@@ -13,19 +13,16 @@ import hashlib
 import secrets
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from itertools import islice
 from typing import Any, Literal, NamedTuple, SupportsIndex, TypeAlias, cast, overload
 
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
+    _SEED_TABLE,
     CONTEXT,
-    DATUM,
-    IDENTITIES,
     MENTIONS,
-    RECORD,
     TEXT,
     Assessment,
     Assessor,
@@ -66,7 +63,7 @@ from anonymizer.engine.graph_core.kernel import (
     unit_terminal,
 )
 from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, kind
-from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Decision, Session, SessionChanges, SessionMode
+from anonymizer.engine.graph_core.session import DECISIONS, Decision, Session, SessionChanges, SessionMode
 
 Terminal = Literal["success", "failed", "cancelled", "blocked"]
 Qualification = Literal["met", "not_met", "not_assessed"]
@@ -103,17 +100,8 @@ class LoweredNode:
     synthetic: bool = False  # a Repair's ``bound`` node: runs no caller code, so it needs no capability
 
 
-SEEDS = {
-    "text": TEXT,
-    "source": TEXT,
-    "mentions": MENTIONS,
-    "context": CONTEXT,
-    "target": DATUM,
-    "session": SESSION_VIEW,
-    "identities": IDENTITIES,
-    "record": RECORD,
-    "assess": ASSESSOR,
-}
+SEEDS = {s.name: s.kind for s in _SEED_TABLE}
+_NO_CANDIDATE_SEEDS = frozenset(s.name for s in _SEED_TABLE if not s.about_source)
 _SEAL_KEY = secrets.token_bytes(32)
 
 
@@ -402,35 +390,13 @@ def _versions(source: KSource | KChoice, memo: dict[int, frozenset[int]] | None 
 
 
 def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[int]) -> dict[int, frozenset[int]]:
-    """Per final candidate, the verifiers whose every declared subject derives from it, from declared inputs and
-    outputs only.
-
-    A candidate version is the index of the operation whose ``text`` output it is, or -1 for the source text. The
-    seeds ``text``, ``source``, ``mentions`` and ``target`` derive from the source text; ``context``, ``session``,
-    ``identities``, ``record`` and ``assess`` from none. An output after a branch derives from what any arm passes on:
-    this is admission's view over every path, and ``_covers`` decides for the path a target took.
-    Interim rule: every output of a text-producing operation derives from the version it emits, so evidence it
-    returns beside its text counts as about that text. Any other operation's outputs derive from all its inputs.
-    """
-    outputs: list[dict[str, frozenset[int]]] = []
+    """Per final candidate, the verifiers whose every declared subject derives from it on some path, by
+    :func:`_derives` in its admission mode; rejects a verifier subject that is invalid or about no candidate."""
     covering: dict[int, set[int]] = {f: set() for f in finals}
-    memo: dict[int, frozenset[int]] = {}  # by id of each KChoice, as in ``_versions``
-
-    def derived(source: KSource | KChoice) -> frozenset[int]:
-        if isinstance(source, KChoice):
-            if id(source) not in memo:
-                memo[id(source)] = frozenset().union(*(derived(alt) for _, _, alt in source.alternatives))
-            return memo[id(source)]
-        if source.node is None:
-            return (
-                frozenset()
-                if source.output in ("context", "session", "identities", "record", "assess")
-                else frozenset({-1})
-            )
-        return outputs[source.node][source.output]
+    memo: dict[Hashable, frozenset[int]] = {}
 
     for i, (name, op) in enumerate(ops):
-        read = {input_name: derived(source) for input_name, source in plan.sources[i].items()}
+        read = {input_name: _derives(plan, source, memo) for input_name, source in plan.sources[i].items()}
         if op.subject and not op.is_verifier:
             raise GraphRejection("verifier_subject_invalid", f"{name}: not a verifier")
         if op.is_verifier and op.checks and not op.subject:
@@ -443,8 +409,6 @@ def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[int]) -> dict[int,
         for f in finals:
             if op.subject and all(f in read[input_name] for input_name in op.subject):
                 covering[f].add(i)
-        made = frozenset({i}) if "text" in op.outputs else frozenset().union(*read.values())
-        outputs.append(dict.fromkeys(op.outputs, made))
     return {f: frozenset(v) for f, v in covering.items()}
 
 
@@ -943,27 +907,43 @@ def _final_node(p: PreparedProtection, row: KRow) -> int | None:
     return None if source is None else -1 if source.node is None else source.node
 
 
-_NO_CANDIDATE_SEEDS = frozenset({"context", "session", "identities", "record", "assess"})
-
-
 def _derives(
-    p: PreparedProtection, row: KRow, source: KSource | KChoice, memo: dict[int, frozenset[int]]
+    plan: KPlan, source: KSource | KChoice, memo: dict[Hashable, frozenset[int]], row: KRow | None = None
 ) -> frozenset[int]:
-    """The candidate versions ``source`` derives from on ``row``'s own path (the rule of ``_covering``).
+    """The candidate versions ``source`` derives from: a node index for the ``text`` that node emits, -1 for the
+    source text. The one evidence rule, in two modes.
 
-    ``memo`` holds, per node already walked for ``row``, what its outputs derive from, so each node is walked once.
+    Admission (``row`` None) reads every arm of a branch: an output after it derives from what any arm passes on.
+    Per path (``row`` given) reads only the arms ``row`` took, and a source off that path derives from nothing. So
+    admission's coverage is a superset of any path's: a verifier about a version that is final only on another
+    path is counted at admission and on no path.
+
+    A seed derives from the source text when ``_SEED_TABLE`` says it is about it, else from none. Interim rule:
+    every output of a text-producing operation derives from the version it emits, so evidence it returns beside
+    its text counts as about that text; any other operation's outputs derive from all its inputs.
+
+    ``memo`` holds per node (and, at admission, per ``KChoice`` by ``id``, as in ``_versions``) what it derives
+    from, so each is walked once; one memo serves one mode and one row.
     """
-    found = resolve(row, source)
-    if found is None:
-        return frozenset()
+    if row is not None:
+        found = resolve(row, source)
+        if found is None:
+            return frozenset()
+    elif isinstance(source, KChoice):
+        key = ("choice", id(source))
+        if key not in memo:
+            memo[key] = frozenset().union(*(_derives(plan, alt, memo) for _, _, alt in source.alternatives))
+        return memo[key]
+    else:
+        found = source
     if found.node is None:
         return frozenset() if found.output in _NO_CANDIDATE_SEEDS else frozenset({-1})
     node = found.node
     if node not in memo:
-        if "text" in p.plan.nodes[node].outputs:
+        if "text" in plan.nodes[node].outputs:
             memo[node] = frozenset({node})
         else:
-            memo[node] = frozenset().union(*(_derives(p, row, s, memo) for s in p.plan.sources[node].values()))
+            memo[node] = frozenset().union(*(_derives(plan, s, memo, row) for s in plan.sources[node].values()))
     return memo[node]
 
 
@@ -973,14 +953,14 @@ def _covers(
     verifier: int,
     final: int,
     subject: tuple[str, ...],
-    memo: dict[int, frozenset[int]],
+    memo: dict[Hashable, frozenset[int]],
 ) -> bool:
     """Whether every subject input of ``verifier``, resolved on the arms ``row`` took, derives from ``final``.
 
     Admission's coverage is a union over every path; this is the check for the path the target actually took.
     """
     sources = p.plan.sources[verifier]
-    return bool(subject) and all(final in _derives(p, row, sources[input_name], memo) for input_name in subject)
+    return bool(subject) and all(final in _derives(p.plan, sources[input_name], memo, row) for input_name in subject)
 
 
 def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
@@ -1209,7 +1189,7 @@ def _reconcile(
         assessments = [v for out in row.outputs.values() for v in out.values() if isinstance(v, Assessment)]
         consistent = consistent and all(a.target == d for a in assessments)
         final = _final_node(p, row)
-        memo: dict[int, frozenset[int]] = {}
+        memo: dict[Hashable, frozenset[int]] = {}
         verifiers = [
             i
             for i in sorted(p.covering_verifiers)

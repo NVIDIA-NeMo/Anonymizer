@@ -14,11 +14,11 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, NamedTuple, cast
 
 from anonymizer.engine.graph_core.kernel import components
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
-from anonymizer.engine.graph_core.session import SubjectKey
+from anonymizer.engine.graph_core.session import SESSION_VIEW, SubjectKey
 
 TEXT = register_kind("text", lambda v: isinstance(v, str), lambda v: len(v.encode("utf-8")))
 MENTIONS = register_kind("mentions", lambda v: isinstance(v, tuple))
@@ -30,8 +30,31 @@ ARM = register_kind("arm", lambda v: isinstance(v, str))
 COUNT = register_kind("count", lambda v: type(v) is int)
 IDENTITIES = register_kind("identities", lambda v: isinstance(v, tuple) and all(isinstance(i, Identity) for i in v))
 RECORD = register_kind("record", lambda v: isinstance(v, Record))
-# Seeds an operation may not shadow with an output; a subset of ``execution.SEEDS``.
-_RESERVED_SEED_OUTPUTS = ("session", "identities", "record", "assess")
+
+
+class _Seed(NamedTuple):
+    """A value every target starts with, readable by name: its kind; whether evidence about it is about the source
+    text (a candidate version), or about no candidate; whether an operation may not shadow it with an output."""
+
+    name: str
+    kind: str
+    about_source: bool
+    reserved: bool
+
+
+_SEED_TABLE = (
+    _Seed("text", TEXT, True, False),
+    _Seed("source", TEXT, True, False),
+    _Seed("mentions", MENTIONS, True, False),
+    _Seed("context", CONTEXT, False, False),
+    _Seed("target", DATUM, True, False),
+    _Seed("session", SESSION_VIEW, False, True),
+    _Seed("identities", IDENTITIES, False, True),
+    _Seed("record", RECORD, False, True),
+    _Seed("assess", ASSESSOR, False, True),
+)
+# Seeds an operation may not shadow with an output.
+_RESERVED_SEED_OUTPUTS = tuple(s.name for s in _SEED_TABLE if s.reserved)
 
 
 def utf8_size(text: str) -> int:
