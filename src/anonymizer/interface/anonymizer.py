@@ -1187,12 +1187,12 @@ class Anonymizer:
                 # Only when set, so a caller's runner whose run() predates the option keeps working.
                 rewrite_options["instructions"] = config.rewrite.instructions
             if rewrite_runner.__class__.run not in (RewriteWorkflow.run, CombinedRewriteWorkflow.run):
-                # A caller's runner overrides run(): detect, fold the spans as the detect step does (a crossing pair
+                # A caller's runner overrides run(): detect, fold the spans as the detect step does (a straddling pair
                 # fails its record), then call that override with the detection frame.
                 detection_result = detect(input_df)
                 detection_elapsed = time.perf_counter() - t0
-                detected_df, crossing = fold_detection_frame(detection_result.dataframe)
-                detection_failures = [*detection_result.failed_records, *crossing]
+                detected_df, straddling = fold_detection_frame(detection_result.dataframe)
+                detection_failures = [*detection_result.failed_records, *straddling]
                 t0 = time.perf_counter()
                 logger.info("✏️ Running rewrite pipeline")
                 # A copy, as for Replace: placement reads ``detected_df`` as detection left it.

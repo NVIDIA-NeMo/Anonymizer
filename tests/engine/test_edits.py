@@ -33,7 +33,7 @@ def _e(start: int, end: int, replacement: str, label: str = "") -> Edit:
     [
         ((0, 3), (3, 5), False),  # touching
         ((0, 5), (1, 3), True),  # containing
-        ((0, 3), (2, 5), True),  # crossing
+        ((0, 3), (2, 5), True),  # straddling
         ((0, 3), (0, 3), True),  # identical
         ((0, 5), (2, 2), True),  # an insertion strictly inside
         ((0, 3), (0, 0), False),  # an insertion at an edge
@@ -190,7 +190,7 @@ def _admit_by_scan(source: str, edits: list[Edit], order: Order) -> list[tuple[i
 )
 def test_prefer_rejects_what_a_scan_of_every_kept_edit_rejects(order: Order) -> None:
     """The one-pass walk for orders that sort by start first rejects exactly what comparing each edit with every kept
-    edit rejects: nested, crossing, identical and touching spans, and insertions at edges and inside."""
+    edit rejects: nested, straddling, identical and touching spans, and insertions at edges and inside."""
     rng = random.Random(455)
     for _ in range(2000):
         edits = []

@@ -13,6 +13,7 @@ Operators, each with one meaning:
 - ``a < b``: sort order by start, then end. It is not the subset test.
 - ``a.precedes(b)``: ``a`` ends at or before ``b`` starts, so the two apply in this order. Two edits conflict unless
   one precedes the other: an insertion (an empty span) stands beside another edit unless it lies strictly inside it.
+- ``relation(a, b)``: how two spans lie, as one ``SpanRelation``.
 - ``spans | other``: the spans of both sets.
 - ``len(spans)``, iteration and indexing: the spans in order. A slice is a plain tuple.
 
@@ -31,6 +32,7 @@ import operator
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol, TypeVar, overload
 
@@ -122,6 +124,62 @@ class Span:
 
     def shifted(self, offset: int) -> Span:
         return Span(self.start + offset, self.end + offset)
+
+
+class SpanRelation(Enum):
+    """How span ``a`` lies against span ``b``: exactly one leaf holds for every pair.
+
+    Two spans are *disjoint* (they share no character; touching spans are disjoint) or *overlapping* (they share one,
+    exactly ``Span.overlaps``). Overlapping spans are exactly one of *identical* (same start and end), *nested* (one
+    contains the other and they are not identical) or *straddling* (each has characters outside the other).
+
+    Leaves: ``PRECEDES`` and ``FOLLOWS`` (disjoint, ``a`` first or ``b`` first), ``IDENTICAL``, ``CONTAINS`` and
+    ``INSIDE`` (nested, ``a`` outer or ``a`` inner), ``LEADS`` and ``TRAILS`` (straddling, ``a`` starts first or ``b``
+    starts first).
+
+    It is defined for non-empty spans only: ``relation`` raises ``ValueError`` for an empty span, which has no
+    characters to share yet lies ``in`` a span around it. Edits keep their own rule for insertions
+    (``Span.precedes``). For a disjoint pair, ``PRECEDES`` is exactly ``a.precedes(b)``.
+    """
+
+    PRECEDES = "precedes"
+    FOLLOWS = "follows"
+    IDENTICAL = "identical"
+    CONTAINS = "contains"
+    INSIDE = "inside"
+    LEADS = "leads"
+    TRAILS = "trails"
+
+    @property
+    def disjoint(self) -> bool:
+        return self in (SpanRelation.PRECEDES, SpanRelation.FOLLOWS)
+
+    @property
+    def overlapping(self) -> bool:
+        return not self.disjoint
+
+    @property
+    def nested(self) -> bool:
+        return self in (SpanRelation.CONTAINS, SpanRelation.INSIDE)
+
+    @property
+    def straddling(self) -> bool:
+        return self in (SpanRelation.LEADS, SpanRelation.TRAILS)
+
+
+def relation(a: Span, b: Span) -> SpanRelation:
+    """How ``a`` lies against ``b`` (see ``SpanRelation``); both must be non-empty."""
+    if not (a.length and b.length):
+        raise ValueError(f"relation is defined for non-empty spans, got {a!r} and {b!r}")
+    if not a.overlaps(b):
+        return SpanRelation.PRECEDES if a.precedes(b) else SpanRelation.FOLLOWS
+    if a == b:
+        return SpanRelation.IDENTICAL
+    if b in a:
+        return SpanRelation.CONTAINS
+    if a in b:
+        return SpanRelation.INSIDE
+    return SpanRelation.LEADS if a.start < b.start else SpanRelation.TRAILS
 
 
 def geometry_problem(noun: str, start: int, end: int, value: str | None = None, *, empty: bool = False) -> str:

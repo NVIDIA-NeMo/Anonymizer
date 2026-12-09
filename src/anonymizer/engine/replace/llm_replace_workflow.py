@@ -495,7 +495,9 @@ def _fold_replacement_maps(
     emitted_stable: dict[str, set[tuple[str, str]]] = {}
     emitted_local: dict[str, set[tuple[str, str]]] = {}
 
-    def crosses(value: str, key: tuple[str, str], *, fixes: bool) -> bool:
+    def collides_in_view(value: str, key: tuple[str, str], *, fixes: bool) -> bool:
+        """Whether the run-wide view holds ``value`` for another slot, or holds it as an original that ``key`` does
+        not already own as its substitute."""
         if view is None:
             return False
         holding = key in run_wide and _fold(run_wide[key][1]) == value
@@ -523,7 +525,7 @@ def _fold_replacement_maps(
             blocked = any(other[1] != key[1] for other in others)
             if view is not None:
                 blocked = blocked or across_labels(value, key, fixes=fixes)
-            return value in originals or blocked or crosses(value, key, fixes=fixes)
+            return value in originals or blocked or collides_in_view(value, key, fixes=fixes)
 
         reference: dict[tuple[str, str], tuple[str, str]] = {}
         if view is not None:

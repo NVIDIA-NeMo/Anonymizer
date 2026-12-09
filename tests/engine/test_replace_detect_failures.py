@@ -20,7 +20,7 @@ from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunR
 from anonymizer.interface.anonymizer import Anonymizer, AnonymizerResult
 from tests.detector_results import as_detector_result, input_record_ids
 
-REJECTED = "Alice Smith lives in Paris."  # partially overlapping spans: fails at detect
+REJECTED = "Alice Smith lives in Paris."  # straddling spans: fails at detect
 VALID = "Bob lives in Paris."  # shares (city, Paris) with the rejected row
 SUBSTITUTES = {
     REJECTED: {"Alice Smith": "Carol Jones", "Smith lives": "Jones stays", "Paris": "Lyon"},

@@ -187,7 +187,7 @@ copied from the source; the program refuses to assemble it.
 The third document is split into chunks of 13 characters, and a chunk boundary falls inside the name: one chunk
 ends with `Da` and the next starts with `na`. Neither chunk contains `Dana`, so both local checks pass and both
 sections are released. Only the check on the assembled document finds the name. A check that runs on each section
-alone cannot see a value that crosses a section boundary, so when your policy covers the whole document, check the
+alone cannot see a value that straddles a section boundary, so when your policy covers the whole document, check the
 whole document. When that check fails, the program reports only the reason codes, never the rejected text.
 
 ## Joining in your own order

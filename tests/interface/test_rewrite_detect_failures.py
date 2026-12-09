@@ -42,7 +42,7 @@ def test_rewrite_reports_rows_that_fail_detection(
         name, last, verb = texts[row].split()[:3]
         full, tail = f"{name} {last}", f"{last} {verb}"
         spans = [{"id": "a", "value": full, "label": "full_name", "start_position": 0, "end_position": len(full)}]
-        if row in rejected:  # two partially overlapping spans: the graph rejects the row's mentions at detect
+        if row in rejected:  # two straddling spans: the graph rejects the row's mentions at detect
             start = len(name) + 1
             spans.append(
                 {"id": "b", "value": tail, "label": "other", "start_position": start, "end_position": start + len(tail)}

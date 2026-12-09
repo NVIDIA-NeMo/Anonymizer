@@ -490,7 +490,7 @@ def _builtin_spans(*spans: tuple[str, str, int]) -> Any:
 
 
 def test_a_built_in_repeat_that_crosses_a_kept_span_fails_the_row() -> None:
-    """The first "New York" crosses the kept span "York University": no span is added there, and Replace fails the
+    """The first "New York" straddles the kept span "York University": no span is added there, and Replace fails the
     row with ``unspanned_value`` rather than release it."""
     data = TextRecordsInput(records=[TextRecord(id="r", text="New York University is in New York.")])
     detector = _builtin_spans(("York University", "organization", 0), ("New York", "city", 0))
