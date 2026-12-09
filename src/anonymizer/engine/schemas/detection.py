@@ -507,8 +507,8 @@ class ValidationDecisionsSchema(BaseModel):
 
 
 class AugmenterItem(BaseModel):
-    """One pair as the augmenter writes it. Lenient: a blank or missing field is dropped when the reply is parsed, not
-    a reason to reject the reply, and any other key is ignored."""
+    """One pair as the augmenter writes it. Lenient: an item with a blank or missing value is dropped when the reply is
+    parsed, and any other key is ignored; an item with a blank or missing label makes the whole reply malformed."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -549,7 +549,6 @@ class PlacedProposals(BaseModel):
 
     entities: list[PlacedProposal] = Field(default_factory=list)
     items: int = 0
-    blank: int = 0
     ineligible: int = 0
 
 

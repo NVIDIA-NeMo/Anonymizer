@@ -270,3 +270,14 @@ def test_the_cut_off_reason_names_the_max_tokens_set_in_extra_body(tmp_path: Pat
 
     assert len(result.failed_records) == 1
     assert "max_tokens 2000" in result.failed_records[0].reason
+
+
+@pytest.mark.parametrize("label", ["", "   "], ids=["empty", "spaces"])
+def test_a_blank_label_makes_the_whole_reply_malformed(label: str) -> None:
+    """A reply with a good item and a blank-label item fails as unparseable; the good item is not kept."""
+    reply = json.dumps({"entities": [_ALICE, {"value": "Bob", "label": label}]})
+
+    with pytest.raises(ParserException) as raised:
+        _augment(_ScriptedFacade([reply]))
+
+    assert "blank label" in str(raised.value)

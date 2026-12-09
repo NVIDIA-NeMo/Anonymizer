@@ -156,7 +156,8 @@ def reply_char_limit(max_tokens: int | None) -> int:
 
 def _bounded_parser(parse: Any, max_chars: int) -> Any:
     """``parse``, except that a reply longer than ``max_chars``, or holding a run of more than ``_MAX_SPACE_RUN``
-    spaces, fails as unparseable without being parsed."""
+    spaces, fails as unparseable without being parsed, and a parsed (or repaired) reply with an item whose label is
+    blank fails as unparseable as a whole, so it takes the malformed-reply retries rather than losing that item."""
 
     def parse_bounded(response: str) -> AugmenterResponse:
         if len(response) > max_chars:
@@ -169,7 +170,10 @@ def _bounded_parser(parse: Any, max_chars: int) -> Any:
                 f"The reply has a run of more than {_MAX_SPACE_RUN} spaces, which no augmenter reply needs, so it was "
                 "not parsed."
             )
-        return parse(response)
+        output = parse(response)
+        if any(not normalize_entity_label(item.label) for item in output.entities):
+            raise ParserException("The reply has an item with a blank label, so the reply is malformed.")
+        return output
 
     return parse_bounded
 
@@ -317,13 +321,12 @@ class Proposal:
 @dataclass(frozen=True)
 class ParsedResponse:
     """The distinct eligible pairs of one reply, in first-seen order, and what was dropped: ``items`` in the reply,
-    ``blank`` items (an empty value or label) and ``ineligible`` items (a label that is reserved, excluded, regex-only,
-    outside the allowed set in strict mode, or one the caller did not configure whose key is not letters, digits and
-    underscores)."""
+    items with an empty value (dropped uncounted) and ``ineligible`` items (a label that is reserved, excluded,
+    regex-only, outside the allowed set in strict mode, or one the caller did not configure whose key is not letters,
+    digits and underscores)."""
 
     proposals: tuple[Proposal, ...]
     items: int
-    blank: int
     ineligible: int
 
 
@@ -334,19 +337,20 @@ def parse_response(
     regex_constrained_labels: Iterable[str] = (),
     configured_labels: Iterable[str] = (),
 ) -> ParsedResponse:
-    """The reply's pairs, each once (``(value.strip(), label key)``); blank and ineligible items are dropped and
-    counted, never located and never a reason to correct the reply. The label-shape check applies only to labels
-    outside ``configured_labels`` (compared by label key), so a configured ``patient-id`` stays eligible."""
+    """The reply's pairs, each once (``(value.strip(), label key)``); items with a blank value are dropped and
+    ineligible ones dropped and counted, never located and never a reason to correct the reply (a blank label already
+    failed the reply in ``_bounded_parser``). The label-shape check applies only to labels outside
+    ``configured_labels`` (compared by label key), so a configured ``patient-id`` stays eligible."""
     configured = label_keys(configured_labels)
     excluded = label_keys(policy.excluded_labels) | label_keys(regex_constrained_labels)
     allowed = None if policy.allowed_labels is None else label_keys(policy.allowed_labels)
     proposals: dict[tuple[str, str], Proposal] = {}
-    blank = ineligible = 0
+    ineligible = 0
     for item in output.entities:
         value, label = item.value.strip(), normalize_entity_label(item.label)
         if not value or not label:
-            blank += 1
-        elif (
+            continue
+        if (
             (label not in configured and _LABEL_SHAPE.fullmatch(label) is None)
             or is_reserved_entity_label(label)
             or not in_label_scope(label, excluded=excluded, allowed=allowed)
@@ -354,7 +358,7 @@ def parse_response(
             ineligible += 1
         else:
             proposals.setdefault((value, label), Proposal(value, label))
-    return ParsedResponse(tuple(proposals.values()), len(output.entities), blank, ineligible)
+    return ParsedResponse(tuple(proposals.values()), len(output.entities), ineligible)
 
 
 def place_proposals(
@@ -392,9 +396,7 @@ def place_proposals(
             for span in location.spans
         )
     return _Placed(
-        grounded_entities=PlacedProposals(
-            entities=placed, items=parsed.items, blank=parsed.blank, ineligible=parsed.ineligible
-        ),
+        grounded_entities=PlacedProposals(entities=placed, items=parsed.items, ineligible=parsed.ineligible),
         occurrences=tuple(occurrences),
     )
 
