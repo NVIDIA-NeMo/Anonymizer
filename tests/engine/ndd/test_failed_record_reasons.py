@@ -24,20 +24,22 @@ from data_designer.interface.data_designer import DataDesigner
 from data_designer.interface.errors import DataDesignerGenerationError
 from pydantic import BaseModel
 
-from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
+from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.regex import RegexRule
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import COL_REGEX_ENTITIES, COL_TEXT
 from anonymizer.engine.detection import regex_detection
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.regex_detection import resolve_regex_rules
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.ndd import adapter
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, NddAdapter, WorkflowRunResult
 from anonymizer.engine.workflow_columns.detection.config import RegexDetectionConfig
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.measurement import MeasurementConfig, configured_measurement_session
+from tests.conftest import detection_context
 from tests.detector_results import builtin_stub
 from tests.engine.ndd.stub_provider import COMPLETE, Script, cut_off, stub_provider
 
@@ -438,7 +440,7 @@ def test_multiline_exception_markers_do_not_leak_into_reasons_or_warnings(
 
     detector = builtin_stub(
         Mock(
-            return_value=EntityDetectionResult(
+            return_value=DetectionFrame(
                 dataframe=result.dataframe,
                 failed_records=result.failed_records,
                 source_positions=tuple(result.source_positions or ()),
@@ -585,14 +587,16 @@ def test_detector_offset_mismatch_reason_is_reported(tmp_path: Path) -> None:
         )
         result = EntityDetectionWorkflow(NddAdapter(data_designer)).detect_and_validate_entities(
             pd.DataFrame({COL_TEXT: [text, healthy]}),
-            model_configs=[
-                ModelConfig(alias="gliner", model="gliner", provider="stub"),
-                ModelConfig(alias="llm", model="llm", provider="stub"),
-            ],
-            selected_models=DetectionModelSelection(
-                entity_detector="gliner", entity_validator="llm", entity_augmenter="llm", latent_detector="llm"
+            options=Detect(gliner_threshold=0.3).resolve(),
+            context=detection_context(
+                [
+                    ModelConfig(alias="gliner", model="gliner", provider="stub"),
+                    ModelConfig(alias="llm", model="llm", provider="stub"),
+                ],
+                DetectionModelSelection(
+                    entity_detector="gliner", entity_validator="llm", entity_augmenter="llm", latent_detector="llm"
+                ),
             ),
-            gliner_detection_threshold=0.3,
         )
 
     assert [record.step for record in result.failed_records] == ["entity-detection"]
@@ -619,23 +623,25 @@ def test_cut_off_augmenter_reply_names_the_column_alias_and_max_tokens(tmp_path:
         )
         result = EntityDetectionWorkflow(NddAdapter(data_designer)).detect_and_validate_entities(
             pd.DataFrame({COL_TEXT: [text, healthy]}),
-            model_configs=[
-                ModelConfig(alias="gliner", model="gliner", provider="stub"),
-                ModelConfig(alias="validator", model="validator-model", provider="stub"),
-                ModelConfig(
-                    alias="augmenter",
-                    model="augmenter-model",
-                    provider="stub",
-                    inference_parameters=ChatCompletionInferenceParams(max_tokens=8192),
+            options=Detect(gliner_threshold=0.3).resolve(),
+            context=detection_context(
+                [
+                    ModelConfig(alias="gliner", model="gliner", provider="stub"),
+                    ModelConfig(alias="validator", model="validator-model", provider="stub"),
+                    ModelConfig(
+                        alias="augmenter",
+                        model="augmenter-model",
+                        provider="stub",
+                        inference_parameters=ChatCompletionInferenceParams(max_tokens=8192),
+                    ),
+                ],
+                DetectionModelSelection(
+                    entity_detector="gliner",
+                    entity_validator="validator",
+                    entity_augmenter="augmenter",
+                    latent_detector="validator",
                 ),
-            ],
-            selected_models=DetectionModelSelection(
-                entity_detector="gliner",
-                entity_validator="validator",
-                entity_augmenter="augmenter",
-                latent_detector="validator",
             ),
-            gliner_detection_threshold=0.3,
         )
 
     assert [record.reason for record in result.failed_records] == [
@@ -663,14 +669,16 @@ def test_detector_span_past_text_reason_is_reported(tmp_path: Path) -> None:
         )
         result = EntityDetectionWorkflow(NddAdapter(data_designer)).detect_and_validate_entities(
             pd.DataFrame({COL_TEXT: [text, healthy]}),
-            model_configs=[
-                ModelConfig(alias="gliner", model="gliner", provider="stub"),
-                ModelConfig(alias="llm", model="llm", provider="stub"),
-            ],
-            selected_models=DetectionModelSelection(
-                entity_detector="gliner", entity_validator="llm", entity_augmenter="llm", latent_detector="llm"
+            options=Detect(gliner_threshold=0.3).resolve(),
+            context=detection_context(
+                [
+                    ModelConfig(alias="gliner", model="gliner", provider="stub"),
+                    ModelConfig(alias="llm", model="llm", provider="stub"),
+                ],
+                DetectionModelSelection(
+                    entity_detector="gliner", entity_validator="llm", entity_augmenter="llm", latent_detector="llm"
+                ),
             ),
-            gliner_detection_threshold=0.3,
         )
 
     assert [record.step for record in result.failed_records] == ["entity-detection"]

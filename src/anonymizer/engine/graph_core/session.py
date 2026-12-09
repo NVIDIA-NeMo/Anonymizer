@@ -5,7 +5,7 @@
 
 A Session stores assignments under a slot of three strings, ``(subject, label, normalized source value)``, and knows
 nothing about entities. Operations read it through a :class:`SessionView` seed and change it only by emitting
-:class:`Decision` values on an output port of kind ``decisions``; ``protect`` accepts them once per invocation.
+:class:`Decision` values on an output of kind ``decisions``; ``protect`` accepts them once per invocation.
 """
 
 from __future__ import annotations
@@ -19,15 +19,11 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
+from anonymizer.folds import value_key as normalize  # the ``casefold-whitespace-v1`` normalization
 
 NORMALIZATIONS = frozenset({"casefold-whitespace-v1"})
 _FORMAT, _VERSION = "anonymizer.session", 1
-
-
-def normalize(value: str) -> str:
-    """The ``casefold-whitespace-v1`` normalization: casefolded, with each run of whitespace one space."""
-    return " ".join(value.casefold().split())
 
 
 @dataclass(frozen=True)

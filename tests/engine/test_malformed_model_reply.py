@@ -20,13 +20,13 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 from data_designer.config.column_configs import LLMStructuredColumnConfig
-from data_designer.config.models import ModelConfig, ModelProvider
+from data_designer.config.models import ModelConfig
 from data_designer.config.run_config import RunConfig
 from data_designer.engine.models.clients import factory as client_factory
 from data_designer.engine.models.clients.types import AssistantMessage, ChatCompletionRequest, ChatCompletionResponse
 from data_designer.interface.data_designer import DataDesigner
 
-from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Rewrite
+from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect, Rewrite
 from anonymizer.config.models import DetectionModelSelection, RewriteModelSelection
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
@@ -68,7 +68,8 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_loader import load_default_model_selection
 from anonymizer.engine.rewrite import combined_rewrite_workflow as combined
@@ -82,21 +83,13 @@ from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
 from anonymizer.engine.rewrite.sensitivity_disposition import SensitivityDispositionWorkflow
 from anonymizer.engine.schemas import Domain
 from anonymizer.interface.anonymizer import Anonymizer
+from tests.conftest import detection_context
+from tests.scripted_models import GOOD_QA, MESSAGE_COUNTS, OTHER_REPLIES, OTHER_TEXT, PROVIDER, ScriptedClient, model
 
-_PROVIDER = ModelProvider(name="scripted", endpoint="http://scripted.invalid/v1", api_key="unused")
 _DETECTOR = "scripted-detector"
 _VALIDATOR = "scripted-validator"
 _AUGMENTER = "scripted-augmenter"
 _TEXT = "Card ending in 7312 will be charged."
-# A second, clean record keeps the run alive when the first record fails (DataDesigner raises when no record survives).
-_OTHER_TEXT = "Nothing to see."
-_OTHER_REPLIES = {
-    "scripted-detector": '{"entities": []}',
-    "scripted-augmenter": '```json\n{"entities": []}\n```',
-    "scripted-domain": '{"domain": "META_TEXT", "domain_confidence": 0.5}',
-    "scripted-rewriter": '{"rewritten_text": "Nothing to see."}',
-    "scripted-meaning": '{"units": [{"id": 1, "aspect": "Topic", "unit": "Nothing to see.", "importance": "important"}]}',
-}
 
 # The 11-14 reply shape: malformed JSON at context_after, which the parser's repair turns into an item without label.
 _MALFORMED_AUGMENTER = (
@@ -110,10 +103,6 @@ _GOOD_AUGMENTER = (
 _MALFORMED_QA = (
     '```json\n{"items": [{"id": 1, "aspect": "Charge", "importance": "important", "question": "What?"}]}\n```'
 )
-_GOOD_QA = (
-    '```json\n{"items": [{"id": 1, "aspect": "Charge", "importance": "important", '
-    '"question": "What is charged?", "reference_answer": "The card."}]}\n```'
-)
 
 
 def _ids(frame: pd.DataFrame) -> pd.DataFrame:
@@ -121,71 +110,24 @@ def _ids(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(**{RECORD_ID_COLUMN: [f"r{i}" for i in range(len(frame))]})
 
 
-_MESSAGE_COUNTS: dict[str, list[int]] = defaultdict(list)
-
-
-class _ScriptedClient:
-    """Replies per alias from a script for the record under test; the last reply repeats once the script runs out.
-
-    Requests for the clean record get a fixed well-formed reply and are not counted.
-    """
-
-    def __init__(self, alias: str, script: dict[str, list[str]], calls: dict[str, int]) -> None:
-        self._alias = alias
-        self._script = script
-        self._calls = calls
-
-    def _response(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
-        if _OTHER_TEXT in json.dumps(request.messages, default=str):
-            content = _OTHER_REPLIES.get(self._alias, _GOOD_QA)
-            return ChatCompletionResponse(message=AssistantMessage(content=content))
-        replies = self._script[self._alias]
-        index = self._calls[self._alias]
-        self._calls[self._alias] += 1
-        _MESSAGE_COUNTS[self._alias].append(len(request.messages))
-        return ChatCompletionResponse(message=AssistantMessage(content=replies[min(index, len(replies) - 1)]))
-
-    def completion(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
-        return self._response(request)
-
-    async def acompletion(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
-        return self._response(request)
-
-    def supports_chat_completion(self) -> bool:
-        return True
-
-    def close(self) -> None:
-        return None
-
-    async def aclose(self) -> None:
-        return None
-
-    def __getattr__(self, name: str) -> Any:
-        raise AttributeError(name)
-
-
 @pytest.fixture
 def scripted(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, list[str]], dict[str, int]]:
     script: dict[str, list[str]] = {}
     calls: dict[str, int] = defaultdict(int)
-    _MESSAGE_COUNTS.clear()
+    MESSAGE_COUNTS.clear()
 
-    def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> _ScriptedClient:
-        return _ScriptedClient(model_config.alias, script, calls)
+    def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> ScriptedClient:
+        return ScriptedClient(model_config.alias, script, calls)
 
     monkeypatch.setattr(client_factory, "create_model_client", create_model_client)
     return script, calls
 
 
 def _adapter(tmp_path: Path, run_config: RunConfig | None = None) -> NddAdapter:
-    data_designer = DataDesigner(artifact_path=tmp_path, model_providers=[_PROVIDER])
+    data_designer = DataDesigner(artifact_path=tmp_path, model_providers=[PROVIDER])
     if run_config is not None:
         data_designer.set_run_config(run_config)
     return NddAdapter(data_designer=data_designer)
-
-
-def _model(alias: str) -> ModelConfig:
-    return ModelConfig(alias=alias, model=alias, provider=_PROVIDER.name, skip_health_check=True)
 
 
 def _detect(tmp_path: Path, run_config: RunConfig | None = None):
@@ -196,10 +138,9 @@ def _detect(tmp_path: Path, run_config: RunConfig | None = None):
         latent_detector=_AUGMENTER,
     )
     return EntityDetectionWorkflow(adapter=_adapter(tmp_path, run_config)).detect_and_validate_entities(
-        pd.DataFrame({COL_TEXT: [_TEXT, _OTHER_TEXT]}),
-        model_configs=[_model(_DETECTOR), _model(_VALIDATOR), _model(_AUGMENTER)],
-        selected_models=selection,
-        gliner_detection_threshold=0.3,
+        pd.DataFrame({COL_TEXT: [_TEXT, OTHER_TEXT]}),
+        options=Detect(gliner_threshold=0.3).resolve(),
+        context=detection_context([model(_DETECTOR), model(_VALIDATOR), model(_AUGMENTER)], selection),
     )
 
 
@@ -246,8 +187,8 @@ def test_augmenter_uses_the_run_config_restarts_and_corrections(
 
     assert [record.step for record in result.failed_records] == ["entity-detection"]
     # Two conversations (1 restart), each a first request plus 2 corrections that grow the conversation.
-    first = _MESSAGE_COUNTS[_AUGMENTER][0]
-    assert _MESSAGE_COUNTS[_AUGMENTER] == [first, first + 2, first + 4] * 2
+    first = MESSAGE_COUNTS[_AUGMENTER][0]
+    assert MESSAGE_COUNTS[_AUGMENTER] == [first, first + 2, first + 4] * 2
     assert calls[_AUGMENTER] == 6
 
 
@@ -263,9 +204,9 @@ def _quality_qa(tmp_path: Path):
     ]
     return _adapter(tmp_path).run_workflow(
         pd.DataFrame(
-            {COL_TEXT: [_TEXT, _OTHER_TEXT], COL_MEANING_UNITS_SERIALIZED: ["1. A card is charged.", _OTHER_TEXT]}
+            {COL_TEXT: [_TEXT, OTHER_TEXT], COL_MEANING_UNITS_SERIALIZED: ["1. A card is charged.", OTHER_TEXT]}
         ),
-        model_configs=[_model(alias)],
+        model_configs=[model(alias)],
         columns=[column],
         workflow_name="rewrite-pipeline",
     ), alias
@@ -275,7 +216,7 @@ def test_quality_qa_already_retries_a_malformed_reply(
     tmp_path: Path, scripted: tuple[dict[str, list[str]], dict[str, int]]
 ) -> None:
     script, calls = scripted
-    script["scripted-qa"] = [_MALFORMED_QA, _GOOD_QA]
+    script["scripted-qa"] = [_MALFORMED_QA, GOOD_QA]
 
     result, alias = _quality_qa(tmp_path)
 
@@ -335,18 +276,18 @@ def _ask_kind(request: ChatCompletionRequest) -> str:
     return "compare" if "A student took" in prompt else "quality"
 
 
-class _EvaluatorClient(_ScriptedClient):
+class _EvaluatorClient(ScriptedClient):
     """Responses per evaluate call (``quality``, ``privacy``, ``compare``) for the record under test, else well formed."""
 
     def _response(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         kind = _ask_kind(request)
-        if _OTHER_TEXT in json.dumps(request.messages, default=str):
+        if OTHER_TEXT in json.dumps(request.messages, default=str):
             good = {"quality": _QUALITY_RESPONSE, "privacy": _privacy_response("Absent."), "compare": _COMPARE_RESPONSE}
             return ChatCompletionResponse(message=AssistantMessage(content=good[kind]))
         responses = self._script.get(kind) or [_QUALITY_RESPONSE if kind == "quality" else _COMPARE_RESPONSE]
         index = self._calls[kind]
         self._calls[kind] += 1
-        _MESSAGE_COUNTS[kind].append(len(request.messages))
+        MESSAGE_COUNTS[kind].append(len(request.messages))
         return ChatCompletionResponse(message=AssistantMessage(content=responses[min(index, len(responses) - 1)]))
 
 
@@ -354,7 +295,7 @@ class _EvaluatorClient(_ScriptedClient):
 def evaluator(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, list[str]], dict[str, int]]:
     script: dict[str, list[str]] = {"privacy": [_privacy_response("Absent.")]}
     calls: dict[str, int] = defaultdict(int)
-    _MESSAGE_COUNTS.clear()
+    MESSAGE_COUNTS.clear()
 
     def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> _EvaluatorClient:
         return _EvaluatorClient(model_config.alias, script, calls)
@@ -368,16 +309,16 @@ def _evaluate(tmp_path: Path) -> Any:
         {**load_default_model_selection().rewrite.model_dump(), "evaluator": _EVALUATOR}
     )
     evaluation = Rewrite(privacy_goal=_PRIVACY_GOAL).evaluation
-    other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": _OTHER_TEXT}]}
+    other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": OTHER_TEXT}]}
     return _adapter(tmp_path).run_workflow(
         pd.DataFrame(
             {
-                COL_REWRITTEN_TEXT: [_EVAL_TEXT, _OTHER_TEXT],
+                COL_REWRITTEN_TEXT: [_EVAL_TEXT, OTHER_TEXT],
                 COL_QUALITY_QA: [_EVAL_QUALITY_QA, other_quality],
                 COL_PRIVACY_QA: [_EVAL_PRIVACY_QA, _EVAL_PRIVACY_QA],
             }
         ),
-        model_configs=[_model(_EVALUATOR)],
+        model_configs=[model(_EVALUATOR)],
         columns=EvaluateWorkflow(adapter=Mock()).columns(selected_models=selection, evaluation=evaluation),
         workflow_name="rewrite-evaluate-0",
     )
@@ -408,8 +349,8 @@ def test_evaluate_calls_restart_once_after_their_corrections(
     _evaluate(tmp_path)
 
     # Two conversations, each a first request plus 3 corrections that grow the conversation.
-    first = _MESSAGE_COUNTS["privacy"][0]
-    assert _MESSAGE_COUNTS["privacy"] == [first, first + 2, first + 4, first + 6] * 2
+    first = MESSAGE_COUNTS["privacy"][0]
+    assert MESSAGE_COUNTS["privacy"] == [first, first + 2, first + 4, first + 6] * 2
     assert calls["privacy"] == 8
 
 
@@ -458,8 +399,8 @@ def _domain(tmp_path: Path, run_config: RunConfig | None = None):
         {**load_default_model_selection().rewrite.model_dump(), "domain_classifier": _DOMAIN}
     )
     return _adapter(tmp_path, run_config).run_workflow(
-        pd.DataFrame({COL_TEXT: [_TEXT, _OTHER_TEXT]}),
-        model_configs=[_model(_DOMAIN)],
+        pd.DataFrame({COL_TEXT: [_TEXT, OTHER_TEXT]}),
+        model_configs=[model(_DOMAIN)],
         columns=DomainClassificationWorkflow().columns(selected_models=selection),
         workflow_name="rewrite-pipeline",
     )
@@ -491,8 +432,8 @@ def test_domain_response_uses_the_run_config_restarts_and_corrections(
     result = _domain(tmp_path, RunConfig(max_conversation_restarts=1, max_conversation_correction_steps=2))
 
     assert result.failed_records == []
-    first = _MESSAGE_COUNTS[_DOMAIN][0]
-    assert _MESSAGE_COUNTS[_DOMAIN] == [first, first + 2, first + 4] * 2
+    first = MESSAGE_COUNTS[_DOMAIN][0]
+    assert MESSAGE_COUNTS[_DOMAIN] == [first, first + 2, first + 4] * 2
     assert calls[_DOMAIN] == 6
 
 
@@ -551,13 +492,13 @@ def _qa_pipeline(tmp_path: Path):
     return _adapter(tmp_path).run_workflow(
         pd.DataFrame(
             {
-                COL_TEXT: [_TEXT, _OTHER_TEXT],
+                COL_TEXT: [_TEXT, OTHER_TEXT],
                 COL_DOMAIN: [domain, domain],
                 COL_DOMAIN_SUPPLEMENT: ["Keep the charge.", "Keep it."],
                 COL_SENSITIVITY_DISPOSITION: [_DISPOSITION, _DISPOSITION],
             }
         ),
-        model_configs=[_model(_MEANING), _model("scripted-qa")],
+        model_configs=[model(_MEANING), model("scripted-qa")],
         columns=QAGenerationWorkflow().columns(selected_models=selection),
         workflow_name="rewrite-pipeline",
     )
@@ -568,7 +509,7 @@ def test_meaning_units_response_unparsed_keeps_the_row_and_skips_the_quality_que
 ) -> None:
     script, calls = scripted
     script[_MEANING] = ["I cannot answer that."]
-    script["scripted-qa"] = [_GOOD_QA]
+    script["scripted-qa"] = [GOOD_QA]
 
     result = _qa_pipeline(tmp_path)
 
@@ -587,16 +528,16 @@ def _evaluate_rows(tmp_path: Path, quality_qa: Any, rewritten_text: Any = _EVAL_
         {**load_default_model_selection().rewrite.model_dump(), "evaluator": _EVALUATOR}
     )
     evaluation = Rewrite(privacy_goal=_PRIVACY_GOAL).evaluation
-    other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": _OTHER_TEXT}]}
+    other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": OTHER_TEXT}]}
     return _adapter(tmp_path).run_workflow(
         pd.DataFrame(
             {
-                COL_REWRITTEN_TEXT: [rewritten_text, _OTHER_TEXT],
+                COL_REWRITTEN_TEXT: [rewritten_text, OTHER_TEXT],
                 COL_QUALITY_QA: [quality_qa, other_quality],
                 COL_PRIVACY_QA: [_EVAL_PRIVACY_QA, _EVAL_PRIVACY_QA],
             }
         ),
-        model_configs=[_model(_EVALUATOR)],
+        model_configs=[model(_EVALUATOR)],
         columns=EvaluateWorkflow(adapter=Mock()).columns(selected_models=selection, evaluation=evaluation),
         workflow_name="rewrite-evaluate-0",
     )
@@ -631,19 +572,19 @@ def _combined(tmp_path: Path, quality_qa: Any, rewritten_text: Any = _EVAL_TEXT)
         *combined._evaluation_columns(Mock(), selected_models=selection, evaluation=evaluation, state=state),
         combined._finalization_column([state]),
     ]
-    other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": _OTHER_TEXT}]}
+    other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": OTHER_TEXT}]}
     result = _adapter(tmp_path).run_workflow(
         pd.DataFrame(
             {
-                COL_TEXT: [_TEXT, _OTHER_TEXT],
-                COL_REWRITTEN_TEXT_INITIAL: [rewritten_text, _OTHER_TEXT],
-                COL_REWRITE_BASELINE_TEXT: [_EVAL_TEXT, _OTHER_TEXT],
+                COL_TEXT: [_TEXT, OTHER_TEXT],
+                COL_REWRITTEN_TEXT_INITIAL: [rewritten_text, OTHER_TEXT],
+                COL_REWRITE_BASELINE_TEXT: [_EVAL_TEXT, OTHER_TEXT],
                 COL_QUALITY_QA: [quality_qa, other_quality],
                 COL_PRIVACY_QA: [_EVAL_PRIVACY_QA, _EVAL_PRIVACY_QA],
                 COL_REWRITE_REPLACEMENT_READY: [True, True],
             }
         ),
-        model_configs=[_model(_EVALUATOR)],
+        model_configs=[model(_EVALUATOR)],
         columns=columns,
         workflow_name="rewrite-combined",
     )
@@ -681,13 +622,13 @@ def _rewrite(tmp_path: Path, disposition_block: Any = "[]"):
         pd.DataFrame(
             {
                 COL_TAG_NOTATION: ["xml", "xml"],
-                COL_REWRITE_TAGGED_TEXT: [_TEXT, _OTHER_TEXT],
+                COL_REWRITE_TAGGED_TEXT: [_TEXT, OTHER_TEXT],
                 COL_REPLACEMENT_MAP_FOR_PROMPT: ['{"replacements": []}', '{"replacements": []}'],
                 COL_REWRITE_DISPOSITION_BLOCK: [disposition_block, "[]"],
                 COL_REWRITE_REPLACEMENT_READY: [True, True],
             }
         ),
-        model_configs=[_model(_REWRITER)],
+        model_configs=[model(_REWRITER)],
         columns=columns,
         workflow_name="rewrite-pipeline",
     )
@@ -706,7 +647,7 @@ def test_rewrite_response_unparsed_on_every_attempt_keeps_the_row_without_a_rewr
     assert pd.isna(row[COL_FULL_REWRITE])
     assert pd.isna(row[COL_REWRITTEN_TEXT])
     assert calls[_REWRITER] == 6
-    assert result.dataframe.iloc[1][COL_REWRITTEN_TEXT] == _OTHER_TEXT
+    assert result.dataframe.iloc[1][COL_REWRITTEN_TEXT] == OTHER_TEXT
 
 
 def test_evaluation_of_a_missing_rewrite_asks_nothing_and_leaves_every_metric_unavailable(
@@ -736,7 +677,7 @@ def test_combined_evaluation_of_a_missing_rewrite_keeps_the_row_withheld(
     assert pd.isna(row[COL_REWRITTEN_TEXT])
     assert pd.isna(row[COL_LEAKAGE_MASS])
     assert dict(calls) == {}
-    assert frame.iloc[1][COL_REWRITTEN_TEXT] == _OTHER_TEXT
+    assert frame.iloc[1][COL_REWRITTEN_TEXT] == OTHER_TEXT
 
 
 # --- Repair: a response that never parses keeps the row, withholds its rewrite and flags it ---
@@ -764,7 +705,7 @@ class _RepairClient(_EvaluatorClient):
 def repairer(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, list[str]], dict[str, int]]:
     script: dict[str, list[str]] = {"privacy": [_LEAK]}
     calls: dict[str, int] = defaultdict(int)
-    _MESSAGE_COUNTS.clear()
+    MESSAGE_COUNTS.clear()
 
     def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> _RepairClient:
         return _RepairClient(model_config.alias, script, calls)
@@ -834,24 +775,30 @@ def _scripted_models() -> dict[str, Any]:
     selection = RewriteModelSelection.model_validate(
         {**load_default_model_selection().rewrite.model_dump(), "evaluator": _EVALUATOR, "repairer": _REPAIRER}
     )
-    return {"model_configs": [_model(_EVALUATOR), _model(_REPAIRER)], "selected_models": selection}
+    return {"model_configs": [model(_EVALUATOR), model(_REPAIRER)], "selected_models": selection}
 
 
-def _seeded_rows(rewritten_text: str | None = _EVAL_TEXT, privacy_qa: dict | None = None) -> pd.DataFrame:
+_EMPTY_DISPOSITION = {"sensitivity_disposition": []}
+
+
+def _seeded_rows(
+    rewritten_text: str | None = _EVAL_TEXT, privacy_qa: dict | None = None, disposition: object = _EMPTY_DISPOSITION
+) -> pd.DataFrame:
     """The record under test and a clean record, each with a rewrite and the columns its evaluation reads.
 
-    ``privacy_qa`` replaces the record under test's privacy questions; the clean record keeps the one it answers."""
-    other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": _OTHER_TEXT}]}
+    ``privacy_qa`` and ``disposition`` replace the record under test's privacy questions and disposition; the clean
+    record keeps the ones it answers."""
+    other_quality = {"items": [{**_EVAL_QUALITY_QA["items"][0], "reference_answer": OTHER_TEXT}]}
     entities = {"entities_by_value": [{"value": "7312", "labels": ["card_last_four"]}]}
     return pd.DataFrame(
         {
-            COL_TEXT: [_TEXT, _OTHER_TEXT],
+            COL_TEXT: [_TEXT, OTHER_TEXT],
             COL_ENTITIES_BY_VALUE: [entities, entities],
-            COL_REWRITTEN_TEXT: [rewritten_text, _OTHER_TEXT],
-            COL_REWRITE_BASELINE_TEXT: [_EVAL_TEXT, _OTHER_TEXT],
+            COL_REWRITTEN_TEXT: [rewritten_text, OTHER_TEXT],
+            COL_REWRITE_BASELINE_TEXT: [_EVAL_TEXT, OTHER_TEXT],
             COL_QUALITY_QA: [_EVAL_QUALITY_QA, other_quality],
             COL_PRIVACY_QA: [privacy_qa or _EVAL_PRIVACY_QA, _EVAL_PRIVACY_QA],
-            COL_SENSITIVITY_DISPOSITION: [{"sensitivity_disposition": []}] * 2,
+            COL_SENSITIVITY_DISPOSITION: [disposition, _EMPTY_DISPOSITION],
             COL_REWRITE_REPLACEMENT_READY: [True, True],
         }
     )
@@ -859,7 +806,7 @@ def _seeded_rows(rewritten_text: str | None = _EVAL_TEXT, privacy_qa: dict | Non
 
 def _repair_run(tmp_path: Path, workflow: type[RewriteWorkflow], max_repair_iterations: int) -> Any:
     frame = _seeded_rows()
-    detected = EntityDetectionResult(dataframe=frame, failed_records=[], source_positions=(0, 1))
+    detected = DetectionFrame(dataframe=frame, failed_records=[], source_positions=(0, 1))
     return workflow(adapter=_adapter(tmp_path)).run_with_detection(
         _ids(frame[[COL_TEXT]]),
         detect=lambda _: detected,
@@ -877,20 +824,21 @@ def _anonymizer_run(
     rewritten_text: str | None = _EVAL_TEXT,
     risk_tolerance: str | None = None,
     privacy_qa: dict | None = None,
+    disposition: object = _EMPTY_DISPOSITION,
 ) -> Any:
     """Run both records through ``Anonymizer.run()``: detection returns the seeded rows, and the loop evaluates."""
-    seeded = _seeded_rows(rewritten_text, privacy_qa).drop(columns=[COL_TEXT])
+    seeded = _seeded_rows(rewritten_text, privacy_qa, disposition).drop(columns=[COL_TEXT])
     # The built-in detector, stubbed: its frame carries the seeded stage columns into the rewrite.
     detector = EntityDetectionWorkflow(adapter=Mock())
-    detector.run = Mock(
-        side_effect=lambda frame, **_: EntityDetectionResult(
+    detector.detect_frame = Mock(
+        side_effect=lambda frame, **_: DetectionFrame(
             dataframe=frame.assign(**{column: seeded[column].tolist() for column in seeded.columns}),
             failed_records=[],
             source_positions=tuple(range(len(frame))),
         )
     )
     csv_path = tmp_path / "input.csv"
-    pd.DataFrame({"text": [_TEXT, _OTHER_TEXT]}).to_csv(csv_path, index=False)
+    pd.DataFrame({"text": [_TEXT, OTHER_TEXT]}).to_csv(csv_path, index=False)
     runner = workflow(adapter=_adapter(tmp_path))
     combined_graph = isinstance(runner, CombinedRewriteWorkflow)
     anonymizer = (
@@ -940,11 +888,11 @@ def test_repair_response_unparsed_keeps_the_row_withheld_and_flagged(
     assert pd.isna(row[COL_LEAKAGE_MASS])
     assert row[COL_NEEDS_HUMAN_REVIEW]
     outcome = result.outcomes[0]
-    assert outcome.qualification == "not_met"
+    assert (outcome.terminal, outcome.reason, outcome.qualification) == ("failed", "repair_unavailable", "not_met")
     assert not outcome.available
     assert not outcome.protected
     assert calls["repair"] == repair_calls  # a first request and 3 corrections, then no further round
-    assert clean[COL_REWRITTEN_TEXT] == _OTHER_TEXT
+    assert clean[COL_REWRITTEN_TEXT] == OTHER_TEXT
     assert not clean[COL_NEEDS_HUMAN_REVIEW]
     assert result.outcomes[1].qualification == "met"
     # One record, which caplog can list twice once DataDesigner has reconfigured logging in an earlier test.
@@ -981,10 +929,10 @@ def _disposition(tmp_path: Path):
     selection = RewriteModelSelection.model_validate(
         {**load_default_model_selection().rewrite.model_dump(), "disposition_analyzer": _DISPOSER}
     )
-    _OTHER_REPLIES[_DISPOSER] = _disposition_response(1)
+    OTHER_REPLIES[_DISPOSER] = _disposition_response(1)
     rows = [
         (_TEXT, [{"value": "7312", "labels": ["card_last_four"]}, {"value": "charged", "labels": ["event"]}]),
-        (_OTHER_TEXT, [{"value": "Nothing", "labels": ["event"]}]),
+        (OTHER_TEXT, [{"value": "Nothing", "labels": ["event"]}]),
     ]
     return _adapter(tmp_path).run_workflow(
         pd.DataFrame(
@@ -995,7 +943,7 @@ def _disposition(tmp_path: Path):
                 COL_ENTITY_CLASSIFICATION: [{"card_last_four": "direct_identifier", "event": "quasi_identifier"}] * 2,
             }
         ),
-        model_configs=[_model(_DISPOSER)],
+        model_configs=[model(_DISPOSER)],
         columns=SensitivityDispositionWorkflow().columns(selected_models=selection, privacy_goal=_PRIVACY_GOAL),
         workflow_name="rewrite-pipeline",
     )
@@ -1171,7 +1119,7 @@ def test_repair_that_still_leaks_after_its_last_round_is_withheld_and_flagged(
     assert outcome.qualification == "not_met"
     assert ("failed", "high_leak") in [(r.code, r.check) for r in outcome.reasons]
     assert not outcome.available
-    assert clean["text_rewritten"] == _OTHER_TEXT
+    assert clean["text_rewritten"] == OTHER_TEXT
     assert result.outcome(1).qualification == "met"
     assert result.outcome(1).available
     assert _summaries(caplog) == []  # every response parsed, so no step is counted
@@ -1209,7 +1157,7 @@ def test_never_repaired_row_that_fails_privacy_is_withheld_and_flagged(
     assert ("failed", "high_leak") in [(r.code, r.check) for r in outcome.reasons]
     assert not outcome.available
     assert not outcome.protected
-    assert clean["text_rewritten"] == _OTHER_TEXT
+    assert clean["text_rewritten"] == OTHER_TEXT
     assert result.outcome(1).qualification == "met"
     assert result.outcome(1).available
 
@@ -1226,6 +1174,30 @@ def test_missing_rewrite_is_withheld_and_flagged_through_run(
     assert row[COL_NEEDS_HUMAN_REVIEW]
     assert result.outcome(0).qualification == "not_met"
     assert not result.dataframe.iloc[1][COL_NEEDS_HUMAN_REVIEW]
+
+
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+@pytest.mark.parametrize(
+    ("disposition", "reason"),
+    [
+        (_EMPTY_DISPOSITION, "rewrite_unavailable"),
+        (None, "disposition_unavailable"),
+        (float("nan"), "disposition_unavailable"),  # how a frame stores a missing disposition
+    ],
+    ids=["rewrite", "disposition", "disposition-nan"],
+)
+def test_a_row_kept_without_text_names_its_failed_step_through_run(
+    tmp_path: Path,
+    repairer: tuple[dict[str, list[str]], dict[str, int]],
+    workflow: type[RewriteWorkflow],
+    disposition: object,
+    reason: str,
+) -> None:
+    result = _anonymizer_run(tmp_path, workflow, max_repair_iterations=0, rewritten_text=None, disposition=disposition)
+
+    outcome = result.outcome(0)
+    assert (outcome.terminal, outcome.reason, outcome.qualification) == ("failed", reason, "not_met")
+    assert result.outcome(1).qualification == "met"
 
 
 # --- Privacy coverage: a privacy response that leaves a question unanswered leaves its candidate not met ---
@@ -1265,7 +1237,7 @@ def _trace_answers(result: Any) -> list[tuple[str, float]]:
 
 
 def _assert_clean_row_met(result: Any) -> None:
-    assert result.dataframe.iloc[1]["text_rewritten"] == _OTHER_TEXT
+    assert result.dataframe.iloc[1]["text_rewritten"] == OTHER_TEXT
     assert result.outcome(1).qualification == "met"
     assert result.outcome(1).available
 
@@ -1294,7 +1266,7 @@ def test_privacy_item_omitted_in_the_only_round_is_withheld_and_flagged(
 
     row = result.dataframe.iloc[0]
     outcome = result.outcome(0)
-    assert calls["privacy"] == 1  # no correction turn: the omitted item is imputed, not asked again
+    assert calls["privacy"] == 2  # asked again once; still unanswered, the item is imputed
     assert outcome.qualification == "not_met"
     assert _reasons(outcome) == [_COVERAGE_REASON]
     assert row["text_rewritten"] is None
@@ -1350,7 +1322,8 @@ def test_privacy_item_omitted_before_a_complete_repair_does_not_count_against_it
     In combined mode this pins that ``finalize`` takes the chosen round's omission marker: reading an earlier round's
     would carry the first round's omission onto the repaired candidate."""
     script, _ = repairer
-    script["privacy"] = [_privacy_answers({1: "yes"}), _privacy_answers({1: "no", 2: "no"})]
+    # The first evaluation omits item 2 and omits it again when asked once more.
+    script["privacy"] = [_privacy_answers({1: "yes"}), _privacy_answers({}), _privacy_answers({1: "no", 2: "no"})]
     script["repair"] = [json.dumps({"rewritten_text": _REPAIRED_TEXT})]
 
     with _captured(caplog):

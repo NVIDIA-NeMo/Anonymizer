@@ -12,7 +12,8 @@ import pandas as pd
 from anonymizer.config.anonymizer_config import AnonymizerConfig, TextRecord, TextRecordsInput
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_TEXT, DEFAULT_ENTITY_LABELS
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.detector_results import returns_detector_result
 
@@ -21,7 +22,7 @@ def test_run_and_preview_expose_the_default_detection_scope() -> None:
     data = TextRecordsInput(records=[TextRecord(id="r1", text="Alice")])
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     frame = pd.DataFrame({COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}]})
-    detector.run.return_value = EntityDetectionResult(dataframe=frame, failed_records=[])
+    detector.run.return_value = DetectionFrame(dataframe=frame, failed_records=[])
     anonymizer = Anonymizer(detection_workflow=detector)
     config = AnonymizerConfig(replace=Redact())
     scopes = [

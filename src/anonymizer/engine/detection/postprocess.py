@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
@@ -41,11 +40,6 @@ class EntitySpan(Positioned):
             "score": self.score,
             "source": self.source,
         }
-
-
-def is_reserved_entity_label(label: str) -> bool:
-    """Return whether a label is reserved for internal prompt markup."""
-    return re.fullmatch(r"nagroup_g[1-9][0-9]*", normalize_entity_label(label)) is not None
 
 
 class TagNotation(StrEnum):
@@ -193,18 +187,6 @@ def build_conflict_aware_tagged_text(text: str, entities: list[EntitySpan]) -> s
 def get_tag_notation(text: str) -> str:
     """Return the tag notation name chosen for *text* (xml, bracket, paren, sentinel)."""
     return _choose_tag_notation(text).value
-
-
-def group_entities_by_value(entities: list[EntitySpan]) -> list[dict[str, str | list[str]]]:
-    """Group entities by normalized value for consistent replacement mapping."""
-    grouped: dict[str, set[str]] = {}
-    for entity in entities:
-        key = entity.value
-        grouped.setdefault(key, set()).add(entity.label)
-    return [
-        {"value": value, "labels": sorted(labels)}
-        for value, labels in sorted(grouped.items(), key=lambda item: item[0])
-    ]
 
 
 def _build_entity_id(*, label: str, start: int, end: int) -> str:

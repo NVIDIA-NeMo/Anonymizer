@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from anonymizer.engine.detection.detection_workflow import _get_augment_prompt, _get_validation_prompt
+from anonymizer.engine.detection.detection_prompts import _get_augment_prompt, _get_validation_prompt
 from anonymizer.engine.prompt_utils import jinja_literal
 
 

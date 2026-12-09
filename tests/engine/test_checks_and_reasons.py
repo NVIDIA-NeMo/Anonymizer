@@ -157,3 +157,27 @@ def test_required_checks_give_reasons_while_unrequired_ones_advise() -> None:
     o = _advised(_check("req", False), _check("adv", True), requires=("req",))
     assert o.reasons == (Reason("failed", "req", "req"),)
     assert o.advisories == (Advisory("adv", "adv", "passed"),)
+
+
+def test_a_callers_exception_with_a_reason_attribute_fails_with_raised() -> None:
+    """A standard exception that carries ``.reason`` (here ``UnicodeDecodeError`` and ``URLError``) is the
+    caller's own: the target fails with ``raised``, and the summary still sorts its reason codes."""
+    from urllib.error import URLError
+
+    from anonymizer import graph as g
+
+    unicode_error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    refused = URLError(ConnectionRefusedError(111, "Connection refused to host.example"))
+
+    def partial(text: tuple[str, ...]) -> list:
+        return [text[0].upper(), unicode_error, refused]
+
+    scope = g.GraphScope()
+    graph = g.ProtectionGraph(scope, tuple(scope.datum(t) for t in ("one", "two", "three")))
+    result = g.protect(g.prepare(graph, g.Workflow("p", (g.Operation.phase_scoped("partial", partial),))))
+    assert [(o.terminal, o.reason) for o in result.outcomes] == [
+        ("success", ""),
+        ("failed", "raised"),
+        ("failed", "raised"),
+    ]
+    result.summary()

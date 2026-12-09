@@ -31,7 +31,8 @@ from anonymizer.engine.constants import (
     DEFAULT_ENTITY_LABELS,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
@@ -73,7 +74,7 @@ def _make_logging_anonymizer(
         }
     )
     detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detection_workflow.run.return_value = EntityDetectionResult(
+    detection_workflow.run.return_value = DetectionFrame(
         dataframe=det_df,
         failed_records=detection_failures or [],
     )
@@ -553,7 +554,7 @@ def test_preview_set_preview_num_records_capped(stub_input: AnonymizerInput) -> 
     anonymizer.preview(config=config, data=stub_input, num_records=5)
 
     det_call_kwargs = _call_kwargs(anonymizer._detection_workflow.run)
-    assert det_call_kwargs["preview_num_records"] == 2
+    assert det_call_kwargs["context"].preview_num_records == 2
 
     rep_call_kwargs = _call_kwargs(anonymizer._replace_runner.run_with_detection)
     assert rep_call_kwargs["preview_num_records"] == 2
@@ -568,7 +569,7 @@ def test_preview_set_preview_num_records_not_capped(stub_input: AnonymizerInput)
     anonymizer.preview(config=config, data=stub_input, num_records=1)
 
     det_call_kwargs = _call_kwargs(anonymizer._detection_workflow.run)
-    assert det_call_kwargs["preview_num_records"] == 1
+    assert det_call_kwargs["context"].preview_num_records == 1
 
     rep_call_kwargs = _call_kwargs(anonymizer._replace_runner.run_with_detection)
     assert rep_call_kwargs["preview_num_records"] == 1
@@ -582,7 +583,7 @@ def test_run_set_preview_num_records(stub_input: AnonymizerInput) -> None:
     anonymizer.run(config=config, data=stub_input)
 
     det_call_kwargs = _call_kwargs(anonymizer._detection_workflow.run)
-    assert det_call_kwargs["preview_num_records"] is None
+    assert det_call_kwargs["context"].preview_num_records is None
 
     rep_call_kwargs = _call_kwargs(anonymizer._replace_runner.run_with_detection)
     assert rep_call_kwargs["preview_num_records"] is None
@@ -617,7 +618,7 @@ def test_preview_with_large_input_only_loads_preview_rows(tmp_path: Path, caplog
         }
     )
     detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detection_workflow.run.return_value = EntityDetectionResult(dataframe=det_df, failed_records=[])
+    detection_workflow.run.return_value = DetectionFrame(dataframe=det_df, failed_records=[])
     _replace_df = pd.DataFrame(
         {
             COL_TEXT: [f"Name{i} works here" for i in range(num_preview)],
@@ -658,7 +659,7 @@ def test_local_replace_logs_progress_for_large_datasets(tmp_path: Path, caplog: 
         }
     )
     detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detection_workflow.run.return_value = EntityDetectionResult(
+    detection_workflow.run.return_value = DetectionFrame(
         dataframe=det_df, failed_records=[], source_positions=tuple(range(num_records))
     )
     replace_runner = ReplacementWorkflow()

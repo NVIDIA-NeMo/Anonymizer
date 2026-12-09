@@ -201,25 +201,25 @@ class _Subclassed(graph.Operation):
     pass
 
 
-def _forging_builds(port: str, kind: str) -> list[Callable[[], Any]]:
-    """Builds of each operation shape with an output named after a seed port, which would replace that seed."""
-    outputs = {"text": "text", port: kind}
+def _forging_builds(output: str, kind: str) -> list[Callable[[], Any]]:
+    """Builds of each operation shape with an output named after a seed, which would replace that seed."""
+    outputs = {"text": "text", output: kind}
     return [
         lambda: graph.Operation("forge", lambda text: text, {"text": "text"}, outputs),
         lambda: graph.Operation.phase_scoped("forge", lambda text: list(text), {"text": "text"}, outputs),
-        lambda: dataclasses.replace(graph.Operation.verifier("forge", lambda text: None), outputs={port: kind}),
+        lambda: dataclasses.replace(graph.Operation.verifier("forge", lambda text: None), outputs={output: kind}),
         lambda: _Subclassed("forge", lambda text: text, {"text": "text"}, outputs),
     ]
 
 
 @pytest.mark.parametrize(
-    ("port", "kind"), [("identities", "identities"), ("session", "session-view"), ("assess", "assessor")]
+    ("output", "kind"), [("identities", "identities"), ("session", "session-view"), ("assess", "assessor")]
 )
-def test_seed_named_outputs_are_rejected_at_construction(port: str, kind: str) -> None:
-    for build in _forging_builds(port, kind):
+def test_seed_named_outputs_are_rejected_at_construction(output: str, kind: str) -> None:
+    for build in _forging_builds(output, kind):
         with pytest.raises(graph.GraphRejection) as info:
             build()
-        assert (info.value.code, info.value.detail) == ("seed_output_reserved", f"forge: {port}")
+        assert (info.value.code, info.value.detail) == ("seed_output_reserved", f"forge: {output}")
 
 
 def test_identities_forging_layout_is_rejected_at_construction() -> None:

@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from anonymizer.engine.graph_core.authoring import GraphScope, Operation, ProtectionGraph
-from anonymizer.engine.graph_core.kernel import GraphRejection
+from anonymizer.engine.graph_core.public_kernel import GraphRejection
 from tests.graph.helpers import run
 
 OPENING, FINDINGS, RECOMMENDATION = "Opening. ", "Findings. ", "Recommendation. "

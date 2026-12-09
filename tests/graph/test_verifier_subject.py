@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A verifier covers a required check only when every port it declares as its subject derives from the final text."""
+"""A verifier covers a required check only when every input it declares as its subject derives from the final text."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ calls: list[str] = []
 
 
 def op(name: str, fn: Callable[..., Any], inputs: dict[str, str], outputs: dict[str, str], **kw: Any) -> Any:
-    def call(**ports: Any) -> Any:
+    def call(**inputs: Any) -> Any:
         calls.append(name)
-        return fn(**ports)
+        return fn(**inputs)
 
     return graph.Operation(name, call, inputs, outputs, **kw)
 
@@ -46,9 +46,9 @@ odd_text = op("odd", lambda text: "clean", {"text": "text"}, {"text": NOTES})
 def verifier(name: str, inputs: dict[str, str], subject: tuple[str, ...], check: str = "c") -> Any:
     """Satisfied when the ``notes`` input says clean, else when the ``text`` input holds no name."""
 
-    def check_notes(assess: graph.Assessor, **ports: Any) -> graph.Assessment:
+    def check_notes(assess: graph.Assessor, **inputs: Any) -> graph.Assessment:
         calls.append(name)
-        ok = ports["notes"] == "clean" if "notes" in ports else "Alice" not in str(ports.get("text", ""))
+        ok = inputs["notes"] == "clean" if "notes" in inputs else "Alice" not in str(inputs.get("text", ""))
         return assess(ok)
 
     return graph.Operation.verifier(

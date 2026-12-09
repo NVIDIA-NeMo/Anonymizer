@@ -24,8 +24,8 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import prepare, protect
-from anonymizer.engine.graph_core.kernel import CancelToken
 from anonymizer.engine.graph_core.observe import report_requests
+from anonymizer.engine.graph_core.public_kernel import CancelToken
 from anonymizer.engine.ndd.adapter import _report_observed_requests
 from tests.graph.helpers import NAME, Recorder, graph, rejected, run
 

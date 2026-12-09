@@ -16,12 +16,8 @@ import pytest
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, COL_TEXT
-from anonymizer.engine.detection.detection_workflow import (
-    EntityDetectionResult,
-    EntityDetectionWorkflow,
-    _build_entities_by_value,
-)
-from anonymizer.engine.detection.result import DetectorResult
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _build_entities_by_value
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import _collision_safe_synthetic, _is_placeholder
@@ -56,12 +52,12 @@ class _Detector:
     def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
         return as_detector_result(dataframe, self.frame(dataframe))
 
-    def frame(self, dataframe: pd.DataFrame) -> EntityDetectionResult:
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
         frame = dataframe.copy()
         found = [_entities(self.label) for _ in frame[COL_TEXT]]
         frame[COL_FINAL_ENTITIES] = found
         frame[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in found]
-        return EntityDetectionResult(frame, [], tuple(range(len(frame))))
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
 
 
 def _substitute(tmp_path: Path, label: str, session: Session | None, consistency: Literal["record", "session"]) -> str:

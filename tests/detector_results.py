@@ -6,7 +6,7 @@
 Many fixtures describe a detection as rows of ``final_entities`` (and optionally ``_entities_by_value`` pairs and
 ``_latent_entities``). ``as_detector_result`` turns such a frame into a ``DetectorResult`` for the input ``frame`` it
 answers, so a fixture keeps its data and returns the type the seam accepts. It is a test helper only: the product
-accepts a frame from the built-in ``EntityDetectionWorkflow`` alone.
+accepts a ``DetectorResult`` from every detector.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from unittest.mock import Mock
 import pandas as pd
 
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_LATENT_ENTITIES, COL_TEXT
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
-from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectedSpan, DetectionFrame, DetectorResult, DetectorRow
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, FailedRecord
 from anonymizer.engine.schemas import EntitiesByValueSchema, LatentEntitiesSchema
 
@@ -75,14 +75,14 @@ def _latent(raw: object) -> tuple:
 
 def as_detector_result(
     frame: pd.DataFrame,
-    returned: pd.DataFrame | EntityDetectionResult,
+    returned: pd.DataFrame | DetectionFrame,
     positions: Sequence[int] | None = None,
     failed: Sequence[FailedRecord] = (),
 ) -> DetectorResult:
     """A ``DetectorResult`` answering ``frame``'s rows at ``positions`` (default: every row, in order) with the
     detection columns of ``returned``'s rows, one per position. A failure named by a row index is renamed to the
     input record id at that index."""
-    if isinstance(returned, EntityDetectionResult):
+    if isinstance(returned, DetectionFrame):
         failed = [*failed, *returned.failed_records]
         positions = positions if positions is not None else (returned.source_positions or None)
         returned = returned.dataframe
@@ -145,8 +145,16 @@ def returns_detector_result(detector: Mock) -> Mock:
 
 
 def builtin_stub(run: object) -> EntityDetectionWorkflow:
-    """The built-in ``EntityDetectionWorkflow`` with its ``run`` replaced by ``run`` (a callable or a ``Mock``): its
-    type is exactly the built-in class, so the seam reads its frame as the built-in detector's."""
+    """The built-in ``EntityDetectionWorkflow`` with its detection pipeline (``detect_frame``) replaced by ``run`` (a
+    callable or a ``Mock``) that returns the pipeline's frame, or a bare ``DataFrame`` taken as one with no failures.
+    The built-in ``run`` turns it into the result every detector returns; ``detector.detect_frame`` records the
+    calls."""
+    inner = run if isinstance(run, Mock) else Mock(side_effect=run)
+
+    def frame_result(frame: pd.DataFrame, *args: object, **kwargs: object) -> DetectionFrame:
+        returned = inner(frame, *args, **kwargs)
+        return DetectionFrame(returned, []) if isinstance(returned, pd.DataFrame) else returned
+
     detector = EntityDetectionWorkflow(adapter=Mock())
-    detector.run = run if isinstance(run, Mock) else Mock(side_effect=run)
+    detector.detect_frame = Mock(side_effect=frame_result)
     return detector

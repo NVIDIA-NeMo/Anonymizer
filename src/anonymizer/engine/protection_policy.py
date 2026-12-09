@@ -3,9 +3,9 @@
 
 """The release decisions Replace and Rewrite share, named once.
 
-``missed_repeat`` is the one situation whose answer depends on the mode and the detector kind; it returns a
-``RepeatHandling``. The others have a fixed answer: a record fails with one of the ``FailureReason`` members, a
-Rewrite row is flagged for review by one of the ``ReviewFlag`` members and stays met, and Rewrite withholds a final
+``missed_repeat`` is the one situation whose answer depends on the mode; it returns a ``RepeatHandling``. The
+others have a fixed answer: a record fails with one of the ``FailureReason`` members, a Rewrite row is flagged for
+review by one of the ``ReviewFlag`` members and stays met, and Rewrite withholds a final
 candidate that fails a privacy check, whose privacy evaluation had no usable response, or whose privacy evaluation
 left a question unanswered. The fact checks that feed these decisions stay with their verifiers. The enums are
 ``StrEnum``: a member equals, hashes and serialises as its string, so reasons and flags stay plain codes wherever they
@@ -19,7 +19,6 @@ from enum import StrEnum
 from typing import Literal
 
 Mode = Literal["replace", "rewrite"]
-Detector = Literal["builtin", "custom"]
 
 _REWRITE_ROUND_RE = re.compile(r"rewrite-(evaluate|repair)-\d+")
 
@@ -28,7 +27,6 @@ class RepeatHandling(StrEnum):
     """What happens to a reported value that occurs in the text outside every kept span."""
 
     FAIL = "fail"
-    PROTECT = "protect"
     RELEASE = "release"
 
 
@@ -46,10 +44,18 @@ class FailureReason(StrEnum):
     MENTION_UNLABELLED = "mention_unlabelled"
     MISSING_OUTPUT = "missing_output"
     """An invocation operation returned ``None`` for the record."""
+    NO_ELIGIBLE_PATH = "no_eligible_path"
+    """A graph branch selector returned a key that names none of its arms."""
     OVER_LIMIT = "over_limit"
     OVERLAPPING_OUTPUT_OWNERSHIP = "overlapping_output_ownership"
     RAISED = "raised"
     """An operation raised for the record."""
+    DISPOSITION_UNAVAILABLE = "disposition_unavailable"
+    """A kept Rewrite record has no text because no sensitivity disposition response was usable."""
+    REWRITE_UNAVAILABLE = "rewrite_unavailable"
+    """A kept Rewrite record has no text because no rewrite response was usable."""
+    REPAIR_UNAVAILABLE = "repair_unavailable"
+    """A kept Rewrite record has no text because no repair response was usable."""
     UNSPANNED_VALUE = "unspanned_value"
     """A Replace row with a custom detector's missed repeat, or with a repeat no added span can cover, fails with it."""
     DROPPED_OUTPUT = "dropped_output"
@@ -106,13 +112,11 @@ class ReviewFlag(StrEnum):
     PLACEHOLDER_IN_TEXT = "placeholder_in_text"
 
 
-def missed_repeat(mode: Mode, detector: Detector) -> RepeatHandling:
+def missed_repeat(mode: Mode) -> RepeatHandling:
     """What happens to a reported value that occurs in the text outside every kept span.
 
-    Replace replaces spans only: a custom detector must span every occurrence, so the row fails with
-    ``FailureReason.UNSPANNED_VALUE``; the built-in detector's repeat gets a span. Rewrite passes it to the rewriter in its
-    replacement view, for either detector kind.
+    Replace replaces spans only: every occurrence must be spanned, so the row fails with
+    ``FailureReason.UNSPANNED_VALUE`` (the built-in detector spans its own missed repeats before it returns). Rewrite
+    passes it to the rewriter in its replacement view.
     """
-    if mode == "rewrite":
-        return RepeatHandling.RELEASE
-    return RepeatHandling.FAIL if detector == "custom" else RepeatHandling.PROTECT
+    return RepeatHandling.RELEASE if mode == "rewrite" else RepeatHandling.FAIL

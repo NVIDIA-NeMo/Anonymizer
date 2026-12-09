@@ -16,6 +16,7 @@ from __future__ import annotations
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
+    Branch,
     ContextScope,
     ContextSource,
     ContextView,
@@ -29,6 +30,7 @@ from anonymizer.engine.graph_core.authoring import (
     OutputGroup,
     ProtectionGraph,
     Record,
+    Repair,
     Requests,
     Workflow,
 )
@@ -42,7 +44,7 @@ from anonymizer.engine.graph_core.execution import (
     prepare,
     protect,
 )
-from anonymizer.engine.graph_core.kernel import CancelToken, GraphRejection, register_kind
+from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, register_kind
 from anonymizer.engine.graph_core.session import (
     Decision,
     Session,
@@ -56,6 +58,7 @@ __all__ = [
     "Advisory",
     "Assessment",
     "Assessor",
+    "Branch",
     "CancelToken",
     "ContextScope",
     "ContextSource",
@@ -76,6 +79,7 @@ __all__ = [
     "ProtectionResult",
     "Reason",
     "Record",
+    "Repair",
     "Requests",
     "Session",
     "SessionMode",

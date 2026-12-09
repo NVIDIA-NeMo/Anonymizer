@@ -27,3 +27,57 @@ def test_public_builtin_labels_have_registered_recognizers() -> None:
     rules = resolve_regex_rules(labels=list(BUILTIN_REGEX_LABELS), builtin_regexes=True, rules=[])
     assert {rule.label for rule in rules} == set(BUILTIN_REGEX_LABELS)
     assert all(rule.validator_id is not None for rule in rules)
+
+
+PUBLIC_NAMES = {
+    "Anonymizer",
+    "AnonymizerConfig",
+    "AnonymizerError",
+    "AnonymizerInput",
+    "AnonymizerIOError",
+    "Annotate",
+    "BUILTIN_REGEX_LABELS",
+    "BuiltinRegex",
+    "DEFAULT_ENTITY_LABELS",
+    "Detect",
+    "DetectedSpan",
+    "DetectorResult",
+    "DetectorRow",
+    "EvaluateConfig",
+    "FailedRecord",
+    "GlinerEndpoint",
+    "Hash",
+    "InvalidConfigError",
+    "InvalidDetectorResultError",
+    "InvalidInputError",
+    "Leftover",
+    "LoggingConfig",
+    "MatchKey",
+    "ModelProvider",
+    "NativeGliner",
+    "NativeRuntimeSession",
+    "PrivacyGoal",
+    "Redact",
+    "RegexCandidate",
+    "RegexLimits",
+    "RegexRule",
+    "RegexValidationResult",
+    "Rewrite",
+    "RiskTolerance",
+    "RunConfig",
+    "Substitute",
+    "TEXT_COLUMN",
+    "TextRecord",
+    "TextRecordsInput",
+    "configure_logging",
+    "create_anonymizer",
+    "graph",
+    "native_runtime",
+}
+
+
+def test_all_is_exactly_the_public_names() -> None:
+    assert set(anonymizer.__all__) == PUBLIC_NAMES
+    assert len(anonymizer.__all__) == len(PUBLIC_NAMES)
+    for name in PUBLIC_NAMES:
+        getattr(anonymizer, name)

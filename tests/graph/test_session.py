@@ -137,7 +137,7 @@ def test_no_session_equals_an_explicit_off_off_session() -> None:
     assert seen == [None] * 4
 
 
-def test_stable_session_without_decisions_port_is_rejected_before_callbacks() -> None:
+def test_stable_session_without_decisions_output_is_rejected_before_callbacks() -> None:
     calls: list[str] = []
     op = graph.Operation("t", lambda text: calls.append("t") or text)
     session = graph.Session(stable_replacements=True)
@@ -346,7 +346,7 @@ def test_an_ignored_decision_is_visible_only_as_a_count() -> None:
     """A differing decision without ``supersedes`` keeps the retained value; the Session reports only a count.
 
     Neither the result's ``session_changes`` nor the Session or its snapshot names the slot, operation or target
-    of an ignored decision; the emitted tuple stays readable only as the operation's own port output.
+    of an ignored decision; the emitted tuple stays readable only as the operation's own output.
     """
     session = graph.Session(stable_replacements=True)
     p = prepared(emit(lambda i: (graph.Decision(SLOT, f"V{i}"),)), texts=("0", "1"), session=session)

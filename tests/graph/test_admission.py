@@ -20,8 +20,8 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import prepare, protect
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
 from anonymizer.engine.graph_core.observe import report_requests
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from tests.graph.helpers import NAME, Recorder, graph, run
 
 METRICS = register_kind("sp19-metrics", lambda v: isinstance(v, dict))
@@ -140,7 +140,7 @@ def test_full_request_reports_give_an_exact_count() -> None:
     assert seen["total"] == "exact 3"
 
 
-def test_mutating_port_mapping_after_prepare_does_not_change_admitted_operation() -> None:
+def test_mutating_io_mapping_after_prepare_does_not_change_admitted_operation() -> None:
     g, (a, _) = graph("Alice one", "Alice two")
     outputs = {"metrics": METRICS}
     prepared = prepare(g, Workflow("w", (Operation("m", lambda text: {"n": 1}, {"text": TEXT}, outputs),)))
