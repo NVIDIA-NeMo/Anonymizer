@@ -825,7 +825,7 @@ an `Error: ...` line. It ends the command with its traceback, as a wiring fault.
 
 **`NativeRuntimeSession` is renamed `NativeRuntime`.** `native_runtime()` yields a `NativeRuntime`, exported from `anonymizer`; its `endpoint` field and `create_anonymizer()` are unchanged. v0.6.0 exported it as `NativeRuntimeSession`, and that name is removed.
 - What to do: replace `NativeRuntimeSession` with `NativeRuntime` in imports and type annotations.
-- Changed in: this pull request.
+- Changed in: #489.
 
 ### Internal changes
 
