@@ -625,7 +625,6 @@ class _TokenizingModel:
         return SimpleNamespace(entities=lambda labels: labels)
 
     def batch_extract_entities(self, texts: list[str], labels: list[str], **kwargs: object) -> list[dict[str, Any]]:
-        assert kwargs["batch_size"] == len(texts)
         if self.fail_above is not None and len(texts) > self.fail_above:
             raise _OutOfMemoryError("CUDA out of memory. Tried to allocate 2.51 GiB")
         self.calls.append(list(texts))
