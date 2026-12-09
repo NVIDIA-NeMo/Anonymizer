@@ -335,5 +335,4 @@ the row's qualification or release.
 | `could_not_assess` | either is `could_not_assess`, or the row has no assessment from a check the run performed | `review` | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
 
 `findings(row)` raises `IndexError` where `outcome(row)` does, and on a result whose run performed no advisory check:
-Annotate, a Rewrite run that reported none, and an `evaluate()` of a result from a custom `replace_runner` or
-`rewrite_runner`.
+Annotate, Rewrite, and an `evaluate()` of a result from a custom `replace_runner` or `rewrite_runner`.

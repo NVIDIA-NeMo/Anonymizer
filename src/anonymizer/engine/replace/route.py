@@ -346,6 +346,7 @@ def run_replace_pipeline(
         outcomes=outcomes,
         session_changes=result.session_changes,
         placeholder_counts=dict(placeholders),
+        advisory_checks=declared_advisory_checks(result.prepared.workflow),
     )
 
 
@@ -533,3 +534,11 @@ def _log_stats(maps: pd.Series) -> None:
         total += n
         logger.debug("  record replacement count: %d", n)
     logger.debug("replacement stats: %d unique entities replaced", total)
+
+
+def declared_advisory_checks(workflow: Workflow) -> tuple[str, ...]:
+    """The checks ``workflow``'s verifiers declare that it does not require, in operation order: what its advisories
+    report whatever the data. Empty for Annotate, which declares only the required ``replacements_applied``."""
+    required = set(workflow.requires)
+    checks = (c for _, op in workflow.flatten() if op.is_verifier for c in op.checks if c not in required)
+    return tuple(dict.fromkeys(checks))

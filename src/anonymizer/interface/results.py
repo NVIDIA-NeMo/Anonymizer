@@ -107,19 +107,21 @@ class _DisplayMixin:
 
     def findings(self, row: int) -> tuple[Finding, ...]:
         """What the advisory checks of output row ``row`` found, each once, in ``Finding`` declaration order
-        (``detected_value_in_output``, ``variant_kept``, ``could_not_assess``); empty when they found nothing. Read from
-        ``outcome(row).advisories``: a failed ``no_detected_value_added`` is ``detected_value_in_output``, a failed
-        ``undetected_value_kept`` is ``variant_kept``, and either one's ``could_not_assess``, or no advisory for a check the
-        run performed, is ``could_not_assess``. Other advisories, such as ``evaluate()`` judges, report none. Findings never change qualification or release.
-        ``row`` is a row position, not an index label; a Replace frame holds the same names in ``review_findings``.
+        (``detected_value_in_output``, ``variant_kept``, ``could_not_assess``); empty when they found nothing. Read
+        from ``outcome(row).advisories``: a failed ``no_detected_value_added`` is ``detected_value_in_output``, a
+        failed ``undetected_value_kept`` is ``variant_kept``, and either one's ``could_not_assess``, or no advisory for
+        a check the run performed, is ``could_not_assess``. Other advisories, such as ``evaluate()`` judges, report
+        none. Findings never change qualification or release. ``row`` is a row position, not an index label; a Replace
+        frame holds the same names in ``review_findings``.
 
         Raises:
             IndexError: as ``outcome(row)`` does: ``row`` is not an output row, or this result carries no outcomes;
-                or the run performed no advisory check (Annotate, or an ``evaluate()`` result of a custom runner's).
+                or the run performed no advisory check: Annotate, Rewrite, or an ``evaluate()`` result of a custom
+                runner's.
         """
         advisories = self.outcome(row).advisories
         checks = getattr(self, "_advisory_checks", ())
-        if not checks:
+        if not isinstance(checks, tuple) or not checks:  # an earlier shape of the field reads as no checks
             raise IndexError("This result's outcomes hold no advisory checks.")
         return findings_of(((a.check, a.status) for a in advisories), checks)
 

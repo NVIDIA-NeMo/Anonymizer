@@ -2141,6 +2141,34 @@ def test_an_annotate_result_has_no_findings_as_no_advisory_check_runs(tmp_path: 
         run_result.findings(0)
 
 
+class _FailEveryRowDetector(_FirstWordDetector):
+    """Fails every row at detection, so the run has no output rows."""
+
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
+        frame = super().frame(dataframe)
+        failed = [FailedRecord(str(i), "detect", "dropped") for i in range(len(dataframe))]
+        return DetectionFrame(frame.dataframe.iloc[0:0], failed, ())
+
+
+@pytest.mark.parametrize("case", ["all-rows-failed", "empty-input"])
+def test_a_redact_result_without_output_rows_still_has_the_findings_column(tmp_path: Path, case: str) -> None:
+    """The column follows the checks the workflow declares, not the rows: with no output rows it is present and
+    empty."""
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = ReplacementWorkflow()
+    if case == "all-rows-failed":
+        anonymizer._detection_workflow = cast(EntityDetectionWorkflow, _FailEveryRowDetector())
+    else:
+        csv_path = tmp_path / "empty.csv"
+        pd.DataFrame({"text": pd.Series([], dtype=object)}).to_csv(csv_path, index=False)
+        data = AnonymizerInput(source=str(csv_path))
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+
+    assert len(run_result.dataframe) == 0
+    assert "review_findings" in run_result.dataframe.columns
+    assert "review_findings" in run_result.trace_dataframe.columns
+
+
 def test_an_unplaced_row_reads_could_not_assess_for_the_checks_the_run_ran(tmp_path: Path) -> None:
     """A row ``evaluate()`` cannot place keeps none of the run's advisories: it reads ``could_not_assess`` for the
     checks the run ran, not an empty list that would read as clean."""
