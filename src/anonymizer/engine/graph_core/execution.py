@@ -1169,17 +1169,33 @@ def _bind(g: ProtectionGraph, limits: Limits, cancelled: Any) -> tuple[list[Retr
     return retrievals, bound
 
 
+_Verdict = tuple[Terminal, Qualification, list[Reason]]
+
+
 def _reconcile(
     p: PreparedProtection,
     state: KState,
     retrievals: tuple[Retrieval, ...],
     run: str,
 ) -> ProtectionResult:
-    """Derive outcomes from the final state: terminal, qualification, then fixed-point release.
+    """Derive outcomes from the final state: ``qualify`` each target, then ``release`` to a fixed point."""
+    failures: dict[int, KEntry] = {}
+    for e in state.entries:
+        if e.status == KStatus.FAILED:
+            failures.setdefault(e.unit, e)
+    verdicts, advice, consistent = qualify(p, state, run, failures)
+    outcomes = release(p, state, verdicts, advice, failures)
+    return ProtectionResult(p, state, retrievals, outcomes, consistent)
+
+
+def qualify(
+    p: PreparedProtection, state: KState, run: str, failures: Mapping[int, KEntry]
+) -> tuple[list[_Verdict], list[tuple[Advisory, ...]], bool]:
+    """Per target: terminal, qualification and reasons from the verdicts on its path, plus advisories.
 
     A covering verdict attributed to its target but not made by the ``assess`` its call received (see
     ``_assessing``) is stale: it counts as ``stale_assessment`` for a required check and as ``could_not_assess`` for
-    an advisory one.
+    an advisory one. An inconsistent invocation qualifies nothing; its reason comes last.
     """
     g = p.graph
     requires = p.workflow.requires
@@ -1188,11 +1204,7 @@ def _reconcile(
     subject_of = [n.op.subject for n in p._nodes]
     advice: list[tuple[Advisory, ...]] = []
     consistent = True
-    verdicts: list[tuple[Terminal, Qualification, list[Reason]]] = []
-    failures: dict[int, KEntry] = {}
-    for e in state.entries:
-        if e.status == KStatus.FAILED:
-            failures.setdefault(e.unit, e)
+    verdicts: list[_Verdict] = []
     for u, d in enumerate(g.targets):
         row = state.rows[u]
         status = unit_terminal(row, state.cancelled)
@@ -1246,6 +1258,21 @@ def _reconcile(
         verdicts.append((terminal, qual, reasons))
     if not consistent:  # the invocation is the whole call: nothing qualifies
         verdicts = [(t, "not_met", [*rs, Reason("inconsistent_invocation")]) for t, _, rs in verdicts]
+    return verdicts, advice, consistent
+
+
+def release(
+    p: PreparedProtection,
+    state: KState,
+    verdicts: list[_Verdict],
+    advice: list[tuple[Advisory, ...]],
+    failures: Mapping[int, KEntry],
+) -> tuple[TargetOutcome, ...]:
+    """Release met targets, then withhold to a fixed point by dependency and release unit, naming ``withheld_by``.
+
+    A met target that ends unreleased gets ``withheld`` (or ``annotation``) as its only reason.
+    """
+    g = p.graph
     released = {d for d, (_, q, _) in zip(g.targets, verdicts) if q == "met"}
     if p.workflow.release != "protected":
         released = set()
@@ -1294,4 +1321,4 @@ def _reconcile(
         error = failed.error if failed is not None and terminal != "success" else None
         by = shared.get(d) or tuple(withheld_by.get(d, ()))
         outcomes.append(TargetOutcome(terminal, qual, available, d in released, tuple(reasons), error, by, advice[u]))
-    return ProtectionResult(p, state, retrievals, tuple(outcomes), consistent)
+    return tuple(outcomes)
