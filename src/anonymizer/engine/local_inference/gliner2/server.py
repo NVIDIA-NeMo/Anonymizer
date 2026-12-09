@@ -129,7 +129,7 @@ class DetectorFailed(RuntimeError):
 def _copy_failure(failure: Exception) -> Exception:
     """Return an equal, never-raised copy, so each waiting request gets its own exception object."""
     if isinstance(failure, DetectorOutOfMemory):
-        return DetectorOutOfMemory(texts=failure.texts)
+        return DetectorOutOfMemory(texts=failure.texts, window_tokens=failure.window_tokens)
     return type(failure)(*failure.args)
 
 
