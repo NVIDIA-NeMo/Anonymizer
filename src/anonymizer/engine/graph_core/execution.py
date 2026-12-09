@@ -100,6 +100,22 @@ class LoweredNode:
     synthetic: bool = False  # a Repair's ``bound`` node: runs no caller code, so it needs no capability
 
 
+@dataclass(frozen=True)
+class NodeText:
+    """The ``text`` output of plan node ``node``: a candidate version."""
+
+    node: int
+
+
+@dataclass(frozen=True)
+class SourceText:
+    """The target's source text: the candidate version before any text operation, and seed evidence's subject."""
+
+
+SOURCE_TEXT = SourceText()
+Candidate: TypeAlias = NodeText | SourceText
+"""A candidate version, the value evidence is about and a path's final text; None where no arm is selected."""
+
 SEEDS = {s.name: s.kind for s in _SEED_TABLE}
 _NO_CANDIDATE_SEEDS = frozenset(s.name for s in _SEED_TABLE if not s.about_source)
 _SEAL_KEY = secrets.token_bytes(32)
@@ -222,12 +238,13 @@ def _prepare(
     nodes = plan.nodes
     if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # node indices align with ``nodes``
         raise RuntimeError("compiled nodes differ from the lowered nodes")
-    finals = sorted(_versions(plan.exits["text"]))
-    for i in finals:
-        if i >= 0 and nodes[i].outputs["text"] != TEXT:
+    finals = _versions(plan.exits["text"])
+    final_nodes = sorted(c.node for c in finals if isinstance(c, NodeText))
+    for i in final_nodes:
+        if nodes[i].outputs["text"] != TEXT:
             raise GraphRejection("final_text_not_text", nodes[i].name)
-    final_text = max(finals) if finals[-1] >= 0 else None
-    by_final = _covering(ops, plan, frozenset(finals))
+    final_text = final_nodes[-1] if final_nodes else None
+    by_final = _covering(ops, plan, finals)
     covering = frozenset().union(*by_final.values())
     # Every path's final candidate must be able to answer every requirement.
     answered = [{c for i in by_final[f] for c in ops[i][1].checks} for f in finals]
@@ -376,24 +393,24 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[KNode | KBranch
     return [KScope(tuple(items), ("text", r.findings))]
 
 
-def _versions(source: KSource | KChoice, memo: dict[int, frozenset[int]] | None = None) -> frozenset[int]:
-    """The nodes a bound input can read on some path (-1: a seed).
+def _versions(source: KSource | KChoice, memo: dict[int, frozenset[Candidate]] | None = None) -> frozenset[Candidate]:
+    """The candidates a bound input can read on some path (a seed reads the source text).
 
     Memoized by ``id`` of each ``KChoice``: arms that all leave an output alone share one alternative, so sequential
     branches form a DAG whose paths double per branch. Not by value: a ``KChoice``'s own hash walks the same DAG."""
     if not isinstance(source, KChoice):
-        return frozenset({-1 if source.node is None else source.node})
+        return frozenset({SOURCE_TEXT if source.node is None else NodeText(source.node)})
     memo = {} if memo is None else memo
     if id(source) not in memo:
         memo[id(source)] = frozenset().union(*(_versions(alt, memo) for _, _, alt in source.alternatives))
     return memo[id(source)]
 
 
-def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[int]) -> dict[int, frozenset[int]]:
+def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[Candidate]) -> dict[Candidate, frozenset[int]]:
     """Per final candidate, the verifiers whose every declared subject derives from it on some path, by
     :func:`_derives` in its admission mode; rejects a verifier subject that is invalid or about no candidate."""
-    covering: dict[int, set[int]] = {f: set() for f in finals}
-    memo: dict[Hashable, frozenset[int]] = {}
+    covering: dict[Candidate, set[int]] = {f: set() for f in finals}
+    memo: dict[Hashable, frozenset[Candidate]] = {}
 
     for i, (name, op) in enumerate(ops):
         read = {input_name: _derives(plan, source, memo) for input_name, source in plan.sources[i].items()}
@@ -831,10 +848,10 @@ class ProtectionResult:
         when no text operation is on that path; earlier text is never substituted. Callers read it only for an
         available target (see ``_reconcile``)."""
         row = self.state.rows[self._index(target)]
-        final = _final_node(self.prepared, row)
-        if final == -1:
+        final = _final_candidate(self.prepared, row)
+        if isinstance(final, SourceText):
             return target.text
-        return None if final is None else row.outputs.get(final, {}).get("text")
+        return None if final is None else row.outputs.get(final.node, {}).get("text")
 
     @cached_property
     def _positions(self) -> dict[Datum, int]:
@@ -901,17 +918,16 @@ def _reached(row: KRow, bounds: tuple[int, ...]) -> int:
     return max((i + 1 for i, b in enumerate(bounds) if row.status[b] == KStatus.SUCCEEDED), default=0)
 
 
-def _final_node(p: PreparedProtection, row: KRow) -> int | None:
-    """The node whose ``text`` is ``row``'s final candidate, -1 for the source text, None on an unselected path."""
+def _final_candidate(p: PreparedProtection, row: KRow) -> Candidate | None:
+    """``row``'s final candidate: the source text or a node's ``text``; None on an unselected path."""
     source = resolve(row, p.plan.exits["text"])
-    return None if source is None else -1 if source.node is None else source.node
+    return None if source is None else SOURCE_TEXT if source.node is None else NodeText(source.node)
 
 
 def _derives(
-    plan: KPlan, source: KSource | KChoice, memo: dict[Hashable, frozenset[int]], row: KRow | None = None
-) -> frozenset[int]:
-    """The candidate versions ``source`` derives from: a node index for the ``text`` that node emits, -1 for the
-    source text. The one evidence rule, in two modes.
+    plan: KPlan, source: KSource | KChoice, memo: dict[Hashable, frozenset[Candidate]], row: KRow | None = None
+) -> frozenset[Candidate]:
+    """The candidate versions ``source`` derives from. The one evidence rule, in two modes.
 
     Admission (``row`` None) reads every arm of a branch: an output after it derives from what any arm passes on.
     Per path (``row`` given) reads only the arms ``row`` took, and a source off that path derives from nothing. So
@@ -937,11 +953,11 @@ def _derives(
     else:
         found = source
     if found.node is None:
-        return frozenset() if found.output in _NO_CANDIDATE_SEEDS else frozenset({-1})
+        return frozenset() if found.output in _NO_CANDIDATE_SEEDS else frozenset({SOURCE_TEXT})
     node = found.node
     if node not in memo:
         if "text" in plan.nodes[node].outputs:
-            memo[node] = frozenset({node})
+            memo[node] = frozenset({NodeText(node)})
         else:
             memo[node] = frozenset().union(*(_derives(plan, s, memo, row) for s in plan.sources[node].values()))
     return memo[node]
@@ -951,9 +967,9 @@ def _covers(
     p: PreparedProtection,
     row: KRow,
     verifier: int,
-    final: int,
+    final: Candidate,
     subject: tuple[str, ...],
-    memo: dict[Hashable, frozenset[int]],
+    memo: dict[Hashable, frozenset[Candidate]],
 ) -> bool:
     """Whether every subject input of ``verifier``, resolved on the arms ``row`` took, derives from ``final``.
 
@@ -1188,8 +1204,8 @@ def _reconcile(
         # Unattributed, foreign or swapped evidence from any verifier destroys attribution.
         assessments = [v for out in row.outputs.values() for v in out.values() if isinstance(v, Assessment)]
         consistent = consistent and all(a.target == d for a in assessments)
-        final = _final_node(p, row)
-        memo: dict[Hashable, frozenset[int]] = {}
+        final = _final_candidate(p, row)
+        memo: dict[Hashable, frozenset[Candidate]] = {}
         verifiers = [
             i
             for i in sorted(p.covering_verifiers)
@@ -1264,11 +1280,13 @@ def _reconcile(
         shared.update((m, causes) for m in members if m not in cause_set)
     outcomes = []
     for u, (d, (terminal, qual, reasons)) in enumerate(zip(g.targets, verdicts)):
-        final = _final_node(p, state.rows[u])
+        final = _final_candidate(p, state.rows[u])
         # A source-text final is available only once released: compose and the other reads do not check
         # protection, so a target that failed its checks must not hand back its source text.
         available = (
-            d in released if final == -1 else final is not None and "text" in state.rows[u].outputs.get(final, {})
+            d in released
+            if isinstance(final, SourceText)
+            else final is not None and "text" in state.rows[u].outputs.get(final.node, {})
         )
         if qual == "met" and d not in released and not reasons:
             reasons.append(Reason("withheld" if p.workflow.release == "protected" else "annotation"))
