@@ -205,10 +205,8 @@ def test_route_logs_carry_no_sentinel(
 # --- a reply that cannot be parsed, through the real DataDesigner run ------------------------------------------------
 
 _DETECTOR, _VALIDATOR, _AUGMENTER = "scripted-detector", "scripted-validator", "scripted-augmenter"
-_UNPARSEABLE = (
-    f'```json\n{{"entities": [{{"value": "{VALUE}one", "context_before": "", '
-    f'"context_after". works", "label": "{LABEL}person"}}]}}\n```'
-)
+# An entities field that is not a list, so the augmenter's reply model cannot be built from it.
+_UNPARSEABLE = f'```json\n{{"entities": "{VALUE}one works as {LABEL}person"}}\n```'
 
 
 @pytest.mark.parametrize(
