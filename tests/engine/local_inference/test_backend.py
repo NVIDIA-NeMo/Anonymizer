@@ -84,11 +84,11 @@ def _entity(text: str, start: int, end: int, score: float = 0.8, label: str = "p
     return GlinerEntity(span=WireSpan(start, end), label=Label(label), text=text, score=score)
 
 
-def test_longest_overlap_contract_handles_disjoint_nested_crossing_and_same_span() -> None:
+def test_longest_overlap_contract_handles_disjoint_nested_straddling_and_same_span() -> None:
     entities = [
         _entity("outer", 0, 10, 0.7),
         _entity("nested", 2, 5, 0.99),
-        _entity("crossing", 8, 14, 0.6),
+        _entity("straddling", 8, 14, 0.6),
         _entity("disjoint", 20, 25, 0.5),
         _entity("same-span-lower", 20, 25, 0.4),
     ]
@@ -99,12 +99,12 @@ def test_longest_overlap_contract_handles_disjoint_nested_crossing_and_same_span
     ]
 
 
-def test_allow_overlap_contract_keeps_nested_crossing_and_same_span_alternatives() -> None:
+def test_allow_overlap_contract_keeps_nested_straddling_and_same_span_alternatives() -> None:
     outer = _entity("Alice Johnson", 0, 13, 0.9)
     inner = _entity("Alice", 0, 5, 0.6, label="first_name")
-    crossing = _entity("Johnson calls", 6, 19, 0.7)
+    straddling = _entity("Johnson calls", 6, 19, 0.7)
     duplicate = replace(inner, score=0.5)
-    assert _resolve_document_overlaps([outer, inner, crossing, duplicate], "allow") == [inner, outer, crossing]
+    assert _resolve_document_overlaps([outer, inner, straddling, duplicate], "allow") == [inner, outer, straddling]
 
 
 @pytest.mark.parametrize(

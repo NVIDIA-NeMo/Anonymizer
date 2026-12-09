@@ -76,12 +76,15 @@ return value that is not a `DetectorResult`, a row or failure naming an id that 
 or failed twice. An input record the result neither answers nor fails fails at `detect` with `dropped_output`.
 
 Each span is half-open (`start` inclusive, `end` exclusive), lies within the record's text, is non-empty, and the text
-slice it covers equals its `value` exactly. Each span needs a non-empty `label`: an unlabelled span never covers
-another, and one that is not identical to or inside a labelled span fails its record. Spans with identical bounds
-collapse into one, keeping the first labelled span in the detector's order with its label, and a span contained in a
-labelled span gives way to the outer span. Replacement, the Substitute map, rewriting and the result's
-`final_entities` all see the collapsed spans; Rewrite's replacement view also keeps the values of the spans the
-collapse dropped, so its replacement check still counts a dropped value the policy replaces. Any other overlap, and any span that breaks the contract, fails its
+slice it covers equals its `value` exactly. Two spans are *disjoint* when they share no character (touching spans are
+disjoint) and *overlapping* otherwise. Two overlapping spans are exactly one of *identical* (the same start and end),
+*nested* (one contains the other) or *straddling* (each has characters outside the other, as "Alice Smith" and "Smith
+lives" do). Each span needs a non-empty `label`: an unlabelled span never covers another, and one that is not
+identical to or nested inside a labelled span fails its record. Identical spans collapse into one, keeping the first
+labelled span in the detector's order with its label, and a span nested inside a labelled span gives way to the outer
+span. Replacement, the Substitute map, rewriting and the result's `final_entities` all see the collapsed spans;
+Rewrite's replacement view also keeps the values of the spans the collapse dropped, so its replacement check still
+counts a dropped value the policy replaces. A straddling pair, and any span that breaks the contract, fails its
 record at the `detect` step with the reason `overlapping_output_ownership`, `mention_out_of_range` (a zero-width span
 counts as out of range), `mention_slice_mismatch` or `mention_unlabelled`. The record is listed in
 `result.failed_records` and left out of the output, and the rest of the run continues.
@@ -102,14 +105,14 @@ words still separates them. A one-character value in an unspaced script, such as
 wherever it appears as spelled. The Replace modes (Redact, Hash, Annotate, Substitute) replace spans only, so with a
 custom detector a row with a reported value that occurs, as spelled, in its text outside every kept span fails at the
 `detect` step with the reason `unspanned_value`. That includes a span's value repeated without a span, and a value that
-crosses two spans (`Paris/Rome` over spans on `Paris` and `Rome`). A case or accent variant outside every span does not
+contains two spans (`Paris/Rome` over spans on `Paris` and `Rome`). A case or accent variant outside every span does not
 fail the row. Built-in detection instead adds a span at each such occurrence (a missed repeat) before it returns, in
 Replace and Rewrite alike and whichever runner runs, with the label of the first detected span of the same value, so
 `final_entities` can hold spans the model did not find (marked `"source": "repeat"`, with an `id` like any other
 span). A variant spelling gets no span and keeps its text: with `May` detected, "May said
 she may come back in May." keeps "may". The row is not failed and stays met, but the advisory `undetected_value_kept`
 fails for it, counted with case and accents folded, and `result.leftovers(row)` shows the count. An occurrence that
-partly overlaps a kept span (it crosses a span's edge, as the first "New York" does in "New York University is in New
+straddles a kept span (as the first "New York" straddles "York University" in "New York University is in New
 York." with spans on "York University" and the second "New York") gets no span: the row fails at the `detect` step with
 `unspanned_value`, as with a custom detector. The added span replaces the whole matched word, so text around a detected
 value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span like
@@ -120,7 +123,7 @@ must keep `_anonymizer_record_id` on every row it returns. A row with no id, an 
 returned twice is not released, and each input record that no released row answers fails at the runner's step with
 `unplaced_output`. The rows a runner's `evaluate()` returns are matched by record id only; Anonymizer never matches
 rows by order or text. A Rewrite runner that overrides `run()` receives the detection frame with its spans collapsed
-as above, and a record whose spans cross fails at the `detect` step with `overlapping_output_ownership`. A Replace
+as above, and a record with a straddling pair fails at the `detect` step with `overlapping_output_ownership`. A Replace
 runner whose `run()` forwards to `super().run()` fails a record whose spans break the contract at the `replace` step
 with the same reasons. In both, the other records proceed.
 

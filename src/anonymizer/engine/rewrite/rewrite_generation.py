@@ -235,7 +235,7 @@ def _prepare_rewrite_tagged_text(row: dict[str, Any]) -> dict[str, Any]:
     placed = None
     # Ready when every entity to replace has a substitute. Of two overlapping ones the earlier, and at one start the
     # outer, stands (replacement_edits); the other is skipped as Replace skips it, and the substitute that stands
-    # covers it. On Anonymizer's paths a crossing pair never gets here: the detect step fails its record. A value to
+    # covers it. On Anonymizer's paths a straddling pair never gets here: the detect step fails its record. A value to
     # replace with no span of its own (one the fold put inside an outer span) is covered only when every occurrence
     # of it lies inside a substitute; otherwise the row is not ready and the replacement check reads the output.
     unique = _unique_replacements(replacements)

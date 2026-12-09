@@ -119,7 +119,7 @@ def test_over_mention_limit_fails_every_target_in_either_order() -> None:
     assert _outcomes(backward, bts)[::-1] == [("failed", "over_limit")] * 2
 
 
-def test_detector_nested_spans_resolve_and_partial_overlap_fails() -> None:
+def test_detector_nested_spans_resolve_and_straddling_spans_fail() -> None:
     text = "Alice Smith met Bob at noon."
     frame = _ids(pd.DataFrame({COL_TEXT: [text, text, "plain"]}))
     nested = [

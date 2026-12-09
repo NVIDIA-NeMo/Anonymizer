@@ -152,7 +152,7 @@ def test_merged_joins_overlapping_and_touching_spans_and_drops_empty_ones() -> N
     assert Spans().merged() == Spans()
 
 
-def test_outermost_drops_nested_and_keeps_partial_overlaps() -> None:
+def test_outermost_drops_nested_and_keeps_straddling_spans() -> None:
     spans = Spans([Span(0, 15), Span(6, 9), Span(0, 4), Span(10, 20), Span(10, 12), Span(20, 20)])
     assert spans.outermost() == Spans([Span(0, 15), Span(10, 20)])
     ends = [span.end for span in spans.outermost()]

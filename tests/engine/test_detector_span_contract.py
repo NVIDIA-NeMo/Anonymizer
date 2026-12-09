@@ -78,7 +78,7 @@ SHAPES: dict[str, tuple[list[dict[str, Any]], str]] = {
         [_e("Alice", "first_name", 0, 5), _e(" Smith", "last_name", 5, 11), CITY],
         "[REDACTED_FIRST_NAME][REDACTED_LAST_NAME] lives in [REDACTED_CITY].",
     ),
-    "partial_overlap": ([NAME, _e("Smith lives", "other", 6, 17), CITY], "overlapping_output_ownership"),
+    "straddling": ([NAME, _e("Smith lives", "other", 6, 17), CITY], "overlapping_output_ownership"),
     "offset_shifted": ([NAME, _e("Paris", "city", 22, 27)], "mention_slice_mismatch"),
     "case": ([NAME, _e("paris", "city", 21, 26)], "mention_slice_mismatch"),
     "whitespace": ([NAME, _e("Paris ", "city", 21, 26)], "mention_slice_mismatch"),
@@ -102,7 +102,7 @@ SHAPES: dict[str, tuple[list[dict[str, Any]], str]] = {
     ),
     # A span without a label would get no replacement: left on its own, it fails its record.
     "unlabelled": ([NAME, _e("Paris", "", 21, 26)], "mention_unlabelled"),
-    # Containment does not excuse a partial overlap elsewhere in the record.
+    # Containment does not excuse a straddling pair elsewhere in the record.
     "nested_and_partial": (
         [NAME, _e("Alice", "first_name", 0, 5), _e("Smith lives", "other", 6, 17), CITY],
         "overlapping_output_ownership",
@@ -632,12 +632,12 @@ PAIRS_BY_TEXT = {
     CONTROL: {("Bob Jones", "full_name"), ("Rome", "city")},
     THIRD: {("Carol White", "full_name"), ("Oslo", "city")},
 }
-CROSSING = SHAPES["partial_overlap"][0]
+STRADDLING = SHAPES["straddling"][0]
 NULL_LABEL = [NAME, {**CITY, "label": None}]
 
 # case -> (first row's entities, entities cell encodings, by-value cell encodings), rows [TEXT, CONTROL, THIRD]
 MIXED: dict[str, tuple[list[dict[str, Any]], list[str], list[str]]] = {
-    "rejected_first": (CROSSING, ["dict"] * 3, ["dict", "none", "str"]),
+    "rejected_first": (STRADDLING, ["dict"] * 3, ["dict", "none", "str"]),
     "malformed_first": (NULL_LABEL, ["dict"] * 3, ["dict", "none", "str"]),
     "detector_mixed": ([NAME, CITY], ["dict"] * 3, ["dict", "str", "str"]),
     "no_by_value_mixed_entities": ([NAME, CITY], ["dict", "str", "str"], ["none"] * 3),

@@ -631,7 +631,7 @@ def _overlap_row(text: str, entities: list[tuple[str, str, int]], replaced: tupl
             [("Alice Lee", "person", 0), ("Lee met", "event", 6)],
             ("Alice Lee", "person", "Maria Wong"),
             "[[Maria Wong|person]] met Bob",
-            id="crossing",
+            id="straddling",
         ),
     ],
 )

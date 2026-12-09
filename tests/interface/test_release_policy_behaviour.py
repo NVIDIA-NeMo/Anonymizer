@@ -176,7 +176,7 @@ def test_a_forwarding_run_override_flags_a_kept_placeholder_like_the_built_in_ru
 # --- spans on the runner-override paths ---------------------------------------------------------------------------------
 
 _SPANS: dict[str, list[tuple[str, str, int]]] = {
-    "Alice Smith met Bob.": [("Alice Smith", "full_name", 0), ("Smith met", "event", 6)],  # a crossing pair
+    "Alice Smith met Bob.": [("Alice Smith", "full_name", 0), ("Smith met", "event", 6)],  # a straddling pair
     "Bob left.": [("Bob", "first_name", 0)],
     "Ann Lee left.": [("Ann", "first_name", 0), ("Ann Lee", "full_name", 0)],  # nested: the outer span stays
 }
@@ -199,9 +199,9 @@ def _spans(frame: pd.DataFrame, **_: object) -> DetectionFrame:
     return DetectionFrame(out, [], tuple(range(len(out))))
 
 
-def test_a_rewrite_override_gets_the_folded_spans_and_a_crossing_pair_fails_its_record() -> None:
+def test_a_rewrite_override_gets_the_folded_spans_and_a_straddling_pair_fails_its_record() -> None:
     """A Rewrite runner that overrides ``run()`` gets the spans the detect step keeps: the outer of nested spans, and
-    no record whose spans cross; that record fails at ``detect`` and the others are released."""
+    no record whose spans straddle; that record fails at ``detect`` and the others are released."""
     seen: dict[str, list[str]] = {}
 
     class Rewriter(RewriteWorkflow):
@@ -221,8 +221,8 @@ def test_a_rewrite_override_gets_the_folded_spans_and_a_crossing_pair_fails_its_
     assert seen == {"Bob left.": ["first_name"], "Ann Lee left.": ["full_name"]}
 
 
-def test_a_crossing_pair_on_a_replace_override_fails_its_record_not_the_batch() -> None:
-    """A Replace runner whose ``run()`` forwards to ``super().run()`` lowers every row into one graph; a crossing pair
+def test_a_straddling_pair_on_a_replace_override_fails_its_record_not_the_batch() -> None:
+    """A Replace runner whose ``run()`` forwards to ``super().run()`` lowers every row into one graph; a straddling pair
     fails its own record at ``replace`` with the detect step's reason, and the other rows are replaced."""
 
     class Forwarding(ReplacementWorkflow):

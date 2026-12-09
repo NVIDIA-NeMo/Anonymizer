@@ -39,7 +39,7 @@ LATENT = {
 FRAME = pd.DataFrame(
     {
         COL_TEXT: [T, T, T, "plain", T],
-        RECORD_ID_COLUMN: ["nested", "crossing", "malformed", "empty", "latent"],
+        RECORD_ID_COLUMN: ["nested", "straddling", "malformed", "empty", "latent"],
         COL_FINAL_ENTITIES: [
             {"entities": [_e(T, 0, 5, "first_name"), _e(T, 0, 11, "name")]},
             {"entities": [_e(T, 0, 11, "name"), _e(T, 6, 15, "other")]},
@@ -80,8 +80,8 @@ def test_detect_step_and_fold_normalize_a_frame_to_equal_rows(monkeypatch: pytes
     assert list(state.detection.rows) == detected
     by_id: dict[str, step.RowNormalization] = {row.record_id: row for row in detected}
     assert by_id["nested"].covered == frozenset({0})
-    assert by_id["crossing"].straddling
+    assert by_id["straddling"].straddling
     assert by_id["malformed"].malformed
     assert [e.label for e in by_id["latent"].latent] == ["occupation"]
     assert [e.label for e in by_id["empty"].latent] == ["occupation"]
-    assert by_id["crossing"].latent == ()  # a malformed latent cell has none
+    assert by_id["straddling"].latent == ()  # a malformed latent cell has none

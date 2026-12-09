@@ -469,7 +469,7 @@ def unspanned_pairs(listed: object, text: str, entities: EntitiesSchema) -> list
 def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[str], mode: MatchMode) -> set[str]:
     """The ``values`` with a match in ``text`` that no kept span contains, under the leftover check's own matching
     rule in ``mode`` (``count_values``: whole words; ``MatchMode.EXACT`` for the ``unspanned_value`` failure, so a
-    case or accent variant does not fail the row). A match that crosses two spans is outside both.
+    case or accent variant does not fail the row). A match that contains two spans (it covers both) lies outside both.
 
     A value that rule cannot judge (it builds no matcher for a one-character key in an unspaced script, such as 王)
     fails closed: it is outside when a plain search finds it anywhere no kept span contains."""
