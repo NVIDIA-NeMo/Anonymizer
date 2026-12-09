@@ -14,7 +14,7 @@ from itertools import product
 import numpy as np
 import pytest
 
-from anonymizer.engine.spans import Span, Spans, within
+from anonymizer.engine.spans import Span, SpanRelation, Spans, relation, within
 
 
 @pytest.mark.parametrize(("start", "end"), [(-1, 2), (3, 2), (-2, -1)])
@@ -208,3 +208,60 @@ def test_within_keeps_the_records_whose_range_lies_in_the_text() -> None:
         (2, Span(2, 2)),
         (4, Span(4, 4)),
     ]
+
+
+_MIRRORED = {
+    SpanRelation.PRECEDES: SpanRelation.FOLLOWS,
+    SpanRelation.FOLLOWS: SpanRelation.PRECEDES,
+    SpanRelation.IDENTICAL: SpanRelation.IDENTICAL,
+    SpanRelation.CONTAINS: SpanRelation.INSIDE,
+    SpanRelation.INSIDE: SpanRelation.CONTAINS,
+    SpanRelation.LEADS: SpanRelation.TRAILS,
+    SpanRelation.TRAILS: SpanRelation.LEADS,
+}
+_ALL_SPANS = [Span(start, end) for start in range(6) for end in range(start + 1, 7)]
+
+
+@pytest.mark.parametrize("a", _ALL_SPANS, ids=repr)
+def test_every_pair_of_spans_has_one_relation_that_agrees_with_the_span_operators(a: Span) -> None:
+    for b in _ALL_SPANS:
+        r = relation(a, b)
+        assert isinstance(r, SpanRelation)
+        assert r.disjoint != r.overlapping
+        assert r.overlapping == a.overlaps(b)
+        if r.overlapping:  # exactly one of identical, nested, straddling
+            assert [r is SpanRelation.IDENTICAL, r.nested, r.straddling].count(True) == 1
+            assert (r is SpanRelation.IDENTICAL) == (a == b)
+            assert (r is SpanRelation.CONTAINS) == (b in a and a != b)
+            assert (r is SpanRelation.INSIDE) == (a in b and a != b)
+            assert r.straddling == (b not in a and a not in b)
+            assert (r is SpanRelation.LEADS) == (r.straddling and a.start < b.start)
+        else:
+            assert not (r.nested or r.straddling)
+            assert (r is SpanRelation.PRECEDES) == a.precedes(b)
+            assert (r is SpanRelation.FOLLOWS) == b.precedes(a)
+        if a != b:  # reading the pair the other way round gives the mirrored leaf
+            assert relation(b, a) is _MIRRORED[r]
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "expected"),
+    [
+        (Span(0, 2), Span(2, 4), SpanRelation.PRECEDES),  # touching spans are disjoint
+        (Span(2, 4), Span(0, 2), SpanRelation.FOLLOWS),
+        (Span(1, 3), Span(1, 3), SpanRelation.IDENTICAL),
+        (Span(0, 5), Span(1, 3), SpanRelation.CONTAINS),
+        (Span(1, 3), Span(0, 5), SpanRelation.INSIDE),
+        (Span(0, 3), Span(2, 5), SpanRelation.LEADS),
+        (Span(2, 5), Span(0, 3), SpanRelation.TRAILS),
+    ],
+)
+def test_relation_names_each_leaf(a: Span, b: Span, expected: SpanRelation) -> None:
+    assert relation(a, b) is expected
+
+
+@pytest.mark.parametrize(("a", "b"), [(Span(2, 2), Span(0, 5)), (Span(0, 5), Span(5, 5)), (Span(3, 3), Span(3, 3))])
+def test_relation_refuses_an_empty_span(a: Span, b: Span) -> None:
+    """An empty span lies ``in`` a span around it yet shares no character, so no leaf fits it."""
+    with pytest.raises(ValueError, match="non-empty"):
+        relation(a, b)
