@@ -12,7 +12,8 @@ Entity detection is the first stage of every Anonymizer pipeline. Both replace a
 Detection combines local regex recognizers, a lightweight GLiNER2 PII model, and LLM-based refinement. Regex and GLiNER2 findings retain independent source identities and admission routes. An augmenter reads the canonical plain source text, with no detector tags or seed-entity list, and proposes sensitive values with labels. Anonymizer finds each proposed value in the text itself, and the located occurrences join the detector's candidates in one validation pass: an LLM keeps, reclassifies, or drops them together, and locally accepted regex matches bypass that call but still obey label exclusions. The shared admission and final reconciliation policy then applies to all of them.
 
 After admission, identical label/span candidates are combined with their accepted
-provenance intact. Overlaps are resolved once: longer spans win first; source
+provenance intact. Overlaps are resolved once: values kept only by `"protect"` are considered
+after all other candidates; then longer spans win first; source
 priority breaks equal-span ties (custom regex, built-in regex, GLiNER, augmenter).
 A rejected claim never removes an independently accepted match at the same span.
 Detections are occurrence-specific: accepting one occurrence does not copy its
@@ -42,7 +43,7 @@ Published values are sliced from the original source at their character offsets.
 
 Label eligibility is checked before overlap selection. Eligible detections with the same normalized label and source bounds are combined while retaining their independently accepted origins. Labels are normalized by trimming surrounding whitespace and case-folding.
 
-The final selection is deterministic and greedy: longer spans are considered first, with earlier starts breaking equal-length ties, and any later candidate overlapping a selected span is discarded. This is not an optimizer for maximum total covered characters. For identical bounds, explicit acceptance outranks fallback protection, then source priority applies; native confidence scores break ties only within a shared source/model calibration domain. Touching spans do not overlap.
+The final selection is deterministic and greedy: values kept only by `"protect"` are considered after all other candidates; within each group, longer spans are considered first, with earlier starts breaking equal-length ties, and any later candidate overlapping a selected span is discarded. This is not an optimizer for maximum total covered characters. For identical bounds, a value kept only by `"protect"` comes last; among the rest, explicit acceptance outranks fallback protection, then source priority applies; native confidence scores break ties only within a shared source/model calibration domain. Touching spans do not overlap.
 
 ### Custom detection workflows
 

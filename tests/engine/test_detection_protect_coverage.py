@@ -67,7 +67,13 @@ def _obs(
 
 
 def _covered(
-    text: str, observations: list[Observation], decisions: dict[ObservationRef, ValidationChoice], *, protect: bool
+    text: str,
+    observations: list[Observation],
+    decisions: dict[ObservationRef, ValidationChoice],
+    *,
+    protect: bool,
+    allowed_labels: list[str] | None = None,
+    proposed_labels: dict[ObservationRef, str] | None = None,
 ) -> set[int]:
     view = SourceView(source_text_ref=_REF, start_position=0, end_position=len(text))
     by_result: dict[str, list[Observation]] = {}
@@ -87,7 +93,7 @@ def _covered(
     )
     twins = seed_twins(batch.observations)
     sent = [o for o in batch.observations if o.admission_route is AdmissionRoute.llm_validation and o.ref not in twins]
-    policy = EffectiveLabelPolicy.from_labels(allowed_labels=None, excluded_labels=[])
+    policy = EffectiveLabelPolicy.from_labels(allowed_labels=allowed_labels, excluded_labels=[])
     entries = tuple(
         ValidationInventoryEntry(
             alias=f"c{i + 1}",
@@ -118,7 +124,12 @@ def _covered(
             ValidationRequestDecisionSet(
                 request_id="q",
                 decisions=tuple(
-                    RawValidationDecisionSchema(id=e.alias, decision=decisions[o.ref]) for e, o in zip(entries, sent)
+                    RawValidationDecisionSchema(
+                        id=e.alias,
+                        decision=decisions[o.ref],
+                        proposed_label=(proposed_labels or {}).get(o.ref, ""),
+                    )
+                    for e, o in zip(entries, sent)
                 ),
             ),
         )
@@ -211,6 +222,25 @@ def test_protected_augmenter_value_does_not_release_a_validator_kept_name() -> N
 
     validated = _covered(text, [first, last, augmented], decisions, protect=False)
     protected = _covered(text, [first, last, augmented], decisions, protect=True)
+
+    assert set(range(4)) <= protected  # "Mary"
+    assert validated <= protected
+
+
+def test_protected_value_reclassed_out_of_scope_does_not_release_a_validator_kept_name() -> None:
+    text = "Mary Ann Lee Jo"
+    first = _obs("det", "o1", "initial_detector", text, 0, 8, "first_name")
+    last = _obs("det", "o2", "initial_detector", text, 9, 12, "last_name")
+    augmented = _obs("aug", "o1", SOURCE_KIND_AUGMENTER, text, 5, 15, "last_name", LocateTier.exact)
+    decisions = {
+        first.ref: ValidationChoice.keep,
+        last.ref: ValidationChoice.keep,
+        augmented.ref: ValidationChoice.reclass,
+    }
+    kwargs = {"allowed_labels": _LABELS, "proposed_labels": {augmented.ref: "organization_name"}}
+
+    validated = _covered(text, [first, last, augmented], decisions, protect=False, **kwargs)
+    protected = _covered(text, [first, last, augmented], decisions, protect=True, **kwargs)
 
     assert set(range(4)) <= protected  # "Mary"
     assert validated <= protected
