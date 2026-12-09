@@ -335,11 +335,17 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Bran
     return [k.Scope(tuple(items), ("text", r.findings))]
 
 
-def _versions(source: k.Source | k.Choice) -> frozenset[int]:
-    """The nodes a bound input can read on some path (-1: a seed)."""
-    if isinstance(source, k.Choice):
-        return frozenset().union(*(_versions(alt) for _, _, alt in source.alternatives))
-    return frozenset({-1 if source.node is None else source.node})
+def _versions(source: k.Source | k.Choice, memo: dict[int, frozenset[int]] | None = None) -> frozenset[int]:
+    """The nodes a bound input can read on some path (-1: a seed).
+
+    Memoized by ``id`` of each ``Choice``: arms that all leave an output alone share one alternative, so sequential
+    branches form a DAG whose paths double per branch. Not by value: a ``Choice``'s own hash walks the same DAG."""
+    if not isinstance(source, k.Choice):
+        return frozenset({-1 if source.node is None else source.node})
+    memo = {} if memo is None else memo
+    if id(source) not in memo:
+        memo[id(source)] = frozenset().union(*(_versions(alt, memo) for _, _, alt in source.alternatives))
+    return memo[id(source)]
 
 
 def _covering(ops: _Flattened, plan: k.Plan, finals: frozenset[int]) -> dict[int, frozenset[int]]:
@@ -355,10 +361,13 @@ def _covering(ops: _Flattened, plan: k.Plan, finals: frozenset[int]) -> dict[int
     """
     outputs: list[dict[str, frozenset[int]]] = []
     covering: dict[int, set[int]] = {f: set() for f in finals}
+    memo: dict[int, frozenset[int]] = {}  # by id of each Choice, as in ``_versions``
 
     def derived(source: k.Source | k.Choice) -> frozenset[int]:
         if isinstance(source, k.Choice):
-            return frozenset().union(*(derived(alt) for _, _, alt in source.alternatives))
+            if id(source) not in memo:
+                memo[id(source)] = frozenset().union(*(derived(alt) for _, _, alt in source.alternatives))
+            return memo[id(source)]
         if source.node is None:
             return (
                 frozenset()

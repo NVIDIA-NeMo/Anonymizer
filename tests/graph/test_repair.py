@@ -10,6 +10,7 @@ from typing import Any
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
+    Branch,
     Limits,
     Operation,
     Repair,
@@ -412,3 +413,40 @@ def test_a_repair_the_target_never_entered_is_not_reported() -> None:
     assert result.iterations(a) == {}
     assert result.iterations(b) == {"b/fix/fix": 1}
     assert result.summary().iterations == (("b/fix/fix=1", 1),)
+
+
+def test_prepare_is_linear_in_a_chain_of_repairs(monkeypatch: Any) -> None:
+    """Sequential repairs, and a repair after branches whose arms leave ``text`` alone, walk each ``Choice`` once."""
+    import time
+
+    from anonymizer.engine.graph_core import execution as ex
+
+    calls = Calls()
+
+    def repair(i: int) -> Repair:
+        return Repair(
+            f"fix{i}",
+            Workflow("body", (redact_one(calls),)),
+            Workflow("ev", (find(calls), clean(calls))),
+            decide(calls),
+            1,
+        )
+
+    pick = Operation("pick", lambda text: "a", outputs={"arm": "arm"})
+    branches = tuple(Branch(f"b{i}", pick, {"a": Workflow("a", ()), "b": Workflow("b", ())}) for i in range(20))
+    walked = 0
+    real = ex._versions
+
+    def counting(*args: Any) -> Any:
+        nonlocal walked
+        walked += 1
+        assert walked < 200, "unmemoized: about 2**21 calls"
+        return real(*args)
+
+    monkeypatch.setattr(ex, "_versions", counting)
+    g, _ = graph("Alice")
+    start = time.perf_counter()
+    for steps in ((repair(0), repair(1), repair(2), repair(3)), (*branches, repair(0))):
+        walked = 0
+        prepare(g, Workflow("w", steps, requires=("clean",)))
+    assert time.perf_counter() - start < 1  # unmemoized: about 3 s for the second
