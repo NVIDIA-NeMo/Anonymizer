@@ -1191,8 +1191,8 @@ class Anonymizer:
                 # fails its record), then call that override with the detection frame.
                 detection_result = detect(input_df)
                 detection_elapsed = time.perf_counter() - t0
-                detected_df, crossing = fold_detection_frame(detection_result.dataframe)
-                detection_failures = [*detection_result.failed_records, *crossing]
+                detected_df, straddling = fold_detection_frame(detection_result.dataframe)
+                detection_failures = [*detection_result.failed_records, *straddling]
                 t0 = time.perf_counter()
                 logger.info("✏️ Running rewrite pipeline")
                 # A copy, as for Replace: placement reads ``detected_df`` as detection left it.

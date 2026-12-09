@@ -83,7 +83,7 @@ def _drop_malformed_entities(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, lis
 
 
 def _drop_unsound_spans(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
-    """Split off rows whose spans break the mention contract once nested spans are collapsed (a crossing pair, a span
+    """Split off rows whose spans break the mention contract once nested spans are collapsed (a straddling pair, a span
     out of range): each fails its own record at ``replace`` with the reason the detect step gives, instead of failing
     the whole batch when the rows are lowered into one graph."""
     if COL_FINAL_ENTITIES not in dataframe.columns:

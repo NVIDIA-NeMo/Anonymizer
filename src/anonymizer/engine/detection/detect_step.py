@@ -76,7 +76,7 @@ class RowNormalization:
     latent: tuple[LatentEntitySchema, ...] = ()  # a missing or malformed latent cell has none
     malformed: bool = False  # its entities payload does not parse
     unspanned: bool = False  # a reported value lies outside every kept span (checked only when ``repeats`` fails)
-    crossing: bool = False  # two of its sound kept spans still overlap
+    straddling: bool = False  # two of its sound kept spans still overlap: after the collapse, they straddle
     reported: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
@@ -169,7 +169,7 @@ def normalize_row(
         entities = EntitiesSchema(entities=[e for i, e in enumerate(entities.entities) if i not in covered])
     accepted = accepted_mentions(datum, entities)
     sound = not mention_problem(accepted)
-    crossing = bool(mention_problem(m for m in accepted if not mention_problem((m,))))
+    straddling = bool(mention_problem(m for m in accepted if not mention_problem((m,))))
     pairs = _listed_pairs(listed)
     values = [e.value for e in returned] + [value for value, _ in pairs]
     # A returned span that a repeat span (``source="repeat"``, the built-in's missed repeat) contains keeps its value
@@ -198,7 +198,7 @@ def normalize_row(
         frozenset(covered),
         found,
         unspanned=unspanned,
-        crossing=crossing,
+        straddling=straddling,
         reported=_reported(extras, pairs, entities),
     )
 
@@ -348,7 +348,7 @@ def covered_spans(datum: Datum, entities: EntitiesSchema) -> set[int]:
     labelled span covers another, since a span without a label gets no replacement. Of identical spans the first
     labelled one in the detector's order is kept, with its label: that order is the only preference a detector
     states, and it is the label Replace applied before spans were checked. A span contained in another gives way to
-    the outer one, which protects every character either covers. Everything else, a partial overlap, an unlabelled
+    the outer one, which protects every character either covers. Everything else, a straddling pair, an unlabelled
     span that would cover another, or any unsound span, is left for acceptance to reject with its reason.
     """
     mentions = [Mention(datum, e.start_position, e.end_position, e.label or "", e.value) for e in entities.entities]
@@ -370,7 +370,7 @@ def fold_detection_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[Failed
 
     Each row loses the spans ``covered_spans`` drops, so of nested spans the outer labelled one stays, and its
     by-value view is rebuilt as the step rebuilds it (``_with_entities``). A row whose sound spans still overlap (a
-    crossing pair) fails at ``detect`` with ``overlapping_output_ownership`` and is left out of the returned frame.
+    straddling pair) fails at ``detect`` with ``overlapping_output_ownership`` and is left out of the returned frame.
     Other span problems are left as the frame holds them. A row whose entities payload does not parse is left as it
     is."""
     scope = GraphScope()
@@ -378,17 +378,17 @@ def fold_detection_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[Failed
     ids = [RecordId(str(i)) for i in frame[RECORD_ID_COLUMN]]
     datums = [scope.datum(cell_text(text)) for text in texts]
     found = normalize_rows(frame, datums, ids, RepeatHandling.RELEASE)
-    crossing = {row for row, check in enumerate(found) if check.crossing}
-    covered = {row: set(check.covered) for row, check in enumerate(found) if check.covered and row not in crossing}
+    straddling = {row for row, check in enumerate(found) if check.straddling}
+    covered = {row: set(check.covered) for row, check in enumerate(found) if check.covered and row not in straddling}
     if covered:
         extras = {row: found[row].extra_values for row in covered}
         frame = _with_entities(frame, covered, extras=extras)
     failed = [
         FailedRecord(ids[row], FailureStep.DETECT.value, FailureReason.OVERLAPPING_OUTPUT_OWNERSHIP.value)
-        for row in sorted(crossing)
+        for row in sorted(straddling)
     ]
-    if crossing:
-        frame = frame.iloc[[row for row in range(len(frame)) if row not in crossing]].reset_index(drop=True)
+    if straddling:
+        frame = frame.iloc[[row for row in range(len(frame)) if row not in straddling]].reset_index(drop=True)
     return frame, failed
 
 

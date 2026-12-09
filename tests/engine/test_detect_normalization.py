@@ -80,7 +80,7 @@ def test_detect_step_and_fold_normalize_a_frame_to_equal_rows(monkeypatch: pytes
     assert list(state.detection.rows) == detected
     by_id: dict[str, step.RowNormalization] = {row.record_id: row for row in detected}
     assert by_id["nested"].covered == frozenset({0})
-    assert by_id["crossing"].crossing
+    assert by_id["crossing"].straddling
     assert by_id["malformed"].malformed
     assert [e.label for e in by_id["latent"].latent] == ["occupation"]
     assert [e.label for e in by_id["empty"].latent] == ["occupation"]
