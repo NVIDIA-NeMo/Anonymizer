@@ -1270,7 +1270,8 @@ def release(
 ) -> tuple[TargetOutcome, ...]:
     """Release met targets, then withhold to a fixed point by dependency and release unit, naming ``withheld_by``.
 
-    A met target that ends unreleased gets ``withheld`` (or ``annotation``) as its only reason.
+    A met target that ends unreleased gets ``withheld`` (or ``annotation``) as its only reason, appended in place to
+    that target's reason list in ``verdicts``.
     """
     g = p.graph
     released = {d for d, (_, q, _) in zip(g.targets, verdicts) if q == "met"}
