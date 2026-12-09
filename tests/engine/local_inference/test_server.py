@@ -447,3 +447,12 @@ def test_worker_holds_no_job_after_a_successful_request(monkeypatch: pytest.Monk
         assert _post(client, "Bob Jones") == 200
         assert len(jobs) == 2
         assert [job() for job in jobs] == [None, None]
+
+
+def test_a_failing_memory_release_still_answers_and_keeps_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    model = _FlakyModel(lambda: OutOfMemoryError("CUDA out of memory"))
+    with _gc_disabled(), _serving(model) as client:
+        with patch.object(server, "_release_device_memory", side_effect=RuntimeError("sticky device error")):
+            assert _post(client, "Alice Smith") == 503
+        assert _post(client, "Bob Jones") == 200

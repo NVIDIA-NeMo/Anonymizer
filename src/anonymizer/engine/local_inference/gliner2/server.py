@@ -213,7 +213,7 @@ class BatchDetector:
                         inference_batch_size=params.inference_batch_size,
                     ),
                 )
-            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            except (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit):
                 raise
             except BaseException as exc:  # Model-side panics derive from BaseException; keep the worker alive.
                 # Never hand the original to the futures: its traceback frames reach the futures and the model's
@@ -232,7 +232,11 @@ class BatchDetector:
                         job.future.set_result(entities)
                 continue
             if isinstance(failure, DetectorOutOfMemory):
-                await loop.run_in_executor(self._executor, _release_device_memory, self._device)
+                # Release before answering; a failing release is logged, never left to stop the worker or the group.
+                try:
+                    await loop.run_in_executor(self._executor, _release_device_memory, self._device)
+                except Exception as release_error:
+                    logger.error("GLiNER2 memory release failed: %s", type(release_error).__name__)
             for job in group:
                 if not job.future.done():
                     job.future.set_exception(failure)
