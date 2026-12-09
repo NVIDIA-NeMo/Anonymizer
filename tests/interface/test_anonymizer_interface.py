@@ -67,6 +67,7 @@ from anonymizer.engine.ndd.model_loader import (
     parse_model_providers,
     validate_model_alias_references,
 )
+from anonymizer.engine.protection_policy import Finding
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
@@ -2124,6 +2125,35 @@ def test_evaluating_a_custom_runner_result_twice_still_has_no_findings(tmp_path:
     for evaluated in (once, twice):
         with pytest.raises(IndexError, match="no advisory checks"):
             evaluated.findings(0)
+
+
+def test_an_annotate_result_has_no_findings_as_no_advisory_check_runs(tmp_path: Path) -> None:
+    """Annotate runs neither advisory check, so its result has no ``review_findings`` column that would read as
+    clean, and ``findings(row)`` raises; its outcomes are still reported."""
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = ReplacementWorkflow()
+    run_result = anonymizer.run(config=AnonymizerConfig(replace=Annotate()), data=data)
+
+    assert "review_findings" not in run_result.dataframe.columns
+    assert "review_findings" not in run_result.trace_dataframe.columns
+    run_result.outcome(0)
+    with pytest.raises(IndexError, match="no advisory checks"):
+        run_result.findings(0)
+
+
+def test_an_unplaced_row_reads_could_not_assess_for_the_checks_the_run_ran(tmp_path: Path) -> None:
+    """A row ``evaluate()`` cannot place keeps none of the run's advisories: it reads ``could_not_assess`` for the
+    checks the run ran, not an empty list that would read as clean."""
+    anonymizer, _, data = _two_row_anonymizer(tmp_path, record_ids=True)
+    anonymizer._replace_runner = _ReversingRunnerWithoutIds()
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+    assert "review_findings" in run_result.dataframe.columns
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        evaluated = anonymizer.evaluate(run_result)
+
+    assert evaluated.dataframe["review_findings"].tolist() == [["could_not_assess"]] * 2
+    assert evaluated.findings(0) == (Finding.COULD_NOT_ASSESS,)
 
 
 @pytest.mark.parametrize("mode", list(_MODES))

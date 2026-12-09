@@ -438,8 +438,10 @@ missed-repeat spans) is unchanged.
 **Replace rows report what their advisories found.** The Replace `dataframe` and `trace_dataframe` gain a column,
 `review_findings`: a list of finding names per row, empty when none. `detected_value_in_output` is a failed
 `no_detected_value_added` (level `review`), `variant_kept` a failed `undetected_value_kept` (level `note`, intended
-behaviour), and `could_not_assess` either check's `could_not_assess` (level `review`; not the row's qualification). Parquet keeps the list; CSV writes the names joined by `;`. A
-result from a custom `replace_runner`, or an `evaluate()` of one, has no such column, and its `findings(row)` raises
+behaviour), and `could_not_assess` either check's `could_not_assess`, or a row with no assessment from a check the run
+performed, such as a row `evaluate()` cannot place (level `review`; not the row's qualification). Parquet keeps the
+list; CSV writes the names joined by `;`. Annotate runs neither check, so an Annotate result has no such column; nor
+does a result from a custom `replace_runner`, or an `evaluate()` of either. On those, `findings(row)` raises
 `IndexError`. Qualification, release and advisories are unchanged.
 - What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
   names as `Finding` members.

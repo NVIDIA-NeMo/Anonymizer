@@ -150,9 +150,25 @@ _FINDINGS: dict[tuple[str, str], Finding] = {
 }
 
 
-def findings_of(advisories: Iterable[tuple[str, str]]) -> tuple[Finding, ...]:
-    """The findings of a row's advisories, given as (check, status) pairs: each once, in ``Finding`` order."""
-    found = {f for check, status in advisories if (f := Finding.of(check, status)) is not None}
+# The advisory checks a finding can come from, in table order.
+ADVISORY_CHECKS: tuple[str, ...] = tuple(dict.fromkeys(check for check, _ in _FINDINGS))
+
+
+def advisory_checks_ran(advisories: Iterable[Iterable[tuple[str, str]]]) -> tuple[str, ...]:
+    """The advisory checks (``ADVISORY_CHECKS``) that any row's advisories, one (check, status) iterable per row,
+    report, in ``ADVISORY_CHECKS`` order."""
+    seen = {check for row in advisories for check, _ in row}
+    return tuple(c for c in ADVISORY_CHECKS if c in seen)
+
+
+def findings_of(advisories: Iterable[tuple[str, str]], checks: Iterable[str] = ()) -> tuple[Finding, ...]:
+    """The findings of a row's advisories, given as (check, status) pairs: each once, in ``Finding`` order. Each of
+    ``checks`` (the advisory checks the run ran) that the row has no advisory for reads ``could_not_assess``."""
+    pairs = list(advisories)
+    missing = set(checks) - {check for check, _ in pairs}
+    found = {f for check, status in pairs if (f := Finding.of(check, status)) is not None}
+    if missing:
+        found.add(Finding.COULD_NOT_ASSESS)
     return tuple(f for f in Finding if f in found)
 
 

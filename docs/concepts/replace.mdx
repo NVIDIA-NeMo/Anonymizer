@@ -50,10 +50,11 @@ placeholder. With the default `"record"`, different entities of a record can
 still share an ordinary model-generated substitute; with `"session"`, they never
 do, and placeholders are numbered across the Session.
 
-Redact, Hash, Substitute and Annotate results have a `review_findings` column in `dataframe` and `trace_dataframe`:
-a list of the names of what the row's advisory checks found (see [Findings](#findings)), empty when they found
-nothing. A Parquet file keeps the list; a CSV file writes the names joined by `;`, and an empty cell for none. A
-result from a custom `replace_runner`, which carries no outcomes, or an `evaluate()` of one, has no such column.
+Redact, Hash and Substitute results have a `review_findings` column in `dataframe` and `trace_dataframe`: a list
+of the names of what the row's advisory checks found (see [Findings](#findings)), empty when they ran and found
+nothing. A row without an assessment from a check the run performed reads `could_not_assess`. A Parquet file keeps
+the list; a CSV file writes the names joined by `;`, and an empty cell for none. Annotate runs no advisory check, and
+a custom `replace_runner` carries no outcomes, so their results, and an `evaluate()` of either, have no such column.
 
 Substitute results have a `placeholder_in_text` column. It is `True` when a row's replaced text keeps one of the
 `[SUBSTITUTE_<LABEL>_<n>]` placeholders of that row's own replacement map, so the row needs a reader. It is not a
@@ -334,7 +335,8 @@ the row's qualification or release.
 | --- | --- | --- | --- |
 | `detected_value_in_output` | `no_detected_value_added` is `failed` | `review` | The replaced text holds a detected value; read the row. |
 | `variant_kept` | `undetected_value_kept` is `failed` | `note` | A variant of a detected value outside the spans is kept, as intended. |
-| `could_not_assess` | either is `could_not_assess` | `review` | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
+| `could_not_assess` | either is `could_not_assess`, or the row has no assessment from a check the run performed | `review` | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
 
-`findings(row)` raises `IndexError` where `outcome(row)` does, and on an `evaluate()` of a result from a custom
-`replace_runner` or `rewrite_runner`, whose outcomes hold no advisory checks.
+`findings(row)` raises `IndexError` where `outcome(row)` does, and on a result whose run performed no advisory check:
+Annotate, a Rewrite run that reported none, and an `evaluate()` of a result from a custom `replace_runner` or
+`rewrite_runner`.

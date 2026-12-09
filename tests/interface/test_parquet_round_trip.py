@@ -14,6 +14,7 @@ from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_JUDGE_EVALUATION
 from anonymizer.engine.graph_core.execution import Advisory, AdvisoryStatus, TargetOutcome
 from anonymizer.engine.io.output_shape import to_output_shape
 from anonymizer.engine.io.writer import write_output
+from anonymizer.engine.protection_policy import ADVISORY_CHECKS
 from anonymizer.interface.anonymizer import _build_user_dataframe, _with_review_findings
 
 _ENTITIES = {"entities": [{"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5}]}
@@ -72,7 +73,7 @@ _NAMES = [["detected_value_in_output", "variant_kept"], [], ["could_not_assess"]
 def test_review_findings_round_trip_through_both_file_formats(tmp_path: Path, suffix: str) -> None:
     """Parquet keeps the list; CSV joins the names with ``;`` (empty for none). Either reads back as the same names."""
     trace = pd.DataFrame({"text": ["a", "b", "c"], "text_replaced": ["x", "y", "z"]})
-    trace = _with_review_findings(trace, resolved_text_column="text", outcomes=_OUTCOMES)
+    trace = _with_review_findings(trace, resolved_text_column="text", outcomes=_OUTCOMES, checks=ADVISORY_CHECKS)
     user_df = _build_user_dataframe(trace, resolved_text_column="text")
     assert user_df[COL_REVIEW_FINDINGS].tolist() == _NAMES
 
@@ -88,11 +89,25 @@ def test_review_findings_round_trip_through_both_file_formats(tmp_path: Path, su
     assert user_df[COL_REVIEW_FINDINGS].tolist() == _NAMES  # writing CSV does not change the frame
 
 
-def test_review_findings_is_replace_only_and_needs_outcomes() -> None:
+def test_review_findings_is_replace_only_and_needs_outcomes_and_checks() -> None:
     replace = pd.DataFrame({"text": ["a"], "text_replaced": ["x"]})
     rewrite = pd.DataFrame({"text": ["a"], "text_rewritten": ["x"]})
 
-    assert COL_REVIEW_FINDINGS not in _with_review_findings(replace, resolved_text_column="text", outcomes=None)
     assert COL_REVIEW_FINDINGS not in _with_review_findings(
-        rewrite, resolved_text_column="text", outcomes=_OUTCOMES[:1]
+        replace, resolved_text_column="text", outcomes=None, checks=ADVISORY_CHECKS
     )
+    assert COL_REVIEW_FINDINGS not in _with_review_findings(
+        replace, resolved_text_column="text", outcomes=_OUTCOMES[1:2], checks=()
+    )
+    assert COL_REVIEW_FINDINGS not in _with_review_findings(
+        rewrite, resolved_text_column="text", outcomes=_OUTCOMES[:1], checks=ADVISORY_CHECKS
+    )
+
+
+def test_a_row_missing_a_check_that_ran_reads_could_not_assess() -> None:
+    replace = pd.DataFrame({"text": ["a"], "text_replaced": ["x"]})
+    partial = (_outcome(("no_detected_value_added", "passed")),)
+
+    traced = _with_review_findings(replace, resolved_text_column="text", outcomes=partial, checks=ADVISORY_CHECKS)
+
+    assert traced[COL_REVIEW_FINDINGS].tolist() == [["could_not_assess"]]
