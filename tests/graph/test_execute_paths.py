@@ -415,3 +415,33 @@ def test_a_failing_source_final_stays_unavailable(which: int) -> None:
     assert not result.outcome(a).available
     assert result.content() == ((a, None),)
     assert rejected(lambda: result.compose([a])) == "unavailable_input"
+
+
+def test_prepare_is_linear_in_sequential_branches_that_leave_text_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Arms that all leave ``text`` alone share one alternative, so each branch doubles the paths to the source;
+    preparation walks each ``Choice`` once, not once per path."""
+    import time
+
+    from anonymizer.engine.graph_core import execution as ex
+
+    def chain(n: int) -> Workflow:
+        rec = Recorder()
+        branches = (Branch(f"b{i}", _select(rec), {"a": Workflow("a", ()), "b": Workflow("b", ())}) for i in range(n))
+        return Workflow("w", (*branches, rec.verifier("v")), requires=("v",))
+
+    calls = 0
+    real = ex._versions
+
+    def counting(*args: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        assert calls < 200, "unmemoized: about 2**31 calls"
+        return real(*args)
+
+    monkeypatch.setattr(ex, "_versions", counting)
+    g, _ = graph("x")
+    prepare(g, chain(30))
+    monkeypatch.undo()
+    start = time.perf_counter()
+    prepare(g, chain(22))  # unmemoized: about 6 s, in ``_covering``'s walk
+    assert time.perf_counter() - start < 1
