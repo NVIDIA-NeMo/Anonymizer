@@ -25,7 +25,14 @@ from anonymizer.engine.local_inference.gliner2.backend import (
     flatten_result,
     overlap_policy,
 )
-from anonymizer.engine.local_inference.gliner2.contract import Device, GlinerEntity, Label, OverlapPolicy, WireSpan
+from anonymizer.engine.local_inference.gliner2.contract import (
+    DetectorOutOfMemory,
+    Device,
+    GlinerEntity,
+    Label,
+    OverlapPolicy,
+    WireSpan,
+)
 from anonymizer.engine.schemas import SourceTextRef, SourceView
 
 
@@ -581,3 +588,247 @@ def test_flatten_result_does_not_print_a_malformed_entity() -> None:
     with pytest.raises(ValueError) as raised:
         flatten_result({"entities": {"id": ["MRN-QA-000001"]}})
     assert "MRN-QA-000001" not in str(raised.value)
+
+
+# --- Bounded windows and batches (model-free) -----------------------------------------------------------------------
+
+_SCHEMA_TOKENS = 20
+
+
+def _fake_tokenize(word: str) -> list[str]:
+    """``t37`` is 37 tokens, a run of ``z`` one token per character, any other word one token."""
+    match = re.fullmatch(r"t(\d+)", word)
+    if match:
+        return ["x"] * int(match.group(1))
+    if word and set(word) == {"z"}:
+        return ["z"] * len(word)
+    return [word]
+
+
+class _OutOfMemoryError(RuntimeError):
+    """Named like torch's allocation failure, which the backend recognises by class name."""
+
+
+class _TokenizingModel:
+    """A fake model: finds every ``Alice`` and scores it higher the nearer it is to the start of its window."""
+
+    def __init__(self, *, fail_above: int | None = None) -> None:
+        self.processor = SimpleNamespace(
+            word_splitter=_split_words,
+            tokenizer=SimpleNamespace(tokenize=_fake_tokenize),
+            transform_record=lambda text, schema: SimpleNamespace(input_ids=[0] * _SCHEMA_TOKENS),
+        )
+        self.fail_above = fail_above
+        self.calls: list[list[str]] = []
+
+    def create_schema(self) -> SimpleNamespace:
+        return SimpleNamespace(entities=lambda labels: labels)
+
+    def batch_extract_entities(self, texts: list[str], labels: list[str], **kwargs: object) -> list[dict[str, Any]]:
+        assert kwargs["batch_size"] == len(texts)
+        if self.fail_above is not None and len(texts) > self.fail_above:
+            raise _OutOfMemoryError("CUDA out of memory. Tried to allocate 2.51 GiB")
+        self.calls.append(list(texts))
+        return [
+            {
+                "entities": {
+                    "first_name": [
+                        {"text": "Alice", "start": m.start(), "end": m.end(), "confidence": 0.9 - m.start() / 10_000}
+                        for m in re.finditer("Alice", text)
+                    ]
+                }
+            }
+            for text in texts
+        ]
+
+
+class _FakeBudget:
+    def __init__(self, available: float, a: float = 1.0, b: float = 0.0) -> None:
+        self.available = available
+        self.a = a
+        self.b = b
+        self.reads = 0
+        self.releases = 0
+        self.groups = 0
+
+    def bytes_available(self) -> float:
+        self.reads += 1
+        return self.available
+
+    def window_bytes(self, tokens: int) -> float:
+        return self.a * tokens * tokens + self.b * tokens
+
+    def release(self) -> None:
+        self.releases += 1
+
+    def after_group(self) -> None:
+        self.groups += 1
+
+
+def _detect(model: object, texts: list[str], *, budget: object | None, window_tokens: int | None = 512, **kwargs: Any):
+    settings: dict[str, Any] = {"chunk_length": 1000, "overlap": 10, "inference_batch_size": 32} | kwargs
+    return detect_entities_for_texts(
+        cast(Any, model),
+        texts,
+        ["first_name"],
+        threshold=0.3,
+        flat_ner=False,
+        budget=cast(Any, budget),
+        window_tokens=window_tokens,
+        **settings,
+    )
+
+
+@pytest.mark.parametrize(
+    ("lengths", "available", "cap"),
+    [
+        ([100, 300, 200, 50, 300, 10], 300_000, 32),
+        ([100] * 40, 10**12, 8),
+        ([520] * 9 + [2650], 6 * 520 * 520, 32),
+        ([7] * 5, 1, 32),
+    ],
+)
+def test_plan_batches_respect_budget_and_cap_longest_first(lengths: list[int], available: int, cap: int) -> None:
+    budget = _FakeBudget(available)
+    batches = list(backend._plan_batches(lengths, cast(Any, budget), cap))
+    assert sorted(index for batch in batches for index in batch) == list(range(len(lengths)))
+    ordered = [lengths[index] for batch in batches for index in batch]
+    assert ordered == sorted(lengths, reverse=True)
+    for batch in batches:
+        longest = max(lengths[index] for index in batch)
+        assert len(batch) <= cap
+        assert len(batch) == 1 or len(batch) * budget.window_bytes(longest) <= available
+    assert budget.reads == len(batches)
+
+
+def test_plan_batches_places_a_dense_window_alone() -> None:
+    lengths = [100, 2650, 100, 100]
+    budget = _FakeBudget(available=1.5 * 2650 * 2650)
+    assert list(backend._plan_batches(lengths, cast(Any, budget), 32)) == [[1], [0, 2, 3]]
+
+
+def test_bounded_batches_return_results_in_input_order_and_match_one_call() -> None:
+    texts = [f"t{n} Alice says hi" if n else "Alice" for n in (0, 300, 5, 200, 0, 450)]
+    model = _TokenizingModel()
+    bounded = _detect(model, texts, budget=_FakeBudget(available=2 * 800 * 800), inference_batch_size=3)
+    assert all(len(call) <= 3 for call in model.calls)
+    assert len(model.calls) > 1
+    assert bounded == _detect(_TokenizingModel(), texts, budget=None)
+
+
+@pytest.mark.parametrize(
+    ("counts", "min_overlap"),
+    [
+        ((7, 40, 3, 12, 33, 9, 25, 40, 1, 1, 18, 30, 30, 30, 2, 40, 11, 5, 39, 20, 20, 20, 20, 20), 64),
+        ((40, 90, 3, 120, 7, 60, 200, 15, 15, 15, 80, 1, 1, 130), 0),
+    ],
+)
+def test_long_window_split_bounds_overlap_and_coverage(counts: tuple[int, ...], min_overlap: int) -> None:
+    text = " ".join(f"t{n}" for n in counts)
+    processor = cast(Any, _TokenizingModel().processor)
+    count = backend._word_counter(processor)
+    units = backend._window_tokens(processor, count, text)
+
+    def count_text(part: str) -> int:
+        return backend._count_text_tokens(processor, count, part)
+
+    parts = backend._split_window(text, units, 256, 64, count_text)
+    assert len(parts) > 1
+    assert parts[0][0] == 0
+    assert parts[-1][1] == len(text)
+    assert all(count_text(text[start:end]) <= 256 for start, end in parts)
+    for (start, end), (next_start, next_end) in zip(parts, parts[1:], strict=False):
+        assert start < next_start <= end + 1 < next_end
+        assert next_start > end or count_text(text[next_start:end]) >= min_overlap
+
+
+def test_a_word_longer_than_the_window_is_cut_by_characters() -> None:
+    text = "a " + "z" * 25 + " b"
+    processor = cast(Any, _TokenizingModel().processor)
+    count = backend._word_counter(processor)
+
+    def count_text(part: str) -> int:
+        return backend._count_text_tokens(processor, count, part)
+
+    parts = backend._split_window(text, backend._window_tokens(processor, count, text), 10, 3, count_text)
+    assert all(count_text(text[start:end]) <= 10 for start, end in parts)
+    covered = {position for start, end in parts for position in range(start, end)}
+    assert set(range(2, 27)) <= covered
+
+
+def test_split_window_entities_come_back_in_document_coordinates_once_with_the_higher_score() -> None:
+    prefix = " ".join(["t30"] * 12)
+    text = f"{prefix} Alice {prefix}"
+    alice = text.index("Alice")
+    model = _TokenizingModel()
+    result = _detect(model, [text], budget=_FakeBudget(available=10**12), window_tokens=256)
+    assert len(model.calls[0]) > 1
+    holding = [part for part in model.calls[0] if "Alice" in part]
+    assert len(holding) >= 2
+    best = max(0.9 - part.index("Alice") / 10_000 for part in holding)
+    assert [_wire(entity) for entity in result[0]] == [
+        {"text": "Alice", "label": "first_name", "start": alice, "end": alice + 5, "score": best}
+    ]
+
+
+def test_out_of_memory_batches_are_halved_to_the_same_entities() -> None:
+    texts = [f"t{n} Alice and Alice" for n in (10, 20, 30, 40, 50, 60, 70)]
+    model = _TokenizingModel(fail_above=2)
+    budget = _FakeBudget(available=10**12)
+    result = _detect(model, texts, budget=budget)
+    assert all(len(call) <= 2 for call in model.calls)
+    assert budget.releases > 0
+    assert result == _detect(_TokenizingModel(), texts, budget=None)
+
+
+def test_out_of_memory_on_one_window_raises_without_text() -> None:
+    secret = "Alice Moreno t900"
+    with pytest.raises(DetectorOutOfMemory) as raised:
+        _detect(_TokenizingModel(fail_above=0), [secret], budget=_FakeBudget(available=10**12), window_tokens=None)
+    message = str(raised.value)
+    assert "Alice" not in message and "Moreno" not in message
+    assert raised.value.window_tokens == _SCHEMA_TOKENS + 902
+    assert raised.value.__context__ is None
+
+
+def test_calibration_that_runs_out_of_memory_falls_back_to_cpu_constants(monkeypatch: pytest.MonkeyPatch) -> None:
+    released: list[Device] = []
+
+    def calibrate(_: object) -> backend.CostModel:
+        raise _OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(backend, "_calibrate_cuda", calibrate)
+    monkeypatch.setattr(backend, "_release_device_memory", released.append)
+    assert backend._calibrate_or_fall_back(cast(Any, object()), "cuda") == backend.CPU_COST
+    assert released == ["cuda"]
+
+
+def test_calibration_errors_other_than_memory_propagate(monkeypatch: pytest.MonkeyPatch) -> None:
+    def calibrate(_: object) -> backend.CostModel:
+        raise RuntimeError("kernel failed")
+
+    monkeypatch.setattr(backend, "_calibrate_cuda", calibrate)
+    with pytest.raises(RuntimeError, match="kernel failed"):
+        backend._calibrate_or_fall_back(cast(Any, object()), "cuda")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, None), ("", None), ("1024", 1024), ("8GiB", 8 << 30), ("512 MiB", 512 << 20), ("2GB", 2 * 10**9)],
+)
+def test_memory_limit_parses_sizes(value: str | None, expected: int | None) -> None:
+    assert backend.parse_memory_limit(value) == expected
+
+
+@pytest.mark.parametrize("value", ["lots", "0", "-1GiB", "8 parsecs"])
+def test_memory_limit_rejects_bad_sizes(value: str) -> None:
+    with pytest.raises(ValueError, match=backend.MEMORY_LIMIT_ENV):
+        backend.parse_memory_limit(value)
+
+
+def test_cpu_budget_is_half_the_available_memory_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(backend, "_host_available_memory", lambda: 10 << 30)
+    assert backend.CpuBudget().bytes_available() == 5 << 30
+    assert backend.CpuBudget(cap=1 << 30).bytes_available() == 1 << 30
+    monkeypatch.setattr(backend, "_host_available_memory", lambda: None)
+    assert backend.CpuBudget().bytes_available() == 2 << 30

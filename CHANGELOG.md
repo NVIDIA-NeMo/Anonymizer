@@ -899,6 +899,13 @@ detection failures answer 500 naming only the error class; invalid input still a
 - What to do: nothing; retry the request, or lower `batch_size`.
 - Changed in: #501.
 
+**The local GLiNER2 server keeps each batch within the device's free memory.** It groups text windows by length in
+model tokens so each batch fits the memory free when it starts, and splits a window longer than 512 model tokens into
+overlapping parts. Text with many model tokens per word (long URLs, identifiers, encoded data) no longer runs out of
+memory. `batch_size` is now an upper bound. Entities in such split windows can differ slightly from earlier results.
+`ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` caps the memory the server plans for.
+- What to do: nothing; on a shared device, set the variable to leave room for other processes.
+
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
 name. `dataframe` and `trace_dataframe` now keep the input's index labels and name,
