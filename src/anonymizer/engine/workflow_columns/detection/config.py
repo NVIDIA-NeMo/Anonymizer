@@ -47,6 +47,8 @@ class AugmentationConfig(SingleColumnConfig):
     excluded_entity_labels: list[str] = Field(default_factory=list)
     enabled: bool = True
     regex_constrained_entity_labels: list[str] = Field(default_factory=list)
+    configured_entity_labels: list[str] = Field(default_factory=list)
+    """The effective configured labels (entity labels and regex rule labels): exempt from the label-shape check."""
 
     @staticmethod
     def get_column_emoji() -> str:

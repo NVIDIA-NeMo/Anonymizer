@@ -95,6 +95,28 @@ def test_strict_parse_drops_labels_outside_the_allowed_set() -> None:
 
 
 @pytest.mark.parametrize(
+    "label",
+    ["patient-id", "patient id", "patient.id", "patient/id", unicodedata.normalize("NFD", "étiquette")],
+)
+def test_a_configured_label_of_any_shape_is_eligible(label: str) -> None:
+    """A label the caller configured is eligible whatever its characters; the shape check is for invented labels."""
+    reply = AugmenterResponse.model_validate({"entities": [{"value": "MRN-1", "label": label}]})
+    key = label.strip().casefold()
+    parsed = parse_response(reply, policy=_policy(allowed=[label]), configured_labels=[label])
+    assert parsed.proposals == (Proposal("MRN-1", key),)
+    assert parsed.ineligible == 0
+
+
+def test_permissive_configured_label_is_eligible_and_an_invented_odd_label_is_not() -> None:
+    reply = AugmenterResponse.model_validate(
+        {"entities": [{"value": "ZX-77", "label": "Ticket-ID"}, {"value": "Q-1", "label": "foo-bar"}]}
+    )
+    parsed = parse_response(reply, policy=_policy(), configured_labels=["first_name", "ticket-id"])
+    assert parsed.proposals == (Proposal("ZX-77", "ticket-id"),)
+    assert parsed.ineligible == 1
+
+
+@pytest.mark.parametrize(
     ("text", "items"),
     [
         pytest.param("Call Anna today", [("Ann", "first_name"), ("Anna", "first_name")], id="Ann-then-Anna"),

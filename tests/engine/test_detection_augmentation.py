@@ -11,6 +11,8 @@ import pytest
 from data_designer.engine.models.recipes.response_recipes import PydanticResponseRecipe
 from pydantic import ValidationError
 
+from anonymizer.config.anonymizer_config import Detect
+from anonymizer.config.regex import RegexRule
 from anonymizer.engine.constants import (
     AUGMENTATION_DETECTION_RESULT_ID,
     COL_ADMITTED_CANDIDATES,
@@ -33,7 +35,9 @@ from anonymizer.engine.detection.augmentation import (
 )
 from anonymizer.engine.detection.candidates import materialize_admitted_candidates
 from anonymizer.engine.detection.custom_columns import finalize_entities, merge_and_build_candidates
+from anonymizer.engine.detection.detect_step import UnlocatedCount
 from anonymizer.engine.detection.detection_prompts import _get_augment_prompt
+from anonymizer.engine.detection.detection_workflow import _DetectionLabelScope
 from anonymizer.engine.detection.postprocess import EntitySpan, TagNotation, build_conflict_aware_tagged_text
 from anonymizer.engine.schemas import (
     AcceptedOrigin,
@@ -328,6 +332,58 @@ def test_out_of_scope_augmentation_label_is_dropped_at_parse_without_retry() -> 
     result = _run_augmentation(row, facade)
 
     assert len(facade.calls) == 1
+    assert result[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
+    assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
+
+
+def _run_configured(detect: Detect, label: str, text: str, value: str) -> tuple[dict[str, Any], list[str]]:
+    """Run the augmenter as the detection workflow wires it for ``detect``, with a reply of one pair."""
+    scope = _DetectionLabelScope.of(detect.resolve())
+    result = asyncio.run(
+        augment_row_async(
+            row={RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
+            prompt_template="Source: {{ __nemo_anonymizer_text_input__ }}",
+            model_alias="augmenter-model",
+            facade=_FakeFacade([_output({"value": value, "label": label})]),
+            allowed_entity_labels=scope.allowed,
+            excluded_entity_labels=scope.excluded,
+            enabled=bool(scope.model_labels),
+            regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+            configured_entity_labels=scope.labels,
+        )
+    )
+    return result, scope.labels
+
+
+@pytest.mark.parametrize(
+    ("detect", "label", "text", "value"),
+    [
+        pytest.param(Detect(entity_labels=["patient-id"]), "patient-id", "Seen MRN-482 today", "MRN-482", id="hyphen"),
+        pytest.param(Detect(entity_labels=["Patient ID"]), "patient id", "Seen MRN-482 today", "MRN-482", id="space"),
+        pytest.param(
+            Detect(regex_rules=[RegexRule(label="ticket-id", pattern="TKT-[0-9]+")]),
+            "ticket-id",
+            "Ref TKT-1 and ZX-77.",
+            "ZX-77",
+            id="permissive-regex-rule-label",
+        ),
+    ],
+)
+def test_a_configured_odd_shaped_label_reaches_the_validator(detect: Detect, label: str, text: str, value: str) -> None:
+    result, _ = _run_configured(detect, label, text, value)
+    assert result[COL_AUGMENTED_ENTITIES]["ineligible"] == 0
+    observations = DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations
+    assert [(o.value, o.label) for o in observations] == [(value, label)]
+
+
+def test_a_configured_odd_shaped_label_not_in_the_text_raises_the_unlocated_advisory() -> None:
+    result, labels = _run_configured(Detect(entity_labels=["patient-id"]), "patient-id", "Seen today", "MRN-999")
+    assert [item["placement"] for item in result[COL_AUGMENTED_ENTITIES]["entities"]] == ["unlocated"]
+    assert UnlocatedCount.of(result[COL_AUGMENTED_ENTITIES], labels) == UnlocatedCount(1, ("patient-id",))
+
+
+def test_an_invented_odd_shaped_label_stays_ineligible_in_permissive_mode() -> None:
+    result, _ = _run_configured(Detect(), "foo-bar", "Seen MRN-482 today", "MRN-482")
     assert result[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
     assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
 

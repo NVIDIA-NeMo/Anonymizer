@@ -317,8 +317,9 @@ class Proposal:
 @dataclass(frozen=True)
 class ParsedResponse:
     """The distinct eligible pairs of one reply, in first-seen order, and what was dropped: ``items`` in the reply,
-    ``blank`` items (an empty value or label) and ``ineligible`` items (a label that is malformed, reserved, excluded,
-    regex-only, or outside the allowed set in strict mode)."""
+    ``blank`` items (an empty value or label) and ``ineligible`` items (a label that is reserved, excluded, regex-only,
+    outside the allowed set in strict mode, or one the caller did not configure whose key is not letters, digits and
+    underscores)."""
 
     proposals: tuple[Proposal, ...]
     items: int
@@ -327,10 +328,16 @@ class ParsedResponse:
 
 
 def parse_response(
-    output: AugmenterResponse, *, policy: EffectiveLabelPolicy, regex_constrained_labels: Iterable[str] = ()
+    output: AugmenterResponse,
+    *,
+    policy: EffectiveLabelPolicy,
+    regex_constrained_labels: Iterable[str] = (),
+    configured_labels: Iterable[str] = (),
 ) -> ParsedResponse:
     """The reply's pairs, each once (``(value.strip(), label key)``); blank and ineligible items are dropped and
-    counted, never located and never a reason to correct the reply."""
+    counted, never located and never a reason to correct the reply. The label-shape check applies only to labels
+    outside ``configured_labels`` (compared by label key), so a configured ``patient-id`` stays eligible."""
+    configured = label_keys(configured_labels)
     excluded = label_keys(policy.excluded_labels) | label_keys(regex_constrained_labels)
     allowed = None if policy.allowed_labels is None else label_keys(policy.allowed_labels)
     proposals: dict[tuple[str, str], Proposal] = {}
@@ -340,7 +347,7 @@ def parse_response(
         if not value or not label:
             blank += 1
         elif (
-            _LABEL_SHAPE.fullmatch(label) is None
+            (label not in configured and _LABEL_SHAPE.fullmatch(label) is None)
             or is_reserved_entity_label(label)
             or not in_label_scope(label, excluded=excluded, allowed=allowed)
         ):
@@ -472,6 +479,7 @@ async def augment_row_async(
     max_correction_steps: int = 0,
     enabled: bool = True,
     regex_constrained_entity_labels: list[str] | None = None,
+    configured_entity_labels: list[str] | None = None,
     response_format: _ResponseFormatSwitch | None = None,
     max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
 ) -> dict[str, Any]:
@@ -497,6 +505,7 @@ async def augment_row_async(
         max_reply_chars=max_reply_chars,
         policy=prepared.label_policy,
         regex_constrained_labels=regex_constrained_entity_labels or (),
+        configured_labels=configured_entity_labels or (),
         seed_values=_seed_values(row),
     )
     return _store_augmentation_lifecycle(
@@ -546,6 +555,7 @@ async def _generate_and_place_async(
     max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
     policy: EffectiveLabelPolicy,
     regex_constrained_labels: Iterable[str] = (),
+    configured_labels: Iterable[str] = (),
     seed_values: Collection[str] = (),
 ) -> tuple[PlacedProposals, DetectionResult, ResponseFormatMode]:
     """One augmenter call, parsed and placed: no correction call follows, whatever was left unlocated."""
@@ -559,7 +569,9 @@ async def _generate_and_place_async(
         max_correction_steps=max_correction_steps,
         max_reply_chars=max_reply_chars,
     )
-    parsed = parse_response(output, policy=policy, regex_constrained_labels=regex_constrained_labels)
+    parsed = parse_response(
+        output, policy=policy, regex_constrained_labels=regex_constrained_labels, configured_labels=configured_labels
+    )
     placed = place_proposals(
         canonical_text=canonical_text, source_view=source_view, parsed=parsed, seed_values=seed_values
     )

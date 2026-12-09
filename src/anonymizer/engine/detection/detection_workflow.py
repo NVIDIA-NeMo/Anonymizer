@@ -494,6 +494,7 @@ def _detection_columns(
                 excluded_entity_labels=scope.excluded,
                 enabled=bool(scope.model_labels),
                 regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+                configured_entity_labels=scope.labels,
             ),
             DetectionTransformConfig(
                 name=COL_SEED_VALIDATION_CANDIDATES,

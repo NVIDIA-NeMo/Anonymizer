@@ -911,8 +911,8 @@ every occurrence of a value: as written, as a whole word; else as the start of a
 none of these finds is not located and costs no request. The augmenter now runs before validation, and its
 occurrences are validated in the same pass as the detector's; an occurrence at the same span and label as a detector
 or regex candidate takes that candidate's decision. Items with an empty value or label, or a label that is
-malformed, reserved, excluded, regex-only or (with `entity_labels` set) unlisted, are dropped instead of failing the
-response.
+reserved, excluded, regex-only, (with `entity_labels` set) unlisted, or not configured and not made of letters, digits
+and underscores, are dropped instead of failing the response.
 - What to do: nothing. Under the default `Detect.augmenter_values="protect"` (below), names the validator would drop
   stay protected, and an ordinary word the augmenter proposes is redacted wherever it occurs; set `"validate"` to let
   the validator decide every augmenter value.

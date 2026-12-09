@@ -152,6 +152,7 @@ class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]
             max_correction_steps=self.resource_provider.run_config.max_conversation_correction_steps,
             enabled=self.config.enabled,
             regex_constrained_entity_labels=self.config.regex_constrained_entity_labels,
+            configured_entity_labels=self.config.configured_entity_labels,
             response_format=self._response_format if self.config.enabled else None,
             max_reply_chars=self._max_reply_chars if self.config.enabled else reply_char_limit(None),
         )
