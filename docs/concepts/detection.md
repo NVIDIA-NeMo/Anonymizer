@@ -116,7 +116,7 @@ straddles a kept or an added span is spanned as their union, the smallest span t
 span straddles it: in "New York University is in New York." with spans on "York University" and the second "New York",
 the first "New York" straddles "York University", and one span covers "New York University". The union takes the label
 of its longest part (an occurrence or a kept span; between parts of equal length, the label that sorts first), so the
-same text gets the same label wherever it repeats, and the parts' values stay in the row's by-value view. In Substitute
+same parts give the same label wherever they repeat, and the parts' values stay in the row's by-value view. In Substitute
 the union is an ordinary detected value, and the map step generates its replacement. A custom detector gets no repeat
 spans, so its straddling repeat still fails the row with `unspanned_value`. The added span replaces the whole matched word, so text around a detected
 value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span like

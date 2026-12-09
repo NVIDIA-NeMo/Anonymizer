@@ -201,7 +201,7 @@ augmenter stops restarting and fails the record with the max_tokens reason, inst
 repeat of a value it reported. An occurrence that straddled a kept span (as "the Convention" straddles "Convention for
 the Protection of Human Rights" in "of the Convention for the Protection of Human Rights") was released unreplaced in
 v0.6.0. Now one span covers the occurrence and every span it straddles, labelled with the label of its longest part,
-so the same text gets the same label wherever it repeats, and the occurrence is replaced. In Substitute the union is an
+so the same parts give the same label wherever they repeat, and the occurrence is replaced. In Substitute the union is an
 ordinary detected value with its own replacement; in Rewrite the rewriter receives it as a span, and the parts' values
 stay in the replacement view.
 - What to do: nothing. A custom detector's straddling repeat still fails the record with `unspanned_value`.
