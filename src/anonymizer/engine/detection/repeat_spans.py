@@ -86,11 +86,7 @@ def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dic
     distinct = [v for v in dict.fromkeys(values) if v]
     spans = entity_spans(text, kept.entities)
     detected = Spans(span for span, _ in spans if span is not None)
-    # Each taken span with the original parts it stands for: itself for a kept span or an occurrence, the parts it
-    # absorbed for a union.
-    taken: list[tuple[Span, list[_Part]]] = [
-        (span, [(span.start, span.end, label)]) for span, label in spans if span is not None
-    ]
+    kept_parts: list[_Part] = [(span.start, span.end, label) for span, label in spans if span is not None]
     found: list[tuple[int, int, str]] = []
     for leftover in count_values(text, spans, "", distinct, mode=MatchMode.EXACT):
         found.extend((u.start, u.end, leftover.value) for u in leftover.undetected_spans)
@@ -99,17 +95,17 @@ def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dic
         if not rule.judges(value):
             found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
     occurrences = [(s, e, labels[normalized(v)]) for s, e, v in sorted(set(found)) if labels.get(normalized(v))]
-    cover_labels = _cover_labels([part for _, [part] in taken] + occurrences)
+    cover_labels = _cover_labels(kept_parts + occurrences)
+    # The kept and added spans; a union's label comes from ``cover_labels``, so only its extent is kept.
+    taken: list[Span] = [Span(s, e) for s, e, _ in kept_parts]
     added: list[EntitySchema] = []
     for start, end, label in occurrences:
-        cover, parts = Span(start, end), [(start, end, label)]
-        while hit := [t for t in taken if relation(cover, t[0]).straddling]:
-            for span, absorbed in hit:
-                parts.extend(absorbed)
-                cover = Span(min(cover.start, span.start), max(cover.end, span.end))
+        cover = Span(start, end)
+        while hit := [t for t in taken if relation(cover, t).straddling]:
+            cover = Span(min(cover.start, *(t.start for t in hit)), max(cover.end, *(t.end for t in hit)))
         # The record is to be withheld when a union would cross JSON syntax, a field boundary or a region boundary.
         # The built-in detector spans one plain text column, which has none of these, so there is nothing to check.
-        taken.append((cover, parts))
+        taken.append(cover)
         # A union formed part-way (inside a larger one, which the collapse keeps) is emitted as the occurrence alone,
         # so every emitted union is a whole connected set and carries its set's label.
         if (cover.start, cover.end) not in cover_labels:

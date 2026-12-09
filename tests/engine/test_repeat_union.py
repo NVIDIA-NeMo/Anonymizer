@@ -6,6 +6,8 @@ labelled with the label of the cover's longest original part, ties broken by the
 
 from __future__ import annotations
 
+import tracemalloc
+
 import pytest
 
 from anonymizer.engine.detection.repeat_spans import repeat_spans
@@ -126,3 +128,18 @@ def test_identical_covers_get_one_label() -> None:
     for a in added:
         by_extent.setdefault((a.start_position, a.end_position), set()).add(a.label)
     assert all(len(labels) == 1 for labels in by_extent.values()), by_extent
+
+
+def test_overlapping_repeats_do_bounded_work() -> None:
+    """Each repeat of ``Ann Ann Ann Ann`` straddles the previous cover; the work stays linear in the repeats."""
+    value = "Ann Ann Ann Ann"
+    text = " ".join(["Ann"] * 30)
+    kept = EntitiesSchema(entities=[EntitySchema(value=value, label="first_name", start_position=0, end_position=15)])
+    tracemalloc.start()
+    try:
+        added = repeat_spans(text, kept, [value], {normalized(value): "first_name"})
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(added) == 26
+    assert peak < 5_000_000
