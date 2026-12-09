@@ -912,8 +912,9 @@ none of these finds is not located and costs no request. The augmenter now runs 
 occurrences are validated in the same pass as the detector's; an occurrence at the same span and label as a detector
 or regex candidate takes that candidate's decision. Items with an empty value, or a label that is reserved, excluded,
 regex-only, (with `entity_labels` set) unlisted, or not configured and not made of letters, digits and underscores, are
-dropped instead of failing the response. An item with an empty label makes the whole response malformed: it is retried
-under the run's restart and correction limits, and then the record fails at entity detection.
+dropped instead of failing the response. An item with an empty, whitespace-only or missing label makes the whole
+response malformed: it is retried under the run's restart and correction limits (restarts stop early after two
+conversations in a row are cut off at `max_tokens`), and then the record fails at entity detection.
 - What to do: nothing. Under the default `Detect.augmenter_values="protect"` (below), names the validator would drop
   stay protected, and an ordinary word the augmenter proposes is redacted wherever it occurs; set `"validate"` to let
   the validator decide every augmenter value.

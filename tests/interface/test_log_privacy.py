@@ -242,7 +242,11 @@ def test_unparseable_reply_logs_carry_no_sentinel(
     monkeypatch: pytest.MonkeyPatch,
     captured: pytest.LogCaptureFixture,
 ) -> None:
-    script: dict[str, list[str]] = {_DETECTOR: ['{"entities": []}'], _AUGMENTER: [reply]}
+    script: dict[str, list[str]] = {
+        _DETECTOR: ['{"entities": []}'],
+        _AUGMENTER: [reply],
+        _VALIDATOR: ['{"decisions": []}'],
+    }
     calls: dict[str, int] = defaultdict(int)
 
     def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> ScriptedClient:
@@ -264,6 +268,11 @@ def test_unparseable_reply_logs_carry_no_sentinel(
     )
 
     assert [r.step for r in result.failed_records] == ["entity-detection"]
+    # The augmenter's reply is malformed: one conversation and the default RunConfig's 5 restarts, then the record fails
+    # at the augmentation column, and the reason echoes no input.
+    assert calls[_AUGMENTER] == 6
+    reason = str(result.failed_records[0].reason)
+    assert "_augmented_entities" in reason and VALUE not in reason and LABEL not in reason
     _assert_logs_clean(captured, loggers=loggers)
     # DataDesigner's warning for a reply model that cannot be built is kept, with the echoed input replaced by a fixed
     # marker; a blank-label reply fails with a message that echoes nothing.
