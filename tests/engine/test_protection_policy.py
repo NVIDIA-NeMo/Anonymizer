@@ -24,7 +24,7 @@ _PROBLEM_FUNCTIONS = {"mention_problem", "span_problem"}
 
 
 def _graph_reasons() -> set[str]:
-    """The record failure reasons the graph package writes, read from its source: the reason of every ``Failed(...)``
+    """The record failure reasons the graph package writes, read from its source: the reason of every ``KFailed(...)``
     event, every code ``mention_problem`` and ``span_problem`` return, and a ``failed.get(unit, <code>)`` default."""
     found: set[str] = set()
     for path in _GRAPH_CORE.glob("*.py"):
@@ -40,7 +40,7 @@ def _graph_reasons() -> set[str]:
                 continue
             name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
             args = node.args
-            if name == "Failed" and len(args) >= 3 and isinstance(args[2], ast.Constant):
+            if name == "KFailed" and len(args) >= 3 and isinstance(args[2], ast.Constant):
                 found.add(str(args[2].value))
             if name == "get" and len(args) == 2 and isinstance(args[1], ast.Constant):
                 found.add(str(args[1].value))

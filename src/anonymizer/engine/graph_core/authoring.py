@@ -16,7 +16,8 @@ from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal, cast
 
-from anonymizer.engine.graph_core.kernel import GraphRejection, components, register_kind
+from anonymizer.engine.graph_core.kernel import components
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.graph_core.session import SubjectKey
 
 TEXT = register_kind("text", lambda v: isinstance(v, str), lambda v: len(v.encode("utf-8")))

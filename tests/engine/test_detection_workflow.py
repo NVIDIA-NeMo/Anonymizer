@@ -60,7 +60,8 @@ from anonymizer.engine.detection.detection_workflow import (
 )
 from anonymizer.engine.detection.postprocess import TagNotation
 from anonymizer.engine.detection.result import DetectionFrame
-from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
+from anonymizer.engine.graph_core.kernel import run_in_frame
+from anonymizer.engine.graph_core.public_kernel import CancelToken
 from anonymizer.engine.ndd.adapter import FailedRecord, WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import (
     load_default_model_selection,

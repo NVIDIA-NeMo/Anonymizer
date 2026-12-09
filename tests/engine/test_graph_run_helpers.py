@@ -26,7 +26,8 @@ from anonymizer.engine.graph_core.authoring import (
     Operation,
     Workflow,
 )
-from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
+from anonymizer.engine.graph_core.kernel import run_in_frame
+from anonymizer.engine.graph_core.public_kernel import CancelToken
 from anonymizer.engine.ndd import backend
 from anonymizer.engine.ndd.backend import register_plain_kind, rows_as_graph, run_invocation
 from anonymizer.interface.errors import AnonymizerWorkflowError
@@ -54,7 +55,7 @@ def test_dict_kinds_copy_to_plain_except_evaluate_metrics_whatever_the_import_or
         [
             *(f"import {m}" for m in (first, *rest)),
             "from anonymizer.engine.ndd.backend import _plain",
-            "from anonymizer.engine.graph_core.kernel import kind",
+            "from anonymizer.engine.graph_core.public_kernel import kind",
             f"print(all(kind(n).copy is _plain for n in {PLAIN_KINDS!r}) and all(kind(n).copy is dict for n in {DICT_KINDS!r}))",
         ]
     )

@@ -95,7 +95,8 @@ from anonymizer.engine.graph_core.execution import (
     ProtectionResult,
     TargetOutcome,
 )
-from anonymizer.engine.graph_core.kernel import Status, register_kind
+from anonymizer.engine.graph_core.kernel import KStatus
+from anonymizer.engine.graph_core.public_kernel import register_kind
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.io.output_shape import from_output_shape, to_output_shape
 from anonymizer.engine.io.reader import read_input
@@ -281,7 +282,7 @@ def _reported_outcomes(
     names = result.prepared.names
     positions = source_positions(source, output)
     verifiers = [i for i, (_, op) in enumerate(result.prepared.workflow.flatten()) if op.is_verifier]
-    errors = {(e.unit, e.node): e.reason for e in result.state.entries if e.status == Status.FAILED}
+    errors = {(e.unit, e.node): e.reason for e in result.state.entries if e.status == KStatus.FAILED}
     ledger = result.ledger()  # target-major; a verifier that never ran is ``blocked``
     unassessed = TargetOutcome("success", "not_assessed", False, False)
     by_id: dict[str, TargetOutcome] = {}

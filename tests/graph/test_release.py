@@ -22,7 +22,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
-from anonymizer.engine.graph_core.kernel import CancelToken, GraphRejection
+from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection
 from tests.graph.helpers import Recorder, graph, run
 
 # A target whose text contains "bad" is not met; every other target is met.

@@ -19,7 +19,6 @@ from functools import cached_property
 from itertools import islice
 from typing import Any, Literal, NamedTuple, SupportsIndex, TypeAlias, cast, overload
 
-from anonymizer.engine.graph_core import kernel as k
 from anonymizer.engine.graph_core.authoring import (
     ASSESSOR,
     CONTEXT,
@@ -44,6 +43,29 @@ from anonymizer.engine.graph_core.authoring import (
     rebound,
     utf8_size,
 )
+from anonymizer.engine.graph_core.kernel import (
+    KBranch,
+    KChoice,
+    KClosed,
+    KEntry,
+    KNode,
+    KPlan,
+    KReview,
+    KRow,
+    KScope,
+    KSource,
+    KState,
+    KStatus,
+    apply,
+    compile_sequence,
+    current_token,
+    execute,
+    initial_state,
+    resolve,
+    run_in_frame,
+    unit_terminal,
+)
+from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, kind
 from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Decision, Session, SessionChanges, SessionMode
 
 Terminal = Literal["success", "failed", "cancelled", "blocked"]
@@ -100,7 +122,7 @@ class PreparedProtection:
     graph: ProtectionGraph = field(repr=False)
     workflow: Workflow = field(repr=False)
     limits: Limits
-    plan: k.Plan = field(repr=False)
+    plan: KPlan = field(repr=False)
     names: tuple[str, ...]
     planned_requests: Count
     covering_verifiers: frozenset[int]
@@ -139,11 +161,11 @@ def prepare(
     released whole unless ``partial_release`` is true, which releases each member on its own checks.
     """
     if not isinstance(partial_release, bool):
-        raise k.GraphRejection("invalid_partial_release")
+        raise GraphRejection("invalid_partial_release")
     _reject_bare_string("capabilities", capabilities, "operation names")
     mode = _session_mode(session)
     if mode.identity_matching:
-        raise k.GraphRejection("session_mode_unsupported")
+        raise GraphRejection("session_mode_unsupported")
     with _measure("graph_prepare", operation_count=None, target_count=len(graph.targets)) as m:
         prepared = _prepare(graph, workflow, limits, capabilities, request_budget, mode, partial_release)
         m["operation_count"] = len(prepared.names)
@@ -185,16 +207,16 @@ def _prepare(
     # A nested annotation keeps source text; releasing it as protected would drop that restriction. Any nested
     # release other than "protected" is refused, so a misspelled one cannot slip through.
     if workflow.release == "protected" and annotates(workflow):
-        raise k.GraphRejection("annotation_in_protected", workflow.name)
+        raise GraphRejection("annotation_in_protected", workflow.name)
     # A nested workflow's requirements are requirements of the invocation.
     workflow = replace(workflow, requires=tuple(dict.fromkeys(requirements(workflow))))
     # Counted from the declarations, so a Repair's bound is checked before it is expanded.
     if _size(workflow.steps) > limits.max_operations:
-        raise k.GraphRejection("over_limit", "max_operations")
+        raise GraphRejection("over_limit", "max_operations")
     ops = workflow.flatten()
     # A producer read selects an operation by its flattened name, so each name must be unique.
     if duplicates := [name for name, n in Counter(name for name, _ in ops).items() if n > 1]:
-        raise k.GraphRejection("duplicate_operation_name", ", ".join(duplicates))
+        raise GraphRejection("duplicate_operation_name", ", ".join(duplicates))
     # Lowering only builds the plan's items; it runs nothing and reads no callable.
     lowered = _Lowered()
     items = _lower(workflow.steps, "", lowered)
@@ -204,20 +226,20 @@ def _prepare(
     admitted |= lowered.bounds
     _admit(graph, ops, limits, admitted)
     if mode.stable_replacements and not any(DECISIONS in op.outputs.values() for _, op in ops):
-        raise k.GraphRejection("session_without_resolution")
+        raise GraphRejection("session_without_resolution")
     planned = _planned(ops, len(graph.targets))
     if request_budget is not None and (planned.value is None or planned.bound == "opaque"):
-        raise k.GraphRejection("hard_budget_without_visibility")  # never downgraded to soft
+        raise GraphRejection("hard_budget_without_visibility")  # never downgraded to soft
     if request_budget is not None and planned.value is not None and planned.value > request_budget:
-        raise k.GraphRejection("over_request_budget")
-    plan = k.compile_sequence(items, {**SEEDS, "context": _context_kind(graph)})
+        raise GraphRejection("over_request_budget")
+    plan = compile_sequence(items, {**SEEDS, "context": _context_kind(graph)})
     nodes = plan.nodes
     if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # flatten and lowering must agree
         raise RuntimeError("lowered nodes differ from the flattened workflow")
     finals = sorted(_versions(plan.exits["text"]))
     for i in finals:
         if i >= 0 and nodes[i].outputs["text"] != TEXT:
-            raise k.GraphRejection("final_text_not_text", nodes[i].name)
+            raise GraphRejection("final_text_not_text", nodes[i].name)
     final_text = max(finals) if finals[-1] >= 0 else None
     by_final = _covering(ops, plan, frozenset(finals))
     covering = frozenset().union(*by_final.values())
@@ -225,7 +247,7 @@ def _prepare(
     answered = [{c for i in by_final[f] for c in ops[i][1].checks} for f in finals]
     if unanswered := [c for c in workflow.requires if any(c not in a for a in answered)]:
         # Evidence on earlier text is a diagnostic; a requirement only it answers could never be met.
-        raise k.GraphRejection("required_check_not_final", ", ".join(unanswered))
+        raise GraphRejection("required_check_not_final", ", ".join(unanswered))
     if planned.value is not None and any(n.choices for n in nodes):  # every arm counted: a worst case
         planned = Count(planned.value, "upper")
     if planned.bound == "opaque":
@@ -262,9 +284,9 @@ class _Lowered:
     repairs: list[_RepairRecord] = field(default_factory=list)
     bounds: set[str] = field(default_factory=set)  # the names of the synthetic bound nodes
 
-    def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> k.Node:
+    def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> KNode:
         self.iterations.append(iteration)
-        return k.Node(name, op.inputs, op.outputs, op.fn, op.scope, **kw)
+        return KNode(name, op.inputs, op.outputs, op.fn, op.scope, **kw)
 
 
 def _size(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> int:
@@ -286,9 +308,9 @@ def _size(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> int:
 
 def _lower(
     steps: tuple[Operation | Workflow | Branch | Repair, ...], prefix: str, acc: _Lowered, iteration: int = 0
-) -> tuple[k.Node | k.Branch | k.Scope, ...]:
+) -> tuple[KNode | KBranch | KScope, ...]:
     """Kernel items in the order and with the names of ``Workflow.flatten``."""
-    out: list[k.Node | k.Branch | k.Scope] = []
+    out: list[KNode | KBranch | KScope] = []
     for step in steps:
         if isinstance(step, Workflow):
             out.extend(_lower(step.steps, f"{prefix}{step.name}/", acc, iteration))
@@ -297,7 +319,7 @@ def _lower(
             arms = tuple(
                 (key, _lower(arm.steps, f"{prefix}{step.name}/{key}/", acc, iteration)) for key, arm in _arms(step)
             )
-            out.append(k.Branch(select, arms, step.outputs))
+            out.append(KBranch(select, arms, step.outputs))
         elif isinstance(step, Repair):
             out.extend(_lower_repair(step, prefix, acc))
         else:
@@ -305,15 +327,15 @@ def _lower(
     return tuple(out)
 
 
-def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Branch | k.Scope]:
+def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[KNode | KBranch | KScope]:
     """One round per iteration; each round but the last ends in a branch on ``decide``: ``pass`` (empty) or
     ``repair`` (the next round). ``text`` and ``findings`` leave each branch, and the whole loop is one scope, so
     nothing else any round produces (round 0 included) is bound after it."""
     bounds: list[int] = []
 
-    def round_(i: int) -> list[k.Node | k.Branch | k.Scope]:
+    def round_(i: int) -> list[KNode | KBranch | KScope]:
         at = f"{prefix}{r.name}/{i}/"
-        items: list[k.Node | k.Branch | k.Scope] = []
+        items: list[KNode | KBranch | KScope] = []
         if i:
             bounds.append(len(acc.iterations))
             acc.bounds.add(f"{at}bound")
@@ -326,21 +348,21 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[k.Node | k.Bran
         if i < r.max_iterations:
             decide = acc.node(f"{at}{r.decide.name}", r.decide, i)
             arms = (("pass", ()), ("repair", tuple(round_(i + 1))))
-            items.append(k.Branch(decide, arms, ("text", r.findings)))
+            items.append(KBranch(decide, arms, ("text", r.findings)))
         return items
 
     start = len(acc.iterations)  # round 0's first node: dispatched only for a target that enters the loop
     items = round_(0)
     acc.repairs.append(_RepairRecord(f"{prefix}{r.name}", r.max_iterations, tuple(bounds), start))
-    return [k.Scope(tuple(items), ("text", r.findings))]
+    return [KScope(tuple(items), ("text", r.findings))]
 
 
-def _versions(source: k.Source | k.Choice, memo: dict[int, frozenset[int]] | None = None) -> frozenset[int]:
+def _versions(source: KSource | KChoice, memo: dict[int, frozenset[int]] | None = None) -> frozenset[int]:
     """The nodes a bound input can read on some path (-1: a seed).
 
-    Memoized by ``id`` of each ``Choice``: arms that all leave an output alone share one alternative, so sequential
-    branches form a DAG whose paths double per branch. Not by value: a ``Choice``'s own hash walks the same DAG."""
-    if not isinstance(source, k.Choice):
+    Memoized by ``id`` of each ``KChoice``: arms that all leave an output alone share one alternative, so sequential
+    branches form a DAG whose paths double per branch. Not by value: a ``KChoice``'s own hash walks the same DAG."""
+    if not isinstance(source, KChoice):
         return frozenset({-1 if source.node is None else source.node})
     memo = {} if memo is None else memo
     if id(source) not in memo:
@@ -348,7 +370,7 @@ def _versions(source: k.Source | k.Choice, memo: dict[int, frozenset[int]] | Non
     return memo[id(source)]
 
 
-def _covering(ops: _Flattened, plan: k.Plan, finals: frozenset[int]) -> dict[int, frozenset[int]]:
+def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[int]) -> dict[int, frozenset[int]]:
     """Per final candidate, the verifiers whose every declared subject derives from it, from declared inputs and
     outputs only.
 
@@ -361,10 +383,10 @@ def _covering(ops: _Flattened, plan: k.Plan, finals: frozenset[int]) -> dict[int
     """
     outputs: list[dict[str, frozenset[int]]] = []
     covering: dict[int, set[int]] = {f: set() for f in finals}
-    memo: dict[int, frozenset[int]] = {}  # by id of each Choice, as in ``_versions``
+    memo: dict[int, frozenset[int]] = {}  # by id of each KChoice, as in ``_versions``
 
-    def derived(source: k.Source | k.Choice) -> frozenset[int]:
-        if isinstance(source, k.Choice):
+    def derived(source: KSource | KChoice) -> frozenset[int]:
+        if isinstance(source, KChoice):
             if id(source) not in memo:
                 memo[id(source)] = frozenset().union(*(derived(alt) for _, _, alt in source.alternatives))
             return memo[id(source)]
@@ -379,14 +401,14 @@ def _covering(ops: _Flattened, plan: k.Plan, finals: frozenset[int]) -> dict[int
     for i, (name, op) in enumerate(ops):
         read = {input_name: derived(source) for input_name, source in plan.sources[i].items()}
         if op.subject and not op.is_verifier:
-            raise k.GraphRejection("verifier_subject_invalid", f"{name}: not a verifier")
+            raise GraphRejection("verifier_subject_invalid", f"{name}: not a verifier")
         if op.is_verifier and op.checks and not op.subject:
-            raise k.GraphRejection("verifier_subject_invalid", f"{name}: undeclared")
+            raise GraphRejection("verifier_subject_invalid", f"{name}: undeclared")
         for input_name in op.subject:
             if input_name not in read:
-                raise k.GraphRejection("verifier_subject_invalid", f"{name}.{input_name}: not an input")
+                raise GraphRejection("verifier_subject_invalid", f"{name}.{input_name}: not an input")
             if not read[input_name]:
-                raise k.GraphRejection("verifier_subject_invalid", f"{name}.{input_name}: about no candidate")
+                raise GraphRejection("verifier_subject_invalid", f"{name}.{input_name}: about no candidate")
         for f in finals:
             if op.subject and all(f in read[input_name] for input_name in op.subject):
                 covering[f].add(i)
@@ -404,26 +426,26 @@ def _seal(p: PreparedProtection) -> str:
 def _admit(graph: ProtectionGraph, ops: _Flattened, limits: Limits, admitted: frozenset[str]) -> None:
     """The limit and capability checks, run at preparation and again before execution."""
     if len(ops) > limits.max_operations:
-        raise k.GraphRejection("over_limit", "max_operations")
+        raise GraphRejection("over_limit", "max_operations")
     if len(graph.targets) > limits.max_targets:
-        raise k.GraphRejection("over_limit", "max_targets")
+        raise GraphRejection("over_limit", "max_targets")
     if len(graph.mentions) > limits.max_mentions:
-        raise k.GraphRejection("over_limit", "max_mentions")
+        raise GraphRejection("over_limit", "max_mentions")
     if limits.max_text_bytes is not None and any(utf8_size(d.text) > limits.max_text_bytes for d in graph.targets):
-        raise k.GraphRejection("over_byte_ceiling", "max_text_bytes")
+        raise GraphRejection("over_byte_ceiling", "max_text_bytes")
     static = [_static_text(i) for cs in graph.context for i in cs.items if not isinstance(i, ContextSource)]
     sources = [i for cs in graph.context for i in cs.items if isinstance(i, ContextSource)]
     if len(static) + sum(s.max_items for s in sources) > limits.max_context_items:
-        raise k.GraphRejection("over_limit", "max_context_items")
+        raise GraphRejection("over_limit", "max_context_items")
     if limits.max_context_bytes is not None and sum(map(utf8_size, static)) > limits.max_context_bytes:
-        raise k.GraphRejection("over_byte_ceiling", "max_context_bytes")
+        raise GraphRejection("over_byte_ceiling", "max_context_bytes")
     for src in sources:  # an unknown kind, or one without a measure under a byte ceiling, is unsupported
         ceiling = src.max_bytes is not None or limits.max_context_bytes is not None
-        if k.kind(src.kind).measure is None and ceiling:
-            raise k.GraphRejection("unsupported_context_kind", src.name)
+        if kind(src.kind).measure is None and ceiling:
+            raise GraphRejection("unsupported_context_kind", src.name)
     _context_kind(graph)
     if not ops or any(name not in admitted for name, _ in ops):
-        raise k.GraphRejection("capability_not_admitted")
+        raise GraphRejection("capability_not_admitted")
 
 
 def _context_kind(graph: ProtectionGraph) -> str:
@@ -437,7 +459,7 @@ def _context_kind(graph: ProtectionGraph) -> str:
     if len(kinds) > 1 or any(
         not isinstance(i, ContextSource) or i.kind == TEXT for cs in graph.context for i in cs.items
     ):
-        raise k.GraphRejection("unsupported_context_kind", "mixed")
+        raise GraphRejection("unsupported_context_kind", "mixed")
     return kinds.pop()
 
 
@@ -482,7 +504,8 @@ class Retrieval:
 
 @dataclass(frozen=True)
 class Attempt:
-    """One accounting entry per actual dispatch."""
+    """The public view of a kernel :class:`~anonymizer.engine.graph_core.kernel.KEntry`: one per actual dispatch, by
+    target and operation name rather than unit and node index."""
 
     target: Datum
     operation: str
@@ -599,7 +622,7 @@ class ProtectionResult:
     """Reconciled result of one invocation: per-target outcomes and the run state the accessors below read."""
 
     prepared: PreparedProtection = field(repr=False)
-    state: k.State = field(repr=False)
+    state: KState = field(repr=False)
     retrievals: tuple[Retrieval, ...]
     outcomes: tuple[TargetOutcome, ...]
     consistent: bool
@@ -643,11 +666,11 @@ class ProtectionResult:
         taken: dict[int, Datum] = {}
         for d in parts:
             if d not in source:
-                raise k.GraphRejection("not_in_source")
+                raise GraphRejection("not_in_source")
             if taken.setdefault(source[d], d) != d:  # equal datums are one part, whatever the object
-                raise k.GraphRejection("conflicting_position", str(source[d]))
+                raise GraphRejection("conflicting_position", str(source[d]))
         if missing := set(source.values()) - set(taken):
-            raise k.GraphRejection("missing_source_part", str(min(missing)))
+            raise GraphRejection("missing_source_part", str(min(missing)))
         return self.compose([taken[i] for i in sorted(taken)])
 
     def assemble_regions(self, source: str, regions: Sequence[tuple[int, int, Datum]]) -> str:
@@ -663,13 +686,13 @@ class ProtectionResult:
         regions = tuple(regions)  # read once: an iterator would be spent by the bounds check
         for start, end, _ in regions:
             if any(isinstance(b, bool) or not isinstance(b, SupportsIndex) for b in (start, end)):
-                raise k.GraphRejection("region_out_of_bounds", f"{start}:{end}")
+                raise GraphRejection("region_out_of_bounds", f"{start}:{end}")
         out, at = [], 0
         for start, end, d in sorted(regions, key=lambda r: (r[0], r[1])):
             if not 0 <= start <= end <= len(source):
-                raise k.GraphRejection("region_out_of_bounds", f"{start}:{end}")
+                raise GraphRejection("region_out_of_bounds", f"{start}:{end}")
             if start < at:
-                raise k.GraphRejection("overlapping_region", f"{start}:{end}")
+                raise GraphRejection("overlapping_region", f"{start}:{end}")
             out += [source[at:start], d]
             at = end
         return "".join(x if isinstance(x, str) else self._available(x) for x in [*out, source[at:]])
@@ -677,7 +700,7 @@ class ProtectionResult:
     def _available(self, target: Datum) -> str:
         o = self.outcome(target)
         if o.terminal != "success" or not o.available:
-            raise k.GraphRejection("unavailable_input", o.reason or o.terminal)
+            raise GraphRejection("unavailable_input", o.reason or o.terminal)
         return self._final(target)
 
     @property
@@ -689,7 +712,7 @@ class ProtectionResult:
         """The operation whose ``io`` output a later reader of ``io`` gets for ``target`` after the last
         operation, following the arms its branches selected; None for a seed value or an unselected path."""
         bound = self.prepared.plan.exits.get(io)
-        source = None if bound is None else k.resolve(self.state.rows[self._index(target)], bound)
+        source = None if bound is None else resolve(self.state.rows[self._index(target)], bound)
         return None if source is None or source.node is None else self.prepared.names[source.node]
 
     def selections(self, target: Datum) -> dict[str, str]:
@@ -727,10 +750,10 @@ class ProtectionResult:
         """
         ledger = []
         for d, row in zip(self.targets, self.state.rows):
-            failed = bool(row.closed) or k.Status.FAILED in row.status
-            stopped = k.Status.CANCELLED if self.state.cancelled and not failed else k.Status.BLOCKED
+            failed = bool(row.closed) or KStatus.FAILED in row.status
+            stopped = KStatus.CANCELLED if self.state.cancelled and not failed else KStatus.BLOCKED
             ledger += [
-                (d, name, (stopped if s == k.Status.PENDING else s).value, it)
+                (d, name, (stopped if s == KStatus.PENDING else s).value, it)
                 for name, s, it in zip(self.prepared.names, row.status, self.prepared._iterations)
             ]
         return tuple(ledger) if iterations else tuple(e[:3] for e in ledger)
@@ -824,7 +847,7 @@ class ProtectionResult:
 
     def _index(self, target: Datum) -> int:
         if target not in self._positions:
-            raise k.GraphRejection("unknown_reference", "target")
+            raise GraphRejection("unknown_reference", "target")
         return self._positions[target]
 
 
@@ -832,7 +855,7 @@ class ProtectionResult:
 
 
 def protect(
-    prepared: PreparedProtection, *, cancel: k.CancelToken | None = None, session: Session | None = None
+    prepared: PreparedProtection, *, cancel: CancelToken | None = None, session: Session | None = None
 ) -> ProtectionResult:
     """Execute synchronously on the calling thread in a copy of the calling context.
 
@@ -844,21 +867,21 @@ def protect(
     (``session_mismatch``) and no other execution may hold it (``session_busy``); both are checked before effects.
     """
     if not isinstance(prepared, PreparedProtection) or prepared.seal != _seal(prepared):
-        raise k.GraphRejection("not_prepared")
+        raise GraphRejection("not_prepared")
     _admit(prepared.graph, prepared.workflow.flatten(), prepared.limits, prepared.capabilities)
     if _session_mode(session) != prepared.session_mode:
-        raise k.GraphRejection("session_mismatch")
+        raise GraphRejection("session_mismatch")
     # Without a Session, a fresh private off/off one: nothing else can hold it, and it accepts nothing.
     session = Session() if session is None else session
     with session._hold(), _measure("graph_protect", **_counts(prepared)) as m:
-        result = k.run_in_frame(_protect, prepared, session, token=cancel)
+        result = run_in_frame(_protect, prepared, session, token=cancel)
         m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
     return result
 
 
 def _session_mode(session: Session | None) -> SessionMode:
     if session is not None and not isinstance(session, Session):
-        raise k.GraphRejection("not_a_session")
+        raise GraphRejection("not_a_session")
     return SessionMode() if session is None else session.mode
 
 
@@ -876,16 +899,16 @@ def _counts(p: PreparedProtection) -> dict[str, int]:
     return {"operation_count": len(p.names), "target_count": len(p.graph.targets)}
 
 
-_NOT_ENTERED = frozenset({k.Status.PENDING, k.Status.SKIPPED, k.Status.BLOCKED})
+_NOT_ENTERED = frozenset({KStatus.PENDING, KStatus.SKIPPED, KStatus.BLOCKED})
 
 
-def _reached(row: k.Row, bounds: tuple[int, ...]) -> int:
-    return max((i + 1 for i, b in enumerate(bounds) if row.status[b] == k.Status.SUCCEEDED), default=0)
+def _reached(row: KRow, bounds: tuple[int, ...]) -> int:
+    return max((i + 1 for i, b in enumerate(bounds) if row.status[b] == KStatus.SUCCEEDED), default=0)
 
 
-def _final_node(p: PreparedProtection, row: k.Row) -> int | None:
+def _final_node(p: PreparedProtection, row: KRow) -> int | None:
     """The node whose ``text`` is ``row``'s final candidate, -1 for the source text, None on an unselected path."""
-    source = k.resolve(row, p.plan.exits["text"])
+    source = resolve(row, p.plan.exits["text"])
     return None if source is None else -1 if source.node is None else source.node
 
 
@@ -893,13 +916,13 @@ _NO_CANDIDATE_SEEDS = frozenset({"context", "session", "identities", "record", "
 
 
 def _derives(
-    p: PreparedProtection, row: k.Row, source: k.Source | k.Choice, memo: dict[int, frozenset[int]]
+    p: PreparedProtection, row: KRow, source: KSource | KChoice, memo: dict[int, frozenset[int]]
 ) -> frozenset[int]:
     """The candidate versions ``source`` derives from on ``row``'s own path (the rule of ``_covering``).
 
     ``memo`` holds, per node already walked for ``row``, what its outputs derive from, so each node is walked once.
     """
-    found = k.resolve(row, source)
+    found = resolve(row, source)
     if found is None:
         return frozenset()
     if found.node is None:
@@ -915,7 +938,7 @@ def _derives(
 
 def _covers(
     p: PreparedProtection,
-    row: k.Row,
+    row: KRow,
     verifier: int,
     final: int,
     subject: tuple[str, ...],
@@ -930,7 +953,7 @@ def _covers(
 
 
 def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
-    token = k.current_token()
+    token = current_token()
     cancelled = (lambda: token.cancelled) if token is not None else (lambda: False)
     g = p.graph
     retrievals, bound = _bind(g, p.limits, cancelled)
@@ -970,18 +993,18 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
                 "assess": Assessor(d),
             }
         )
-    state = k.initial_state(p.plan, seeds)
+    state = initial_state(p.plan, seeds)
     for u in closed:
-        k.apply(state, k.Closed(u, "binding_failed"))
+        apply(state, KClosed(u, "binding_failed"))
     run = secrets.token_hex(8)
-    k.execute(_assessing(p, run), state, cancelled, _mention_review(p))
+    execute(_assessing(p, run), state, cancelled, _mention_review(p))
     with _measure("graph_reconcile", **_counts(p)) as m:
         result = _reconcile(p, state, tuple(retrievals), run)
         m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
     return replace(result, session_changes=_accept_decisions(p, state, result.consistent, session))
 
 
-def _assessing(p: PreparedProtection, run: str) -> k.Plan:
+def _assessing(p: PreparedProtection, run: str) -> KPlan:
     """The plan with each verifier handed the ``assess`` issued for this run and node, and its verdicts attributed.
 
     An issued ``Assessor`` carries a receipt ``(run, node, iteration)`` and a reference to its target, never the target's text.
@@ -995,7 +1018,7 @@ def _assessing(p: PreparedProtection, run: str) -> k.Plan:
             return replace(a, target=datums.get(a._assessor._target))
         return a
 
-    def issuing(node: k.Node, index: int) -> k.Node:
+    def issuing(node: KNode, index: int) -> KNode:
         phase = node.scope == "phase_scoped"
 
         def call(**inputs: Any) -> Any:
@@ -1027,7 +1050,7 @@ def _acceptance_order(graph: ProtectionGraph) -> range:
     return range(len(graph.targets))
 
 
-def _accept_decisions(p: PreparedProtection, state: k.State, consistent: bool, session: Session) -> SessionChanges:
+def _accept_decisions(p: PreparedProtection, state: KState, consistent: bool, session: Session) -> SessionChanges:
     """Accept the ``decisions`` outputs of every succeeded operation, whatever the release; a cancelled or
     inconsistent invocation accepts nothing. Order: target, then operation, then the emitted tuple.
 
@@ -1048,7 +1071,7 @@ def _accept_decisions(p: PreparedProtection, state: k.State, consistent: bool, s
     return session._accept(found)
 
 
-def _mention_review(p: PreparedProtection) -> k.Review:
+def _mention_review(p: PreparedProtection) -> KReview:
     """Check produced mentions at acceptance: each publication's are valid for their target, and the publication
     as a whole fits what remains of ``max_mentions`` after the declared and earlier accepted mentions."""
     room = p.limits.max_mentions - len(p.graph.mentions)
@@ -1086,7 +1109,7 @@ def _bind(g: ProtectionGraph, limits: Limits, cancelled: Any) -> tuple[list[Retr
             retrievals.append(Retrieval(src.name, "not_started", src.max_items, None, None))
             bound[src.name] = None
             continue
-        status, items, found = "ok", [], k.kind(src.kind)
+        status, items, found = "ok", [], kind(src.kind)
         try:
             items = list(islice(iter(src.provider()), src.max_items + 1))
         except Exception:
@@ -1121,7 +1144,7 @@ def _bind(g: ProtectionGraph, limits: Limits, cancelled: Any) -> tuple[list[Retr
 
 def _reconcile(
     p: PreparedProtection,
-    state: k.State,
+    state: KState,
     retrievals: tuple[Retrieval, ...],
     run: str,
 ) -> ProtectionResult:
@@ -1139,14 +1162,14 @@ def _reconcile(
     advice: list[tuple[Advisory, ...]] = []
     consistent = True
     verdicts: list[tuple[Terminal, Qualification, list[Reason]]] = []
-    failures: dict[int, k.Entry] = {}
+    failures: dict[int, KEntry] = {}
     for e in state.entries:
-        if e.status == k.Status.FAILED:
+        if e.status == KStatus.FAILED:
             failures.setdefault(e.unit, e)
     for u, d in enumerate(g.targets):
         row = state.rows[u]
-        status = k.unit_terminal(row, state.cancelled)
-        terminal: Terminal = "success" if status == k.Status.SUCCEEDED else cast(Terminal, status.value)
+        status = unit_terminal(row, state.cancelled)
+        terminal: Terminal = "success" if status == KStatus.SUCCEEDED else cast(Terminal, status.value)
         reasons: list[Reason] = []
         if terminal != "success":
             failed = failures.get(u)

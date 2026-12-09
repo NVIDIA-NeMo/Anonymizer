@@ -18,7 +18,7 @@ from anonymizer.engine.graph_core.authoring import (
     Operation,
     ProtectionGraph,
 )
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from tests.graph.helpers import run
 
 PERSONA = register_kind("sp28-persona", lambda v: isinstance(v, dict) and "role" in v, lambda v: len(repr(v)))

@@ -58,7 +58,8 @@ from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkfl
 from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _build_entities_by_value
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.graph_core.execution import Advisory, Reason, TargetOutcome
-from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
+from anonymizer.engine.graph_core.kernel import run_in_frame
+from anonymizer.engine.graph_core.public_kernel import CancelToken
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.model_loader import (
     load_default_model_providers,

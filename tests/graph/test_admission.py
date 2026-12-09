@@ -20,8 +20,8 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import prepare, protect
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
 from anonymizer.engine.graph_core.observe import report_requests
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from tests.graph.helpers import NAME, Recorder, graph, run
 
 METRICS = register_kind("sp19-metrics", lambda v: isinstance(v, dict))

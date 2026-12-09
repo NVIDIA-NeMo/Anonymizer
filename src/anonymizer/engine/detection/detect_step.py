@@ -42,7 +42,7 @@ from anonymizer.engine.graph_core.authoring import (
     Requests,
     mention_problem,
 )
-from anonymizer.engine.graph_core.kernel import register_kind
+from anonymizer.engine.graph_core.public_kernel import register_kind
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling

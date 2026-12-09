@@ -30,7 +30,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import Reason, prepare
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.interface.anonymizer import COVERAGE_METRICS, REWRITE_METRICS, _evaluate_on_graph, _Judge
 from tests.graph.helpers import graph, rejected, run

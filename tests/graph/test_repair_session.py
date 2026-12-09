@@ -9,7 +9,7 @@ from typing import Any
 
 from anonymizer.engine.graph_core.authoring import Branch, GraphScope, Operation, ProtectionGraph, Repair, Workflow
 from anonymizer.engine.graph_core.execution import prepare, protect
-from anonymizer.engine.graph_core.kernel import register_kind
+from anonymizer.engine.graph_core.public_kernel import register_kind
 from anonymizer.engine.graph_core.session import Decision, Session, SubjectKey
 
 SLOT = (SubjectKey("subject-alice"), "first_name", "alice")

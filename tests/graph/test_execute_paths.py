@@ -10,10 +10,21 @@ from typing import Any, Literal
 
 import pytest
 
-from anonymizer.engine.graph_core import kernel as k
 from anonymizer.engine.graph_core.authoring import Assessor, Branch, Operation, Workflow
 from anonymizer.engine.graph_core.execution import prepare, protect
-from anonymizer.engine.graph_core.kernel import CancelToken, run_in_frame
+from anonymizer.engine.graph_core.kernel import (
+    KBranch,
+    KNode,
+    KStatus,
+    compile_sequence,
+    execute,
+    initial_state,
+    ready,
+    run_in_frame,
+    step,
+    unit_terminal,
+)
+from anonymizer.engine.graph_core.public_kernel import CancelToken
 from tests.graph.helpers import NAME, Recorder, graph, rejected
 
 TEXT = "text"
@@ -34,7 +45,7 @@ def _branch(rec: Recorder, choose: Any = None, rewrite: tuple = ()) -> Branch:
 
 def _node(
     name: str, inputs: dict, outputs: dict, scope: Literal["target", "phase_scoped"] = "target", log: list | None = None
-) -> k.Node:
+) -> KNode:
 
     def call(**kw: Any) -> Any:
         if log is not None:
@@ -43,7 +54,7 @@ def _node(
             return [f"{name}" for _ in next(iter(kw.values()))]
         return f"{name}"
 
-    return k.Node(name, inputs, outputs, call, scope)
+    return KNode(name, inputs, outputs, call, scope)
 
 
 # ---------------------------------------------------------------- readiness
@@ -51,39 +62,39 @@ def _node(
 
 def test_target_advances_while_other_waits() -> None:
     """A legal schedule: A finishes its path while B's predecessor has not run."""
-    sel = k.Node("pick", {"text": TEXT}, {"arm": "arm"}, lambda text: "slow" if text == "b" else "fast")
+    sel = KNode("pick", {"text": TEXT}, {"arm": "arm"}, lambda text: "slow" if text == "b" else "fast")
     slow = _node("slow", {"text": TEXT}, {"text": TEXT})
     after = _node("after", {"text": TEXT}, {"text": TEXT})
-    plan = k.compile_sequence((k.Branch(sel, (("fast", ()), ("slow", (slow,))), ("text",)), after), {"text": TEXT})
-    state = k.initial_state(plan, [{"text": "a"}, {"text": "b"}])
+    plan = compile_sequence((KBranch(sel, (("fast", ()), ("slow", (slow,))), ("text",)), after), {"text": TEXT})
+    state = initial_state(plan, [{"text": "a"}, {"text": "b"}])
     never = lambda: False
-    assert k.step(plan, state, [(0, 0), (1, 0)], never)
-    assert (0, 2) in k.ready(plan, state)  # A may run "after"; B's "slow" has not run
-    assert (1, 2) not in k.ready(plan, state)
-    k.step(plan, state, [(0, 2)], never)
-    assert state.rows[0].status[2] == k.Status.SUCCEEDED
-    assert state.rows[1].status[1] == k.Status.PENDING
-    k.step(plan, state, [(1, 1)], never)
-    k.step(plan, state, [(1, 2)], never)
-    assert [k.unit_terminal(r, False) for r in state.rows] == [k.Status.SUCCEEDED] * 2
-    assert state.rows[0].status[1] == k.Status.SKIPPED
+    assert step(plan, state, [(0, 0), (1, 0)], never)
+    assert (0, 2) in ready(plan, state)  # A may run "after"; B's "slow" has not run
+    assert (1, 2) not in ready(plan, state)
+    step(plan, state, [(0, 2)], never)
+    assert state.rows[0].status[2] == KStatus.SUCCEEDED
+    assert state.rows[1].status[1] == KStatus.PENDING
+    step(plan, state, [(1, 1)], never)
+    step(plan, state, [(1, 2)], never)
+    assert [unit_terminal(r, False) for r in state.rows] == [KStatus.SUCCEEDED] * 2
+    assert state.rows[0].status[1] == KStatus.SKIPPED
 
 
 def test_shared_predecessor_gates_both() -> None:
     """A phase-scoped predecessor is one call over every target reaching it; neither dependent runs before it."""
     log: list[str] = []
-    sel = k.Node("pick", {"text": TEXT}, {"arm": "arm"}, lambda text: "x" if text == "a" else "y")
+    sel = KNode("pick", {"text": TEXT}, {"arm": "arm"}, lambda text: "x" if text == "a" else "y")
     x = _node("x", {"text": TEXT}, {"text": TEXT}, log=log)
     shared = _node("shared", {"text": TEXT}, {"text": TEXT}, "phase_scoped", log)
     dep = _node("dep", {"text": TEXT}, {"text": TEXT}, log=log)
-    plan = k.compile_sequence((k.Branch(sel, (("x", (x,)), ("y", ())), ("text",)), shared, dep), {"text": TEXT})
-    state = k.initial_state(plan, [{"text": "a"}, {"text": "b"}])
-    k.step(plan, state, [(0, 0), (1, 0)], lambda: False)
+    plan = compile_sequence((KBranch(sel, (("x", (x,)), ("y", ())), ("text",)), shared, dep), {"text": TEXT})
+    state = initial_state(plan, [{"text": "a"}, {"text": "b"}])
+    step(plan, state, [(0, 0), (1, 0)], lambda: False)
     # B is ready for "shared" but A still has "x" to run: the phase call is not offered yet.
-    assert all(n != 2 for _, n in k.ready(plan, state))
-    k.step(plan, state, [(0, 1)], lambda: False)
-    assert {(u, n) for u, n in k.ready(plan, state)} == {(0, 2), (1, 2)}
-    k.execute(plan, state, lambda: False)
+    assert all(n != 2 for _, n in ready(plan, state))
+    step(plan, state, [(0, 1)], lambda: False)
+    assert {(u, n) for u, n in ready(plan, state)} == {(0, 2), (1, 2)}
+    execute(plan, state, lambda: False)
     assert log == ["x", "shared", "dep", "dep"]
 
 
@@ -419,7 +430,7 @@ def test_a_failing_source_final_stays_unavailable(which: int) -> None:
 
 def test_prepare_is_linear_in_sequential_branches_that_leave_text_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     """Arms that all leave ``text`` alone share one alternative, so each branch doubles the paths to the source;
-    preparation walks each ``Choice`` once, not once per path."""
+    preparation walks each ``KChoice`` once, not once per path."""
     import time
 
     from anonymizer.engine.graph_core import execution as ex

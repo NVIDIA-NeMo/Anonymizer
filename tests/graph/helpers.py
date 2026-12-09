@@ -18,7 +18,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import prepare, protect
-from anonymizer.engine.graph_core.kernel import GraphRejection
+from anonymizer.engine.graph_core.public_kernel import GraphRejection
 
 NAME = "Alice"
 

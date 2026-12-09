@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-from anonymizer.engine.graph_core.kernel import GraphRejection, register_kind
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.folds import value_key as normalize  # the ``casefold-whitespace-v1`` normalization
 
 NORMALIZATIONS = frozenset({"casefold-whitespace-v1"})
