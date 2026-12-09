@@ -21,12 +21,14 @@ from anonymizer.engine.replace.route import _verify_no_original
 from anonymizer.engine.schemas import EntitySchema
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import (
+    FoldedValues,
     Leftover,
     Matcher,
     MatchMode,
     count_values,
     entity_spans,
     format_cause,
+    word_runs,
 )
 from anonymizer.engine.value_matching import (
     normalized as _normalized,
@@ -825,3 +827,62 @@ def test_leftover_key_type_has_a_public_name_and_is_documented() -> None:
         text = (docs / page).read_text(encoding="utf-8")
         listing = text[text.index("`result.leftovers(row)` returns") :][:1200]
         assert all(f"`{name}`" in listing for name in fields), page
+
+
+@pytest.mark.parametrize(
+    ("value", "runs"),
+    [
+        ("Patel", 1),
+        ("Ruiz-Castillo", 2),
+        ("O'Brien", 2),
+        ("J. Smith", 2),
+        ("jdoe_42", 2),
+        ("  Erin \n Quill ", 2),
+        ("José-María", 2),
+        ("山田太郎", 2),
+        ("太郎", 1),
+        ("สมชาย ใจดี", 2),
+        ("carol@example.com", 3),
+        ("", 0),
+    ],
+)
+def test_word_runs_counts_the_folded_words(value: str, runs: int) -> None:
+    assert word_runs(value) == runs
+
+
+_SET_VALUES = ["Erin Quill", "carol@example.com", "O'Brien", "W3916020", "山田太郎", "ID", "José Ruiz"]
+_SET_TEXTS = [
+    "Zed Erin Quill",
+    "zed erin  quill.",
+    "ErinQuill",
+    "Erin Quills",
+    "mail CAROL@Example.com now",
+    "carol@example.community",
+    "o'brien",
+    "OBrien",
+    "w3916020x",
+    "order W3916020",
+    "山田太郎さん",
+    "my ID",
+    "my id",
+    "Jose ruiz",
+    "Erin​Quill",
+    "Erin­Quill",
+    "",
+]
+
+
+@pytest.mark.parametrize("text", _SET_TEXTS)
+def test_folded_values_agree_with_the_folded_matcher(text: str) -> None:
+    folded = value_matching.matcher(MatchMode.FOLDED)
+    expected = any(found.source for found in folded.match(_SET_VALUES, text, "").values())
+    assert FoldedValues(_SET_VALUES).holds(text) is expected
+    for value in _SET_VALUES:
+        found = folded.match([value], text, "").get(folded.key(value))
+        single = found is not None and bool(found.source)
+        assert FoldedValues([value]).holds(text) is single
+
+
+def test_folded_values_holds_nothing_when_empty() -> None:
+    assert not FoldedValues([]).holds("anything")
+    assert not FoldedValues(["", " "])

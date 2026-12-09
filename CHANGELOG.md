@@ -435,6 +435,14 @@ missed-repeat spans) is unchanged.
 - What to do: nothing.
 - Changed in: #457.
 
+**Substitute does not give a record another record's full name or identifier.** A substitute that contains, as a whole
+word and ignoring case and accents, a value detected in another record of the same call is replaced by
+`[SUBSTITUTE_<LABEL>_<n>]` when that value is a name of two or more words (including a first and last name detected side
+by side) or an email address, phone number, ID, address or other direct identifier. A single-word first or last name
+from another record can still be used. v0.6.0 released such a substitute with every check passing.
+- What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
+- Changed in: this pull request.
+
 ### Rewrite
 
 **The review flag follows the final checks.** `needs_human_review` is set when a required check on the final text
