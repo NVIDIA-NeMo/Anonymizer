@@ -823,6 +823,10 @@ an `Error: ...` line. It ends the command with its traceback, as a wiring fault.
 - What to do: scripts that parse CLI errors should also expect a traceback for this error type.
 - Changed in: #319.
 
+**`NativeRuntimeSession` is renamed `NativeRuntime`.** `native_runtime()` yields a `NativeRuntime`, exported from `anonymizer`; its `endpoint` field and `create_anonymizer()` are unchanged. v0.6.0 exported it as `NativeRuntimeSession`, and that name is removed.
+- What to do: replace `NativeRuntimeSession` with `NativeRuntime` in imports and type annotations.
+- Changed in: #489.
+
 ### Internal changes
 
 These change no public name and no behaviour for supported input.

@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from anonymizer.interface.factory import (
         GlinerEndpoint,
         NativeGliner,
-        NativeRuntimeSession,
+        NativeRuntime,
         create_anonymizer,
         native_runtime,
     )
@@ -98,7 +98,7 @@ _EXPORTS = {
     "Anonymizer": "anonymizer.interface.anonymizer",
     "GlinerEndpoint": "anonymizer.interface.factory",
     "NativeGliner": "anonymizer.interface.factory",
-    "NativeRuntimeSession": "anonymizer.interface.factory",
+    "NativeRuntime": "anonymizer.interface.factory",
     "create_anonymizer": "anonymizer.interface.factory",
     "native_runtime": "anonymizer.interface.factory",
 }
@@ -145,7 +145,7 @@ __all__ = [
     "MatchKey",
     "ModelProvider",
     "NativeGliner",
-    "NativeRuntimeSession",
+    "NativeRuntime",
     "PrivacyGoal",
     "Redact",
     "RegexCandidate",

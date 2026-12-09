@@ -38,30 +38,30 @@ DtypeRequest = Literal["auto", "float32", "bfloat16"]
 AttentionRequest = Literal["auto", "standard", "disentangled_flash"]
 
 
-class Span(NamedTuple):
+class WireSpan(NamedTuple):
     """A half-open character range ``[start, end)``."""
 
     start: int
     end: int
 
-    def shifted(self, offset: int) -> Span:
-        return Span(self.start + offset, self.end + offset)
+    def shifted(self, offset: int) -> WireSpan:
+        return WireSpan(self.start + offset, self.end + offset)
 
-    def strictly_contains(self, other: Span) -> bool:
+    def strictly_contains(self, other: WireSpan) -> bool:
         """Whether ``other`` lies inside this span and is not the same span."""
         return self.start <= other.start and other.end <= self.end and self != other
 
 
 @dataclass(frozen=True, slots=True)
-class DetectedEntity:
+class GlinerEntity:
     """One detected entity with source-text coordinates."""
 
-    span: Span
+    span: WireSpan
     label: Label
     text: str
     score: float
 
-    def shifted(self, offset: int) -> DetectedEntity:
+    def shifted(self, offset: int) -> GlinerEntity:
         return replace(self, span=self.span.shifted(offset))
 
     @property
@@ -119,7 +119,7 @@ class WireEntity(BaseModel):
     score: float
 
     @classmethod
-    def from_entity(cls, entity: DetectedEntity) -> WireEntity:
+    def from_entity(cls, entity: GlinerEntity) -> WireEntity:
         return cls(
             text=entity.text, label=entity.label, start=entity.span.start, end=entity.span.end, score=entity.score
         )
@@ -131,7 +131,7 @@ class DetectionContent(BaseModel):
     entities: list[WireEntity]
 
     @classmethod
-    def from_entities(cls, entities: Sequence[DetectedEntity]) -> DetectionContent:
+    def from_entities(cls, entities: Sequence[GlinerEntity]) -> DetectionContent:
         return cls(entities=[WireEntity.from_entity(entity) for entity in entities])
 
 
