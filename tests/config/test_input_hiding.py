@@ -140,6 +140,28 @@ def _chain(exc: BaseException) -> list[BaseException]:
     return out
 
 
+def _ctx_error_texts(exc: ValidationError, named: bool = False) -> list[str]:
+    """The text an error's ``ctx`` exceptions still hold: their attributes, cause, context and traceback locals. For
+    a NAMED field the exception's own message is left out, as in the error's message."""
+    texts: list[str] = []
+    for item in exc.errors():
+        error = (item.get("ctx") or {}).get("error")
+        seen: list[BaseException] = []
+        while isinstance(error, BaseException) and error not in seen:
+            seen.append(error)
+            if not (named and len(seen) == 1):
+                texts += [repr(error), repr(vars(error)) if hasattr(error, "__dict__") else ""]
+                texts += [repr(getattr(error, name, None)) for name in ("doc", "pattern", "msg")]
+            tb = error.__traceback__
+            while tb is not None:
+                texts.append(repr(tb.tb_frame.f_locals))
+                tb = tb.tb_next
+            error = error.__cause__ or error.__context__
+        if len(seen) > 1 or (seen and seen[0].__traceback__ is not None):
+            texts.append(S)  # a chain or a traceback is itself a leak path
+    return texts
+
+
 def _leaks(exc: BaseException, named: bool) -> list[str]:
     """The surfaces of ``exc`` that hold the marker; for a NAMED field, its messages are left out first."""
     hits = ["chain"] if len(_chain(exc)) > 1 else []
@@ -147,6 +169,8 @@ def _leaks(exc: BaseException, named: bool) -> list[str]:
     if isinstance(exc, ValidationError):
         if any(item["input"] is not None for item in exc.errors()):
             hits.append("input")
+        if any(S.casefold() in text.casefold() for text in _ctx_error_texts(exc, named)):
+            hits.append("ctx error")
         keep = (lambda item: {k: v for k, v in item.items() if k not in ("msg", "ctx")}) if named else dict
         texts["errors"] = repr([keep(item) for item in exc.errors()])
         texts["json"] = json.dumps([keep(item) for item in json.loads(exc.json())])
@@ -222,3 +246,64 @@ def test_documented_limits() -> None:
     assert S in raised.value.json()
     # model_copy(update=...) does not validate, so it raises nothing.
     assert Redact().model_copy(update={"format_template": S}).format_template == S
+
+
+def test_union_members_keep_their_class_names_in_the_location() -> None:
+    with pytest.raises(ValidationError) as raised:
+        Detect(regex_rules=[{"label": "l", "pattern": "("}])
+    assert [item["loc"] for item in raised.value.errors()] == [
+        ("regex_rules", 0, "BuiltinRegex", "label"),
+        ("regex_rules", 0, "BuiltinRegex", "pattern"),
+        ("regex_rules", 0, "RegexRule", "pattern"),
+    ]
+
+
+def test_location_keeps_list_positions() -> None:
+    with pytest.raises(ValidationError) as raised:
+        TextRecordsInput(records=[{"id": "1", "text": "t"}, {"id": "2", "text": [S]}])
+    assert [item["loc"] for item in raised.value.errors()] == [("records", 1, "text")]
+
+
+@pytest.mark.parametrize(
+    ("cls", "field", "value"),
+    [
+        (Detect, "regex_rules", '[{"label": "' + S),
+        (Detect, "entity_label_examples", '{"a": "' + S),
+        (RegexRule, "pattern", "(" + S),
+        (Redact, "format_template", "{label:" + S + "}"),
+    ],
+)
+def test_message_exceptions_hold_no_value(cls: type[BaseModel], field: str, value: str) -> None:
+    data = {**BASES[cls], field: value}
+    with pytest.raises(ValidationError) as raised:
+        cls(**data)
+    assert not any(S in text for text in _ctx_error_texts(raised.value))
+
+
+def test_redact_template_message_names_no_template_text() -> None:
+    with pytest.raises(ValidationError) as raised:
+        Redact(format_template="{label:" + S + "}")
+    assert S not in raised.value.errors()[0]["msg"]
+
+
+def test_error_type_pydantic_cannot_rebuild_keeps_its_message() -> None:
+    from pydantic_core import PydanticCustomError
+
+    from anonymizer.config.base import without_inputs
+
+    original = ValidationError.from_exception_data(
+        "M", [{"type": PydanticCustomError("zqx_custom", "use {braces} here"), "loc": ("f",), "input": S}]
+    )
+    rebuilt = without_inputs(original).errors()[0]
+    assert (rebuilt["type"], rebuilt["msg"], rebuilt["input"]) == ("zqx_custom", "use {braces} here", None)
+
+
+def test_model_construct_does_not_validate() -> None:
+    # The documented limit: model_construct skips validation, so it raises nothing.
+    assert Redact.model_construct(format_template=S).format_template == S
+
+
+def test_endpoint_repr_hides_the_url() -> None:
+    endpoint = GlinerEndpoint(url="https://user:" + S + "@host/v1", model="m", api_key_env=None)
+    assert S not in repr(endpoint)
+    assert S not in str(endpoint)

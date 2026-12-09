@@ -128,6 +128,15 @@ def _assert_exception_clean(exc: BaseException, sentinels: tuple[str, ...] = SEN
         texts += [str(current), repr(current)]
         if isinstance(current, ValidationError):
             texts += [repr(current.errors()), current.json(), repr(pickle.loads(pickle.dumps(current)).errors())]
+            for item in current.errors():  # a validator's exception, with its own chain and traceback locals
+                error = (item.get("ctx") or {}).get("error")
+                if isinstance(error, BaseException) and error not in seen:
+                    seen.append(error)
+                    tb = error.__traceback__
+                    while tb is not None:
+                        texts.append(repr(tb.tb_frame.f_locals))
+                        tb = tb.tb_next
+                    texts += [repr(vars(error)), repr(error.__cause__), repr(error.__context__)]
         current = current.__cause__ or current.__context__
     leaking = [t[:200] for t in texts if _leaks(t, sentinels)]
     assert not leaking, f"sentinel in {type(exc).__name__} text: {leaking}"

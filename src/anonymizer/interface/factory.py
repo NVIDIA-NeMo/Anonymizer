@@ -57,7 +57,7 @@ class GlinerEndpoint(HiddenInputModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    url: str = Field(min_length=1)
+    url: str = Field(min_length=1, repr=False)  # may hold credentials
     model: str = Field(min_length=1)
     api_key_env: str | None = Field(min_length=1)
 

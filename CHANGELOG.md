@@ -943,7 +943,8 @@ input, whether raised on construction, `model_validate`, `model_validate_json`, 
 to a frozen field, or validation as a field of another model. Its `input` is None in `errors()` and `json()`, and its
 text, `repr`, `args` and pickled form hold none of the values given. Before, `str()` hid the input but `errors()`,
 `json()` and a pickled error kept it, and assigning a frozen field kept the assigned value, a Hash key included;
-`NativeGliner` and `GlinerEndpoint` printed the input in `str()` too, and an endpoint URL can hold credentials. The
+`NativeGliner` and `GlinerEndpoint` printed the input in `str()` too, and an endpoint URL can hold credentials, so
+`GlinerEndpoint`'s `repr` and `str` no longer show its `url`. The
 error still names fields, list positions and mapping keys, an unknown field's name among them; a message may name an
 entity label, a template placeholder, or the input path or URL scheme. A Redact template that does not render no
 longer quotes the template in its message. JSON that does not parse is covered for these classes' own

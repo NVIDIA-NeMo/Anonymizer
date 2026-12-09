@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, LiteralString, cast
+from typing import TYPE_CHECKING, Any, LiteralString, Self, cast
 
 from pydantic import BaseModel, ConfigDict, GetCoreSchemaHandler, ValidationError
 from pydantic_core import CoreSchema, PydanticCustomError, core_schema
@@ -12,22 +12,37 @@ from pydantic_core import CoreSchema, PydanticCustomError, core_schema
 _INPUT_CONTEXT = {"union_tag_invalid": ("tag",)}
 
 
+def _bare(error: BaseException) -> BaseException:
+    """A copy of a validator's exception with its message only: no cause, context or traceback, whose frames and
+    chained exceptions can hold the value it was checking."""
+    try:
+        bare = type(error)(str(error))
+    except Exception:  # a type that cannot be built from its message alone
+        bare = ValueError(str(error))
+    bare.__suppress_context__ = True
+    return bare
+
+
 def without_inputs(exc: ValidationError) -> ValidationError:
-    """``exc`` rebuilt with no input: each error keeps its type, location and message, its input is None, and a
-    context entry that holds the input is replaced."""
+    """``exc`` rebuilt with no input: each error keeps its type, location and message, its input is None, a context
+    entry that repeats the input is replaced, a validator's exception keeps only its message, and a union member
+    keeps its class name in the location."""
     lines: list[Any] = []
     for item in exc.errors(include_url=False):
         ctx = dict(item.get("ctx") or {})
         for key in _INPUT_CONTEXT.get(item["type"], ()):
             ctx[key] = "…"
-        line: Any = {"type": item["type"], "loc": item["loc"], "input": None}
+        if isinstance(ctx.get("error"), BaseException):
+            ctx["error"] = _bare(ctx["error"])
+        loc = tuple(_MEMBER_LABELS.get(part, part) if isinstance(part, str) else part for part in item["loc"])
+        line: Any = {"type": item["type"], "loc": loc, "input": None}
         if ctx:
             line["ctx"] = ctx
         try:
             ValidationError.from_exception_data(exc.title, [line])
-        except (KeyError, TypeError, ValueError):  # a custom error type pydantic cannot rebuild by name
-            template = item["msg"].replace("{", "{{").replace("}", "}}")
-            line["type"] = PydanticCustomError(cast("LiteralString", item["type"]), cast("LiteralString", template))
+        except (KeyError, TypeError, ValueError):  # an error type pydantic cannot rebuild by name
+            # Without a context, pydantic prints the template as it is, so the message needs no escaping.
+            line["type"] = PydanticCustomError(cast("LiteralString", item["type"]), cast("LiteralString", item["msg"]))
             line.pop("ctx", None)
         lines.append(line)
     return ValidationError.from_exception_data(exc.title, lines, hide_input=True)
@@ -40,6 +55,17 @@ def _hide_inputs(data: Any, handler: Any) -> Any:
     except ValidationError as exc:
         problem = without_inputs(exc)
     raise problem  # outside the except, so it has no __context__
+
+
+# A union names each member by its outermost validator. The wrapper's label, mapped to the label the member had
+# without it: its class name, or the name of its outermost model validator.
+_MEMBER_LABELS: dict[str, str] = {}
+
+
+def _member_label(cls: type, schema: Any) -> str:
+    if schema.get("type") == "function-after":
+        return f"function-after[{schema['function']['function'].__name__}()]"
+    return cls.__name__
 
 
 class HiddenInputModel(BaseModel):
@@ -66,10 +92,17 @@ class HiddenInputModel(BaseModel):
         schema = handler(source)
         # The model's ref moves to the wrapper, so other schemas still refer to it by name ($defs in JSON schema).
         ref = cast("dict[str, Any]", schema).pop("ref", None)
-        return core_schema.no_info_wrap_validator_function(_hide_inputs, schema, ref=ref)
+
+        def hide_inputs(data: Any, handler: Any) -> Any:
+            return _hide_inputs(data, handler)
+
+        # A name of its own, so the wrapper's union label maps back to the one the class had without it.
+        hide_inputs.__name__ = f"hide_inputs_{cls.__module__}.{cls.__qualname__}"
+        _MEMBER_LABELS[f"function-wrap[{hide_inputs.__name__}()]"] = _member_label(cls, schema)
+        return core_schema.no_info_wrap_validator_function(hide_inputs, schema, ref=ref)
 
     @classmethod
-    def model_validate_json(cls, json_data: Any, **kwargs: Any) -> Any:
+    def model_validate_json(cls, json_data: Any, **kwargs: Any) -> Self:
         # JSON that does not parse fails before any validator runs, with the whole text as its input.
         problem = None
         try:
