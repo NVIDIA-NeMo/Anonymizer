@@ -60,7 +60,8 @@ def _cover_labels(originals: list[_Part]) -> dict[tuple[int, int], str]:
     order = sorted(range(len(originals)), key=lambda k: originals[k][0])
     for n, i in enumerate(order):
         a_start, a_end, _ = originals[i]
-        for j in order[n + 1 :]:
+        for m in range(n + 1, len(order)):
+            j = order[m]
             b_start, b_end, _ = originals[j]
             if b_start >= a_end:
                 break
