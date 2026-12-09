@@ -46,6 +46,7 @@ from anonymizer.engine.graph_core.execution import PreparedProtection, Protectio
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd import backend
 from anonymizer.engine.ndd.adapter import FailedRecord, WorkflowRunResult
+from anonymizer.engine.protection_policy import Finding
 from anonymizer.engine.replace import route
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult, LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
@@ -972,6 +973,10 @@ def test_leftovers_explain_a_substitute_that_brings_a_value_back(tmp_path: Path)
 
     (advisory,) = _added(result.outcome(0))
     assert (advisory.check, advisory.status, advisory.cause) == ("no_detected_value_added", "failed", "e1:N1,D1,O1")
+    assert result.findings(0) == (Finding.DETECTED_VALUE_IN_OUTPUT,)
+    assert result.findings(0)[0].level == "review"
+    assert result.dataframe["review_findings"].tolist() == [["detected_value_in_output"]]
+    assert result.outcome(0).qualification == "met"
     _agrees(result, 0, advisory.cause)
     jose = result.leftovers(0)[1]
     assert (jose.value, jose.label, jose.span, jose.undetected_spans, jose.output_spans) == (

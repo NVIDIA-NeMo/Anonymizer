@@ -435,6 +435,15 @@ missed-repeat spans) is unchanged.
 - What to do: nothing.
 - Changed in: #457.
 
+**Replace rows report what their advisories found.** The Replace `dataframe` and `trace_dataframe` gain a column,
+`review_findings`: a list of finding names per row, empty when none. `detected_value_in_output` is a failed
+`no_detected_value_added` (level `review`), `variant_kept` a failed `undetected_value_kept` (level `note`, intended
+behaviour), and `could_not_assess` either check's `could_not_assess` (level `review`; not the row's qualification). Parquet keeps the list; CSV writes the names joined by `;`. A
+result from a custom `replace_runner` has no such column. Qualification, release and advisories are unchanged.
+- What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
+  names as `Finding` members.
+- Changed in: this pull request.
+
 ### Rewrite
 
 **The review flag follows the final checks.** `needs_human_review` is set when a required check on the final text
@@ -868,6 +877,8 @@ These are additions and break nothing.
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
+- `result.findings(row)` on `run()` and `preview()` results, and `Finding`, the `StrEnum` it returns, exported from
+  `anonymizer`. Each member has a `level`, `"review"` or `"note"` (this pull request).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
 - `Leftover`, the type `result.leftovers(row)` returns, and `MatchKey`, the type of its new `key` field, both exported
   from `anonymizer`. `key` is the value's identity under the match mode that produced the `Leftover`, and values with

@@ -2081,6 +2081,24 @@ def test_evaluate_keeps_partial_result_from_custom_runner(tmp_path: Path, mode: 
     assert [(r.step, r.reason) for r in evaluated.failed_records] == [("judge", "dropped")]
 
 
+def test_a_custom_runner_result_has_no_findings_as_it_has_no_outcomes(tmp_path: Path) -> None:
+    """Like ``outcome(row)``, ``findings(row)`` raises on a result without outcomes, and the frame has no
+    ``review_findings`` column rather than an empty list that would read as clean."""
+
+    class _OverridingRunner(ReplacementWorkflow):  # overriding run() makes a result without outcomes
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
+            return super().run(dataframe, **kwargs)
+
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = _OverridingRunner()
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+
+    assert len(run_result.dataframe) == 2
+    assert "review_findings" not in run_result.dataframe.columns
+    with pytest.raises(IndexError, match="no protection outcomes"):
+        run_result.findings(0)
+
+
 @pytest.mark.parametrize("mode", list(_MODES))
 def test_evaluate_outcome_describes_the_surviving_row(tmp_path: Path, mode: str) -> None:
     anonymizer, _, data = _two_row_anonymizer(tmp_path, keep=1, record_ids=True)

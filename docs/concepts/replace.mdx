@@ -50,6 +50,11 @@ placeholder. With the default `"record"`, different entities of a record can
 still share an ordinary model-generated substitute; with `"session"`, they never
 do, and placeholders are numbered across the Session.
 
+Redact, Hash, Substitute and Annotate results have a `review_findings` column in `dataframe` and `trace_dataframe`:
+a list of the names of what the row's advisory checks found (see [Findings](#findings)), empty when they found
+nothing. A Parquet file keeps the list; a CSV file writes the names joined by `;`, and an empty cell for none. A
+result from a custom `replace_runner`, which carries no outcomes, has no such column.
+
 Substitute results have a `placeholder_in_text` column. It is `True` when a row's replaced text keeps one of the
 `[SUBSTITUTE_<LABEL>_<n>]` placeholders of that row's own replacement map, so the row needs a reader. It is not a
 failure: the row is released and its outcome stays `met`. Redact, Hash and Annotate results have no such column.
@@ -318,3 +323,17 @@ not flagged.
 when the name "Will" was detected, passes it when the source already held it outside the detected spans, and a
 replacement that equals or contains another detected value is reported. Like every advisory, it never changes the row's
 qualification or release.
+
+### Findings
+
+`result.findings(row)` names what the advisories of a row found, as `Finding` members (exported from `anonymizer`),
+each once and in this order. The Replace frame's `review_findings` column holds the same names. A finding never changes
+the row's qualification or release.
+
+| Finding | Advisory | `level` | Meaning |
+| --- | --- | --- | --- |
+| `detected_value_in_output` | `no_detected_value_added` is `failed` | `review` | The replaced text holds a detected value; read the row. |
+| `variant_kept` | `undetected_value_kept` is `failed` | `note` | A variant of a detected value outside the spans is kept, as intended. |
+| `could_not_assess` | either is `could_not_assess` | `review` | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
+
+`findings(row)` raises `IndexError` where `outcome(row)` does.

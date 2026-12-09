@@ -63,6 +63,7 @@ from anonymizer.engine.constants import (
     COL_RELATIONAL_CONSISTENCY_INVALID_RELATIONS,
     COL_RELATIONAL_CONSISTENCY_VALID,
     COL_REPLACED_TEXT,
+    COL_REVIEW_FINDINGS,
     COL_REWRITTEN_TEXT,
     COL_TAGGED_TEXT,
     COL_TEXT,
@@ -111,7 +112,7 @@ from anonymizer.engine.ndd.model_loader import (
     validate_model_alias_references,
     validate_model_configs_reference_providers,
 )
-from anonymizer.engine.protection_policy import FailureReason, FailureStep
+from anonymizer.engine.protection_policy import FailureReason, FailureStep, findings_of
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.resolved_input import ResolvedInput
@@ -963,6 +964,12 @@ class Anonymizer:
             getattr(output, "_outcomes", None),  # absent on results pickled before outcomes were kept
             getattr(output, "_outcome_ids", None),
         )
+        # A result the run gave no outcomes (a custom runner's) gets no findings column from its judges alone.
+        renamed_trace = _with_review_findings(
+            renamed_trace,
+            resolved_text_column=text_column,
+            outcomes=outcomes if getattr(output, "_outcomes", None) is not None else None,
+        )
         result = AnonymizerResult(
             dataframe=_build_user_dataframe(
                 renamed_trace,
@@ -1257,6 +1264,7 @@ class Anonymizer:
         renamed_trace = to_output_shape(
             _rename_output_columns(_with_input_index(final_df, input_df), resolved_text_column=text_col)
         )
+        renamed_trace = _with_review_findings(renamed_trace, resolved_text_column=text_col, outcomes=outcomes)
         logger.info("🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures))
         record_record_metrics(
             final_df,
@@ -1555,6 +1563,7 @@ def _build_user_dataframe(
 
     Replace:     {text_col}, {text_col}_replaced, {text_col}_with_spans, final_entities,
                  placeholder_in_text (Substitute only),
+                 review_findings (Replace traces with outcomes; see ``_with_review_findings``),
                  entity_coverage, missed_entities (always after evaluate()),
                  detection_valid, detection_invalid_entities (only when compute_detection_validity=True)
     Rewrite:     {text_col}, {text_col}_rewritten, utility_score, leakage_mass, weighted_leakage_rate,
@@ -1586,6 +1595,7 @@ def _build_user_dataframe(
             f"{text_col}_with_spans",
             COL_FINAL_ENTITIES,
             COL_PLACEHOLDER_IN_TEXT,  # Substitute only
+            COL_REVIEW_FINDINGS,  # only with outcomes
             COL_ENTITY_COVERAGE,
             COL_MISSED_ENTITIES,
             COL_TYPE_FIDELITY_VALID,
@@ -1607,6 +1617,22 @@ def _build_user_dataframe(
     if id_column is not None:
         allowed.add(id_column)
     return t[[col for col in t.columns if col in allowed]].copy()
+
+
+def _with_review_findings(
+    trace: pd.DataFrame, *, resolved_text_column: str, outcomes: tuple[TargetOutcome, ...] | None
+) -> pd.DataFrame:
+    """A Replace trace with ``review_findings`` set last from ``outcomes``, one per row by position: the names of each
+    row's findings, empty when none. A Rewrite or Detect-only trace, or one without outcomes (a custom runner's), is
+    returned without the column."""
+    trace = trace.drop(columns=[COL_REVIEW_FINDINGS], errors="ignore")
+    replace = f"{resolved_text_column}_replaced" in trace.columns and f"{resolved_text_column}_rewritten" not in trace
+    if outcomes is None or not replace:
+        return trace
+    if len(outcomes) != len(trace):
+        raise ValueError(f"{len(outcomes)} outcomes for {len(trace)} rows.")
+    names = [[str(f) for f in findings_of((a.check, a.status) for a in o.advisories)] for o in outcomes]
+    return trace.assign(**{COL_REVIEW_FINDINGS: names})
 
 
 # ----------------------------------------------------------------- telemetry helpers

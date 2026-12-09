@@ -22,6 +22,7 @@ from data_designer.engine.models.clients.types import AssistantMessage, ChatComp
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.replace_strategies import Redact, Substitute
 from anonymizer.engine.detection.repeat_spans import repeat_spans
+from anonymizer.engine.protection_policy import Finding
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
 from anonymizer.engine.value_matching import normalized
 from anonymizer.interface.anonymizer import Anonymizer
@@ -179,6 +180,8 @@ def test_exact_repeats_pass_the_undetected_value_kept_advisory(tmp_path: Path, s
 
     assert "Alice" not in result.dataframe["text_replaced"].iloc[0]
     assert _advisories(result) == {"no_detected_value_added": "passed", "undetected_value_kept": "passed"}
+    assert result.findings(0) == ()
+    assert result.dataframe["review_findings"].tolist() == [[]]
 
 
 @pytest.mark.parametrize("strategy", ["redact", "substitute"])
@@ -191,6 +194,9 @@ def test_a_case_variant_is_kept_and_raises_the_advisory(tmp_path: Path, strategy
     assert "Alice" not in replaced
     assert result.outcome(0).qualification == "met"
     assert _advisories(result) == {"no_detected_value_added": "passed", "undetected_value_kept": "failed"}
+    assert result.findings(0) == (Finding.VARIANT_KEPT,)
+    assert result.findings(0)[0].level == "note"
+    assert result.dataframe["review_findings"].tolist() == [["variant_kept"]]
     [leftover] = result.leftovers(0)
     assert (leftover.value, leftover.in_source, leftover.detected, leftover.in_output) == ("Alice", 2, 1, 1)
     assert leftover.undetected_kept
