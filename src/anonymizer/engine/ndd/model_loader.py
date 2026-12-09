@@ -439,9 +439,14 @@ def _scalar_texts(given: object) -> set[str]:
     """Every scalar value in ``given`` as a message could print it, folded with ``value_key``: a string as written, a
     number in Python's spelling (a whole float also as an int), a bool as true or false. Mapping keys are names."""
     texts: set[str] = set()
+    seen: set[int] = set()  # containers already walked: a YAML alias can make one contain itself
     stack = [given]
     while stack:
         item = stack.pop()
+        if isinstance(item, (Mapping, list, tuple)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
         if isinstance(item, Mapping):
             stack.extend(item.values())
         elif isinstance(item, (list, tuple)):

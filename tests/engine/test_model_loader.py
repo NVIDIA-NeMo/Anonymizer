@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
+
 import pytest
 from data_designer.config.models import ModelConfig, ModelProvider
 from pydantic import ValidationError
@@ -25,6 +28,7 @@ from anonymizer.engine.ndd.model_loader import (
     load_workflow_config,
     load_workflow_selections,
     parse_model_configs,
+    parse_model_providers,
     validate_model_alias_references,
     validate_model_configs_reference_providers,
 )
@@ -844,3 +848,37 @@ def test_a_value_in_another_entry_also_hides_the_message() -> None:
     )
     with pytest.raises(ValueError, match=r"^Invalid model config: inference_parameters: value_error$"):
         parse_model_configs(raw)
+
+
+@pytest.mark.parametrize("loop", ["&loop [zqxLOOP, *loop]", "&loop {k: zqxLOOP, again: *loop}"])
+@pytest.mark.parametrize(
+    ("parse", "raw", "prefix"),
+    [
+        (parse_model_configs, _ENTRY.format(alias="a") + "    api_key: {loop}\n", "Invalid model config: "),
+        (
+            parse_model_providers,
+            "providers:\n  - name: p\n    endpoint: http://x\n    api_key: {loop}\n",
+            "Invalid model provider: ",
+        ),
+    ],
+)
+def test_a_value_that_contains_itself_ends_with_the_usual_error(
+    parse: Callable[[str], object], raw: str, prefix: str, loop: str
+) -> None:
+    # A YAML alias can make a list or mapping contain itself; the walk over the given values must still end.
+    outcome: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            parse(raw.format(loop=loop))
+        except BaseException as exc:  # handed to the test thread
+            outcome.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive(), "parsing did not end"
+    assert len(outcome) == 1 and isinstance(outcome[0], ValueError)
+    message = str(outcome[0])
+    assert message.startswith(prefix)
+    assert "zqxloop" not in message.lower()
