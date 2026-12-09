@@ -55,7 +55,7 @@ PUBLIC_NAMES = {
     "MatchKey",
     "ModelProvider",
     "NativeGliner",
-    "NativeRuntimeSession",
+    "NativeRuntime",
     "PrivacyGoal",
     "Redact",
     "RegexCandidate",

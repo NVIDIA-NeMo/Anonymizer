@@ -140,7 +140,7 @@ def _create_endpoint_anonymizer(
 
 
 @dataclass(frozen=True, slots=True)
-class NativeRuntimeSession:
+class NativeRuntime:
     """A native endpoint and client factory valid for its enclosing context."""
 
     endpoint: GlinerEndpoint
@@ -153,7 +153,7 @@ class NativeRuntimeSession:
         artifact_path: str | Path | None = None,
         data_designer_run_config: RunConfig | None = None,
     ) -> Anonymizer:
-        """Construct a client connected to this session's endpoint."""
+        """Construct a client connected to this runtime's endpoint."""
         parsed, providers = _parse_gliner_model_inputs(model_configs=model_configs, model_providers=model_providers)
         return _create_endpoint_anonymizer(
             endpoint=self.endpoint,
@@ -168,7 +168,7 @@ class NativeRuntimeSession:
 @contextmanager
 def native_runtime(
     *, device: DeviceRequest = "auto", dtype: DtypeRequest = "auto", attention: AttentionRequest = "auto"
-) -> Generator[NativeRuntimeSession]:
+) -> Generator[NativeRuntime]:
     """Run native GLiNER for the duration of a client session.
 
     An existing singleton is borrowed and remains running after exit. Nested
@@ -178,7 +178,7 @@ def native_runtime(
 
     request = NativeGliner(device=device, dtype=dtype, attention=attention)
     with runtime_context(request.device, request.dtype, request.attention) as runtime:
-        yield NativeRuntimeSession(endpoint=_native_endpoint(runtime))
+        yield NativeRuntime(endpoint=_native_endpoint(runtime))
 
 
 def _parse_gliner_model_inputs(
@@ -240,4 +240,4 @@ def _build_gliner_model_configuration(
     )
 
 
-__all__ = ["GlinerEndpoint", "NativeGliner", "NativeRuntimeSession", "create_anonymizer", "native_runtime"]
+__all__ = ["GlinerEndpoint", "NativeGliner", "NativeRuntime", "create_anonymizer", "native_runtime"]
