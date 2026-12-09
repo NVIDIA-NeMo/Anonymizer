@@ -17,28 +17,28 @@ try:
         ATTENTION_ENV,
         Attention,
         AttentionRequest,
-        DetectedEntity,
         Device,
         DeviceRequest,
         Dtype,
         DtypeRequest,
+        GlinerEntity,
         Label,
         OverlapPolicy,
-        Span,
+        WireSpan,
     )
 except ImportError:  # Direct execution inside the isolated server environment.
     from contract import (  # ty: ignore[unresolved-import] -- direct-script import path
         ATTENTION_ENV,
         Attention,
         AttentionRequest,
-        DetectedEntity,
         Device,
         DeviceRequest,
         Dtype,
         DtypeRequest,
+        GlinerEntity,
         Label,
         OverlapPolicy,
-        Span,
+        WireSpan,
     )
 
 SUPPORTED_DEVICES = get_args(DeviceRequest)
@@ -195,7 +195,7 @@ def overlap_policy(flat_ner: bool) -> OverlapPolicy:
     return "disallow" if flat_ner else "allow"
 
 
-def flatten_result(result: object) -> list[DetectedEntity]:
+def flatten_result(result: object) -> list[GlinerEntity]:
     """Convert GLiNER2's label-keyed result into entities in chunk coordinates."""
     if not isinstance(result, dict):
         raise ValueError(f"Unexpected GLiNER2 result type: {type(result)!r}")
@@ -203,7 +203,7 @@ def flatten_result(result: object) -> list[DetectedEntity]:
     if not isinstance(entities_by_label, dict):
         raise ValueError("Unexpected GLiNER2 result: 'entities' must be a mapping.")
 
-    flattened: list[DetectedEntity] = []
+    flattened: list[GlinerEntity] = []
     for label, values in entities_by_label.items():
         if not isinstance(values, list):
             raise ValueError(f"Unexpected GLiNER2 values for label {label!r}: expected a list.")
@@ -213,8 +213,8 @@ def flatten_result(result: object) -> list[DetectedEntity]:
                     f"Unexpected GLiNER2 entity for label {label!r}: a {type(value).__name__}, not a mapping"
                 )
             flattened.append(
-                DetectedEntity(
-                    span=Span(int(value["start"]), int(value["end"])),
+                GlinerEntity(
+                    span=WireSpan(int(value["start"]), int(value["end"])),
                     label=Label(str(label)),
                     text=str(value["text"]),
                     score=float(value["confidence"]),
@@ -241,7 +241,7 @@ def detect_entities_for_texts(
     overlap: int,
     flat_ner: bool,
     inference_batch_size: int,
-) -> list[list[DetectedEntity]]:
+) -> list[list[GlinerEntity]]:
     """Detect entities in overlapping native word windows with source-safe spans."""
     if not labels:
         return [[] for _ in texts]
@@ -254,7 +254,7 @@ def detect_entities_for_texts(
         for text_index, source_text in enumerate(texts)
         for chunk in _create_text_chunks(text_index, source_text, chunk_length, overlap, model.processor.word_splitter)
     ]
-    results: list[list[DetectedEntity]] = [[] for _ in texts]
+    results: list[list[GlinerEntity]] = [[] for _ in texts]
     if not chunks:
         return results
 
@@ -314,7 +314,7 @@ def _create_text_chunks(
     return chunks
 
 
-def _ground_chunk_entity(entity: DetectedEntity, chunk: str) -> DetectedEntity | None:
+def _ground_chunk_entity(entity: GlinerEntity, chunk: str) -> GlinerEntity | None:
     """Remove the pinned GLiNER2 implementation's single synthetic terminal period."""
     start, end = entity.span
     invalid_span = f"GLiNER2 returned inconsistent offsets [{start}, {end}) for a chunk of length {len(chunk)}"
@@ -326,32 +326,32 @@ def _ground_chunk_entity(entity: DetectedEntity, chunk: str) -> DetectedEntity |
     if appended and 0 <= start <= len(chunk) and end == len(chunk) + 1 and entity.text == chunk[start:] + ".":
         if start == len(chunk):
             return None
-        return replace(entity, span=Span(start, len(chunk)), text=chunk[start:])
+        return replace(entity, span=WireSpan(start, len(chunk)), text=chunk[start:])
     raise ValueError(invalid_span)
 
 
-def _keep_outermost(candidates: Sequence[DetectedEntity]) -> list[DetectedEntity]:
+def _keep_outermost(candidates: Sequence[GlinerEntity]) -> list[GlinerEntity]:
     """Drop every entity whose span lies strictly inside another candidate's span."""
     return [e for e in candidates if not any(other.span.strictly_contains(e.span) for other in candidates)]
 
 
-def _best_disjoint(candidates: Sequence[DetectedEntity]) -> list[DetectedEntity]:
+def _best_disjoint(candidates: Sequence[GlinerEntity]) -> list[GlinerEntity]:
     """Keep the entities on the span set of maximum total score, with every label on each chosen span."""
-    representatives: dict[Span, DetectedEntity] = {}
+    representatives: dict[WireSpan, GlinerEntity] = {}
     for entity in candidates:
         representatives.setdefault(entity.span, entity)
     chosen = {entity.span for entity in _maximum_score_non_overlapping(list(representatives.values()))}
     return [e for e in candidates if e.span in chosen]
 
 
-Resolver = Callable[[Sequence[DetectedEntity]], list[DetectedEntity]]
+Resolver = Callable[[Sequence[GlinerEntity]], list[GlinerEntity]]
 _RESOLVERS: Mapping[OverlapPolicy, Resolver] = {"allow": list, "longest": _keep_outermost, "disallow": _best_disjoint}
 
 
-def _resolve_document_overlaps(entities: Sequence[DetectedEntity], policy: OverlapPolicy) -> list[DetectedEntity]:
+def _resolve_document_overlaps(entities: Sequence[GlinerEntity], policy: OverlapPolicy) -> list[GlinerEntity]:
     """Apply GLiNER2 overlap semantics again after document-offset remapping."""
-    distinct: list[DetectedEntity] = []
-    seen: set[tuple[Span, Label]] = set()
+    distinct: list[GlinerEntity] = []
+    seen: set[tuple[WireSpan, Label]] = set()
     for entity in sorted(entities, key=attrgetter("rank")):
         if (entity.span, entity.label) not in seen:
             seen.add((entity.span, entity.label))
@@ -363,9 +363,9 @@ class Selection(NamedTuple):
     """A set of disjoint entities and its total score."""
 
     score: float
-    picks: tuple[DetectedEntity, ...]
+    picks: tuple[GlinerEntity, ...]
 
-    def with_pick(self, entity: DetectedEntity) -> Selection:
+    def with_pick(self, entity: GlinerEntity) -> Selection:
         return Selection(self.score + entity.score, (*self.picks, entity))
 
     def order(self) -> tuple[float, int, tuple[tuple[float, int, int], ...]]:
@@ -373,7 +373,7 @@ class Selection(NamedTuple):
         return (-self.score, -len(self.picks), tuple(sorted(e.rank for e in self.picks)))
 
 
-def _maximum_score_non_overlapping(candidates: Sequence[DetectedEntity]) -> list[DetectedEntity]:
+def _maximum_score_non_overlapping(candidates: Sequence[GlinerEntity]) -> list[GlinerEntity]:
     """Return the maximum-total-score disjoint span set."""
     by_end = sorted(candidates, key=lambda e: (e.span.end, e.span.start, -e.score))
     ends = [e.span.end for e in by_end]
