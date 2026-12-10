@@ -621,9 +621,12 @@ def _fold_replacement_maps(
     emitted_stable: dict[str, set[tuple[str, str]]] = {}
     emitted_local: dict[str, set[tuple[str, str]]] = {}
 
+    minted: set[str] = set()  # the placeholders this fold minted (``_collision_safe_synthetic``)
+
     def foreign(synthetic: str) -> bool:
-        """Whether ``synthetic`` holds a value of the call's ``identifiers``."""
-        return identifiers is not None and not _is_placeholder(synthetic) and identifiers.holds(synthetic)
+        """Whether ``synthetic`` holds a value of the call's ``identifiers``. Only a placeholder this fold minted is
+        exempt: a placeholder-shaped proposal or held value is checked like any other."""
+        return identifiers is not None and synthetic not in minted and identifiers.holds(synthetic)
 
     def collides_in_view(value: str, key: tuple[str, str], *, fixes: bool) -> bool:
         """Whether the run-wide view holds ``value`` for another slot, or holds it as an original that ``key`` does
@@ -706,6 +709,7 @@ def _fold_replacement_maps(
                     synthetic = _collision_safe_synthetic(
                         entry["label"], index=placeholders[entry["label"]], protected_original_values=protected
                     )
+                    minted.add(synthetic)
                     source = (entry["original"], synthetic)
                 if first:
                     record[key] = source

@@ -51,8 +51,9 @@ def _labels(monkeypatch: pytest.MonkeyPatch, extra: dict[str, str]) -> None:
         ("Erin Quill", "Zed Erin Quill"),
         ("W3916020", "W3916020"),
         (MARK_ORDER_NAME, MARK_ORDER_NAME),
+        ("W3916020", "[SUBSTITUTE_W3916020_1]"),
     ],
-    ids=["multi-token-name", "email", "contains", "unmapped-id", "mark-order-name"],
+    ids=["multi-token-name", "email", "contains", "unmapped-id", "mark-order-name", "placeholder-shaped"],
 )
 def test_another_records_identifier_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool, other: str, proposal: str
@@ -201,6 +202,37 @@ def test_a_held_substitute_that_is_another_records_identifier_falls_back_within_
     assert list(second["text_replaced"]) == ["Fay is back.", "Gus Hale is new."]
     # Across calls the held substitute is still reused: a later call has no record holding "Erin Quill".
     assert list(third["text_replaced"]) == ["Erin Quill again."]
+
+
+def test_a_placeholder_held_from_an_earlier_call_is_reused_as_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _labels(monkeypatch, {"Erin Quill": "first_name"})
+    session = Session(stable_replacements=True)
+    first = _protect(tmp_path, ["Alice lives here."], {"Alice": "Alice"}, session)
+    second = _protect(
+        tmp_path, ["Alice is back.", "Erin Quill is new."], {"Alice": "Fay", "Erin Quill": "Gus Hale"}, session
+    )
+    assert list(first["text_replaced"]) == ["[SUBSTITUTE_FIRST_NAME_1] lives here."]
+    assert list(second["text_replaced"]) == ["[SUBSTITUTE_FIRST_NAME_1] is back.", "Gus Hale is new."]
+
+
+def test_a_placeholder_held_from_an_earlier_call_that_holds_a_call_identifier_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A user name spelled like the placeholder's token: "[SUBSTITUTE_FIRST_NAME_1]" holds "FIRST_NAME_1" as a whole
+    # word, so in the call that has that user name the held placeholder is refused like any held value and the record
+    # takes its own proposal; the Session keeps the placeholder for later calls.
+    _labels(monkeypatch, {"FIRST_NAME_1": "user_name"})
+    session = Session(stable_replacements=True)
+    first = _protect(tmp_path, ["Alice lives here."], {"Alice": "Alice"}, session)
+    second = _protect(
+        tmp_path, ["Alice is back.", "Login FIRST_NAME_1 used."], {"Alice": "Fay", "FIRST_NAME_1": "user_9"}, session
+    )
+    third = _protect(tmp_path, ["Alice again."], {"Alice": "Hal"}, session)
+    assert list(first["text_replaced"]) == ["[SUBSTITUTE_FIRST_NAME_1] lives here."]
+    assert list(second["text_replaced"]) == ["Fay is back.", "Login user_9 used."]
+    assert list(third["text_replaced"]) == ["[SUBSTITUTE_FIRST_NAME_1] again."]
 
 
 def test_rewrites_map_only_path_does_not_use_the_call_set() -> None:
