@@ -425,6 +425,18 @@ Prepend character next to a value does not block it, and a Thai repeat after a t
 - What to do: nothing, unless you relied on those matches.
 - Changed in: #457.
 
+**Folded matching keeps the vowel signs and tone marks of non-Latin scripts.** Folded matching (Rewrite's
+`replacements_applied` check, the Replace advisories `no_detected_value_added` and `undetected_value_kept`,
+`result.leftovers(row)` and the measured leak count) drops the accents of Latin, Greek and Cyrillic letters, the vowel
+points of Arabic and Hebrew and the Indic nukta, as before, but now keeps the remaining marks of other scripts: a
+Devanagari vowel sign or virama, a Thai vowel or tone mark, a kana voicing mark. Two words that differ only by such a
+mark are no longer counted as the same value, so "मरा" no longer occurs in "मेरा", and a Rewrite record whose text holds
+only such a different word is no longer withheld. A value written without one of these marks (a name without its vowel
+sign, such as "रमश" for "रमेश") is no longer counted where the text spells it with the mark. Value identity (`Hash`
+tokens, Session slots, Substitute's same-value rule) is unchanged.
+- What to do: nothing.
+- Changed in: #TBD.
+
 **Folded matching ignores invisible format characters.** Folded matching (Rewrite's `replacements_applied` check, the
 Replace advisories `no_detected_value_added` and `undetected_value_kept`, and `result.leftovers(row)`) now drops a soft
 hyphen, zero-width space, word joiner, bidi mark or isolate, or byte-order mark before matching, so a name with one

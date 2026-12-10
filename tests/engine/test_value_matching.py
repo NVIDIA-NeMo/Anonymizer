@@ -656,13 +656,13 @@ def test_only_marks_spacing_marks_and_zwj_glue(source: str, value: str, folded: 
         assert sum(x.in_source for x in leftovers) == expected, mode
 
 
-def test_thai_sara_am_blocks_only_the_exact_match() -> None:
-    """SARA AM (U+0E33) is a spacing mark, so it blocks ``EXACT``; NFKD splits it into NIKHAHIT, which ``FOLDED`` strips,
-    and SARA AA, which does not glue, so the folded match stands."""
+def test_thai_sara_am_blocks_both_matches() -> None:
+    """SARA AM (U+0E33) is a spacing mark, so it blocks ``EXACT``; NFKD splits it into NIKHAHIT, a Thai vowel sign that
+    ``FOLDED`` keeps and that glues, so it blocks the folded match too."""
     source = "\u0e2a\u0e21\u0e0a\u0e32\u0e22\u0e33"
     value = "\u0e2a\u0e21\u0e0a\u0e32\u0e22"
     assert count_values(source, [], "", [value], mode=MatchMode.EXACT)[0].in_source == 0
-    assert count_values(source, [], "", [value], mode=MatchMode.FOLDED)[0].in_source == 1
+    assert count_values(source, [], "", [value], mode=MatchMode.FOLDED)[0].in_source == 0
 
 
 # The Unicode survey's cases (UNICODE-SURVEY.md) with the ruled result. A joiner or variation selector after a letter
@@ -725,7 +725,7 @@ def test_thai_sara_am_blocks_only_the_exact_match() -> None:
             2,
             id="thai-tone",
         ),
-        pytest.param("\u0e2a\u0e21\u0e0a\u0e32\u0e22\u0e33", "\u0e2a\u0e21\u0e0a\u0e32\u0e22", 0, 1, id="thai-sara-am"),
+        pytest.param("\u0e2a\u0e21\u0e0a\u0e32\u0e22\u0e33", "\u0e2a\u0e21\u0e0a\u0e32\u0e22", 0, 0, id="thai-sara-am"),
         pytest.param("\u1019\u1031\u102c\u1004\u103a", "\u1019\u1031", 0, 0, id="myanmar-vowel"),
         pytest.param("Jose\u0301 and Jose", "Jose", 1, 2, id="latin-nfd"),
         pytest.param("Ana\u0301 met Ana", "Ana", 1, 2, id="latin-mark-after"),
