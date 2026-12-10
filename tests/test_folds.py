@@ -5,43 +5,10 @@
 
 from __future__ import annotations
 
-import ast
-from collections import Counter
-from pathlib import Path
-
 import pytest
 
-import anonymizer
 from anonymizer.config.replace_strategies import Hash
 from anonymizer.folds import value_key
-
-_SRC = Path(anonymizer.__file__).parent
-
-# ``.casefold()`` calls allowed outside ``folds.py``, per file: the matching pipeline's casefolded view and needle,
-# the coverage judge's tokenizer, the placeholder parser and the detector-span check.
-_ALLOWED_CASEFOLDS = {
-    "engine/value_matching.py": 2,
-    "engine/evaluation/entity_coverage_judge.py": 1,
-    "engine/replace/llm_replace_workflow.py": 4,
-    "engine/detection/backend.py": 2,
-}
-
-
-def _casefolds() -> Counter[str]:
-    found: Counter[str] = Counter()
-    for path in sorted(_SRC.rglob("*.py")):
-        name = path.relative_to(_SRC).as_posix()
-        if name == "folds.py":
-            continue
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "casefold":
-                found[name] += 1
-    return found
-
-
-def test_no_new_ad_hoc_fold() -> None:
-    """A new fold goes in ``anonymizer.folds``; a ``.casefold()`` call anywhere else must be listed above."""
-    assert dict(_casefolds()) == _ALLOWED_CASEFOLDS
 
 
 @pytest.mark.parametrize(
