@@ -27,7 +27,14 @@ from anonymizer.engine.schemas import EntitiesByValueSchema
 from tests.engine import test_replace_session as trs
 from tests.engine.test_replace_session import _protect
 
-EXTRA = {"Erin Quill": "first_name", "carol@example.com": "email", "W3916020": "order_id", "Dr.": "title"}
+MARK_ORDER_NAME = "Mira\U0001d16d\u093a\u1b44 Smith"  # normalizing it twice reorders its marks
+EXTRA = {
+    "Erin Quill": "first_name",
+    MARK_ORDER_NAME: "first_name",
+    "carol@example.com": "email",
+    "W3916020": "order_id",
+    "Dr.": "title",
+}
 MODES = pytest.mark.parametrize("stable", [False, True], ids=["record", "session"])
 
 
@@ -43,8 +50,9 @@ def _labels(monkeypatch: pytest.MonkeyPatch, extra: dict[str, str]) -> None:
         ("carol@example.com", "carol@example.com"),
         ("Erin Quill", "Zed Erin Quill"),
         ("W3916020", "W3916020"),
+        (MARK_ORDER_NAME, MARK_ORDER_NAME),
     ],
-    ids=["multi-token-name", "email", "contains", "unmapped-id"],
+    ids=["multi-token-name", "email", "contains", "unmapped-id", "mark-order-name"],
 )
 def test_another_records_identifier_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool, other: str, proposal: str
@@ -52,7 +60,7 @@ def test_another_records_identifier_is_refused(
     _labels(monkeypatch, EXTRA)
     proposals = {
         "Alice": proposal,
-        other: "Bob" if other == "Erin Quill" else "x@y.org" if "@" in other else "W1111111",
+        other: "Bob" if EXTRA[other] == "first_name" else "x@y.org" if "@" in other else "W1111111",
     }
     output = _protect(
         tmp_path,

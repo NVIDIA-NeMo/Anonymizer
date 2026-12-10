@@ -853,7 +853,18 @@ def test_word_runs_counts_the_folded_words(value: str, runs: int) -> None:
     assert word_runs(value) == runs
 
 
-_SET_VALUES = ["Erin Quill", "carol@example.com", "O'Brien", "W3916020", "山田太郎", "ID", "José Ruiz", "****", "---"]
+_SET_VALUES = [
+    "Erin Quill",
+    "carol@example.com",
+    "O'Brien",
+    "W3916020",
+    "山田太郎",
+    "ID",
+    "José Ruiz",
+    "****",
+    "---",
+    "Mira\U0001d16d\u093a\u1b44 Smith",  # normalizing twice reorders its marks
+]
 _SET_TEXTS = [
     "Zed Erin Quill",
     "zed erin  quill.",
@@ -871,6 +882,7 @@ _SET_TEXTS = [
     "Jose ruiz",
     "Erin​Quill",
     "Erin­Quill",
+    "Zed Mira\U0001d16d\u093a\u1b44 Smith called",
     "",
 ]
 
@@ -884,6 +896,21 @@ def test_folded_values_agree_with_the_folded_matcher(text: str) -> None:
         found = folded.match([value], text, "").get(folded.key(value))
         single = found is not None and bool(found.source)
         assert FoldedValues([value]).holds(text) is single
+
+
+def test_folded_values_agree_with_the_folded_matcher_on_random_mark_orders() -> None:
+    # Random values over marks of ``_ALPHABET``, a virama, a zero-width space and a soft hyphen; fixed seed.
+    alphabet = [
+        *"aBé -_\u0301\U0001d165\U0001d16d\U0001d16e\U0001d160\u302e\u1715\ua953\U00016ff0\u093a\ufe0f\u1b44\u200b\u00ad"
+    ]
+    folded, rng = value_matching.matcher(MatchMode.FOLDED), random.Random(7)
+    for _ in range(500):
+        value = "Mi" + "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 6))) + rng.choice(["", " Smith"])
+        if not folded.judges(value):
+            continue
+        for text in (f"Zed {value} called.", value, f"x{value}y"):
+            found = folded.match([value], text, "").get(folded.key(value))
+            assert FoldedValues([value]).holds(text) is (found is not None and bool(found.source)), (value, text)
 
 
 def test_folded_values_holds_nothing_when_empty() -> None:

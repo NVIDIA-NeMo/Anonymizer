@@ -639,6 +639,12 @@ class _KeyMatcher:
                 assert_never(self.boundary)
 
 
+def _folded_needle(key: MatchKey) -> str:
+    """The caseless needle for ``key``, already ``pipeline.key``: the matcher's (``_matchers``) and the index's
+    (``FoldedValues``), so the two agree."""
+    return key.casefold()
+
+
 def _matchers(keys: Iterable[MatchKey], pipeline: _Pipeline) -> dict[MatchKey, _KeyMatcher]:
     """One matcher per distinct key, each already ``pipeline.key`` (normalizing is not idempotent: a dropped mark can
     leave marks out of canonical order, so a key is normalized once); a blank key and a one-character unspaced key get
@@ -646,7 +652,7 @@ def _matchers(keys: Iterable[MatchKey], pipeline: _Pipeline) -> dict[MatchKey, _
     matchers: dict[MatchKey, _KeyMatcher] = {}
     for key in set(keys) - {""}:
         cased = not pipeline.fold_case or is_short_code(key)
-        needle = key if cased else key.casefold()
+        needle = key if cased else _folded_needle(key)
         boundary = _boundary(needle)
         if boundary is not None:
             matchers[key] = _KeyMatcher(needle, cased, boundary)
@@ -723,7 +729,8 @@ class FoldedValues:
         self._needles: dict[str, list[str]] = {}
         self._keys: dict[str, list[str]] = {}  # every value by its folded key, for a text with a dropped word break
         for value in self.values:
-            folded = pipeline.views(pipeline.key(value)).folded.text
+            # The matcher's needle: the key normalized once, since normalizing is not idempotent.
+            folded = _folded_needle(pipeline.key(value))
             self._keys.setdefault(folded, []).append(value)
             runs = tuple(_runs(folded))
             if not runs or any(_unspaced(c) for c in folded):
