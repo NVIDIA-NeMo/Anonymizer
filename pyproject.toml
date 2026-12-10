@@ -8,7 +8,7 @@ license = "Apache-2.0"
 
 dependencies = [
     "certifi>=2026.10.19", # Updated CA bundle for the eMudhra compromise
-    "data-designer>=1.0.0,<1.1",
+    "data-designer>=1.0.0,<1.2",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.12,<3",
     "cyclopts>=5.1,<6",
@@ -22,7 +22,7 @@ dependencies = [
 [project.optional-dependencies]
 notebooks = [
     "datasets>=4.0.0,<6",
-    "gliner2==2.1.0",
+    "gliner2==2.2.0",
     "ipykernel>=6.29.0,<8",
     "jupyter>=1.0.0,<2",
     "jupytext>=1.16.0,<2",
@@ -48,8 +48,8 @@ dev = [
     "pytest>=9.0.3,<10",
     "pytest-cov>=7.0,<8",
     "pyyaml>=6,<7",
-    "ruff==0.17.1",
-    "ty==0.0.90",
+    "ruff==0.17.6",
+    "ty==1.2.0",
     "uvicorn>=0.30,<1",
     {include-group = "measurement"},
 ]
