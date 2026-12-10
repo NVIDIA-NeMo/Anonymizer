@@ -113,8 +113,9 @@ CHECKS: dict[MatchSite, Check] = {
             (
                 "Rewrite baseline",
                 "Rewrite",
-                "case-sensitive substring",
-                "decides whether Rewrite starts from the replaced text",
+                "case-sensitive substring, no word edges",
+                "a value to replace that has no span of its own and occurs outside every substitute keeps Rewrite "
+                "from starting from the replaced text",
             ),
         ),
     ),
@@ -166,8 +167,8 @@ CHECKS: dict[MatchSite, Check] = {
             (
                 "Nested labelled spans",
                 "detection",
-                "the outer span wins over a span it contains",
-                "the inner span is dropped",
+                "a labelled span wins over a span it contains; of identical spans, the first labelled one",
+                "the inner span is dropped; in Rewrite its value stays in the replacement view",
             ),
         ),
     ),
@@ -176,8 +177,9 @@ CHECKS: dict[MatchSite, Check] = {
         (
             (
                 "Overlapping edits",
-                "Replace, display",
-                "the order the caller's policy gives; Replace keeps the outer span",
+                "Replace, Rewrite, tagged text, display",
+                "the order the caller's policy gives; Replace keeps the earlier span, and the outer one at the same "
+                "start",
                 "the blocked edit is not applied",
             ),
         ),
