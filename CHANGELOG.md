@@ -435,7 +435,7 @@ only such a different word is no longer withheld. A value written without one of
 sign, such as "रमश" for "रमेश") is no longer counted where the text spells it with the mark. Value identity (`Hash`
 tokens, Session slots, Substitute's same-value rule) is unchanged.
 - What to do: nothing.
-- Changed in: #TBD.
+- Changed in: #502.
 
 **Folded matching ignores invisible format characters.** Folded matching (Rewrite's `replacements_applied` check, the
 Replace advisories `no_detected_value_added` and `undetected_value_kept`, and `result.leftovers(row)`) now drops a soft
