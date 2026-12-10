@@ -462,7 +462,10 @@ def _has_id_token(value: str) -> bool:
 
 
 def _name_like(label: str) -> bool:
-    """Whether a label outside the table names a name: its ``label_key`` ends in "name" (``pet_name``, ``full_name``)."""
+    """Whether a label outside the table names a name: its ``label_key`` ends in "name" (``pet_name``, ``full_name``).
+
+    It also matches labels such as ``filename`` or ``hostname``; a two-word value under those is refused too.
+    """
     return label_key(label).endswith("name")
 
 

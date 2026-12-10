@@ -221,8 +221,9 @@ session = Session.restore(SessionSnapshot.from_bytes(saved))
   `None` without a stable Session.
 - Two different values never share a substitute across those calls, and a new substitute never equals a value an
   earlier call replaced.
-- A substitute is checked against the call's values when it is chosen, and is kept once a Session holds it.
-  Known limit: a held full name or identifier can later turn out to be a real value from another call.
+- A substitute the Session holds is kept, but a call whose records hold the value it matches gives that mention another
+  substitute or a placeholder. Known limit: a later call that does not hold that value still uses the held substitute,
+  even after an earlier call found it as a real value.
 - A value the Session already holds needs no new mapping from the model: a returned record that omits it takes the
   held substitute, is not retried for it and does not fail for it. A record the model does not return at all still
   fails, held values or not, and a record can still fail for a value the Session does not hold.

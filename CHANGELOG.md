@@ -440,11 +440,11 @@ word and ignoring case and accents, a value detected in another record of the sa
 `[SUBSTITUTE_<LABEL>_<n>]` when that value is a name of two or more words (including a first and last name detected side
 by side), an email address, phone number, ID, address or other direct identifier, a value under a name label or a label
 outside the built-in list that has a space-separated part of four or more characters holding a digit (`W3916020`,
-`jdoe_42`), or a value of two or more words under a label outside the built-in list whose name ends in `name`
+`jdoe42`), or a value of two or more words under a label outside the built-in list whose name ends in `name`
 (`pet_name`, not `diagnosis`). A single-word first or last name from another record can still be used. v0.6.0
-released such a substitute with every check passing. A substitute is checked against the call's values when it is
-chosen, and is kept once a Session holds it. Known limit: a held full name or identifier can later turn out to be a
-real value from another call.
+released such a substitute with every check passing. A substitute the Session holds is kept, except in a call whose
+records hold the value it matches. Known limit: a later call without that value still uses it, even after an earlier
+call found it as a real value.
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
 - Changed in: this pull request.
 

@@ -143,6 +143,8 @@ def test_the_scope_rule(value: str, label: str, expected: bool) -> None:
         ("type 2 diabetes", "diagnosis", False),
         # A name label: two words, or a token of four or more characters with a digit.
         ("jdoe_42", "user_name", True),
+        ("jdoe42", "user_name", True),  # one token: refused by the ID clause alone
+        ("jd4", "user_name", False),
         ("Anna", "first_name", False),
         ("Anna Maria", "first_name", True),
         ("Quill 2024", "last_name", True),
