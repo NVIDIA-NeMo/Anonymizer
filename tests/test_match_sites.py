@@ -388,7 +388,8 @@ def test_every_public_matching_name_is_classified() -> None:
     unclassified = sorted(set(_public()) - PRIMITIVES.keys() - MODE_PRIMITIVES.keys() - NOT_PRIMITIVES - methods)
     assert not unclassified, (
         f"New public names in value_matching.py, folds.py or spans.py: {', '.join(unclassified)}. "
-        "Add each to PRIMITIVES in this test, with its call sites in SITE_RULES, or to NOT_PRIMITIVES."
+        "Add a function to PRIMITIVES or MODE_PRIMITIVES in this test, a Spans method to METHODS, with its call sites "
+        "in SITE_RULES, or either to NOT_PRIMITIVES."
     )
     assert NOT_PRIMITIVES <= set(_public()), "NOT_PRIMITIVES names something the modules no longer define"
 
