@@ -10,9 +10,10 @@ import sys
 from collections import Counter
 from collections.abc import Container, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum, auto
 from functools import cache
 from math import inf
-from typing import Literal
+from typing import Literal, assert_never
 
 import pandas as pd
 from data_designer.config.column_configs import LLMStructuredColumnConfig
@@ -421,22 +422,54 @@ def _fold_frame(
 # person's first name, so only a multi-word or digit-bearing value is in the call-wide set.
 _NAME_LABELS = frozenset({"first_name", "last_name", "user_name"})
 
+# The shortest identifier, in folded characters, that the call-wide set refuses.
+_MIN_REFUSED_IDENTIFIER_LENGTH = 4
+
+
+class _LabelKind(StrEnum):
+    ATTRIBUTE = auto()  # a quasi-identifier of ``DEFAULT_ENTITY_LABEL_CATEGORY``
+    IDENTIFIER = auto()  # a direct identifier of the table other than a name label
+    NAME = auto()  # ``_NAME_LABELS``
+    UNKNOWN = auto()  # a label outside the table
+
+
+def _label_kind(label: str) -> _LabelKind:
+    key = label_key(label)
+    if key in _NAME_LABELS:
+        return _LabelKind.NAME
+    match DEFAULT_ENTITY_LABEL_CATEGORY.get(key):
+        case "quasi_identifier":
+            return _LabelKind.ATTRIBUTE
+        case "direct_identifier":
+            return _LabelKind.IDENTIFIER
+        case _:
+            return _LabelKind.UNKNOWN
+
+
+def _long_enough_to_refuse(value: str) -> bool:
+    """An identifier too short to refuse would block every substitute holding it as a word: a CVV "123" is not."""
+    return len(normalized(value).strip()) >= _MIN_REFUSED_IDENTIFIER_LENGTH
+
+
+def _full_form(value: str) -> bool:
+    """A full form, not a fragment: "Erin Quill" (two words) and "W3916020" (digits, long enough) are; "Carol", "jdoe"
+    and "Dr." are not."""
+    has_digit = any(c.isdecimal() for c in normalized(value))
+    return word_runs(value) >= 2 or (has_digit and _long_enough_to_refuse(value))
+
 
 def _identifying(value: str, label: str) -> bool:
     """Whether ``value`` detected under ``label`` in one record is refused as a substitute in every record of the
-    call (``_call_identifiers``). A quasi-identifier label never is. A direct-identifier label of
-    ``DEFAULT_ENTITY_LABEL_CATEGORY`` other than a name label is when its ``FOLDED`` key has at least four characters
-    or two words (``word_runs``). A name label (``_NAME_LABELS``) or a label outside the table is when the value has two
-    or more words, or a digit and at least four characters: "Erin Quill", "O'Brien", "jdoe_42" and "W3916020" are,
-    "Carol", "jdoe" and "Dr." are not."""
-    key = label_key(label)
-    category = DEFAULT_ENTITY_LABEL_CATEGORY.get(key)
-    if category == "quasi_identifier":
-        return False
-    folded = normalized(value).strip()
-    if category is not None and key not in _NAME_LABELS:
-        return len(folded) >= 4 or word_runs(value) >= 2
-    return word_runs(value) >= 2 or (len(folded) >= 4 and any(c.isdecimal() for c in folded))
+    call (``_call_identifiers``)."""
+    match _label_kind(label):
+        case _LabelKind.ATTRIBUTE:
+            return False
+        case _LabelKind.IDENTIFIER:
+            return _long_enough_to_refuse(value)
+        case _LabelKind.NAME | _LabelKind.UNKNOWN:
+            return _full_form(value)
+        case kind:
+            assert_never(kind)
 
 
 def _call_identifiers(frame: pd.DataFrame, entities: Sequence[EntitiesByValueSchema]) -> tuple[str, ...]:
