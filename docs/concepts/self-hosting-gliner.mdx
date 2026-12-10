@@ -159,11 +159,10 @@ The server reads these environment variables at startup:
 | `ANONYMIZER_LOCAL_GLINER2_ATTENTION` | `auto`, `standard`, `disentangled_flash` | `auto`: `standard` on every device; `disentangled_flash` is opt-in |
 | `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` | a size in bytes, or with `KB`, `MB`, `GB`, `KiB`, `MiB`, `GiB` | unset: plan batches for the memory free on the device; set it on a shared device to leave room for other processes |
 
-A `disentangled_flash` request that cannot load stops startup with an error. In gliner2 2.1.0 the kernel
-prepares position plans for every distinct input length and keeps them, so latency and GPU memory grow
-with the number of distinct lengths seen (the 65th distinct length took 3.7 s and memory grew about 2 GB
-over 65 lengths in our measurements). Use it only for fixed-length batch workloads; float32 output is
-identical to standard attention. Requests use an inference batch size of 32 unless they pass `batch_size`;
+A `disentangled_flash` request that cannot load stops startup with an error. Before disentangled-flash
+1.1.2 the kernel kept separate position plans for every distinct input length, so latency and GPU memory
+grew with the number of distinct lengths seen. 1.1.2 fixes this, and the server requires it. DisentangledFlash
+stays opt-in and standard attention stays the default; float32 output is identical to standard attention. Requests use an inference batch size of 32 unless they pass `batch_size`;
 `batch_size` is an upper bound. The server groups text windows by length in model tokens so each batch fits the
 memory free when it starts, and splits a window of more than 1024 model tokens of text into overlapping parts.
 A window over the budget is sent alone, not refused. A window that still runs out of memory alone answers 503, naming

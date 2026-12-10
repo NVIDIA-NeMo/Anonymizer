@@ -907,6 +907,7 @@ with scores equal to within rounding. Entities in split windows can differ: on s
 identifiers, long URLs, with names and emails mixed in) about the same names and every email were found, but about 25%
 more low-confidence entities came back on the machine strings themselves, some under different labels, and scores
 changed by up to 0.6. `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` caps the memory the server plans for.
+The local server now requires disentangled-flash 1.1.2 or later, so cached server environments rebuild (#441).
 - What to do: nothing; on a shared device, set the variable to leave room for other processes.
 - Changed in: #505.
 
