@@ -446,7 +446,7 @@ released such a substitute with every check passing. A substitute the Session ho
 records hold the value it matches. Known limit: a later call without that value still uses it, even after an earlier
 call found it as a real value.
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
-- Changed in: this pull request.
+- Changed in: #503.
 
 ### Rewrite
 
