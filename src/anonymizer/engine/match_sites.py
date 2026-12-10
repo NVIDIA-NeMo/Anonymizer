@@ -73,7 +73,14 @@ S = MatchSite
 CHECKS: dict[MatchSite, Check] = {
     S.REPEAT: Check(
         frozenset({R.EXACT, R.PLAIN, R.SLICE, R.GEOMETRY}),
-        (("Repeat spans", "detection", "exact; a one-character unspaced value as spelled", "adds a span"),),
+        (
+            (
+                "Repeat spans",
+                "detection",
+                "exact; a one-character value in a script without spaces matches anywhere",
+                "adds a span",
+            ),
+        ),
         (451,),
     ),
     S.REPEAT_LABEL: Check(frozenset({R.FOLDED}), (), (451,)),

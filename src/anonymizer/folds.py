@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The package's text folds, one definition each. This module imports nothing from ``anonymizer``, so any layer,
-including ``engine.graph_core``, may use it; a fold written inline elsewhere fails ``tests/test_folds.py``."""
+including ``engine.graph_core``, may use it; a fold written inline elsewhere fails ``tests/test_match_sites.py``."""
 
 from __future__ import annotations
 

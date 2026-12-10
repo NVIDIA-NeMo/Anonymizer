@@ -132,6 +132,27 @@ as above, and a record with a straddling pair fails at the `detect` step with `o
 runner whose `run()` forwards to `super().run()` fails a record whose spans break the contract at the `replace` step
 with the same reasons. In both, the other records proceed.
 
+### Which matching rule each check uses
+
+Each check that looks for a detected value in text, or decides that two values are the same value, uses one rule.
+*Exact* matches the value as spelled, as whole words. *Folded* also ignores case and accents, except that a code of up
+to three capital letters keeps its case. *Caseless* ignores case and extra whitespace only.
+
+| Check | Where it runs | Rule | What a match does |
+| --- | --- | --- | --- |
+| Repeat spans | detection | exact; a one-character value in a script without spaces matches anywhere | adds a span |
+| `unspanned_value` | detection | exact | fails the row at `detect` |
+| Unspanned pairs | detection | folded | listed in the replacement view; nothing is edited |
+| `no_detected_value_added` | Replace | folded | advisory |
+| `undetected_value_kept` | Replace, Rewrite | folded | advisory in Replace, review flag in Rewrite |
+| `replacements_applied` | Rewrite | folded | fails the check; the text is withheld |
+| `result.leftovers(row)` | results | folded | reported |
+| Measured leak count | measurement | folded | metric |
+| Display map fallback | display | folded for originals, exact for substitutes | highlighted |
+| Coverage judge's literal filter | evaluation | caseless, then `\w` word tokens | the candidate is dropped |
+| Same value (Session, Hash, Substitute) | Replace | casefold plus collapsed whitespace | one substitute or token |
+| Overlapping detections | detection | longest first, then earliest start | the loser is dropped |
+
 ### Example: standard vs. latent entities
 
 Consider this short passage:

@@ -45,11 +45,15 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
+import pytest
+
 from anonymizer.engine.match_sites import CHECKS, SITE_RULES, Rule
 from anonymizer.engine.value_matching import MatchMode
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "anonymizer"
+DOCS = ROOT / "docs" / "concepts" / "detection.md"
+DOCS_HEADING = "### Which matching rule each check uses"
 
 # The modules that define the primitives; their internals are covered by their own tests.
 DEFINING = frozenset({"folds.py", "engine/value_matching.py", "engine/spans.py"})
@@ -324,3 +328,16 @@ def test_every_public_matching_name_is_classified() -> None:
         "Add each to PRIMITIVES in this test, with its call sites in SITE_RULES, or to NOT_PRIMITIVES."
     )
     assert NOT_PRIMITIVES <= set(_public()), "NOT_PRIMITIVES names something the modules no longer define"
+
+
+def _docs_rows(page: Path) -> set[tuple[str, ...]]:
+    text = page.read_text(encoding="utf-8")
+    section = text[text.index(DOCS_HEADING) :].split("\n### ", 1)[0]
+    lines = [line for line in section.splitlines() if line.startswith("|")]
+    return {tuple(cell.strip() for cell in line.strip("|").split(" | ")) for line in lines[2:]}
+
+
+@pytest.mark.parametrize("page", [DOCS, DOCS.with_suffix(".mdx")], ids=["md", "mdx"])
+def test_docs_table_matches_the_checks(page: Path) -> None:
+    expected = {tuple(row) for check in CHECKS.values() for row in check.docs}
+    assert _docs_rows(page) == expected
