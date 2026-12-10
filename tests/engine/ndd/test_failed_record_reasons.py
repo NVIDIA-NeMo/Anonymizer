@@ -17,22 +17,28 @@ import pytest
 from data_designer.config import custom_column_generator
 from data_designer.config.column_configs import CustomColumnConfig, ExpressionColumnConfig, LLMStructuredColumnConfig
 from data_designer.config.column_types import ColumnConfigT
-from data_designer.config.models import ModelConfig
+from data_designer.config.models import ChatCompletionInferenceParams, ModelConfig
 from data_designer.config.run_config import RunConfig
+from data_designer.engine.models.errors import ModelAuthenticationError, ModelGenerationValidationFailureError
 from data_designer.interface.data_designer import DataDesigner
+from data_designer.interface.errors import DataDesignerGenerationError
 from pydantic import BaseModel
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.models import DetectionModelSelection
+from anonymizer.config.regex import RegexRule
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import COL_REGEX_ENTITIES, COL_TEXT
+from anonymizer.engine.detection import regex_detection
 from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
 from anonymizer.engine.detection.regex_detection import resolve_regex_rules
+from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.ndd import adapter
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, NddAdapter, WorkflowRunResult
 from anonymizer.engine.workflow_columns.detection.config import RegexDetectionConfig
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.measurement import MeasurementConfig, configured_measurement_session
+from tests.detector_results import builtin_stub
 from tests.engine.ndd.stub_provider import COMPLETE, Script, cut_off, stub_provider
 
 _PREFIX = "Record missing from workflow output"
@@ -59,10 +65,10 @@ def _inputs(count: int, *, bad: Collection[int], slow: Collection[int] = ()) -> 
     )
 
 
-def _columns(*names: str) -> list[ColumnConfigT]:
+def _columns(*names: str, alias: str = "m") -> list[ColumnConfigT]:
     return [
         LLMStructuredColumnConfig(
-            name=name, prompt="Classify: {{ " + COL_TEXT + " }}", model_alias="m", output_format=_Disposition
+            name=name, prompt="Classify: {{ " + COL_TEXT + " }}", model_alias=alias, output_format=_Disposition
         )
         for name in names
     ]
@@ -83,6 +89,9 @@ def _run(
     columns: list[ColumnConfigT] | None = None,
     run_config: RunConfig | None = None,
     collector: bool = False,
+    preview_num_records: int | None = None,
+    health_check: bool = True,
+    alias: str = "m",
 ) -> tuple[pd.DataFrame, WorkflowRunResult]:
     with stub_provider(script) as provider:
         data_designer = DataDesigner(
@@ -94,9 +103,12 @@ def _run(
         with _measurement(tmp_path, enabled=collector):
             result = adapter.run_workflow(
                 df,
-                model_configs=[ModelConfig(alias="m", model=_MODEL, provider="stub")],
+                model_configs=[
+                    ModelConfig(alias=alias, model=_MODEL, provider="stub", skip_health_check=not health_check)
+                ],
                 columns=columns or _columns(_COLUMN),
                 workflow_name="probe",
+                preview_num_records=preview_num_records,
             )
     return adapter._attach_record_ids(df), result
 
@@ -135,7 +147,7 @@ def test_truncated_output_reason_names_column_and_cause(tmp_path: Path, collecto
     reasons = _reasons_by_position(tagged, result)
     assert sorted(reasons) == [1, 3, 4]
     for reason in reasons.values():
-        assert reason.startswith(f"{_PREFIX}: {_COLUMN}: ")
+        assert reason.startswith(f"{_PREFIX}: {_COLUMN} (alias m): ")
         assert "could not be parsed" in reason
         assert "max_tokens" in reason
         assert "Validation detail" not in reason
@@ -160,11 +172,11 @@ def test_reasons_map_to_rows_across_row_groups(tmp_path: Path) -> None:
 
     reasons = _reasons_by_position(tagged, result)
     assert sorted(reasons) == [1, 4, 6]
-    assert all(reason.startswith(f"{_PREFIX}: {_COLUMN}: ") for reason in reasons.values())
+    assert all(reason.startswith(f"{_PREFIX}: {_COLUMN} (alias m): ") for reason in reasons.values())
 
 
 @pytest.mark.parametrize("collector", [False, True])
-def test_early_shutdown_rows_name_the_most_common_cause(tmp_path: Path, collector: bool) -> None:
+def test_early_shutdown_rows_without_a_trace_get_the_untraced_reason(tmp_path: Path, collector: bool) -> None:
     # Rows 0-1 finish first, rows 2-7 fail next and trip the shutdown, rows 8-11 are still running.
     df = _inputs(12, bad=set(range(2, 8)), slow=set(range(8, 12)))
 
@@ -188,11 +200,13 @@ def test_early_shutdown_rows_name_the_most_common_cause(tmp_path: Path, collecto
     reasons = _reasons_by_position(tagged, result)
     explained = {position: reason for position, reason in reasons.items() if not reason.startswith(_UNTRACED)}
     assert 0 not in reasons and 1 not in reasons
-    assert all(reasons[position].startswith(f"{_UNTRACED} (most common: {_COLUMN}: ") for position in range(8, 12))
-    assert all("max_tokens" in reasons[position] for position in range(8, 12))
+    assert all(reasons[position] == _UNTRACED for position in range(8, 12))
     assert explained, "expected rows that failed before the shutdown to carry their cause"
     assert all(position in range(2, 8) for position in explained)
-    assert all(reason.startswith(f"{_PREFIX}: {_COLUMN}: ") and "max_tokens" in reason for reason in explained.values())
+    assert all(
+        reason.startswith(f"{_PREFIX}: {_COLUMN} (alias m): ") and "max_tokens" in reason
+        for reason in explained.values()
+    )
     _assert_quotes_no_input(list(reasons.values()), df)
 
 
@@ -226,7 +240,7 @@ def test_row_that_recovers_then_fails_names_the_later_column(tmp_path: Path) -> 
     reasons = _reasons_by_position(tagged, result)
     assert list(reasons) == [1]
     assert "first_step" not in reasons[1]
-    assert reasons[1].startswith(f"{_PREFIX}: second_step: ")
+    assert reasons[1].startswith(f"{_PREFIX}: second_step (alias m): ")
 
 
 @custom_column_generator(required_columns=[COL_TEXT])
@@ -333,6 +347,37 @@ def test_regex_limit_failure_has_safe_actionable_public_reason(tmp_path: Path) -
     assert "192.0.2" not in reasons[1]
 
 
+def _regex_budget_reasons(tmp_path: Path) -> dict[int, str]:
+    df = pd.DataFrame({COL_TEXT: ["no matches", "a" * 20000 + "!"]})
+    rules = resolve_regex_rules(
+        labels=["ticket"], builtin_regexes=False, rules=[RegexRule(label="ticket", pattern=r"(a+)+$")]
+    )
+    columns = cast(
+        list[ColumnConfigT],
+        [RegexDetectionConfig(name=COL_REGEX_ENTITIES, rules=rules, timeout_seconds=0.005, max_matches_per_rule=5)],
+    )
+    tagged, result = _run(tmp_path, lambda *_: COMPLETE, df, columns=columns)
+    return _reasons_by_position(tagged, result)
+
+
+def test_regex_cpu_budget_and_starved_failures_have_distinct_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An expensive rule and a machine too busy to run it lead to different advice."""
+    expensive = _regex_budget_reasons(tmp_path / "expensive")
+    assert list(expensive) == [1]
+    assert "used its CPU-time budget" in expensive[1]
+    assert "detect.regex_limits.min_timeout_seconds" in expensive[1]
+
+    # As if other threads had used the CPU time that regex's process clock charged to each scan.
+    monkeypatch.setattr(regex_detection, "_rule_cpu_time", lambda: 0.0)
+    starved = _regex_budget_reasons(tmp_path / "starved")
+    assert list(starved) == [1]
+    assert "process was too busy" in starved[1]
+    assert "CPU-time budget" not in starved[1]
+    assert "a" * 20 not in starved[1]
+
+
 def test_provider_error_echoing_a_cause_marker_cannot_steer_the_reason(tmp_path: Path) -> None:
     df = _inputs(3, bad={1})
     df.loc[1, COL_TEXT] = "note" + _SPOOFED_CAUSE + " FAILS"
@@ -380,7 +425,7 @@ def test_custom_column_exception_echoing_a_cause_marker_cannot_steer_the_reason(
 def test_multiline_exception_markers_do_not_leak_into_reasons_or_warnings(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, payload: str
 ) -> None:
-    """PR #349 promises input-free reasons; Anonymizer also publishes them in WARNING counts."""
+    """Reasons stay input-free, and no WARNING carries a failed record's id or input."""
     sensitive_values = _inputs(3, bad={1})
     df = sensitive_values.copy()
     df.loc[1, COL_TEXT] = "note" + payload.format(text=df.loc[1, COL_TEXT])
@@ -391,8 +436,15 @@ def test_multiline_exception_markers_do_not_leak_into_reasons_or_warnings(
     reasons = _reasons_by_position(tagged, result)
     assert list(reasons) == [1]
 
-    detector = Mock(spec=EntityDetectionWorkflow)
-    detector.run.return_value = EntityDetectionResult(dataframe=result.dataframe, failed_records=result.failed_records)
+    detector = builtin_stub(
+        Mock(
+            return_value=EntityDetectionResult(
+                dataframe=result.dataframe,
+                failed_records=result.failed_records,
+                source_positions=tuple(result.source_positions or ()),
+            )
+        )
+    )
     csv_path = tmp_path / "input.csv"
     df.to_csv(csv_path, index=False)
     anonymizer = Anonymizer(detection_workflow=detector)
@@ -404,7 +456,6 @@ def test_multiline_exception_markers_do_not_leak_into_reasons_or_warnings(
         )
     warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert output.failed_records == result.failed_records
-    assert any(reasons[1] in message for message in warnings)
     assert not any(result.failed_records[0].record_id in message for message in warnings)
     _assert_quotes_no_input([*reasons.values(), *warnings], sensitive_values)
 
@@ -430,7 +481,7 @@ def test_row_dropped_without_an_error_keeps_the_generic_reason_when_other_errors
     assert _reasons_by_position(tagged, result) == {1: _PREFIX}
 
 
-def test_row_dropped_without_an_error_names_the_common_cause_not_an_early_stop(tmp_path: Path) -> None:
+def test_row_dropped_without_an_error_gets_the_untraced_reason(tmp_path: Path) -> None:
     df = _inputs(3, bad={0})
     df.loc[1, COL_TEXT] += " DROP"
     columns: list[ColumnConfigT] = [
@@ -445,15 +496,44 @@ def test_row_dropped_without_an_error_names_the_common_cause_not_an_early_stop(t
     reasons = _reasons_by_position(tagged, result)
     assert set(reasons) == {0, 1}
     cause = reasons[0].removeprefix(f"{_PREFIX}: ")
-    assert reasons[1] == f"{_UNTRACED} (most common: {cause})"
-    assert "stopped early" not in reasons[1] and "max_tokens" in reasons[1]
+    assert "max_tokens" in cause
+    assert reasons[1] == _UNTRACED
     _assert_quotes_no_input(list(reasons.values()), df)
 
 
-def test_untraced_reason_breaks_ties_by_first_recorded_cause() -> None:
+def test_untraced_row_warning_omits_the_alias_the_failed_record_names(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    alias = "configured-alias-7f3a"
+    df = _inputs(3, bad={0})
+    df.loc[1, COL_TEXT] += " DROP"
+    columns: list[ColumnConfigT] = [
+        *_columns(_COLUMN, alias=alias),
+        ExpressionColumnConfig(name="screened", expr="{% if 'DROP' not in " + COL_TEXT + " %}kept{% endif %}"),
+    ]
+
+    with caplog.at_level(logging.DEBUG, logger="anonymizer"):
+        tagged, result = _run(
+            tmp_path,
+            _fail_marked_rows,
+            df,
+            columns=columns,
+            run_config=RunConfig(disable_early_shutdown=True),
+            alias=alias,
+        )
+
+    reasons = _reasons_by_position(tagged, result)
+    assert reasons[0].startswith(f"{_PREFIX}: {_COLUMN} (alias {alias}): ")
+    assert reasons[1] == _UNTRACED
+    warnings = [record.getMessage() for record in caplog.records if "no recorded error" in record.getMessage()]
+    assert warnings, "expected the untraced-row warning"
+    assert all(alias not in record.getMessage() for record in caplog.records if record.name.startswith("anonymizer"))
+
+
+def test_most_common_cause_breaks_ties_by_first_recorded_cause() -> None:
     reasons = [f"{_PREFIX}: b: x", f"{_PREFIX}: a: y", f"{_PREFIX}: a: y", f"{_PREFIX}: b: x"]
 
-    assert adapter._untraced_reason(reasons) == f"{_UNTRACED} (most common: b: x)"
+    assert adapter._most_common_cause(reasons) == "b: x"
 
 
 def test_concurrent_column_failures_keep_the_permanent_cause(tmp_path: Path) -> None:
@@ -483,7 +563,7 @@ def test_concurrent_column_failures_keep_the_permanent_cause(tmp_path: Path) -> 
 
     reasons = _reasons_by_position(tagged, result)
     assert list(reasons) == [1]
-    assert reasons[1].startswith(f"{_PREFIX}: truncated: ") and "max_tokens" in reasons[1]
+    assert reasons[1].startswith(f"{_PREFIX}: truncated (alias m): ") and "max_tokens" in reasons[1]
 
 
 def test_detector_offset_mismatch_reason_is_reported(tmp_path: Path) -> None:
@@ -520,3 +600,281 @@ def test_detector_offset_mismatch_reason_is_reported(tmp_path: Path) -> None:
     assert reason.startswith(_PREFIX)
     assert "does not match the source span" in reason
     assert text not in reason
+
+
+def test_cut_off_augmenter_reply_names_the_column_alias_and_max_tokens(tmp_path: Path) -> None:
+    text = "Hollingsworth-Featherstonehaugh lives at 17 Marlborough Crescent"
+    healthy = "Quillfeather-Ashworth was born in Lancaster"
+
+    def script(model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
+        if model == "gliner":
+            return 200, json.dumps({"entities": []}), "stop"
+        if model == "augmenter-model" and "Marlborough" in prompt:
+            return cut_off("Hollingsworth")  # finish_reason "length", as a reply that ran out of max_tokens
+        return 200, json.dumps({"decisions": [], "entities": []}), "stop"
+
+    with stub_provider(script) as provider:
+        data_designer = DataDesigner(
+            artifact_path=tmp_path / "artifacts", model_providers=[provider], auto_configure_logging=False
+        )
+        result = EntityDetectionWorkflow(NddAdapter(data_designer)).detect_and_validate_entities(
+            pd.DataFrame({COL_TEXT: [text, healthy]}),
+            model_configs=[
+                ModelConfig(alias="gliner", model="gliner", provider="stub"),
+                ModelConfig(alias="validator", model="validator-model", provider="stub"),
+                ModelConfig(
+                    alias="augmenter",
+                    model="augmenter-model",
+                    provider="stub",
+                    inference_parameters=ChatCompletionInferenceParams(max_tokens=8192),
+                ),
+            ],
+            selected_models=DetectionModelSelection(
+                entity_detector="gliner",
+                entity_validator="validator",
+                entity_augmenter="augmenter",
+                latent_detector="validator",
+            ),
+            gliner_detection_threshold=0.3,
+        )
+
+    assert [record.reason for record in result.failed_records] == [
+        f"{_PREFIX}: _augmented_entities (alias augmenter): reply could not be parsed into the requested format "
+        "because it was cut off at max_tokens 8192; raise its max_tokens"
+    ]
+
+
+def test_detector_span_past_text_reason_is_reported(tmp_path: Path) -> None:
+    text = "Hollingsworth-Featherstonehaugh lives at 17 Marlborough Crescent"
+    healthy = "Quillfeather-Ashworth was born in Lancaster"
+
+    def script(model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
+        if model == "gliner":
+            if healthy in prompt:
+                return 200, json.dumps({"entities": []}), "stop"
+            # Offsets that run past the end of the text.
+            entity = {"text": "Crescent", "label": "street_address", "start": 56, "end": 66, "score": 0.9}
+            return 200, json.dumps({"entities": [entity]}), "stop"
+        return 200, json.dumps({"decisions": [], "entities": []}), "stop"
+
+    with stub_provider(script) as provider:
+        data_designer = DataDesigner(
+            artifact_path=tmp_path / "artifacts", model_providers=[provider], auto_configure_logging=False
+        )
+        result = EntityDetectionWorkflow(NddAdapter(data_designer)).detect_and_validate_entities(
+            pd.DataFrame({COL_TEXT: [text, healthy]}),
+            model_configs=[
+                ModelConfig(alias="gliner", model="gliner", provider="stub"),
+                ModelConfig(alias="llm", model="llm", provider="stub"),
+            ],
+            selected_models=DetectionModelSelection(
+                entity_detector="gliner", entity_validator="llm", entity_augmenter="llm", latent_detector="llm"
+            ),
+            gliner_detection_threshold=0.3,
+        )
+
+    assert [record.step for record in result.failed_records] == ["entity-detection"]
+    reason = result.failed_records[0].reason
+    assert reason.startswith(_PREFIX)
+    assert reason.endswith(": Detector entity span [56, 66) ends past the source text of length 64")
+    assert text not in reason
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Detector entity span [Alice, 66) ends past the source text of length 64",
+        "Detector entity span [56, 66) ends past the source text of length first_name",
+        "Detector entity span 'Alice' ends past the source text",
+        "Detector entity span [56, 66) ends past the source text of length \u0666\u0664",
+    ],
+)
+def test_known_failure_allowlist_rejects_non_offset_content(error: str) -> None:
+    assert adapter._KNOWN_FAILURE.search(error) is None
+
+
+def test_known_failure_allowlist_keeps_only_offsets_and_length() -> None:
+    error = "boom: Detector entity span [56, 66) ends past the source text of length 64 (text='Alice')"
+    known = adapter._KNOWN_FAILURE.search(error)
+
+    assert known is not None
+    assert known.group(0) == "Detector entity span [56, 66) ends past the source text of length 64"
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["create", "preview"])
+@pytest.mark.parametrize("count", [1, 3])
+def test_cut_off_on_every_row_fails_each_row_instead_of_the_workflow(tmp_path: Path, count: int, preview: bool) -> None:
+    """A batch whose every reply is cut off, a single-record batch included, fails its rows as a partial batch does."""
+    df = _inputs(count, bad=set(range(count)))
+
+    tagged, result = _run(tmp_path, _fail_marked_rows, df, preview_num_records=count if preview else None)
+
+    reasons = _reasons_by_position(tagged, result)
+    assert sorted(reasons) == list(range(count))
+    for reason in reasons.values():
+        assert reason.startswith(f"{_PREFIX}: {_COLUMN}")
+        assert "could not be parsed into the requested format" in reason
+        assert "max_tokens" in reason
+    assert result.dataframe.empty
+    assert _COLUMN in result.dataframe.columns
+    assert result.source_positions == ()
+
+
+def test_cut_off_on_every_row_mixed_with_another_cause_still_fails_the_workflow(tmp_path: Path) -> None:
+    """One row is cut off and the other is refused by the provider: whichever fails first, the run raises."""
+    df = _inputs(2, bad={0})
+
+    def script(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
+        return _echo_when_failing(prompt) or (401, "invalid api key", "")
+
+    with pytest.raises(AnonymizerWorkflowError, match="could not be parsed|invalid or expired"):
+        _run(tmp_path, script, df, run_config=RunConfig(disable_early_shutdown=True), health_check=False)
+
+
+_UNPARSED_TRACE_ERROR = (
+    "  |----------\n  | Cause: The model output from 'stub-model' could not be parsed into the requested format "
+    "while running generation.\n  | Solution: The response appears to have been cut off because it reached "
+    "max_tokens.\n  |----------"
+)
+_AUTH_TRACE_ERROR = (
+    "  |----------\n  | Cause: The API key provided for model 'stub-model' was found to be invalid or expired "
+    "while running generation.\n  |----------"
+)
+
+
+def _all_rows_dropped(trace_errors: list[str]) -> tuple[DataDesignerGenerationError, Mock]:
+    """A zero-record raise whose cause is an unparsed reply, with one failed trace per row carrying ``trace_errors``."""
+    cause = ModelGenerationValidationFailureError(_UNPARSED_TRACE_ERROR)
+    builder = Mock(first_non_retryable_error=cause, actual_num_records=0, early_shutdown=False)
+    builder.task_traces = [
+        {"column": _COLUMN, "row_group": 0, "row_index": index, "status": "error", "error": error}
+        for index, error in enumerate(trace_errors)
+    ]
+    exc = DataDesignerGenerationError("zero records")
+    exc.__cause__ = cause
+    return exc, builder
+
+
+def test_all_rows_unparsed_is_row_level_only_when_every_row_failed_that_way() -> None:
+    """The classifier itself, without scheduling order: a second row refused by the provider keeps the raise."""
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) == builder.task_traces
+
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _AUTH_TRACE_ERROR])
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR])
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    builder.early_shutdown = True
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    builder.actual_num_records = 1
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    # The raise names an unparsed reply that is not the run's first non-retryable error.
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    builder.first_non_retryable_error = ModelGenerationValidationFailureError(_UNPARSED_TRACE_ERROR)
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+    # A cause that is not a validation failure, even when every trace reads as one.
+    exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
+    other = ModelAuthenticationError(_AUTH_TRACE_ERROR)
+    exc.__cause__ = other
+    builder.first_non_retryable_error = other
+    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+
+
+class _Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def test_cut_off_on_every_row_logs_one_warning_without_model_names(tmp_path: Path) -> None:
+    alias = "probe-alias-7f3"
+    columns: list[ColumnConfigT] = [
+        LLMStructuredColumnConfig(
+            name=_COLUMN, prompt="Classify: {{ " + COL_TEXT + " }}", model_alias=alias, output_format=_Disposition
+        )
+    ]
+    df = _inputs(3, bad={0, 1, 2})
+
+    handler = _Records()
+    library_logger = logging.getLogger("anonymizer")
+    library_logger.addHandler(handler)
+    try:
+        result = _run_with_alias(tmp_path, df, columns=columns, alias=alias)
+    finally:
+        library_logger.removeHandler(handler)
+
+    assert len(result.failed_records) == 3
+    warnings = handler.messages
+    unparsed = [message for message in warnings if "could not be parsed" in message]
+    assert unparsed == [
+        "All 3 record(s) in 'probe' failed because their model replies could not be parsed into the requested "
+        "format; each is listed as a failed record."
+    ]
+    for message in warnings:
+        assert alias not in message
+        assert _MODEL not in message
+        assert "stub" not in message
+
+
+def _run_with_alias(tmp_path: Path, df: pd.DataFrame, *, columns: list[ColumnConfigT], alias: str) -> WorkflowRunResult:
+    with stub_provider(_fail_marked_rows) as provider:
+        data_designer = DataDesigner(
+            artifact_path=tmp_path / "artifacts", model_providers=[provider], auto_configure_logging=False
+        )
+        return NddAdapter(data_designer).run_workflow(
+            df,
+            model_configs=[ModelConfig(alias=alias, model=_MODEL, provider="stub")],
+            columns=columns,
+            workflow_name="probe",
+        )
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "expected"),
+    [(401, "invalid api key", "invalid or expired"), (404, "model not found", "could not be found")],
+    ids=["auth", "not-found"],
+)
+@pytest.mark.parametrize("health_check", [True, False], ids=["health-check", "row"])
+def test_provider_failure_on_a_single_row_still_fails_the_workflow(
+    tmp_path: Path, status: int, message: str, expected: str, health_check: bool
+) -> None:
+    with pytest.raises(AnonymizerWorkflowError, match=expected):
+        _run(tmp_path, lambda *_: (status, message, ""), _inputs(1, bad=set()), health_check=health_check)
+
+
+def test_configuration_error_still_fails_the_workflow(tmp_path: Path) -> None:
+    columns: list[ColumnConfigT] = [
+        LLMStructuredColumnConfig(
+            name=_COLUMN, prompt="Classify: {{ missing_column }}", model_alias="m", output_format=_Disposition
+        )
+    ]
+
+    with pytest.raises(AnonymizerWorkflowError, match="Workflow failed"):
+        _run(tmp_path, lambda *_: COMPLETE, _inputs(1, bad=set()), columns=columns)
+
+
+def test_one_column_workflow_trips_the_early_shutdown_at_nine_all_failed_rows(tmp_path: Path) -> None:
+    """This test workflow's limit: with one model column, DataDesigner's default early shutdown, which counts failed
+    tasks rather than records, stops nine all-failed rows, so the run raises. The public detection path's limit is
+    pinned in test_augmentation_response_format."""
+    with pytest.raises(AnonymizerWorkflowError, match="early shutdown"):
+        _run(tmp_path, _fail_marked_rows, _inputs(9, bad=set(range(9))))
+
+
+def test_cut_off_on_every_row_of_a_large_batch_fails_each_row_without_early_shutdown(tmp_path: Path) -> None:
+    df = _inputs(25, bad=set(range(25)))
+
+    tagged, result = _run(tmp_path, _fail_marked_rows, df, run_config=RunConfig(disable_early_shutdown=True))
+
+    assert sorted(_reasons_by_position(tagged, result)) == list(range(25))
+    assert result.dataframe.empty

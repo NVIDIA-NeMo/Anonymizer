@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from anonymizer.config.entity_labels import label_keys, normalize_entity_label
 from anonymizer.engine.constants import DEFAULT_ENTITY_LABELS, ENTITY_LABEL_EXAMPLES
-from anonymizer.engine.detection.postprocess import is_reserved_entity_label, normalize_label, normalize_labels
+from anonymizer.engine.detection.postprocess import is_reserved_entity_label
 
 
 @dataclass
@@ -40,7 +41,7 @@ def normalize_entity_label_examples(
     for raw_label, raw_examples in (entity_label_examples or {}).items():
         if not isinstance(raw_label, str):
             raise ValueError("Labels in entity_label_examples must be non-blank strings.")
-        label = normalize_label(raw_label)
+        label = normalize_entity_label(raw_label)
         if not label:
             raise ValueError("Labels in entity_label_examples must be non-blank strings.")
         if is_reserved_entity_label(label):
@@ -72,13 +73,13 @@ def resolve_entity_label_config(
     """Resolve effective labels and fresh stage-specific example mappings."""
     strict_labels = entity_labels is not None
     labels = list(DEFAULT_ENTITY_LABELS) if entity_labels is None else list(entity_labels)
-    excluded = normalize_labels(excluded_entity_labels)
+    excluded = label_keys(excluded_entity_labels)
     configured, _, _ = normalize_entity_label_examples(entity_label_examples)
 
     normalized_labels: list[str] = []
     seen_labels: set[str] = set()
     for raw_label in labels:
-        label = normalize_label(raw_label)
+        label = normalize_entity_label(raw_label)
         if is_reserved_entity_label(label):
             raise ValueError(f"Entity label {raw_label!r} is reserved for internal prompt markup.")
         if label and label not in seen_labels and label not in excluded:

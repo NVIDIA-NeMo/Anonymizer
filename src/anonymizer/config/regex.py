@@ -14,8 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_valid
 from anonymizer.config.entity_labels import normalize_entity_label
 
 MAX_REGEX_PATTERN_LENGTH = 4096
+# The per-rule CPU-time floor. Garbage collection is not charged against it (see regex_detection._rule_cpu_time);
+# the alternative to that exclusion is a floor of about 0.2 s, above the longest full collections measured (150 ms).
 DEFAULT_REGEX_TIMEOUT_SECONDS = 0.05
 DEFAULT_REGEX_TIMEOUT_SECONDS_PER_MILLION_CHARACTERS = 1.0
+# A record whose regex scan has not finished after this many times its CPU budget in wall-clock time fails as starved.
+REGEX_WALL_CEILING_FACTOR = 20
 DEFAULT_MAX_MATCHES_PER_RULE = 10_000
 BUILTIN_REGEX_LABELS: tuple[str, ...] = (
     "credit_debit_card",
@@ -58,21 +62,48 @@ RegexValidatorCallable: TypeAlias = Callable[[RegexCandidate], RegexValidatorRet
 
 
 class RegexLimits(BaseModel):
-    """Per-record, per-rule bounds shared by built-in and custom regex rules."""
+    """Per-record, per-rule bounds shared by built-in and custom regex rules.
+
+    The timeout is a budget of CPU seconds used by the scanning thread; waiting for other threads and garbage
+    collection are not charged.
+    A wall-clock ceiling of ``REGEX_WALL_CEILING_FACTOR`` times that budget also fails a record whose scan the
+    process was too busy to run.
+    """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    max_matches_per_rule: int = Field(default=DEFAULT_MAX_MATCHES_PER_RULE, gt=0, strict=True)
-    min_timeout_seconds: float = Field(default=DEFAULT_REGEX_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
-    timeout_seconds_per_million_characters: float = Field(
-        default=DEFAULT_REGEX_TIMEOUT_SECONDS_PER_MILLION_CHARACTERS, gt=0, allow_inf_nan=False
+    max_matches_per_rule: int = Field(
+        default=DEFAULT_MAX_MATCHES_PER_RULE,
+        gt=0,
+        strict=True,
+        description="Most validated matches one rule may produce in one record; more fails the record.",
     )
+    min_timeout_seconds: float = Field(
+        default=DEFAULT_REGEX_TIMEOUT_SECONDS,
+        gt=0,
+        allow_inf_nan=False,
+        description="Smallest per-rule, per-record budget, in CPU seconds of the scanning thread.",
+    )
+    timeout_seconds_per_million_characters: float = Field(
+        default=DEFAULT_REGEX_TIMEOUT_SECONDS_PER_MILLION_CHARACTERS,
+        gt=0,
+        allow_inf_nan=False,
+        description="Per-rule budget in CPU seconds per million Unicode code points of the record.",
+    )
+
+    @field_validator("max_matches_per_rule", mode="before")
+    @classmethod
+    def parse_digit_string(cls, value: Any) -> Any:
+        """Accept a string of digits, as the CLI passes; floats and bools stay refused by the strict field."""
+        if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+            return int(value.strip())
+        return value
 
 
 class BuiltinRegex(BaseModel):
     """Configuration for one recognizer from the built-in regex registry."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     label: str
     enabled: bool = True
@@ -90,16 +121,15 @@ class BuiltinRegex(BaseModel):
     def validate_label(cls, value: str) -> str:
         cleaned = normalize_entity_label(value)
         if cleaned not in BUILTIN_REGEX_LABELS:
-            raise ValueError(
-                f"Unsupported built-in regex label {cleaned!r}. Supported labels are {list(BUILTIN_REGEX_LABELS)!r}."
-            )
+            raise ValueError(f"Unsupported built-in regex label. Supported labels are {list(BUILTIN_REGEX_LABELS)!r}.")
         return cleaned
 
 
 class RegexRule(BaseModel):
     """A user-defined regex rule for producing entity candidates."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
+    # Errors never show the pattern, which can hold the very text the rule is meant to find.
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid", hide_input_in_errors=True)
 
     label: str
     pattern: str
@@ -134,9 +164,9 @@ class RegexRule(BaseModel):
         try:
             regex.compile(value)
         except regex.error as exc:
-            raise ValueError(f"Invalid regex pattern {value!r}: {exc}") from exc
+            raise ValueError(f"Invalid regex pattern: {_syntax_problem(exc)}.") from exc
         if _minimum_match_width(value) == 0:
-            raise ValueError(f"Regex pattern must not produce zero-width matches: {value!r}")
+            raise ValueError("Regex pattern must not produce zero-width matches.")
         return value
 
     @field_validator("validator")
@@ -168,6 +198,14 @@ class RegexRule(BaseModel):
                 "and pass its registered name instead."
             )
         return value
+
+
+def _syntax_problem(error: regex.error) -> str:
+    """The problem ``regex`` found and its position, without the pattern's text. ``regex`` quotes pattern text only
+    after the problem's name, as an escape (``bad escape \\q``) or a list name (``missing named list: 'x'``), so
+    that part is dropped."""
+    problem = regex.split(r" \\|: ", str(error.msg), maxsplit=1)[0]
+    return problem if error.pos is None else f"{problem} at position {error.pos}"
 
 
 def _minimum_match_width(pattern: str) -> int:

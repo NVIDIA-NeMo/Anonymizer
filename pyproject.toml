@@ -11,7 +11,7 @@ dependencies = [
     "data-designer>=1.0.0,<1.1",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.12,<3",
-    "cyclopts>=3",
+    "cyclopts>=5.1,<6",
     "pygments>=2.20.0",
     "cryptography>=46.0.6",
     "httpx>=0.27.0",
@@ -39,6 +39,7 @@ anonymizer-chunked-validation = "anonymizer.engine.workflow_columns.detection.pl
 anonymizer-regex-detection = "anonymizer.engine.workflow_columns.detection.plugins:regex_detection_plugin"
 anonymizer-augmentation = "anonymizer.engine.workflow_columns.detection.plugins:augmentation_plugin"
 anonymizer-evaluation-judge = "anonymizer.engine.workflow_columns.evaluation.judge.plugins:judge_column_plugin"
+anonymizer-structured-response = "anonymizer.engine.workflow_columns.response.plugins:response_column_plugin"
 
 [dependency-groups]
 dev = [
@@ -104,7 +105,7 @@ markers = [
 ]
 
 [tool.ty.src]
-include = ["src", "tests", "tests_e2e", "docs", "scripts", "tools"]
+include = ["src", "tests", "tests_e2e", "docs", "scripts", "tools", "examples"]
 
 [tool.ty.environment]
 python-version = "3.11"

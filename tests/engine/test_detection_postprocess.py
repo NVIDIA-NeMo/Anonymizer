@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import pytest
 
+from anonymizer.config.entity_labels import label_keys, normalize_entity_label
+from anonymizer.engine.detection import postprocess
 from anonymizer.engine.detection.postprocess import (
     EntitySpan,
     build_conflict_aware_tagged_text,
@@ -13,9 +15,8 @@ from anonymizer.engine.detection.postprocess import (
     get_tag_notation,
     group_entities_by_value,
     group_overlapping_spans,
-    normalize_label,
-    normalize_labels,
 )
+from anonymizer.engine.spans import Span
 
 
 @pytest.mark.parametrize(
@@ -33,22 +34,19 @@ from anonymizer.engine.detection.postprocess import (
 def test_group_overlapping_spans_uses_only_source_bounds(
     spans: list[tuple[int, int]], expected: list[tuple[tuple[int, int], ...]]
 ) -> None:
-    assert (
-        group_overlapping_spans(spans, start_position=lambda span: span[0], end_position=lambda span: span[1])
-        == expected
-    )
+    assert group_overlapping_spans(spans, span=lambda bounds: Span(*bounds)) == expected
 
 
-def test_normalize_label_strips_and_casefolds() -> None:
-    assert normalize_label(" Health_Condition ") == "health_condition"
+def test_normalize_entity_label_strips_and_casefolds() -> None:
+    assert normalize_entity_label(" Health_Condition ") == "health_condition"
 
 
-def test_normalize_labels_dedupes_and_drops_empty_entries() -> None:
-    assert normalize_labels([" Email ", "email", "  ", "City"]) == {"email", "city"}
+def test_label_keys_dedupes_and_drops_empty_entries() -> None:
+    assert label_keys([" Email ", "email", "  ", "City"]) == {"email", "city"}
 
 
-def test_normalize_labels_none_returns_empty_set() -> None:
-    assert normalize_labels(None) == set()
+def test_label_keys_of_none_is_empty() -> None:
+    assert label_keys(None) == set()
 
 
 def test_build_tagged_text_renders_xml_style_tags() -> None:
@@ -194,3 +192,35 @@ def test_group_entities_by_value_sorts_by_value() -> None:
 
 def test_group_entities_by_value_empty() -> None:
     assert group_entities_by_value(entities=[]) == []
+
+
+def test_tagged_text_drops_a_tag_past_the_end() -> None:
+    entities = [
+        EntitySpan("e1", "Paris", "city", 10, 15, 1.0, "detector"),
+        EntitySpan("e2", "", "late", 30, 30, 1.0, "detector"),
+        EntitySpan("e3", "is.", "tail", 13, 20, 1.0, "detector"),
+    ]
+    assert build_tagged_text("We met in Paris.", entities[:1], notation="xml") == "We met in <city>Paris</city>."
+    assert build_tagged_text("We met in Paris.", entities[1:], notation="xml") == "We met in Paris."
+
+
+def test_a_tag_keeps_braces_in_its_value_and_label_verbatim() -> None:
+    """Each notation's tag is a ``str.format`` template: braces in the value or label are text, never fields."""
+    entities = [EntitySpan("id1", "{0}", "na{me}", 3, 6, 1.0, "detector")]
+    tagged = {n: build_tagged_text("ab {0} cd", entities, notation=n) for n in ("xml", "bracket", "paren", "sentinel")}
+    assert tagged == {
+        "xml": "ab <na{me}>{0}</na{me}> cd",
+        "bracket": "ab [[{0}|na{me}]] cd",
+        "paren": "ab ((SENSITIVE:na{me}|{0})) cd",
+        "sentinel": "ab <<SENSITIVE:na{me}>>{0}<</SENSITIVE:na{me}>> cd",
+    }
+
+
+def test_tied_notations_resolve_in_member_order() -> None:
+    assert get_tag_notation("< [[ ((SENSITIVE: <<SENSITIVE:") == "bracket"
+
+
+def test_postprocess_keeps_no_second_name_for_the_label_fold() -> None:
+    """Callers import ``normalize_entity_label`` and ``label_keys`` from ``anonymizer.config.entity_labels``."""
+    assert not hasattr(postprocess, "normalize_label")
+    assert not hasattr(postprocess, "normalize_labels")
