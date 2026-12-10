@@ -164,6 +164,8 @@ with the number of distinct lengths seen (the 65th distinct length took 3.7 s an
 over 65 lengths in our measurements). Use it only for fixed-length batch workloads; float32 output is
 identical to standard attention. Requests use an inference batch size of 32 unless they pass `batch_size`. The
 startup log and `GET /v1/models` report the device, dtype, and attention in use.
+A request that runs out of device memory gets a 503 whose message says so; the server releases that memory, and
+later requests are unaffected. Retry it, or pass a smaller `batch_size`.
 
 A library-managed runtime takes its precision and attention from the `dtype` and `attention` arguments of
 `NativeGliner` and `native_runtime`, which override `ANONYMIZER_LOCAL_GLINER2_DTYPE` and

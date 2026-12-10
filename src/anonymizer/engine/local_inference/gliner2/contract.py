@@ -38,6 +38,14 @@ DtypeRequest = Literal["auto", "float32", "bfloat16"]
 AttentionRequest = Literal["auto", "standard", "disentangled_flash"]
 
 
+class DetectorOutOfMemory(RuntimeError):
+    """The detector ran out of memory on a batch; carries only counts, never request text."""
+
+    def __init__(self, *, texts: int) -> None:
+        super().__init__(f"GLiNER2 ran out of memory on a batch of {texts} text(s); retry, or lower batch_size")
+        self.texts = texts
+
+
 class WireSpan(NamedTuple):
     """A half-open character range ``[start, end)``."""
 
