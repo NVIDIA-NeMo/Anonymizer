@@ -212,3 +212,23 @@ def test_locate_itself_stays_exact_only_after_an_exact_hit() -> None:
 
 def test_a_value_found_only_by_a_later_tier_gets_no_attached_occurrences() -> None:
     assert _placed("Market and Marks", "Mark") == [("Market", 0, LocateTier.word), ("Marks", 11, LocateTier.word)]
+
+
+def test_the_attached_rule_reads_a_bounded_run_per_occurrence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each occurrence reads at most a few characters of the word around it, so a long unbroken run holding many
+    copies of the value costs linear work, not quadratic. Counted, not timed."""
+    import anonymizer.engine.value_matching as value_matching
+
+    calls = 0
+    is_word_char = value_matching._is_word_char
+
+    def counted(text: str, k: int) -> bool:
+        nonlocal calls
+        calls += 1
+        return is_word_char(text, k)
+
+    monkeypatch.setattr(value_matching, "_is_word_char", counted)
+    copies = 2_000
+    text = "Abc. " + "Abcxyz" * copies
+    assert list(attached_spans(text, "Abc")) == []
+    assert calls <= 20 * copies

@@ -540,7 +540,9 @@ class Placement(StrEnum):
 
 
 class PlacedProposal(BaseModel):
-    """One distinct augmenter pair as the engine placed it: the tier that located it and how many occurrences."""
+    """One distinct augmenter pair as the engine placed it: the tier that located it and how many occurrences. For a
+    value located at ``exact``, ``occurrences`` also counts its occurrences with a particle attached (tier
+    ``attached``)."""
 
     value: str
     label: str

@@ -311,18 +311,26 @@ def is_attached_occurrence(text: str, start: int, end: int) -> bool:
     size = _clusters(text, start, end)
     if size < 2:
         return False
-    left = start
+    # Each side reads at most ``_MAX_ATTACHED + 1`` clusters: a longer run already fails, so the work per occurrence
+    # stays bounded however long the word is.
+    left, before = start, 0
     while left > 0 and _is_word_char(text, left - 1):
+        if before > _MAX_ATTACHED:
+            return False
         left -= 1
+        before += _cluster_edge(text, left)
     if left < start and not _cluster_edge(text, left):
         return False
     after = end
     while after < len(text) and text[after] in _JOINERS:
         after += 1
-    right = after
+    right, behind = after, _clusters(text, end, after)
     while right < len(text) and _is_word_char(text, right):
+        if behind > _MAX_ATTACHED:
+            return False
         right += 1
-    runs = [n for n in (_clusters(text, left, start), _clusters(text, end, right) if right > after else 0) if n]
+        behind += _cluster_edge(text, right)
+    runs = [n for n in (before, behind if right > after else 0) if n]
     return bool(runs) and all(n <= _MAX_ATTACHED and n < size for n in runs)
 
 

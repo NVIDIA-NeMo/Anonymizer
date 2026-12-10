@@ -926,8 +926,9 @@ conversations in a row are cut off at `max_tokens`), and then the record fails a
 keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
 validator drops it; a relabel still applies, and a relabel to an out-of-scope label keeps the augmenter's label.
 `"validate"` lets the validator decide every augmenter value. Values found only as part of a longer word or by
-normalization, occurrences with a particle attached, and labels the augmenter made up, are validated under both. The setting is reported in
-`result.detection_scope` and is `--augmenter-values` on the CLI. Any other value is rejected when `Detect` is built.
+normalization, occurrences with a particle attached, and labels the augmenter made up, are validated under both. The
+setting is reported in `result.detection_scope` and is `--augmenter-values` on the CLI. Any other value is rejected
+when `Detect` is built.
 - What to do: nothing to keep the default; pass `Detect(augmenter_values="validate")` for fewer redacted common words.
 - Changed in: #486.
 
