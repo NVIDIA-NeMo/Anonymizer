@@ -899,6 +899,18 @@ detection failures answer 500 naming only the error class; invalid input still a
 - What to do: nothing; retry the request, or lower `batch_size`.
 - Changed in: #501.
 
+**The local GLiNER2 server keeps each batch within the device's free memory.** It groups text windows by length in model
+tokens so each batch fits the memory free when it starts, and splits a window of more than 1024 model tokens of text
+into overlapping parts. Text with many model tokens per word (long URLs, identifiers, encoded data) is much less likely
+to run out of memory. `batch_size` is now an upper bound. Prose windows stay under the limit and give the same entities,
+with scores equal to within rounding. Entities in split windows can differ: on synthetic machine text (hashes,
+identifiers, long URLs, with names and emails mixed in) about the same names and every email were found, but about 25%
+more low-confidence entities came back on the machine strings themselves, some under different labels, and scores
+changed by up to 0.6. `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` caps the memory the server plans for.
+The local server now requires disentangled-flash 1.1.2 or later, so cached server environments rebuild (#441).
+- What to do: nothing; on a shared device, set the variable to leave room for other processes.
+- Changed in: #505.
+
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
 name. `dataframe` and `trace_dataframe` now keep the input's index labels and name,

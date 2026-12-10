@@ -33,8 +33,10 @@ try:
         MODEL_REVISION,
         GLiNER2Like,
         LoadedModel,
+        MemoryBudget,
         _is_out_of_memory,
         _release_device_memory,
+        build_budget,
         detect_entities_for_texts,
         load_model,
         resolve_device,
@@ -61,8 +63,10 @@ except ImportError:  # Direct execution inside the isolated server environment.
         MODEL_REVISION,
         GLiNER2Like,
         LoadedModel,
+        MemoryBudget,
         _is_out_of_memory,
         _release_device_memory,
+        build_budget,
         detect_entities_for_texts,
         load_model,
         resolve_device,
@@ -125,12 +129,14 @@ class DetectorFailed(RuntimeError):
 def _copy_failure(failure: Exception) -> Exception:
     """Return an equal, never-raised copy, so each waiting request gets its own exception object."""
     if isinstance(failure, DetectorOutOfMemory):
-        return DetectorOutOfMemory(texts=failure.texts)
+        return DetectorOutOfMemory(texts=failure.texts, window_tokens=failure.window_tokens)
     return type(failure)(*failure.args)
 
 
 def _fresh_failure(exc: BaseException, texts: int) -> Exception:
     """Return a new, never-raised exception for waiting requests, so none holds the failing frames."""
+    if isinstance(exc, DetectorOutOfMemory):
+        return DetectorOutOfMemory(texts=texts, window_tokens=exc.window_tokens)
     if _is_out_of_memory(exc):
         return DetectorOutOfMemory(texts=texts)
     if isinstance(exc, ValueError):
@@ -148,9 +154,11 @@ class BatchDetector:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gliner2-infer")
         self._worker_task: asyncio.Task[None] | None = None
         self._device: Device = "cpu"
+        self._budget: MemoryBudget | None = None
 
-    def start(self, model: GLiNER2Like, device: Device) -> None:
+    def start(self, model: GLiNER2Like, device: Device, budget: MemoryBudget | None = None) -> None:
         self._device = device
+        self._budget = budget
         self._worker_task = asyncio.create_task(self._worker(model))
 
     async def stop(self) -> None:
@@ -218,6 +226,7 @@ class BatchDetector:
                         overlap=params.overlap,
                         flat_ner=params.flat_ner,
                         inference_batch_size=params.inference_batch_size,
+                        budget=self._budget,
                     ),
                 )
             except (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit):
@@ -264,7 +273,8 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
         dtype=os.getenv(DTYPE_ENV, "auto"),
         attention=os.getenv(ATTENTION_ENV, "auto"),
     )
-    detector.start(loaded.model, loaded.device)
+    budget = await asyncio.to_thread(build_budget, loaded)
+    detector.start(loaded.model, loaded.device, budget)
     logger.info(
         "Local GLiNER2 is ready: device=%s dtype=%s attention=%s",
         loaded.device,

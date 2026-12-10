@@ -49,6 +49,7 @@ _SHUTDOWN_TIMEOUT_SECONDS = 10.0
 _MAX_PORT_ATTEMPTS = 3
 _SERVER_REQUIREMENTS = (
     "gliner2[local,disentangled-flash]==2.1.0",
+    "disentangled-flash>=1.1.2",
     "fastapi>=0.115,<1",
     "huggingface-hub>=0.33,<1",
     "protobuf>=5,<7",

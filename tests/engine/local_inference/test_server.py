@@ -8,6 +8,7 @@ import gc
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -23,7 +24,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import Request as StarletteRequest
 
-from anonymizer.engine.local_inference.gliner2 import MODEL_ID, MODEL_REVISION, server
+from anonymizer.engine.local_inference.gliner2 import MODEL_ID, MODEL_REVISION, backend, server
 from anonymizer.engine.local_inference.gliner2.backend import LoadedModel
 from anonymizer.engine.local_inference.gliner2.contract import DetectionRequest, GlinerEntity, Label, WireSpan
 
@@ -277,6 +278,7 @@ def test_failed_detection_frees_its_memory_and_answers_without_request_text(
         with (
             patch.object(server, "resolve_device", return_value="cpu"),
             patch.object(server, "load_model", return_value=loaded),
+            patch.object(server, "build_budget", return_value=None),
             patch.object(server, "_release_device_memory", create=True) as release,
             patch.object(server, "detector", server.BatchDetector()),
             TestClient(server.app, raise_server_exceptions=False) as client,
@@ -372,6 +374,7 @@ def _serving(model: object) -> Generator[TestClient]:
     with (
         patch.object(server, "resolve_device", return_value="cpu"),
         patch.object(server, "load_model", return_value=loaded),
+        patch.object(server, "build_budget", return_value=None),
         patch.object(server, "_release_device_memory", create=True),
         patch.object(server, "detector", server.BatchDetector()),
         TestClient(server.app, raise_server_exceptions=False) as client,
@@ -480,3 +483,91 @@ def test_each_waiting_request_gets_its_own_exception_object() -> None:
     errors = asyncio.run(run_dispatch())
     assert len({id(error) for error in errors}) == 3
     assert all(isinstance(error, server.DetectorFailed) for error in errors)
+
+
+class _OutOfMemoryError(RuntimeError):
+    """Named like torch's allocation failure."""
+
+
+class _TokenModel:
+    """``t37`` is 37 model tokens; finds every ``Alice``. With ``fail``, every call runs out of memory."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[list[str]] = []
+        self.processor = SimpleNamespace(
+            word_splitter=_split_words,
+            tokenizer=SimpleNamespace(tokenize=self._tokenize),
+            transform_record=lambda text, schema: SimpleNamespace(input_ids=[0] * 20),
+        )
+
+    @staticmethod
+    def _tokenize(word: str) -> list[str]:
+        return ["x"] * int(word[1:]) if word[:1] == "t" and word[1:].isdigit() else [word]
+
+    def create_schema(self) -> SimpleNamespace:
+        return SimpleNamespace(entities=lambda labels: labels)
+
+    def batch_extract_entities(self, texts: list[str], labels: list[str], **options: object) -> list[object]:
+        if self.fail:
+            raise _OutOfMemoryError("CUDA out of memory. Tried to allocate 2.51 GiB")
+        self.calls.append(list(texts))
+        return [
+            {
+                "entities": {
+                    "first_name": [
+                        {"text": "Alice", "start": i, "end": i + 5, "confidence": 0.9}
+                        for i in range(len(text))
+                        if text.startswith("Alice", i)
+                    ]
+                }
+            }
+            for text in texts
+        ]
+
+
+@contextmanager
+def _serving_with_a_real_budget(model: object) -> Generator[TestClient]:
+    loaded = LoadedModel(model=cast(Any, model), device="cpu", dtype="float32", attention="standard")
+    with (
+        patch.object(server, "resolve_device", return_value="cpu"),
+        patch.object(server, "load_model", return_value=loaded),
+        patch.object(server, "_release_device_memory", create=True),
+        patch.object(server, "detector", server.BatchDetector()),
+        TestClient(server.app, raise_server_exceptions=False) as client,
+    ):
+        assert isinstance(server.detector._budget, backend._CpuBudget)
+        yield client
+
+
+_BOUNDED_TEXT = "t600 t600 Alice b c Alice"
+
+
+def _detect_body(text: str) -> dict[str, object]:
+    return {
+        "messages": [{"role": "user", "content": text}],
+        "labels": ["first_name"],
+        "chunk_length": 3,
+        "overlap": 0,
+    }
+
+
+def test_server_with_a_real_budget_splits_a_long_window_and_keeps_document_offsets() -> None:
+    model = _TokenModel()
+    with _serving_with_a_real_budget(model) as client:
+        response = client.post("/v1/chat/completions", json=_detect_body(_BOUNDED_TEXT))
+    assert response.status_code == 200
+    entities = json.loads(response.json()["choices"][0]["message"]["content"])["entities"]
+    starts = [index for index in range(len(_BOUNDED_TEXT)) if _BOUNDED_TEXT.startswith("Alice", index)]
+    assert [(e["start"], e["end"], e["text"]) for e in entities] == [(s, s + 5, "Alice") for s in starts]
+    sent = [text for call in model.calls for text in call]
+    assert "t600 t600 Alice" not in sent  # The 1,201-token window went to the model in parts.
+    assert "b c Alice" in sent
+
+
+def test_server_with_a_real_budget_answers_503_naming_the_window_tokens() -> None:
+    with _serving_with_a_real_budget(_TokenModel(fail=True)) as client:
+        response = client.post("/v1/chat/completions", json=_detect_body(_BOUNDED_TEXT))
+    assert response.status_code == 503
+    assert re.search(r"one window of \d+ model tokens", response.json()["detail"])
+    assert "Alice" not in response.text
