@@ -921,6 +921,12 @@ and `content()` gave `None`. Such a target is now available, and every read retu
 released. A target that is not released stays unavailable, so its source text is never returned (#477).
 - What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
 
+**Composing a copy of a graph target returns the graph's own text.** When no operation on a target's path outputs
+`text`, `compose`, `reconstruct` and `assemble_regions` given a copy of the target with changed text (for example
+`dataclasses.replace(target, text=...)`) returned the copy's text, which no verifier checked. They now return the
+text the graph was built with (#506).
+- What to do: nothing; pass the target the graph was built with.
+
 **A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
 `Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are
 decided again on a later call. A target that passed without a repair round, a workflow without a `Repair`, and a

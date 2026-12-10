@@ -835,10 +835,12 @@ class ProtectionResult:
         """The final candidate: the own output of the last text operation on the target's path, or the source text
         when no text operation is on that path; earlier text is never substituted. Callers read it only for an
         available target (see ``_reconcile``)."""
-        row = self.state.rows[self._index(target)]
+        i = self._index(target)
+        row = self.state.rows[i]
         final = _final_node(self.prepared, row)
         if final == -1:
-            return target.text
+            # The graph's own datum: an equal copy (same identity) may carry other text that nothing checked.
+            return self.targets[i].text
         return None if final is None else row.outputs.get(final, {}).get("text")
 
     @cached_property
