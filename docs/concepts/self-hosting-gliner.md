@@ -159,8 +159,9 @@ identical to standard attention. Requests use an inference batch size of 32 unle
 `batch_size` is an upper bound. The server groups text windows by length in model tokens so each batch fits the
 memory free when it starts, and splits a window of more than 1024 model tokens of text into overlapping parts.
 A window over the budget is sent alone, not refused. A window that still runs out of memory alone answers 503, naming
-its token count and never the text. With `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` set, the limit bounds the memory the
-server holds, including the allocator's cache. The
+its token count and never the text. With `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` set, the server plans batches
+within the limit; on CUDA it also counts the allocator's cache against it, returning cached blocks before a batch that
+would cross the limit. A single window larger than the limit is still tried alone. The
 startup log and `GET /v1/models` report the device, dtype, and attention in use.
 A request that runs out of device memory gets a 503 whose message says so; the server releases that memory, and
 later requests are unaffected. Retry it, or pass a smaller `batch_size`.
