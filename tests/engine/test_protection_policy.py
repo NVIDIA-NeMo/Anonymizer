@@ -13,8 +13,10 @@ from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.protection_policy import (
     FailureReason,
     FailureStep,
+    Finding,
     RepeatHandling,
     ReviewFlag,
+    findings_of,
     missed_repeat,
 )
 from anonymizer.interface.anonymizer import _KNOWN_FAILURE_REASONS, _UNPLACED_CAUSE
@@ -99,3 +101,24 @@ def test_a_failure_step_counts_under_its_field() -> None:
     # No run-summary field of their own yet: these count as unknown, as they did before the counts moved here.
     unknown = {"replace", "rewrite", "verify-no-original", "verify-patches"}
     assert {step for step in FailureStep if step.count_field == "unknown"} == unknown
+
+
+def test_finding_names_levels_and_order() -> None:
+    assert [(f.value, f.level) for f in Finding] == [
+        ("detected_value_in_output", "review"),
+        ("variant_kept", "note"),
+        ("could_not_assess", "review"),
+    ]
+
+
+def test_findings_map_each_advisory_once_in_finding_order() -> None:
+    advisories = [
+        ("undetected_value_kept", "could_not_assess"),
+        ("undetected_value_kept", "failed"),
+        ("no_detected_value_added", "could_not_assess"),
+        ("no_detected_value_added", "failed"),
+        ("no_detected_value_added", "passed"),
+        ("entity_coverage", "failed"),  # an evaluate() judge reports no finding
+    ]
+    assert findings_of(advisories) == (Finding.DETECTED_VALUE_IN_OUTPUT, Finding.VARIANT_KEPT, Finding.COULD_NOT_ASSESS)
+    assert findings_of([("no_detected_value_added", "passed"), ("undetected_value_kept", "passed")]) == ()

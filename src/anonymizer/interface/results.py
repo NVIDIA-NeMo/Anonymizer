@@ -14,6 +14,7 @@ from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP,
 from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.graph_core.session import SessionChanges
 from anonymizer.engine.ndd.adapter import FailedRecord
+from anonymizer.engine.protection_policy import Finding, findings_of
 from anonymizer.engine.replace.llm_replace_workflow import is_placeholder
 from anonymizer.engine.rewrite.rewrite_workflow import rewrite_leftovers
 from anonymizer.engine.row_partitioning import cell_text
@@ -103,6 +104,26 @@ class _DisplayMixin:
         if row < 0 or row >= len(outcomes):
             raise IndexError(f"Record index {row} is out of bounds for {len(outcomes)} records.")
         return outcomes[row]
+
+    def findings(self, row: int) -> tuple[Finding, ...]:
+        """What the advisory checks of output row ``row`` found, each once, in ``Finding`` declaration order
+        (``detected_value_in_output``, ``variant_kept``, ``could_not_assess``); empty when they found nothing. Read
+        from ``outcome(row).advisories``: a failed ``no_detected_value_added`` is ``detected_value_in_output``, a
+        failed ``undetected_value_kept`` is ``variant_kept``, and either one's ``could_not_assess``, or no advisory for
+        a check the run performed, is ``could_not_assess``. Other advisories, such as ``evaluate()`` judges, report
+        none. Findings never change qualification or release. ``row`` is a row position, not an index label; a Replace
+        frame holds the same names in ``review_findings``.
+
+        Raises:
+            IndexError: as ``outcome(row)`` does: ``row`` is not an output row, or this result carries no outcomes;
+                or the run performed no advisory check: Annotate, Rewrite, or an ``evaluate()`` result of a custom
+                runner's.
+        """
+        advisories = self.outcome(row).advisories
+        checks = getattr(self, "_advisory_checks", ())
+        if not isinstance(checks, tuple) or not checks:  # an earlier shape of the field reads as no checks
+            raise IndexError("This result's outcomes hold no advisory checks.")
+        return findings_of(((a.check, a.status) for a in advisories), checks)
 
     def replacement_map(self, row: int) -> tuple[Replacement, ...]:
         """The replacement map of output row ``row``; empty when the trace carries no map. Each entry's
@@ -248,6 +269,10 @@ class AnonymizerResult(_DisplayMixin):
     _outcomes: tuple[TargetOutcome, ...] | None = field(default=None, repr=False, compare=False)
     session_changes: SessionCallChanges | None = field(default=None, repr=False, compare=False)
     _outcome_ids: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    # The advisory checks the run performed; a row without an advisory for one reads ``could_not_assess``. Empty when
+    # none ran (Annotate, a custom runner, an ``evaluate()`` of either): no ``review_findings`` column, and
+    # ``findings(row)`` raises. A result pickled before this field existed reads this empty default, the safe one.
+    _advisory_checks: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.replace_method = _without_secrets(self.replace_method)
@@ -323,6 +348,10 @@ class PreviewResult(_DisplayMixin):
     _outcomes: tuple[TargetOutcome, ...] | None = field(default=None, repr=False, compare=False)
     session_changes: SessionCallChanges | None = field(default=None, repr=False, compare=False)
     _outcome_ids: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    # The advisory checks the run performed; a row without an advisory for one reads ``could_not_assess``. Empty when
+    # none ran (Annotate, a custom runner, an ``evaluate()`` of either): no ``review_findings`` column, and
+    # ``findings(row)`` raises. A result pickled before this field existed reads this empty default, the safe one.
+    _advisory_checks: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.replace_method = _without_secrets(self.replace_method)

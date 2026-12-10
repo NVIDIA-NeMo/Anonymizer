@@ -67,6 +67,8 @@ COL_ENTITIES_BY_VALUE = "_entities_by_value"
 COL_REPLACED_TEXT = "__nemo_anonymizer_text_output__"
 # Replace (Substitute): the replaced text keeps a placeholder substitute of the row's own replacement map.
 COL_PLACEHOLDER_IN_TEXT = "placeholder_in_text"
+# Replace: the names of the findings of each row's advisory checks (``Finding``).
+COL_REVIEW_FINDINGS = "review_findings"
 COL_REPLACEMENT_MAP = "_replacement_map"
 COL_REPLACEMENT_MAP_RAW = COL_REPLACEMENT_MAP + "__raw"
 COL_REPLACEMENT_MAP_SOURCE = "_replacement_map_source"

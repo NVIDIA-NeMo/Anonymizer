@@ -67,6 +67,7 @@ from anonymizer.engine.ndd.model_loader import (
     parse_model_providers,
     validate_model_alias_references,
 )
+from anonymizer.engine.protection_policy import Finding
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
@@ -2079,6 +2080,108 @@ def test_evaluate_keeps_partial_result_from_custom_runner(tmp_path: Path, mode: 
 
     assert len(evaluated.dataframe) == 1
     assert [(r.step, r.reason) for r in evaluated.failed_records] == [("judge", "dropped")]
+
+
+def test_a_custom_runner_result_has_no_findings_as_it_has_no_outcomes(tmp_path: Path) -> None:
+    """Like ``outcome(row)``, ``findings(row)`` raises on a result without outcomes, and the frame has no
+    ``review_findings`` column rather than an empty list that would read as clean."""
+
+    class _OverridingRunner(ReplacementWorkflow):  # overriding run() makes a result without outcomes
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
+            return super().run(dataframe, **kwargs)
+
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = _OverridingRunner()
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+
+    assert len(run_result.dataframe) == 2
+    assert "review_findings" not in run_result.dataframe.columns
+    with pytest.raises(IndexError, match="no protection outcomes"):
+        run_result.findings(0)
+
+
+def test_evaluating_a_custom_runner_result_twice_still_has_no_findings(tmp_path: Path) -> None:
+    """The judge-only outcomes of a first ``evaluate()`` are not the run's advisory checks: a second ``evaluate()``
+    adds no ``review_findings`` column, and neither result reports findings that would read as clean."""
+
+    class _OverridingRunner(ReplacementWorkflow):  # overriding run() makes a result without outcomes
+        def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
+            return super().run(dataframe, **kwargs)
+
+        def evaluate(self, dataframe: pd.DataFrame, **_: object) -> ReplacementResult:
+            return ReplacementResult(dataframe=dataframe.assign(**{COL_ENTITY_COVERAGE: 1.0}), failed_records=[])
+
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = _OverridingRunner()
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        once = anonymizer.evaluate(run_result)
+        twice = anonymizer.evaluate(once)
+
+    for evaluated in (once, twice):
+        assert "review_findings" not in evaluated.dataframe.columns
+        assert "review_findings" not in evaluated.trace_dataframe.columns
+    for evaluated in (once, twice):
+        with pytest.raises(IndexError, match="no advisory checks"):
+            evaluated.findings(0)
+
+
+def test_an_annotate_result_has_no_findings_as_no_advisory_check_runs(tmp_path: Path) -> None:
+    """Annotate runs neither advisory check, so its result has no ``review_findings`` column that would read as
+    clean, and ``findings(row)`` raises; its outcomes are still reported."""
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = ReplacementWorkflow()
+    run_result = anonymizer.run(config=AnonymizerConfig(replace=Annotate()), data=data)
+
+    assert "review_findings" not in run_result.dataframe.columns
+    assert "review_findings" not in run_result.trace_dataframe.columns
+    run_result.outcome(0)
+    with pytest.raises(IndexError, match="no advisory checks"):
+        run_result.findings(0)
+
+
+class _FailEveryRowDetector(_FirstWordDetector):
+    """Fails every row at detection, so the run has no output rows."""
+
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
+        frame = super().frame(dataframe)
+        failed = [FailedRecord(str(i), "detect", "dropped") for i in range(len(dataframe))]
+        return DetectionFrame(frame.dataframe.iloc[0:0], failed, ())
+
+
+@pytest.mark.parametrize("case", ["all-rows-failed", "empty-input"])
+def test_a_redact_result_without_output_rows_still_has_the_findings_column(tmp_path: Path, case: str) -> None:
+    """The column follows the checks the workflow declares, not the rows: with no output rows it is present and
+    empty."""
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = ReplacementWorkflow()
+    if case == "all-rows-failed":
+        anonymizer._detection_workflow = cast(EntityDetectionWorkflow, _FailEveryRowDetector())
+    else:
+        csv_path = tmp_path / "empty.csv"
+        pd.DataFrame({"text": pd.Series([], dtype=object)}).to_csv(csv_path, index=False)
+        data = AnonymizerInput(source=str(csv_path))
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+
+    assert len(run_result.dataframe) == 0
+    assert "review_findings" in run_result.dataframe.columns
+    assert "review_findings" in run_result.trace_dataframe.columns
+
+
+def test_an_unplaced_row_reads_could_not_assess_for_the_checks_the_run_ran(tmp_path: Path) -> None:
+    """A row ``evaluate()`` cannot place keeps none of the run's advisories: it reads ``could_not_assess`` for the
+    checks the run ran, not an empty list that would read as clean."""
+    anonymizer, _, data = _two_row_anonymizer(tmp_path, record_ids=True)
+    anonymizer._replace_runner = _ReversingRunnerWithoutIds()
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+    assert "review_findings" in run_result.dataframe.columns
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        evaluated = anonymizer.evaluate(run_result)
+
+    assert evaluated.dataframe["review_findings"].tolist() == [["could_not_assess"]] * 2
+    assert evaluated.findings(0) == (Finding.COULD_NOT_ASSESS,)
 
 
 @pytest.mark.parametrize("mode", list(_MODES))

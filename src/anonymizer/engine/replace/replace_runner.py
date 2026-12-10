@@ -59,6 +59,9 @@ class ReplacementResult:
     detection: DetectionFrame | None = None  # set when detection ran in the same invocation
     detection_elapsed: float = 0.0
     outcomes: tuple[TargetOutcome, ...] | None = None  # one per output row, when the rows ran as one invocation
+    # The advisory checks the invocation's workflow declares (its verifiers' checks it does not require); None when
+    # the runner does not say, and the facade then infers them from the outcomes.
+    advisory_checks: tuple[str, ...] | None = None
     session_changes: SessionChanges = SessionChanges()
     placeholder_counts: dict[str, int] = field(default_factory=dict)  # Substitute placeholders minted, by cause
 

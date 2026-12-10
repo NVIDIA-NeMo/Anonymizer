@@ -45,6 +45,7 @@ PUBLIC_NAMES = {
     "DetectorRow",
     "EvaluateConfig",
     "FailedRecord",
+    "Finding",
     "GlinerEndpoint",
     "Hash",
     "InvalidConfigError",

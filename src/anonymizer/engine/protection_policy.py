@@ -15,6 +15,7 @@ are read.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Literal
 
@@ -110,6 +111,65 @@ class ReviewFlag(StrEnum):
 
     UNDETECTED_VALUE_KEPT = "undetected_value_kept"
     PLACEHOLDER_IN_TEXT = "placeholder_in_text"
+
+
+class Finding(StrEnum):
+    """One thing an advisory check found in a released row, named for what was found. A finding never changes
+    qualification or release. ``level`` is ``"review"`` (look at the row) or ``"note"`` (intended behaviour, listed
+    so it is visible). Declaration order is the order ``findings(row)`` reports them in."""
+
+    level: Literal["review", "note"]
+
+    def __new__(cls, value: str, level: Literal["review", "note"]) -> Finding:
+        member = str.__new__(cls, value)
+        member._value_ = value
+        member.level = level
+        return member
+
+    DETECTED_VALUE_IN_OUTPUT = "detected_value_in_output", "review"
+    """``no_detected_value_added`` failed: a detected value occurs in the output text."""
+    VARIANT_KEPT = "variant_kept", "note"
+    """``undetected_value_kept`` failed: a variant of a detected value that detection did not span is kept, as
+    Replace replaces spans only."""
+    COULD_NOT_ASSESS = "could_not_assess", "review"
+    """An advisory check could not decide for the row, including a stale assessment. It is not the row's
+    qualification (``not_assessed`` there means no check is required)."""
+
+    @classmethod
+    def of(cls, check: str, status: str) -> Finding | None:
+        """The finding an advisory with this check and status reports, or None."""
+        return _FINDINGS.get((check, status))
+
+
+# The one table from an advisory (check, status) to its finding; every other advisory reports none.
+_FINDINGS: dict[tuple[str, str], Finding] = {
+    ("no_detected_value_added", "failed"): Finding.DETECTED_VALUE_IN_OUTPUT,
+    ("no_detected_value_added", "could_not_assess"): Finding.COULD_NOT_ASSESS,
+    (ReviewFlag.UNDETECTED_VALUE_KEPT.value, "failed"): Finding.VARIANT_KEPT,
+    (ReviewFlag.UNDETECTED_VALUE_KEPT.value, "could_not_assess"): Finding.COULD_NOT_ASSESS,
+}
+
+
+# The advisory checks a finding can come from, in table order.
+ADVISORY_CHECKS: tuple[str, ...] = tuple(dict.fromkeys(check for check, _ in _FINDINGS))
+
+
+def advisory_checks_ran(advisories: Iterable[Iterable[tuple[str, str]]]) -> tuple[str, ...]:
+    """The advisory checks (``ADVISORY_CHECKS``) that any row's advisories, one (check, status) iterable per row,
+    report, in ``ADVISORY_CHECKS`` order."""
+    seen = {check for row in advisories for check, _ in row}
+    return tuple(c for c in ADVISORY_CHECKS if c in seen)
+
+
+def findings_of(advisories: Iterable[tuple[str, str]], checks: Iterable[str] = ()) -> tuple[Finding, ...]:
+    """The findings of a row's advisories, given as (check, status) pairs: each once, in ``Finding`` order. Each of
+    ``checks`` (the advisory checks the run ran) that the row has no advisory for reads ``could_not_assess``."""
+    pairs = list(advisories)
+    missing = set(checks) - {check for check, _ in pairs}
+    found = {f for check, status in pairs if (f := Finding.of(check, status)) is not None}
+    if missing:
+        found.add(Finding.COULD_NOT_ASSESS)
+    return tuple(f for f in Finding if f in found)
 
 
 def missed_repeat(mode: Mode) -> RepeatHandling:

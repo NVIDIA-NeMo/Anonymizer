@@ -63,6 +63,7 @@ from anonymizer.engine.constants import (
     COL_RELATIONAL_CONSISTENCY_INVALID_RELATIONS,
     COL_RELATIONAL_CONSISTENCY_VALID,
     COL_REPLACED_TEXT,
+    COL_REVIEW_FINDINGS,
     COL_REWRITTEN_TEXT,
     COL_TAGGED_TEXT,
     COL_TEXT,
@@ -111,7 +112,7 @@ from anonymizer.engine.ndd.model_loader import (
     validate_model_alias_references,
     validate_model_configs_reference_providers,
 )
-from anonymizer.engine.protection_policy import FailureReason, FailureStep
+from anonymizer.engine.protection_policy import FailureReason, FailureStep, advisory_checks_ran, findings_of
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.resolved_input import ResolvedInput
@@ -701,6 +702,7 @@ class Anonymizer:
                 _outcomes=result._outcomes,
                 session_changes=result.session_changes,
                 _outcome_ids=result._outcome_ids,
+                _advisory_checks=result._advisory_checks,
             )
         except KeyboardInterrupt:
             status = TaskStatusEnum.CANCELED
@@ -963,6 +965,14 @@ class Anonymizer:
             getattr(output, "_outcomes", None),  # absent on results pickled before outcomes were kept
             getattr(output, "_outcome_ids", None),
         )
+        # The run's advisory checks carry forward; the judges add none. A result the run gave no outcomes (a custom
+        # runner's), or one pickled before the field existed, has none: no findings column from its judges alone.
+        advisory_checks: tuple[str, ...] = (
+            _recorded_checks(output) if getattr(output, "_outcomes", None) is not None else ()
+        )
+        renamed_trace = _with_review_findings(
+            renamed_trace, resolved_text_column=text_column, outcomes=outcomes, checks=advisory_checks
+        )
         result = AnonymizerResult(
             dataframe=_build_user_dataframe(
                 renamed_trace,
@@ -982,6 +992,7 @@ class Anonymizer:
             data_summary=data_summary,
             _outcomes=outcomes,
             _outcome_ids=record_ids(judged_df),
+            _advisory_checks=advisory_checks,
         )
         if result.failed_records:
             logger.debug("%d evaluation failed record(s).", len(result.failed_records))
@@ -1115,6 +1126,7 @@ class Anonymizer:
 
         t0 = time.perf_counter()
         session_changes: SessionCallChanges | None = None
+        declared_checks: tuple[str, ...] | None = None  # the advisory checks a Replace workflow declares
         if config.replace is not None and self._replace_runner.__class__.run is not ReplacementWorkflow.run:
             # A caller's runner overrides run(): detect, then call that override with the detection frame.
             detection_result = detect(input_df)
@@ -1164,6 +1176,7 @@ class Anonymizer:
             final_df = replace_result.dataframe
             post_detection_failures = replace_result.failed_records[len(detection_failures) :]
             outcomes = replace_result.outcomes
+            declared_checks = replace_result.advisory_checks
             if session is not None and session.mode.stable_replacements:
                 session_changes = SessionCallChanges._of(
                     replace_result.session_changes, replace_result.placeholder_counts
@@ -1257,6 +1270,18 @@ class Anonymizer:
         renamed_trace = to_output_shape(
             _rename_output_columns(_with_input_index(final_df, input_df), resolved_text_column=text_col)
         )
+        # The checks the workflow declares, whatever the data; a caller's runner that returns outcomes without them
+        # falls back to the checks its rows report.
+        advisory_checks: tuple[str, ...] = ()
+        if outcomes is not None:
+            advisory_checks = (
+                tuple(declared_checks)
+                if declared_checks is not None
+                else advisory_checks_ran(((a.check, a.status) for a in o.advisories) for o in outcomes)
+            )
+        renamed_trace = _with_review_findings(
+            renamed_trace, resolved_text_column=text_col, outcomes=outcomes, checks=advisory_checks
+        )
         logger.info("🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures))
         record_record_metrics(
             final_df,
@@ -1284,6 +1309,7 @@ class Anonymizer:
             _outcomes=outcomes,
             session_changes=session_changes,
             _outcome_ids=None if outcomes is None else record_ids(final_df),
+            _advisory_checks=advisory_checks,
             effective_entity_labels=list(detection.ordered_labels),
         )
 
@@ -1555,6 +1581,7 @@ def _build_user_dataframe(
 
     Replace:     {text_col}, {text_col}_replaced, {text_col}_with_spans, final_entities,
                  placeholder_in_text (Substitute only),
+                 review_findings (Replace traces, only when an advisory check ran; see ``_with_review_findings``),
                  entity_coverage, missed_entities (always after evaluate()),
                  detection_valid, detection_invalid_entities (only when compute_detection_validity=True)
     Rewrite:     {text_col}, {text_col}_rewritten, utility_score, leakage_mass, weighted_leakage_rate,
@@ -1586,6 +1613,7 @@ def _build_user_dataframe(
             f"{text_col}_with_spans",
             COL_FINAL_ENTITIES,
             COL_PLACEHOLDER_IN_TEXT,  # Substitute only
+            COL_REVIEW_FINDINGS,  # only when an advisory check ran
             COL_ENTITY_COVERAGE,
             COL_MISSED_ENTITIES,
             COL_TYPE_FIDELITY_VALID,
@@ -1607,6 +1635,34 @@ def _build_user_dataframe(
     if id_column is not None:
         allowed.add(id_column)
     return t[[col for col in t.columns if col in allowed]].copy()
+
+
+def _recorded_checks(result: object) -> tuple[str, ...]:
+    """The advisory checks ``result`` records; none when it has no such field (a pickle from before it existed) or
+    holds a value of an earlier shape, the safe default: no findings column, and ``findings(row)`` raises."""
+    checks = getattr(result, "_advisory_checks", ())
+    return checks if isinstance(checks, tuple) else ()
+
+
+def _with_review_findings(
+    trace: pd.DataFrame,
+    *,
+    resolved_text_column: str,
+    outcomes: tuple[TargetOutcome, ...] | None,
+    checks: tuple[str, ...],
+) -> pd.DataFrame:
+    """A Replace trace with ``review_findings`` set last from ``outcomes``, one per row by position: the names of each
+    row's findings, empty when none; a row without an advisory for one of ``checks`` (the advisory checks the run
+    performed) reads ``could_not_assess``. A Rewrite or Detect-only trace, or one where no advisory check ran
+    (Annotate, a custom runner, an ``evaluate()`` of either), is returned without the column."""
+    trace = trace.drop(columns=[COL_REVIEW_FINDINGS], errors="ignore")
+    replace = f"{resolved_text_column}_replaced" in trace.columns and f"{resolved_text_column}_rewritten" not in trace
+    if outcomes is None or not checks or not replace:
+        return trace
+    if len(outcomes) != len(trace):
+        raise ValueError(f"{len(outcomes)} outcomes for {len(trace)} rows.")
+    names = [[str(f) for f in findings_of(((a.check, a.status) for a in o.advisories), checks)] for o in outcomes]
+    return trace.assign(**{COL_REVIEW_FINDINGS: names})
 
 
 # ----------------------------------------------------------------- telemetry helpers
