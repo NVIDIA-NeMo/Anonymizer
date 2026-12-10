@@ -281,7 +281,7 @@ _MEMORY_UNITS: Mapping[str, int] = {
 
 
 @dataclass(frozen=True)
-class CostModel:
+class _CostModel:
     """Bytes one window of ``tokens`` model tokens needs: ``per_token_squared * L^2 + per_token * L``."""
 
     per_token_squared: float
@@ -291,7 +291,7 @@ class CostModel:
         return self.per_token_squared * tokens * tokens + self.per_token * tokens
 
 
-CPU_COST = CostModel(_CPU_BYTES_PER_TOKEN_SQUARED * _COST_MARGIN, _CPU_BYTES_PER_TOKEN * _COST_MARGIN)
+_CPU_COST = _CostModel(_CPU_BYTES_PER_TOKEN_SQUARED * _COST_MARGIN, _CPU_BYTES_PER_TOKEN * _COST_MARGIN)
 
 
 class MemoryBudget(Protocol):
@@ -307,10 +307,10 @@ class MemoryBudget(Protocol):
 
 
 @dataclass(frozen=True)
-class CpuBudget:
+class _CpuBudget:
     """Half of the memory available to this process, read before every batch."""
 
-    cost: CostModel = CPU_COST
+    cost: _CostModel = _CPU_COST
     cap: int | None = None
 
     def bytes_available(self) -> float:
@@ -330,7 +330,7 @@ class CpuBudget:
 
 
 @dataclass(frozen=True)
-class MpsBudget(CpuBudget):
+class _MpsBudget(_CpuBudget):
     """The memory Metal recommends for this process, less what it holds, with the CPU cost constants.
 
     No safety factor, as planned: Metal's recommendation already leaves room for the system.
@@ -347,10 +347,10 @@ class MpsBudget(CpuBudget):
 
 
 @dataclass(frozen=True)
-class CudaBudget:
+class _CudaBudget:
     """Free device memory plus this process's unused cache, less headroom, read before every batch."""
 
-    cost: CostModel
+    cost: _CostModel
     cap: int | None = None
     baseline_reserved: int = 0
 
@@ -412,7 +412,7 @@ def _own_cgroups(root: Path) -> list[Path]:
     return [*groups, base]
 
 
-def parse_memory_limit(value: str | None) -> int | None:
+def _parse_memory_limit(value: str | None) -> int | None:
     """Parse ``ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT``: bytes, or a number with KB/MB/GB/KiB/MiB/GiB."""
     if value is None or not value.strip():
         return None
@@ -428,37 +428,37 @@ def parse_memory_limit(value: str | None) -> int | None:
 
 def build_budget(loaded: LoadedModel) -> MemoryBudget:
     """The memory budget for the loaded model's device, calibrated on CUDA."""
-    cap = parse_memory_limit(os.getenv(MEMORY_LIMIT_ENV))
+    cap = _parse_memory_limit(os.getenv(MEMORY_LIMIT_ENV))
     if loaded.device == "cpu":
-        return CpuBudget(cap=cap)
+        return _CpuBudget(cap=cap)
     if loaded.device == "mps":
-        return MpsBudget(cap=cap)
+        return _MpsBudget(cap=cap)
     return _cuda_budget(cast(_BoundedGLiNER2, loaded.model), cap)
 
 
-def _cuda_budget(model: _BoundedGLiNER2, cap: int | None) -> CudaBudget:
+def _cuda_budget(model: _BoundedGLiNER2, cap: int | None) -> _CudaBudget:
     import torch
 
     cost = _calibrate_or_fall_back(model, "cuda")
-    return CudaBudget(cost=cost, cap=cap, baseline_reserved=torch.cuda.memory_reserved())
+    torch.cuda.empty_cache()  # Read the trim baseline without the calibration's cached blocks.
+    return _CudaBudget(cost=cost, cap=cap, baseline_reserved=torch.cuda.memory_reserved())
 
 
-def _calibrate_or_fall_back(model: _BoundedGLiNER2, device: Device) -> CostModel:
-    """Calibrate the cost model; if a shared device has too little memory for it, use the CPU constants."""
+def _calibrate_or_fall_back(model: _BoundedGLiNER2, device: Device) -> _CostModel:
+    """Calibrate the cost model; if calibration fails for any reason, plan with the CPU constants.
+
+    ``except Exception`` lets KeyboardInterrupt and SystemExit through.
+    """
     try:
         return _calibrate_cuda(model)
     except Exception as exc:
-        if not _is_out_of_memory(exc):
-            raise
-        failure = type(exc).__name__  # A string only: keep neither the exception nor its frames.
+        failure = type(exc).__name__  # The class name only: no message text, no exception or frames kept.
     _release_device_memory(device)
-    logger.warning(
-        "GLiNER2 memory calibration ran out of memory (%s); planning batches with the CPU cost constants", failure
-    )
-    return CPU_COST
+    logger.warning("GLiNER2 memory calibration failed (%s); planning batches with the CPU cost constants", failure)
+    return _CPU_COST
 
 
-def _calibrate_cuda(model: _BoundedGLiNER2) -> CostModel:
+def _calibrate_cuda(model: _BoundedGLiNER2) -> _CostModel:
     """Fit a and b from the peak allocation of two synthetic windows at batch size 1.
 
     UNMEASURED on GPU: no CUDA run has yet checked this fit or the resulting a and b. dtype and the attention kernel
@@ -468,7 +468,7 @@ def _calibrate_cuda(model: _BoundedGLiNER2) -> CostModel:
 
     schema_tokens = _schema_tokens(model, _WARMUP_LABELS)
     points: list[tuple[int, float]] = []
-    for text_tokens in (WINDOW_TOKENS, WINDOW_TOKENS // 2):
+    for text_tokens in (_WINDOW_TOKENS, _WINDOW_TOKENS // 2):
         text = _synthetic_text(model.processor, text_tokens)
         tokens = schema_tokens + _count_text_tokens(model.processor, _word_counter(model.processor), text)
         torch.cuda.synchronize()
@@ -486,7 +486,7 @@ def _calibrate_cuda(model: _BoundedGLiNER2) -> CostModel:
     if b < 0:
         a, b = max(p1 / (l1 * l1), p2 / (l2 * l2)), 0.0
     logger.info("GLiNER2 memory calibration: %.1f bytes/token^2, %.0f bytes/token", a, b)
-    return CostModel(a * _COST_MARGIN, b * _COST_MARGIN)
+    return _CostModel(a * _COST_MARGIN, b * _COST_MARGIN)
 
 
 def _synthetic_text(processor: _TokenizingProcessor, text_tokens: int) -> str:
@@ -503,9 +503,9 @@ def _synthetic_text(processor: _TokenizingProcessor, text_tokens: int) -> str:
 
 # --- Bounded windows and batches -----------------------------------------------------------------------------------
 
-WINDOW_TOKENS = 512
+_WINDOW_TOKENS = 512
 """Most text tokens in one model window; a word window over it is split into overlapping parts."""
-WINDOW_OVERLAP_TOKENS = 128
+_WINDOW_OVERLAP_TOKENS = 128
 """Text tokens consecutive parts of a split window share."""
 
 
@@ -668,7 +668,7 @@ def _bounded_chunks(
             bounded.append(chunk)
             lengths.append(tokens)
             continue
-        for start, end in _split_window(chunk.text, units, limit, WINDOW_OVERLAP_TOKENS, count_text, probe_text):
+        for start, end in _split_window(chunk.text, units, limit, _WINDOW_OVERLAP_TOKENS, count_text, probe_text):
             part = chunk.text[start:end]
             bounded.append(Chunk(chunk.text_index, chunk.offset + start, part))
             lengths.append(count_text(part))
@@ -783,7 +783,7 @@ def detect_entities_for_texts(
     flat_ner: bool,
     inference_batch_size: int,
     budget: MemoryBudget | None = None,
-    window_tokens: int | None = WINDOW_TOKENS,
+    window_tokens: int | None = _WINDOW_TOKENS,
 ) -> list[list[GlinerEntity]]:
     """Detect entities in overlapping native word windows with source-safe spans.
 

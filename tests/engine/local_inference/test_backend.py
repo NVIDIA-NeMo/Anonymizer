@@ -797,21 +797,22 @@ def test_out_of_memory_on_one_window_raises_without_text() -> None:
 def test_calibration_that_runs_out_of_memory_falls_back_to_cpu_constants(monkeypatch: pytest.MonkeyPatch) -> None:
     released: list[Device] = []
 
-    def calibrate(_: object) -> backend.CostModel:
+    def calibrate(_: object) -> backend._CostModel:
         raise _OutOfMemoryError("CUDA out of memory")
 
     monkeypatch.setattr(backend, "_calibrate_cuda", calibrate)
     monkeypatch.setattr(backend, "_release_device_memory", released.append)
-    assert backend._calibrate_or_fall_back(cast(Any, object()), "cuda") == backend.CPU_COST
+    assert backend._calibrate_or_fall_back(cast(Any, object()), "cuda") == backend._CPU_COST
     assert released == ["cuda"]
 
 
-def test_calibration_errors_other_than_memory_propagate(monkeypatch: pytest.MonkeyPatch) -> None:
-    def calibrate(_: object) -> backend.CostModel:
-        raise RuntimeError("kernel failed")
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+def test_calibration_lets_interrupts_through(monkeypatch: pytest.MonkeyPatch, error: type[BaseException]) -> None:
+    def calibrate(_: object) -> backend._CostModel:
+        raise error
 
     monkeypatch.setattr(backend, "_calibrate_cuda", calibrate)
-    with pytest.raises(RuntimeError, match="kernel failed"):
+    with pytest.raises(error):
         backend._calibrate_or_fall_back(cast(Any, object()), "cuda")
 
 
@@ -820,21 +821,21 @@ def test_calibration_errors_other_than_memory_propagate(monkeypatch: pytest.Monk
     [(None, None), ("", None), ("1024", 1024), ("8GiB", 8 << 30), ("512 MiB", 512 << 20), ("2GB", 2 * 10**9)],
 )
 def test_memory_limit_parses_sizes(value: str | None, expected: int | None) -> None:
-    assert backend.parse_memory_limit(value) == expected
+    assert backend._parse_memory_limit(value) == expected
 
 
 @pytest.mark.parametrize("value", ["lots", "0", "-1GiB", "8 parsecs"])
 def test_memory_limit_rejects_bad_sizes(value: str) -> None:
     with pytest.raises(ValueError, match=backend.MEMORY_LIMIT_ENV):
-        backend.parse_memory_limit(value)
+        backend._parse_memory_limit(value)
 
 
 def test_cpu_budget_is_half_the_available_memory_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(backend, "_host_available_memory", lambda: 10 << 30)
-    assert backend.CpuBudget().bytes_available() == 5 << 30
-    assert backend.CpuBudget(cap=1 << 30).bytes_available() == 1 << 30
+    assert backend._CpuBudget().bytes_available() == 5 << 30
+    assert backend._CpuBudget(cap=1 << 30).bytes_available() == 1 << 30
     monkeypatch.setattr(backend, "_host_available_memory", lambda: None)
-    assert backend.CpuBudget().bytes_available() == 2 << 30
+    assert backend._CpuBudget().bytes_available() == 2 << 30
 
 
 class _WeakList(list):
@@ -907,7 +908,7 @@ def test_cuts_never_split_a_grapheme_cluster(word: str) -> None:
 
 def test_memory_limit_rejects_a_size_that_rounds_to_zero() -> None:
     with pytest.raises(ValueError, match="at least one byte"):
-        backend.parse_memory_limit("0.1")
+        backend._parse_memory_limit("0.1")
 
 
 def _cgroup_root(tmp_path: Path, own: str | None, files: dict[str, str]) -> Path:
@@ -1012,12 +1013,14 @@ def test_calibration_clamps_a_negative_term(fake_cuda: _FakeCuda, peak: Any, lin
 
 def test_cuda_budget_reads_free_memory_and_own_cache_less_headroom(fake_cuda: _FakeCuda) -> None:
     free, own_cache, headroom = 10 << 30, 5 << 30, 0.05 * (40 << 30)
-    assert backend.CudaBudget(backend.CPU_COST).bytes_available() == pytest.approx(0.8 * (free + own_cache - headroom))
-    assert backend.CudaBudget(backend.CPU_COST, cap=1 << 30).bytes_available() == 1 << 30
+    assert backend._CudaBudget(backend._CPU_COST).bytes_available() == pytest.approx(
+        0.8 * (free + own_cache - headroom)
+    )
+    assert backend._CudaBudget(backend._CPU_COST, cap=1 << 30).bytes_available() == 1 << 30
 
 
 def test_cuda_budget_returns_the_cache_after_a_large_group(fake_cuda: _FakeCuda) -> None:
-    budget = backend.CudaBudget(backend.CPU_COST, baseline_reserved=5 << 30)
+    budget = backend._CudaBudget(backend._CPU_COST, baseline_reserved=5 << 30)
     budget.after_group()
     assert fake_cuda.emptied == 0
     fake_cuda.reserved = (6 << 30) + 1
@@ -1032,11 +1035,12 @@ def test_build_budget_follows_the_device_and_the_limit(fake_cuda: _FakeCuda, mon
     def loaded(device: Device) -> backend.LoadedModel:
         return backend.LoadedModel(model=cast(Any, model), device=device, dtype="float32", attention="standard")
 
-    assert backend.build_budget(loaded("cpu")) == backend.CpuBudget(cap=2 << 30)
-    assert backend.build_budget(loaded("mps")) == backend.MpsBudget(cap=2 << 30)
+    assert backend.build_budget(loaded("cpu")) == backend._CpuBudget(cap=2 << 30)
+    assert backend.build_budget(loaded("mps")) == backend._MpsBudget(cap=2 << 30)
     cuda = backend.build_budget(loaded("cuda"))
-    assert isinstance(cuda, backend.CudaBudget)
+    assert isinstance(cuda, backend._CudaBudget)
     assert cuda.cap == 2 << 30 and cuda.baseline_reserved == fake_cuda.reserved
+    assert fake_cuda.emptied == 1  # The baseline is read after the calibration's cache is returned.
     assert cuda.cost.per_token_squared == pytest.approx(300 * 1.25, rel=1e-3)
 
 
@@ -1067,3 +1071,23 @@ def test_clusters_within_the_back_off_are_never_split(marks: int) -> None:
     pieces = backend._cut_word(word, backend._Unit(0, len(word), len(word)), 40, len)
     for piece in pieces[1:]:
         assert not unicodedata.category(word[piece.start]).startswith("M")
+
+
+class _BrokenKernelModel(_PeakModel):
+    def batch_extract_entities(self, texts: list[str], labels: list[str], **kwargs: object) -> list[dict[str, Any]]:
+        raise RuntimeError("kernel failed on Alice Moreno")
+
+
+def test_calibration_failure_of_any_kind_falls_back_and_logs_only_the_class(
+    fake_cuda: _FakeCuda, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv(backend.MEMORY_LIMIT_ENV, raising=False)
+    monkeypatch.setattr(backend, "_release_device_memory", lambda device: None)
+    model = _BrokenKernelModel(fake_cuda, lambda n: 0)
+    loaded = backend.LoadedModel(model=cast(Any, model), device="cuda", dtype="float32", attention="standard")
+    with caplog.at_level("WARNING"):
+        budget = backend.build_budget(loaded)
+    assert isinstance(budget, backend._CudaBudget)
+    assert budget.cost == backend._CPU_COST
+    assert "RuntimeError" in caplog.text
+    assert "Alice" not in caplog.text and "kernel failed" not in caplog.text
