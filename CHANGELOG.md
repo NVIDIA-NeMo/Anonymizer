@@ -908,7 +908,7 @@ identifiers, long URLs, with names and emails mixed in) about the same names and
 more low-confidence entities came back on the machine strings themselves, some under different labels, and scores
 changed by up to 0.6. `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` caps the memory the server plans for.
 - What to do: nothing; on a shared device, set the variable to leave room for other processes.
-- Changed in: this pull request.
+- Changed in: #505.
 
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
