@@ -661,6 +661,9 @@ class _FakeBudget:
     def window_bytes(self, tokens: int) -> float:
         return self.a * tokens * tokens + self.b * tokens
 
+    def make_room(self, planned: float) -> float | None:
+        return None
+
     def release(self) -> None:
         self.releases += 1
 
@@ -1023,7 +1026,8 @@ def test_cuda_budget_reads_free_memory_and_own_cache_less_headroom(fake_cuda: _F
     assert backend._CudaBudget(backend._CPU_COST).bytes_available() == pytest.approx(
         0.8 * (free + own_cache - headroom)
     )
-    assert backend._CudaBudget(backend._CPU_COST, cap=1 << 30).bytes_available() == 1 << 30
+    # Under a cap, what the process has allocated (1 GiB here) counts against it.
+    assert backend._CudaBudget(backend._CPU_COST, cap=3 << 30).bytes_available() == 2 << 30
 
 
 def test_cuda_budget_returns_the_cache_after_a_large_group(fake_cuda: _FakeCuda) -> None:
@@ -1098,3 +1102,45 @@ def test_calibration_failure_of_any_kind_falls_back_and_logs_only_the_class(
     assert budget.cost == backend._CPU_COST
     assert "RuntimeError" in caplog.text
     assert "Alice" not in caplog.text and "kernel failed" not in caplog.text
+
+
+class _CachingCuda(_FakeCuda):
+    """A caching allocator: a batch allocates its cost, then frees it into the cache; only empty_cache returns it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.allocated = 0
+        self.reserved = 0
+        self.peak_reserved = 0
+        self.free_before: list[int] = []
+
+    def run(self, cost: int) -> None:
+        self.reserved = max(self.reserved, self.allocated + cost)
+        self.peak_reserved = max(self.peak_reserved, self.reserved)
+
+    def empty_cache(self) -> None:
+        super().empty_cache()
+        self.reserved = self.allocated
+
+    def mem_get_info(self) -> tuple[int, int]:
+        return 70 << 30, 80 << 30
+
+
+def test_a_memory_limit_bounds_what_the_process_holds_across_a_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    cuda = _CachingCuda()
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    cost = backend._CostModel(1.0, 0.0)
+    limit = 1_000_000
+    budget = backend._CudaBudget(cost, cap=limit)
+    lengths = [900, 700, 500, 500, 300, 300, 300, 200, 200, 100, 100, 100, 100]
+    texts = [f"w{index}" for index in range(len(lengths))]
+    length_of = dict(zip(texts, lengths, strict=True))
+
+    class _Model:
+        def batch_extract_entities(self, batch: list[str], labels: list[str], **options: object) -> list[object]:
+            cuda.run(int(len(batch) * cost.window_bytes(max(length_of[text] for text in batch))))
+            return [{"entities": {}} for _ in batch]
+
+    backend._extract_in_batches(cast(Any, _Model()), texts, lengths, ["x"], {}, budget, 32, 1)
+    assert cuda.emptied >= 1
+    assert cuda.peak_reserved <= limit

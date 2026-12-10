@@ -301,6 +301,11 @@ class MemoryBudget(Protocol):
 
     def window_bytes(self, tokens: int) -> float: ...
 
+    def make_room(self, planned: float) -> float | None:
+        """Before a batch planned to use ``planned`` bytes: free what it needs, and return the new bytes available
+        if that changed them (``None`` otherwise)."""
+        ...
+
     def release(self) -> None: ...
 
     def after_group(self) -> None: ...
@@ -321,6 +326,9 @@ class _CpuBudget:
 
     def window_bytes(self, tokens: int) -> float:
         return self.cost.window_bytes(tokens)
+
+    def make_room(self, planned: float) -> float | None:
+        return None
 
     def release(self) -> None:
         _release_device_memory("cpu")
@@ -348,7 +356,13 @@ class _MpsBudget(_CpuBudget):
 
 @dataclass(frozen=True)
 class _CudaBudget:
-    """Free device memory plus this process's unused cache, less headroom, read before every batch."""
+    """Free device memory plus this process's unused cache, less headroom, read before every batch.
+
+    With a ``cap`` the cap bounds what the process holds: a batch may use the cap less what is allocated, and
+    ``make_room`` returns the allocator's cached blocks first whenever reserved memory plus the batch would cross it.
+    Without a cap, cached blocks count as available: the allocator reuses them, and the device's free memory is the
+    bound.
+    """
 
     cost: _CostModel
     cap: int | None = None
@@ -360,7 +374,19 @@ class _CudaBudget:
         free, total = torch.cuda.mem_get_info()
         own_cache = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
         headroom = max(_CUDA_MIN_HEADROOM, _CUDA_HEADROOM_SHARE * total)
-        return _capped(max(_CUDA_SHARE * (free + own_cache - headroom), 0.0), self.cap)
+        device = max(_CUDA_SHARE * (free + own_cache - headroom), 0.0)
+        if self.cap is None:
+            return device
+        return max(min(device, float(self.cap - torch.cuda.memory_allocated())), 0.0)
+
+    def make_room(self, planned: float) -> float | None:
+        import torch
+
+        if self.cap is None or torch.cuda.memory_reserved() + planned <= self.cap:
+            return None
+        torch.cuda.empty_cache()
+        # What the allocator could not return still counts against the cap.
+        return max(min(self.bytes_available(), float(self.cap - torch.cuda.memory_reserved())), 0.0)
 
     def window_bytes(self, tokens: int) -> float:
         return self.cost.window_bytes(tokens)
@@ -675,19 +701,27 @@ def _bounded_chunks(
     return bounded, lengths
 
 
+def _batch_size(available: float, per_window: float, most: int) -> int:
+    """Windows of ``per_window`` bytes that fit ``available``: at least one, at most ``most``."""
+    return max(1, min(most, int(available // per_window) if per_window > 0 else most))
+
+
 def _plan_batches(lengths: Sequence[int], budget: MemoryBudget, cap: int) -> Iterator[list[int]]:
     """Group window indices longest first; each batch fits the budget read just before it, at most ``cap`` windows.
 
-    A batch costs its size times its first (longest) window's cost. A window that fits no budget goes alone.
+    A batch costs its size times its first (longest) window's cost. A window over the budget is sent alone, not
+    refused; if it still runs out of memory, the caller raises. Before each batch the budget may free cached memory
+    (``make_room``); the batch is then re-sized to what is available after that.
     """
     order = sorted(range(len(lengths)), key=lambda index: (-lengths[index], index))
     position = 0
     while position < len(order):
-        available = budget.bytes_available()
         per_window = budget.window_bytes(lengths[order[position]])
-        size = 1
-        while position + size < len(order) and size + 1 <= cap and (size + 1) * per_window <= available:
-            size += 1
+        remaining = min(cap, len(order) - position)
+        size = _batch_size(budget.bytes_available(), per_window, remaining)
+        after = budget.make_room(size * per_window)
+        if after is not None:
+            size = _batch_size(after, per_window, remaining)
         yield order[position : position + size]
         position += size
 
