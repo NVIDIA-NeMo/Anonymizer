@@ -7,11 +7,20 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+from typing import Any
 
 import pytest
 
-from anonymizer.engine.graph_core.authoring import GraphScope, Mention, Operation, ProtectionGraph, Workflow
-from anonymizer.engine.graph_core.execution import prepare, protect
+from anonymizer.engine.graph_core.authoring import (
+    Assessor,
+    Datum,
+    GraphScope,
+    Mention,
+    Operation,
+    ProtectionGraph,
+    Workflow,
+)
+from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
 from anonymizer.engine.graph_core.public_kernel import GraphRejection
 from tests.graph.helpers import Recorder, run
 
@@ -60,3 +69,35 @@ def test_equal_text_does_not_make_equal_identities() -> None:
     d1, d2 = scope.datum("Alice"), scope.datum("Alice")
     assert d1 != d2
     assert Mention(d1, 0, 5, "first_name") != Mention(d2, 0, 5, "first_name")
+
+
+def _no_alice(text: str, assess: Assessor) -> Any:
+    return assess("Alice" not in text)
+
+
+_VERIFIER = Operation.verifier("no_alice", _no_alice, checks=("no_alice",), subject=("text",))
+_UPPER = Operation("upper", lambda text: text.upper())
+
+
+def _protect(ops: tuple[Operation, ...]) -> tuple[Datum, ProtectionResult]:
+    scope = GraphScope()
+    t = scope.datum("Hello Bob")
+    return t, protect(prepare(ProtectionGraph(scope, (t,)), Workflow("w", ops, requires=("no_alice",))))
+
+
+def _reads(res: ProtectionResult, d: Datum) -> tuple[str, str, str]:
+    return res.compose((d,)), res.reconstruct((d,), {d: 0}), res.assemble_regions("<<X>>", [(2, 3, d)])
+
+
+@pytest.mark.parametrize(
+    ("ops", "expected"),
+    [((_VERIFIER,), "Hello Bob"), ((_UPPER, _VERIFIER), "HELLO BOB")],
+    ids=["verifier_only", "text_step"],
+)
+def test_reads_return_the_graphs_text_for_an_equal_copy(ops: tuple[Operation, ...], expected: str) -> None:
+    t, res = _protect(ops)
+    changed = dataclasses.replace(t, text="Hello Alice")
+    assert changed == t
+    want = (expected, expected, f"<<{expected}>>")
+    assert _reads(res, t) == want
+    assert _reads(res, changed) == want
