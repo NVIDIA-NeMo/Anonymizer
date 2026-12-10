@@ -14,8 +14,10 @@ It finds:
 - a call inside a lambda or a comprehension, counted under the function that holds it, and a call inside a nested
   function, counted under its dotted qualname (``_fold_replacement_maps.render``);
 - a ``re`` or ``regex`` function (``compile``, ``search``, ``sub``, ...) called with a literal pattern, a string, an
-  f-string's literal parts or a ``+`` of strings, that holds ``\\w``, ``\\W`` or ``\\b``;
-- a method called by attribute whatever its receiver: ``.casefold``, ``.container_of``, ``.uncovered``.
+  f-string's literal parts or a ``+`` of strings, that holds ``\\w``, ``\\W`` or ``\\b`` (rule ``WORD_REGEX``), and
+  otherwise one whose pattern is ``re.escape(...)`` or a ``+`` or f-string holding one: a plain, case-sensitive
+  substring search (rule ``PLAIN``);
+- a method called by attribute whatever its receiver: ``.casefold``, ``.container_of``, ``.uncovered``, ``.overlaps``.
 
 The mode-taking primitives take their rule from the ``mode`` argument: ``MatchMode.X`` is rule ``X``, anything else
 (``mode``, a variable) is ``BY_MODE``.
@@ -25,17 +27,26 @@ What the scan cannot see:
 - a primitive passed or stored as a value and called later (``key=value_key``, ``map(value_key, values)``,
   ``fold = value_key`` then ``fold(x)``), or reached through ``getattr``, ``functools.partial``, ``importlib`` or a
   star import (``import anonymizer.folds as f`` then ``f.value_key(x)`` is seen);
-- a regex whose pattern is not literal at the call (``re.compile(PATTERN)``, a pattern built from a variable), a
-  pattern stored as data and compiled elsewhere (the regex detector's rules), and the methods of a compiled pattern
-  (``_WORD_RE.findall``: only its ``re.compile`` is a site);
+- a regex whose pattern is not literal at the call (``re.compile(PATTERN)``, a pattern built from a variable or
+  with ``%``, ``.format()`` or ``"".join``), a pattern stored as data and compiled elsewhere (the regex detector's
+  rules), and the methods of a compiled pattern (``_WORD_RE.findall``: only its ``re.compile`` is a site);
+- substring and identity tests on raw values written with ``in``, ``str.find``, ``str.count``, ``startswith``,
+  ``==`` or dict membership: ``value in output_text`` in ``measurement/metrics/rewrite.py::_values_in_output``,
+  ``value.strip() in text`` for an unjudged value in
+  ``engine/evaluation/entity_coverage_judge.py::_filter_nonliteral_entities``, the fragment test in
+  ``engine/ndd/model_loader.py::_quotes_any`` and the ``(original, label)`` map lookup in
+  ``engine/replace/route.py::_patches``;
+- a second call of the same primitive with the same rule in a function that already has that site: a site is
+  listed once, whatever its number of calls (``value_matching.py``'s own ``.casefold()`` calls are counted instead);
 - a word edge written without ``\\w``, ``\\W`` or ``\\b`` (``[A-Za-z0-9_]``, ``\\p{L}``), and a fold written with
   ``.lower()`` or ``.upper()``;
 - calls in ``tests/`` and ``tools/``, and calls inside the three defining modules;
-- which receiver a method has: a ``casefold``, ``container_of`` or ``uncovered`` method of any class counts;
+- which receiver a method has: a ``casefold``, ``container_of``, ``uncovered`` or ``overlaps`` method of any class
+  counts;
 - local scope beyond parameters: a parameter that shadows a tracked name is skipped, but a local assignment that
   shadows one is counted as the primitive, and an import inside one function resolves the name in the whole module;
-- a mode not written as ``MatchMode.X`` (``MatchMode`` under another name, a mode held in a variable or a default):
-  it reads as ``BY_MODE``.
+- a mode not written as ``MatchMode.X``: ``mode="exact"``, ``MatchMode["EXACT"]``, ``VM.MatchMode.EXACT``,
+  ``MatchMode`` under another name, a mode held in a variable or a default all read as ``BY_MODE``.
 """
 
 from __future__ import annotations
@@ -47,7 +58,7 @@ from typing import NamedTuple
 
 import pytest
 
-from anonymizer.engine.match_sites import CHECKS, SITE_RULES, Rule
+from anonymizer.engine.match_sites import CHECKS, SITE_RULES, MatchSite, Rule
 from anonymizer.engine.value_matching import MatchMode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,7 +96,12 @@ MODE_PRIMITIVES: dict[str, int | None] = {
 }
 
 # Methods matched by attribute name whatever the receiver.
-METHODS: dict[str, Rule] = {"casefold": Rule.CASEFOLD, "container_of": Rule.GEOMETRY, "uncovered": Rule.GEOMETRY}
+METHODS: dict[str, Rule] = {
+    "casefold": Rule.CASEFOLD,
+    "container_of": Rule.GEOMETRY,
+    "uncovered": Rule.GEOMETRY,
+    "overlaps": Rule.GEOMETRY,
+}
 
 REGEX_MODULES = frozenset({"re", "regex"})
 REGEX_FUNCTIONS = frozenset({"compile", "search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split"})
@@ -103,6 +119,8 @@ NOT_PRIMITIVES = frozenset(
         "anonymizer.engine.value_matching.is_short_code",
         "anonymizer.engine.spans.geometry_problem",
         "anonymizer.engine.spans.within",
+        "anonymizer.engine.spans.Spans.merged",
+        "anonymizer.engine.spans.Spans.outermost",
     }
 )
 
@@ -228,10 +246,24 @@ def _site(module: _Module, call: ast.Call, qualname: str, local: frozenset[str])
         text = _literal(pattern) if pattern is not None else None
         if text is not None and any(word in text for word in WORD_CLASSES):
             return Site(module.rel, qualname, target, Rule.WORD_REGEX.name)
+        if pattern is not None and _escapes(module, pattern, local):
+            return Site(module.rel, qualname, target, Rule.PLAIN.name)
         return None
     if isinstance(call.func, ast.Attribute) and call.func.attr in METHODS:
         return Site(module.rel, qualname, f".{call.func.attr}", METHODS[call.func.attr].name)
     return None
+
+
+def _escapes(module: _Module, node: ast.expr, local: frozenset[str]) -> bool:
+    """Whether a pattern argument is ``re.escape(...)``, or a ``+`` or f-string holding one: a plain substring."""
+    if isinstance(node, ast.Call):
+        target = _qualified(module, node.func, local)
+        return target is not None and target.rpartition(".")[::2] in {("re", "escape"), ("regex", "escape")}
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _escapes(module, node.left, local) or _escapes(module, node.right, local)
+    if isinstance(node, ast.JoinedStr):
+        return any(isinstance(v, ast.FormattedValue) and _escapes(module, v.value, local) for v in node.values)
+    return False
 
 
 def _visit(module: _Module, node: ast.AST, scope: tuple[str, ...], local: frozenset[str], found: list[Site]) -> None:
@@ -260,13 +292,19 @@ def scan(src: Path = SRC) -> list[Site]:
 
 def _public(src: Path = SRC) -> Iterator[str]:
     """The public names the defining modules introduce: every top-level name of ``value_matching`` and ``folds``,
-    and the top-level functions of ``spans``."""
+    and the top-level functions of ``spans`` and the public methods of its ``Spans``."""
     for rel in ("engine/value_matching.py", "folds.py", "engine/spans.py"):
         tree = ast.parse((src / rel).read_text(encoding="utf-8"))
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = node.name
             elif rel == "engine/spans.py":
+                if isinstance(node, ast.ClassDef) and node.name == "Spans":
+                    yield from (
+                        f"{_dotted(rel)}.Spans.{item.name}"
+                        for item in node.body
+                        if isinstance(item, ast.FunctionDef) and not item.name.startswith("_")
+                    )
                 continue
             elif isinstance(node, ast.ClassDef):
                 name = node.name
@@ -312,6 +350,30 @@ def test_every_site_uses_a_rule_its_check_allows() -> None:
     assert not wrong, "\n".join(wrong)
 
 
+def test_every_forwarder_is_a_mode_primitive() -> None:
+    """A function that forwards its caller's mode is registered, so its callers are listed with their own rules."""
+    unregistered = sorted(
+        {
+            f"{_dotted(path)}.{qualname}"
+            for (path, qualname, _primitive, _rule), check in SITE_RULES.items()
+            if check is MatchSite.FORWARDER
+        }
+        - MODE_PRIMITIVES.keys()
+    )
+    assert not unregistered, f"FORWARDER functions missing from MODE_PRIMITIVES: {', '.join(unregistered)}"
+
+
+def test_value_matching_casefolds_only_where_it_does_today() -> None:
+    """The defining modules are not scanned; ``value_matching`` casefolds in its folded view and its needle only."""
+    tree = ast.parse((SRC / "engine" / "value_matching.py").read_text(encoding="utf-8"))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "casefold"
+    ]
+    assert len(calls) == 2, "A new .casefold() in value_matching.py: a fold belongs in anonymizer.folds."
+
+
 def test_every_match_mode_has_a_rule() -> None:
     missing = sorted(mode.name for mode in MatchMode if mode.name not in Rule.__members__)
     assert not missing, (
@@ -322,7 +384,8 @@ def test_every_match_mode_has_a_rule() -> None:
 
 
 def test_every_public_matching_name_is_classified() -> None:
-    unclassified = sorted(set(_public()) - PRIMITIVES.keys() - MODE_PRIMITIVES.keys() - NOT_PRIMITIVES)
+    methods = {name for name in _public() if name.rpartition(".")[2] in METHODS and ".Spans." in name}
+    unclassified = sorted(set(_public()) - PRIMITIVES.keys() - MODE_PRIMITIVES.keys() - NOT_PRIMITIVES - methods)
     assert not unclassified, (
         f"New public names in value_matching.py, folds.py or spans.py: {', '.join(unclassified)}. "
         "Add each to PRIMITIVES in this test, with its call sites in SITE_RULES, or to NOT_PRIMITIVES."

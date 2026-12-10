@@ -131,22 +131,27 @@ with the same reasons. In both, the other records proceed.
 
 Each check that looks for a detected value in text, or decides that two values are the same value, uses one rule.
 *Exact* matches the value as spelled, as whole words. *Folded* also ignores case and accents, except that a code of up
-to three capital letters keeps its case. *Caseless* ignores case and extra whitespace only.
+to three capital letters keeps its case. *Caseless* ignores case, with the same exception for short codes, and extra
+whitespace only.
 
 | Check | Where it runs | Rule | What a match does |
 | --- | --- | --- | --- |
 | Repeat spans | detection | exact; a one-character value in a script without spaces matches anywhere | adds a span |
-| `unspanned_value` | detection | exact | fails the row at `detect` |
+| `unspanned_value` | detection (Replace) | exact | fails the row at `detect` |
 | Unspanned pairs | detection | folded | listed in the replacement view; nothing is edited |
 | `no_detected_value_added` | Replace | folded | advisory |
 | `undetected_value_kept` | Replace, Rewrite | folded | advisory in Replace, review flag in Rewrite |
 | `replacements_applied` | Rewrite | folded | fails the check; the text is withheld |
+| Rewrite baseline | Rewrite | case-sensitive substring | decides whether Rewrite starts from the replaced text |
 | `result.leftovers(row)` | results | folded | reported |
 | Measured leak count | measurement | folded | metric |
-| Display map fallback | display | folded for originals, exact for substitutes | highlighted |
-| Coverage judge's literal filter | evaluation | caseless, then `\w` word tokens | the candidate is dropped |
+| Display map fallback, originals | display | folded | highlighted |
+| Display map fallback, substitutes | display | exact | highlighted |
+| Coverage judge's candidates | evaluation | caseless for the literal filter, then `\w` word tokens for coverage | a candidate with no caseless match in the text is dropped; one whose tokens match a detected value counts as covered |
 | Same value (Session, Hash, Substitute) | Replace | casefold plus collapsed whitespace | one substitute or token |
 | Overlapping detections | detection | longest first, then earliest start | the loser is dropped |
+| Nested labelled spans | detection | the outer span wins over a span it contains | the inner span is dropped |
+| Overlapping edits | Replace, display | the order the caller's policy gives; Replace keeps the outer span | the blocked edit is not applied |
 
 ### Example: standard vs. latent entities
 

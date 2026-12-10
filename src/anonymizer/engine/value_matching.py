@@ -43,7 +43,7 @@ class MatchMode(StrEnum):
     checks, which add spans or fail a row, so a common word that folds to a detected name ("may" for ``May``) is left
     alone. ``FOLDED``: case and accents folded (``normalized``, casefold unless ``is_short_code``), whole words; for
     the leftover checks and audits, where a variant spelling is counted, never edited. Rewrite's
-    ``replacements_applied`` is the one ``FOLDED`` check that fails: it withholds the text.
+    ``replacements_applied`` is the one ``FOLDED`` check a row must pass: when it fails, the text is withheld.
 
     ``EXACT`` does not normalize: spans are sliced from the same text the value came from, so it compares code
     points, keeps whitespace and compatibility forms as spelled ("Mary Jane" does not match "Mary\\nJane", "Alice"
