@@ -5,11 +5,13 @@
 
 Text-matching rules in the package, one place each:
 
-- Value occurrence (this module): ``MatchMode.EXACT`` for checks that edit text or fail a row (the Replace and
-  Rewrite leftover checks, ``unspanned_value``, repeat spans) and for finding a substitute where Replace inserted it
-  (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
-  measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
-  ``normalized``).
+- Value occurrence (this module): ``MatchMode.EXACT`` for the detect step's checks, which add spans or fail a row
+  (repeat spans, ``unspanned_value``), and for finding a substitute where Replace inserted it (the display's map
+  fallback); ``MatchMode.FOLDED`` for the leftover checks after replacement or rewriting (Replace's
+  ``no_detected_value_added`` and ``undetected_value_kept`` advisories; Rewrite's ``replacements_applied``, which
+  withholds the text, and ``undetected_value_kept``) and for audits (``AnonymizerResult.leftovers()``, the measured
+  leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
+  ``normalized``). ``engine/match_sites.py`` lists every call site and its rule.
 - Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
   ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
@@ -37,10 +39,11 @@ from anonymizer.engine.spans import Span, Spans
 
 
 class MatchMode(StrEnum):
-    """How ``count_values`` matches a value. ``EXACT``: the value as spelled, whole words; for every check that edits
-    text or fails a row, so a common word that folds to a detected name ("may" for ``May``) is left alone.
-    ``FOLDED``: case and accents folded (``normalized``, casefold unless ``is_short_code``), whole words; for
-    advisories and audits, where a variant spelling is flagged, never edited.
+    """How ``count_values`` matches a value. ``EXACT``: the value as spelled, whole words; for the detect step's
+    checks, which add spans or fail a row, so a common word that folds to a detected name ("may" for ``May``) is left
+    alone. ``FOLDED``: case and accents folded (``normalized``, casefold unless ``is_short_code``), whole words; for
+    the leftover checks and audits, where a variant spelling is counted, never edited. Rewrite's
+    ``replacements_applied`` is the one ``FOLDED`` check a row must pass: when it fails, the text is withheld.
 
     ``EXACT`` does not normalize: spans are sliced from the same text the value came from, so it compares code
     points, keeps whitespace and compatibility forms as spelled ("Mary Jane" does not match "Mary\\nJane", "Alice"
@@ -60,7 +63,8 @@ class MatchMode(StrEnum):
     Its normalization is ``anonymizer.folds.value_key`` up to case (``test_folds`` checks it); it is the literal test
     for the coverage judge's candidates.
 
-    ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, the measured leak count
+    ``FOLDED``'s consumers: the Replace verifiers (``no_detected_value_added``, ``undetected_value_kept``) and
+    Rewrite's ``rewrite_leftovers``, ``AnonymizerResult.leftovers()``, the measured leak count
     (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
     step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
     inserted it, in the display's map fallback."""
