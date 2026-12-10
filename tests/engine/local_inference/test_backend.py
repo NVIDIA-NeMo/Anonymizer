@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import random
 import re
+import sys
+import unicodedata
+import weakref
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -831,3 +835,206 @@ def test_cpu_budget_is_half_the_available_memory_capped(monkeypatch: pytest.Monk
     assert backend.CpuBudget(cap=1 << 30).bytes_available() == 1 << 30
     monkeypatch.setattr(backend, "_host_available_memory", lambda: None)
     assert backend.CpuBudget().bytes_available() == 2 << 30
+
+
+class _WeakList(list):
+    """A list a weak reference can point at."""
+
+
+class _WeakDict(dict):
+    """A dict a weak reference can point at."""
+
+
+def test_bounded_extraction_frees_texts_and_options_without_a_collection() -> None:
+    texts = _WeakList(["Alice", "t30 Alice", "t9 Alice"])
+    options = _WeakDict(threshold=0.3)
+    model = _TokenizingModel(fail_above=1)
+    text_ref, options_ref = weakref.ref(texts), weakref.ref(options)
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        results = backend._extract_in_batches(
+            cast(Any, model), texts, [21, 50, 29], ["first_name"], options, cast(Any, _FakeBudget(10**12)), 32, 1
+        )
+        assert len(results) == 3
+        del texts, options, results
+        assert text_ref() is None
+        assert options_ref() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+class _CountingTokenizer:
+    def __init__(self) -> None:
+        self.characters = 0
+
+    def tokenize(self, word: str) -> list[str]:
+        self.characters += len(word)
+        return _fake_tokenize(word)
+
+
+def test_cutting_a_long_word_probes_text_proportional_to_its_length() -> None:
+    length, limit = 20_000, 10
+    text = "z" * length
+    tokenizer = _CountingTokenizer()
+    processor = cast(Any, SimpleNamespace(word_splitter=_split_words, tokenizer=tokenizer))
+
+    def probe(part: str) -> int:
+        return sum(len(tokenizer.tokenize(word)) for word, _, _ in _split_words(part, True))
+
+    pieces = backend._cut_word(text, backend._Unit(0, length, length), limit, probe)
+    assert [piece.end - piece.start for piece in pieces] == [limit] * (length // limit)
+    # Galloping keeps every probe within twice its piece: about 2 * limit * log2(limit) characters per piece. The
+    # bisection over the rest of the word it replaces probed about length**2 / limit characters here.
+    assert tokenizer.characters <= 12 * length
+    del processor
+
+
+@pytest.mark.parametrize(
+    "word", ["a\u0301" * 30, "ab\u200dc" * 15, "e\u0323\u0301" * 20, "\U0001f469\u200d\U0001f4bb" * 15]
+)
+def test_cuts_never_split_a_grapheme_cluster(word: str) -> None:
+    def probe(part: str) -> int:
+        return len(part)
+
+    pieces = backend._cut_word(word, backend._Unit(0, len(word), len(word)), 7, probe)
+    assert pieces[0].start == 0 and pieces[-1].end == len(word)
+    for piece in pieces[1:]:
+        assert not unicodedata.category(word[piece.start]).startswith("M")
+        assert "‍" not in (word[piece.start], word[piece.start - 1])
+
+
+def test_memory_limit_rejects_a_size_that_rounds_to_zero() -> None:
+    with pytest.raises(ValueError, match="at least one byte"):
+        backend.parse_memory_limit("0.1")
+
+
+def _cgroup_root(tmp_path: Path, own: str | None, files: dict[str, str]) -> Path:
+    (tmp_path / "proc/self").mkdir(parents=True)
+    (tmp_path / "proc/self/cgroup").write_text(f"0::{own}\n" if own else "")
+    (tmp_path / "proc/meminfo").write_text("MemTotal: 100 kB\nMemAvailable: 64 kB\n")
+    for name, content in files.items():
+        path = tmp_path / "sys/fs/cgroup" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("own", "files", "expected"),
+    [
+        (
+            "/app.slice/gliner",
+            {"app.slice/gliner/memory.max": "1000\n", "app.slice/gliner/memory.current": "400\n"},
+            600,
+        ),
+        (
+            "/app.slice/gliner",
+            {"app.slice/gliner/memory.max": "max\n", "memory.max": "900", "memory.current": "100"},
+            800,
+        ),
+        (None, {"memory.max": "max\n"}, 64 * 1024),
+        ("/gone", {}, 64 * 1024),
+    ],
+)
+def test_host_available_memory_reads_the_process_cgroup_first(
+    tmp_path: Path, own: str | None, files: dict[str, str], expected: int
+) -> None:
+    assert backend._host_available_memory(_cgroup_root(tmp_path, own, files)) == expected
+
+
+class _FakeCuda:
+    def __init__(self) -> None:
+        self.peak = 0
+        self.reserved = 6 << 30
+        self.allocated = 1 << 30
+        self.emptied = 0
+
+    def synchronize(self) -> None:
+        return None
+
+    def reset_peak_memory_stats(self) -> None:
+        self.peak = 0
+
+    def memory_allocated(self) -> int:
+        return self.allocated
+
+    def max_memory_allocated(self) -> int:
+        return self.allocated + self.peak
+
+    def memory_reserved(self) -> int:
+        return self.reserved
+
+    def mem_get_info(self) -> tuple[int, int]:
+        return 10 << 30, 40 << 30
+
+    def empty_cache(self) -> None:
+        self.emptied += 1
+
+
+@pytest.fixture
+def fake_cuda(monkeypatch: pytest.MonkeyPatch) -> _FakeCuda:
+    cuda = _FakeCuda()
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    return cuda
+
+
+class _PeakModel(_TokenizingModel):
+    """Reports a peak of ``peak(L)`` bytes for a window of L model tokens (schema plus one token per word)."""
+
+    def __init__(self, cuda: _FakeCuda, peak: Any) -> None:
+        super().__init__()
+        self.cuda = cuda
+        self.peak = peak
+
+    def batch_extract_entities(self, texts: list[str], labels: list[str], **kwargs: object) -> list[dict[str, Any]]:
+        self.cuda.peak = int(self.peak(_SCHEMA_TOKENS + len(texts[0].split())))
+        return [{"entities": {}} for _ in texts]
+
+
+def test_calibration_fits_both_terms_with_the_margin(fake_cuda: _FakeCuda) -> None:
+    cost = backend._calibrate_cuda(cast(Any, _PeakModel(fake_cuda, lambda n: 300 * n * n + 90_000 * n)))
+    assert cost.per_token_squared == pytest.approx(300 * 1.25, rel=1e-3)
+    assert cost.per_token == pytest.approx(90_000 * 1.25, rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("peak", "linear"),
+    [(lambda n: 1_000_000 * n - n * n, True), (lambda n: 500 * n * n - 50_000 * n, False)],
+)
+def test_calibration_clamps_a_negative_term(fake_cuda: _FakeCuda, peak: Any, linear: bool) -> None:
+    cost = backend._calibrate_cuda(cast(Any, _PeakModel(fake_cuda, peak)))
+    assert cost.per_token_squared >= 0 and cost.per_token >= 0
+    assert (cost.per_token_squared == 0) is linear
+    assert (cost.per_token == 0) is not linear
+
+
+def test_cuda_budget_reads_free_memory_and_own_cache_less_headroom(fake_cuda: _FakeCuda) -> None:
+    free, own_cache, headroom = 10 << 30, 5 << 30, 0.05 * (40 << 30)
+    assert backend.CudaBudget(backend.CPU_COST).bytes_available() == pytest.approx(0.8 * (free + own_cache - headroom))
+    assert backend.CudaBudget(backend.CPU_COST, cap=1 << 30).bytes_available() == 1 << 30
+
+
+def test_cuda_budget_returns_the_cache_after_a_large_group(fake_cuda: _FakeCuda) -> None:
+    budget = backend.CudaBudget(backend.CPU_COST, baseline_reserved=5 << 30)
+    budget.after_group()
+    assert fake_cuda.emptied == 0
+    fake_cuda.reserved = (6 << 30) + 1
+    budget.after_group()
+    assert fake_cuda.emptied == 1
+
+
+def test_build_budget_follows_the_device_and_the_limit(fake_cuda: _FakeCuda, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(backend.MEMORY_LIMIT_ENV, "2GiB")
+    model = _PeakModel(fake_cuda, lambda n: 300 * n * n + 90_000 * n)
+
+    def loaded(device: Device) -> backend.LoadedModel:
+        return backend.LoadedModel(model=cast(Any, model), device=device, dtype="float32", attention="standard")
+
+    assert backend.build_budget(loaded("cpu")) == backend.CpuBudget(cap=2 << 30)
+    assert backend.build_budget(loaded("mps")) == backend.MpsBudget(cap=2 << 30)
+    cuda = backend.build_budget(loaded("cuda"))
+    assert isinstance(cuda, backend.CudaBudget)
+    assert cuda.cap == 2 << 30 and cuda.baseline_reserved == fake_cuda.reserved
+    assert cuda.cost.per_token_squared == pytest.approx(300 * 1.25, rel=1e-3)

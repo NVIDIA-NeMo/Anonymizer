@@ -9,6 +9,7 @@ import gc
 import logging
 import os
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from operator import attrgetter
@@ -330,7 +331,10 @@ class CpuBudget:
 
 @dataclass(frozen=True)
 class MpsBudget(CpuBudget):
-    """The memory Metal recommends for this process, less what it holds, with the CPU cost constants."""
+    """The memory Metal recommends for this process, less what it holds, with the CPU cost constants.
+
+    No safety factor, as planned: Metal's recommendation already leaves room for the system.
+    """
 
     def bytes_available(self) -> float:
         import torch
@@ -376,22 +380,36 @@ def _capped(value: float, cap: int | None) -> float:
     return value if cap is None else min(value, float(cap))
 
 
-def _host_available_memory() -> int | None:
-    """Memory left to this process: the cgroup limit when one is set, else MemAvailable."""
+def _host_available_memory(root: Path = Path("/")) -> int | None:
+    """Memory left to this process: its cgroup v2 limit when one is set, else MemAvailable."""
+    for group in _own_cgroups(root):
+        try:
+            limit = (group / "memory.max").read_text().strip()
+            if limit != "max":
+                current = int((group / "memory.current").read_text().strip())
+                return max(int(limit) - current, 0)
+        except (OSError, ValueError):
+            continue
     try:
-        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
-        if limit != "max":
-            current = int(Path("/sys/fs/cgroup/memory.current").read_text().strip())
-            return max(int(limit) - current, 0)
-    except (OSError, ValueError):
-        pass
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in (root / "proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def _own_cgroups(root: Path) -> list[Path]:
+    """This process's cgroup v2 directory (from /proc/self/cgroup), then the cgroup root."""
+    base = root / "sys/fs/cgroup"
+    groups: list[Path] = []
+    try:
+        for line in (root / "proc/self/cgroup").read_text().splitlines():
+            if line.startswith("0::/") and line.strip() != "0::/":
+                groups.append(base / line.strip()[4:])
+    except OSError:
+        pass
+    return [*groups, base]
 
 
 def parse_memory_limit(value: str | None) -> int | None:
@@ -402,7 +420,10 @@ def parse_memory_limit(value: str | None) -> int | None:
     unit = _MEMORY_UNITS.get(match.group(2).lower()) if match else None
     if match is None or unit is None or float(match.group(1)) <= 0:
         raise ValueError(f"{MEMORY_LIMIT_ENV} must be a positive size such as 8GiB or 512MiB, not {value!r}.")
-    return int(float(match.group(1)) * unit)
+    limit = int(float(match.group(1)) * unit)
+    if limit <= 0:
+        raise ValueError(f"{MEMORY_LIMIT_ENV} must be at least one byte, not {value!r}.")
+    return limit
 
 
 def build_budget(loaded: LoadedModel) -> MemoryBudget:
@@ -526,33 +547,63 @@ def _window_tokens(processor: _Processor, count: Callable[[str], int], text: str
 
 
 def _cut_word(text: str, unit: _Unit, limit: int, count_text: Callable[[str], int]) -> list[_Unit]:
-    """Cut a word over ``limit`` tokens by characters into the longest pieces of at most ``limit`` tokens."""
+    """Cut a word over ``limit`` tokens by characters into the longest pieces of at most ``limit`` tokens.
+
+    Each piece gallops from its start (``limit``, then twice as many characters, ...) before bisecting, so the text
+    probed is proportional to the piece, not to the rest of the word. Cuts never split a grapheme cluster.
+    """
+
+    def fits(end: int) -> bool:
+        return count_text(text[start:end]) <= limit
+
     pieces: list[_Unit] = []
     start = unit.start
     while start < unit.end:
-        low, high = start + 1, unit.end
-        while low < high:
-            middle = (low + high + 1) // 2
-            if count_text(text[start:middle]) <= limit:
-                low = middle
-            else:
-                high = middle - 1
+        low, step = start + 1, limit
+        while start + step < unit.end and fits(start + step):
+            low, step = start + step, step * 2
+        high = min(start + step, unit.end)
+        if high == unit.end and fits(high):
+            low = high
+        else:
+            high -= 1
+            while low < high:
+                middle = (low + high + 1) // 2
+                if fits(middle):
+                    low = middle
+                else:
+                    high = middle - 1
+        low = _grapheme_boundary(text, start, low, unit.end)
         pieces.append(_Unit(start, low, count_text(text[start:low])))
         start = low
     return pieces
 
 
+def _grapheme_boundary(text: str, start: int, cut: int, end: int) -> int:
+    """Move a cut back while it would separate a combining mark or a zero-width joiner from its base."""
+    while start + 1 < cut < end and (
+        unicodedata.category(text[cut]).startswith("M") or "\u200d" in (text[cut], text[cut - 1])
+    ):
+        cut -= 1
+    return cut
+
+
 def _split_window(
-    text: str, units: Sequence[_Unit], limit: int, overlap: int, count_text: Callable[[str], int]
+    text: str,
+    units: Sequence[_Unit],
+    limit: int,
+    overlap: int,
+    count_text: Callable[[str], int],
+    probe_text: Callable[[str], int] | None = None,
 ) -> list[tuple[int, int]]:
     """Split a window into parts of at most ``limit`` tokens at word boundaries.
 
     Consecutive parts share at least ``overlap`` tokens, less only where the next word would not fit otherwise.
+    ``probe_text`` counts the pieces tried while cutting an over-long word (default ``count_text``).
     """
+    probe = probe_text or count_text
     bounded = [
-        piece
-        for unit in units
-        for piece in (_cut_word(text, unit, limit, count_text) if unit.tokens > limit else [unit])
+        piece for unit in units for piece in (_cut_word(text, unit, limit, probe) if unit.tokens > limit else [unit])
     ]
     parts: list[tuple[int, int]] = []
     first = 0
@@ -581,12 +632,17 @@ def _split_window(
 
 
 def _bounded_chunks(
-    processor: _Processor, chunks: Sequence[Chunk], limit: int | None, count: Callable[[str], int]
+    processor: _TokenizingProcessor, chunks: Sequence[Chunk], limit: int | None, count: Callable[[str], int]
 ) -> tuple[list[Chunk], list[int]]:
     """Split every window over ``limit`` text tokens; return the windows and their text-token counts."""
+    tokenize = processor.tokenizer.tokenize
 
     def count_text(text: str) -> int:
         return _count_text_tokens(processor, count, text)
+
+    def probe_text(text: str) -> int:
+        # Pieces probed while cutting a word are not cached: each is seen once.
+        return sum(len(tokenize(word)) for word, _, _ in processor.word_splitter(text, True))
 
     bounded: list[Chunk] = []
     lengths: list[int] = []
@@ -597,7 +653,7 @@ def _bounded_chunks(
             bounded.append(chunk)
             lengths.append(tokens)
             continue
-        for start, end in _split_window(chunk.text, units, limit, WINDOW_OVERLAP_TOKENS, count_text):
+        for start, end in _split_window(chunk.text, units, limit, WINDOW_OVERLAP_TOKENS, count_text, probe_text):
             part = chunk.text[start:end]
             bounded.append(Chunk(chunk.text_index, chunk.offset + start, part))
             lengths.append(count_text(part))
@@ -633,29 +689,29 @@ def _extract_in_batches(
 ) -> list[object]:
     """Run planned batches, retrying a batch that runs out of memory in halves; results in input order."""
     results: list[object] = [None] * len(texts)
-
-    def run(batch: list[int]) -> None:
-        try:
-            raw = model.batch_extract_entities([texts[i] for i in batch], labels, batch_size=len(batch), **options)
-        except Exception as exc:
-            if not _is_out_of_memory(exc):
-                raise
-        else:
-            if not isinstance(raw, list) or len(raw) != len(batch):
-                raise ValueError("Unexpected GLiNER2 batch result shape.")
-            for index, result in zip(batch, raw, strict=True):
-                results[index] = result
-            return
-        # Released outside the handler, so the failing frames are already gone.
-        budget.release()
-        if len(batch) == 1:
-            raise DetectorOutOfMemory(texts=text_count, window_tokens=lengths[batch[0]])
-        half = len(batch) // 2
-        run(batch[:half])
-        run(batch[half:])
-
-    for batch in _plan_batches(lengths, budget, cap):
-        run(batch)
+    # An explicit stack, not a recursive closure: a closure would form a reference cycle holding the request's texts.
+    for planned in _plan_batches(lengths, budget, cap):
+        pending = [planned]
+        while pending:
+            batch = pending.pop()
+            try:
+                raw = model.batch_extract_entities([texts[i] for i in batch], labels, batch_size=len(batch), **options)
+            except Exception as exc:
+                if not _is_out_of_memory(exc):
+                    raise
+            else:
+                if not isinstance(raw, list) or len(raw) != len(batch):
+                    raise ValueError("Unexpected GLiNER2 batch result shape.")
+                for index, result in zip(batch, raw, strict=True):
+                    results[index] = result
+                continue
+            # Released outside the handler, so the failing frames are already gone.
+            budget.release()
+            if len(batch) == 1:
+                raise DetectorOutOfMemory(texts=text_count, window_tokens=lengths[batch[0]])
+            half = len(batch) // 2
+            pending.append(batch[half:])
+            pending.append(batch[:half])
     budget.after_group()
     return results
 
