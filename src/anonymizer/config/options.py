@@ -26,8 +26,8 @@ class AugmenterValues(StrEnum):
     `validate`: the validator decides every augmenter value, as it decides the detector's. This trades coverage for
     precision: the validator can drop a correct augmenter value, and that value is then released with no advisory.
 
-    Under both, a value found only by snapping to a longer word or by normalization, and a label the augmenter made
-    up, are decided by the validator.
+    Under both, a value found only by snapping to a longer word or by normalization, an occurrence with a particle
+    attached, and a label the augmenter made up, are decided by the validator.
     """
 
     PROTECT = auto()

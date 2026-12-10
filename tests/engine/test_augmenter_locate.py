@@ -11,7 +11,7 @@ import pytest
 
 from anonymizer.engine.detection.augmentation import Proposal, _to_detection_result, parse_response, place_proposals
 from anonymizer.engine.schemas import AugmenterResponse, EffectiveLabelPolicy, LocateTier, SourceTextRef, SourceView
-from anonymizer.engine.value_matching import _cluster_edge, locate
+from anonymizer.engine.value_matching import _cluster_edge, attached_spans, is_attached_occurrence, locate
 
 
 def _spans(text: str, value: str) -> tuple[LocateTier | None, list[str]]:
@@ -117,19 +117,31 @@ def test_permissive_configured_label_is_eligible_and_an_invented_odd_label_is_no
 
 
 @pytest.mark.parametrize(
-    ("text", "items"),
+    ("text", "items", "tiers"),
     [
-        pytest.param("Call Anna today", [("Ann", "first_name"), ("Anna", "first_name")], id="Ann-then-Anna"),
+        pytest.param(
+            "Call Anna today", [("Ann", "first_name"), ("Anna", "first_name")], [LocateTier.exact], id="Ann-then-Anna"
+        ),
         pytest.param(
             unicodedata.normalize("NFC", "Gặp Lê nhé"),
             [(unicodedata.normalize("NFD", "Lê"), "first_name"), (unicodedata.normalize("NFC", "Lê"), "first_name")],
+            [LocateTier.exact],
             id="narrow-vs-exact",
+        ),
+        pytest.param(
+            "Ayse came. Aysenin bag.",
+            [("Ayse", "first_name"), ("Aysenin", "first_name")],
+            [LocateTier.exact, LocateTier.attached, LocateTier.exact],
+            id="exact-and-attached-per-occurrence",
         ),
     ],
 )
-def test_the_lowest_tier_wins_whatever_the_item_order(text: str, items: list[tuple[str, str]]) -> None:
+def test_the_lowest_tier_wins_whatever_the_item_order(
+    text: str, items: list[tuple[str, str]], tiers: list[LocateTier]
+) -> None:
     """Two proposals that land on the same span and label give one observation, located by the lowest tier, so the
-    protect rule does not depend on the order the model wrote them in."""
+    protect rule does not depend on the order the model wrote them in. Tiers are per occurrence: a value found exactly
+    keeps ``exact`` where it is a whole word and gets ``attached`` where a particle is attached."""
     view = SourceView(
         source_text_ref=SourceTextRef(record_id="r", field_id="text"), start_position=0, end_position=len(text)
     )
@@ -148,4 +160,55 @@ def test_the_lowest_tier_wins_whatever_the_item_order(text: str, items: list[tup
         )
         seen.append([(o.span, o.label, o.locate_tier) for o in result.observations])
     assert seen[0] == seen[1]
-    assert [tier for _, _, tier in seen[0]] == [LocateTier.exact]
+    assert [tier for _, _, tier in seen[0]] == tiers
+
+
+def _placed(text: str, value: str) -> list[tuple[str, int, LocateTier]]:
+    view = SourceView(
+        source_text_ref=SourceTextRef(record_id="r", field_id="text"), start_position=0, end_position=len(text)
+    )
+    reply = AugmenterResponse.model_validate({"entities": [{"value": value, "label": "first_name"}]})
+    placed = place_proposals(
+        canonical_text=text, source_view=view, parsed=parse_response(reply, policy=_policy()), seed_values=()
+    )
+    return [(text[o.span.slice], o.span.start, o.tier) for o in placed.occurrences]
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "attached_at"),
+    [
+        pytest.param("Ayse came. Aysenin bag.", "Ayse", 11, id="latin-suffix"),
+        pytest.param("민수 왔다. 민수는 갔다.", "민수", 7, id="hangul-suffix"),
+        pytest.param("דני בא. ודני הלך.", "דני", 9, id="hebrew-prefix"),
+        pytest.param("سامي جاء. وسامي ذهب.", "سامي", 11, id="arabic-prefix"),
+    ],
+)
+def test_attached_occurrences_are_placed_after_an_exact_hit(text: str, value: str, attached_at: int) -> None:
+    """A value found as a whole word is also placed where a particle is attached, over the value only."""
+    assert _placed(text, value) == [(value, 0, LocateTier.exact), (value, attached_at, LocateTier.attached)]
+    assert is_attached_occurrence(text, attached_at, attached_at + len(value))
+    assert not is_attached_occurrence(text, 0, len(value))
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        pytest.param("Jon came. Jonathan came.", "Jon", id="run-too-long"),
+        pytest.param("Al came. Also came.", "Al", id="run-not-shorter-than-the-value"),
+        pytest.param("东京 和 东京大", "东京", id="unspaced-script"),
+        pytest.param("Ayse came. vAysenini came.", "Ayse", id="each-side-checked"),
+    ],
+)
+def test_no_attached_occurrence_outside_the_rule(text: str, value: str) -> None:
+    assert list(attached_spans(text, value)) == []
+    assert {tier for _, _, tier in _placed(text, value)} == {LocateTier.exact}
+
+
+def test_locate_itself_stays_exact_only_after_an_exact_hit() -> None:
+    """``locate`` is unchanged: the attached occurrence comes from ``place_proposals``, not from ``locate``."""
+    assert _spans("Mark and Market", "Mark") == (LocateTier.exact, ["Mark"])
+    assert _placed("Mark and Market", "Mark") == [("Mark", 0, LocateTier.exact), ("Mark", 9, LocateTier.attached)]
+
+
+def test_a_value_found_only_by_a_later_tier_gets_no_attached_occurrences() -> None:
+    assert _placed("Market and Marks", "Mark") == [("Market", 0, LocateTier.word), ("Marks", 11, LocateTier.word)]

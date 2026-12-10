@@ -54,7 +54,7 @@ from anonymizer.engine.schemas import (
     SourceView,
 )
 from anonymizer.engine.spans import Span
-from anonymizer.engine.value_matching import locate
+from anonymizer.engine.value_matching import attached_spans, locate
 
 logger = logging.getLogger("anonymizer.detection.augmentation")
 
@@ -306,7 +306,7 @@ class _Placed:
     occurrences: tuple[_GroundedOccurrence, ...]
 
 
-_TIER_RANK = {LocateTier.exact: 0, LocateTier.word: 1, LocateTier.narrow: 2}
+_TIER_RANK = {LocateTier.exact: 0, LocateTier.attached: 1, LocateTier.word: 2, LocateTier.narrow: 3}
 _LABEL_SHAPE = regex.compile(r"[\p{L}\p{N}_]+")
 
 
@@ -365,7 +365,8 @@ def place_proposals(
     *, canonical_text: str, source_view: SourceView, parsed: ParsedResponse, seed_values: Collection[str]
 ) -> _Placed:
     """Locate each proposal in the source view (``locate``): located, else ``known`` when its value is a seed
-    observation's text, else ``unlocated``."""
+    observation's text, else ``unlocated``. A value located at ``exact`` also gets each occurrence with a particle
+    attached (``attached_spans``), spanned over the value at tier ``attached``; the validator judges those."""
     if source_view.end_position > len(canonical_text):
         raise ValueError("augmentation source view exceeds canonical text")
     view_text = canonical_text[source_view.span.slice]
@@ -377,13 +378,20 @@ def place_proposals(
             placement = Placement.known if proposal.value in seed_values else Placement.unlocated
             placed.append(PlacedProposal(value=proposal.value, label=proposal.label, placement=placement))
             continue
+        spans = [(span, location.tier) for span in location.spans]
+        if location.tier is LocateTier.exact:
+            spans += [
+                (span, LocateTier.attached)
+                for span in attached_spans(view_text, proposal.value)
+                if span not in location.spans
+            ]
         placed.append(
             PlacedProposal(
                 value=proposal.value,
                 label=proposal.label,
                 placement=Placement.located,
                 tier=location.tier,
-                occurrences=len(location.spans),
+                occurrences=len(spans),
             )
         )
         occurrences.extend(
@@ -391,9 +399,9 @@ def place_proposals(
                 span=span.shifted(source_view.start_position),
                 label=proposal.label,
                 item_index=index,
-                tier=location.tier,
+                tier=tier,
             )
-            for span in location.spans
+            for span, tier in spans
         )
     return _Placed(
         grounded_entities=PlacedProposals(entities=placed, items=parsed.items, ineligible=parsed.ineligible),

@@ -10,7 +10,8 @@ Text-matching rules in the package, one place each:
   (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
   measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
   ``normalized``). ``MatchMode.NARROW`` for locating an augmenter value that ``EXACT`` misses by normalization form or
-  kind of space.
+  kind of space. ``is_attached_occurrence`` for an occurrence of a value with a short particle attached
+  (``attached_spans``: the augmenter's further occurrences of a value found exactly).
 - Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
   ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
@@ -284,6 +285,55 @@ def _word_snap_spans(text: str, value: str) -> Spans:
         if 1 <= rest <= 3 and rest < size:
             spans.append(Span(start, word_end))
     return Spans(spans)
+
+
+_MAX_ATTACHED = 3  # the longest attached run, in clusters
+
+
+def is_attached_occurrence(text: str, start: int, end: int) -> bool:
+    """Whether ``text[start:end]``, an occurrence of a value, has a particle attached: a short run of word characters
+    directly before it, after it (past any joiners), or both, as the prefix in "ודני" or the suffix in "Aysenin".
+
+    All of these hold:
+
+    - ``start`` and ``end`` are cluster edges, and the occurrence is not a whole word (that is ``MatchMode.EXACT``);
+    - each attached run is one to three clusters, fewer clusters than the occurrence, and starts on a cluster edge,
+      so "Jon" in "Jonathan" has none;
+    - the occurrence holds two or more clusters and does not both start and end in a script written without spaces,
+      where a value inside a word is not a separate word.
+
+    The one rule for a value with an attached particle: the augmenter places such occurrences (``attached_spans``),
+    and an advisory that flags them reads the same condition."""
+    if start >= end or (_unspaced(text[start]) and _unspaced(text[end - 1])):
+        return False
+    if not (_cluster_edge(text, start) and _cluster_edge(text, end)) or _word_edges(text, start, end):
+        return False
+    size = _clusters(text, start, end)
+    if size < 2:
+        return False
+    left = start
+    while left > 0 and _is_word_char(text, left - 1):
+        left -= 1
+    if left < start and not _cluster_edge(text, left):
+        return False
+    after = end
+    while after < len(text) and text[after] in _JOINERS:
+        after += 1
+    right = after
+    while right < len(text) and _is_word_char(text, right):
+        right += 1
+    runs = [n for n in (_clusters(text, left, start), _clusters(text, end, right) if right > after else 0) if n]
+    return bool(runs) and all(n <= _MAX_ATTACHED and n < size for n in runs)
+
+
+def attached_spans(text: str, value: str) -> Spans:
+    """Every occurrence of ``value`` in ``text`` that has a particle attached (``is_attached_occurrence``), each span
+    over the value only, the particle left outside; whole-word occurrences are not included."""
+    return Spans(
+        Span(start, start + len(value))
+        for start in occurrences(text, value)
+        if is_attached_occurrence(text, start, start + len(value))
+    )
 
 
 def plain_outside(value: str, text: str, detected: Spans) -> Spans:

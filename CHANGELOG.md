@@ -908,7 +908,9 @@ only a value and a label per entity (`{"entities": [{"value": ..., "label": ...}
 context fields, the reason field and the correction request for an ungrounded suggestion are gone. Anonymizer finds
 every occurrence of a value: as written, as a whole word; else as the start of a slightly longer word, taken whole
 ("Ann" in "Anna"); else up to Unicode normalization form and kind of space. Case and accents are never folded. A value
-none of these finds is not located and costs no request. The augmenter now runs before validation, and its
+found as a whole word is also found where a particle of one to three characters, shorter than the value, is attached
+("Aysenin", "ודני"), with the span over the value only. A value none of these finds is not located and costs no
+request. The augmenter now runs before validation, and its
 occurrences are validated in the same pass as the detector's; an occurrence at the same span and label as a detector
 or regex candidate takes that candidate's decision. Items with an empty value, or a label that is reserved, excluded,
 regex-only, (with `entity_labels` set) unlisted, or not configured and not made of letters, digits and underscores, are
@@ -924,7 +926,7 @@ conversations in a row are cut off at `max_tokens`), and then the record fails a
 keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
 validator drops it; a relabel still applies, and a relabel to an out-of-scope label keeps the augmenter's label.
 `"validate"` lets the validator decide every augmenter value. Values found only as part of a longer word or by
-normalization, and labels the augmenter made up, are validated under both. The setting is reported in
+normalization, occurrences with a particle attached, and labels the augmenter made up, are validated under both. The setting is reported in
 `result.detection_scope` and is `--augmenter-values` on the CLI. Any other value is rejected when `Detect` is built.
 - What to do: nothing to keep the default; pass `Detect(augmenter_values="validate")` for fewer redacted common words.
 - Changed in: #486.

@@ -54,11 +54,14 @@ class SourceView(Positioned, FrozenStrictModel):
 class LocateTier(StrEnum):
     """The tier that located an augmenter value (``value_matching.locate``): the value as spelled, whole words
     (``exact``); the start of a longer word, snapped to the word (``word``); or the value up to normalization form and
-    kind of space (``narrow``)."""
+    kind of space (``narrow``). ``attached`` is not a ``locate`` tier: it marks a further occurrence of a value found
+    at ``exact``, spelled the same with a short particle attached, spanned over the value only
+    (``value_matching.attached_spans``)."""
 
     exact = auto()
     word = auto()
     narrow = auto()
+    attached = auto()
 
 
 class AdmissionRoute(StrEnum):

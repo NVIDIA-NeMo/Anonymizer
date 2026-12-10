@@ -171,6 +171,7 @@ def test_validate_lets_a_drop_reject_every_augmenter_value(protected: list[str] 
     [
         pytest.param(_augmenter(tier=LocateTier.word), id="tier-2"),
         pytest.param(_augmenter(tier=LocateTier.narrow), id="tier-3"),
+        pytest.param(_augmenter(tier=LocateTier.attached), id="attached"),
         pytest.param(_augmenter(label="nickname"), id="invented-label"),
     ],
 )
@@ -221,6 +222,24 @@ def test_a_protected_reclass_to_an_ineligible_label_keeps_the_proposed_label(pro
         admitted["augmentation"].effective_label,
         admitted["augmentation"].reason,
     ) == (AdmissionStatus.fallback_protected, "first_name", AdmissionReason.ineligible_reclass_fallback)
+
+
+@pytest.mark.parametrize("protected", [_CONFIGURED, None], ids=["protect", "validate"])
+def test_an_attached_occurrence_is_judged_and_never_protect_only(protected: list[str] | None) -> None:
+    """An occurrence placed at tier ``attached`` is decided by the validator under both settings: a reclass to an
+    ineligible label rejects it with no fallback, and a kept one is an ordinary candidate, never protect-only."""
+    observation = _augmenter(tier=LocateTier.attached)
+    batch = DetectionResultBatch(results=(_result(observation),))
+    reclassed = _admit(batch, observation, _decision(ValidationChoice.reclass, "nagroup_g1"), protected=protected)
+    assert (reclassed["augmentation"].status, reclassed["augmentation"].reason) == (
+        AdmissionStatus.rejected,
+        AdmissionReason.ineligible_label,
+    )
+    kept = _admit(batch, observation, _decision(ValidationChoice.keep), protected=protected)
+    [candidate] = materialize_admitted_candidates(
+        canonical_text=_TEXT, detection_result=batch, admission_results=AdmissionResults(results=tuple(kept.values()))
+    )
+    assert (candidate.label, candidate.protect_only) == ("first_name", False)
 
 
 @pytest.mark.parametrize("protected", [_CONFIGURED, None], ids=["protect", "validate"])

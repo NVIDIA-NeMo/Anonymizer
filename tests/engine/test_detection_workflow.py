@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
@@ -12,6 +14,8 @@ import pandas as pd
 import pytest
 from data_designer.config.column_configs import LLMStructuredColumnConfig
 from data_designer.config.models import ModelConfig
+from data_designer.engine.models.clients import factory as client_factory
+from data_designer.interface.data_designer import DataDesigner
 from data_designer.plugins.plugin import PluginType
 from data_designer.plugins.registry import PluginRegistry
 from jinja2 import Environment, StrictUndefined
@@ -63,7 +67,7 @@ from anonymizer.engine.detection.postprocess import TagNotation
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.graph_core.kernel import run_in_frame
 from anonymizer.engine.graph_core.public_kernel import CancelToken
-from anonymizer.engine.ndd.adapter import FailedRecord, WorkflowRunResult
+from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import (
     load_default_model_selection,
     parse_model_configs,
@@ -87,6 +91,7 @@ from anonymizer.engine.workflow_columns.detection.config import (
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from anonymizer.measurement import MeasurementCollector, measurement_session
 from tests.conftest import detection_context, positional_run_result
+from tests.scripted_models import PROVIDER, ScriptedClient, model
 
 
 def _ground_augmentation_items(*, canonical_text: str, source_view: SourceView, output: AugmenterResponse) -> Any:
@@ -1504,3 +1509,35 @@ def test_augmenter_values_set_the_protected_labels_of_admission(
     assert (sorted(labels) if labels is not None else None) == (["city", "first_name"] if protected else None)
     names = [column.name for column in columns]
     assert names.index(COL_AUGMENTED_ENTITIES) < names.index(COL_VALIDATION_DECISIONS)
+
+
+def test_an_attached_repeat_of_an_augmenter_value_gets_a_span(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The augmenter proposes a bare name; its repeat with an attached suffix is placed over the name and, kept by the
+    validator, is a detected span, so Replace replaces it."""
+    detector, validator, augmenter = "scripted-detector", "scripted-validator", "scripted-augmenter"
+    script = {
+        detector: ['{"entities": []}'],
+        augmenter: [json.dumps({"entities": [{"value": "Ayse", "label": "first_name"}]})],
+        validator: ['{"decisions": []}'],
+    }
+    calls: dict[str, int] = defaultdict(int)
+
+    def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> ScriptedClient:
+        return ScriptedClient(model_config.alias, script, calls)
+
+    monkeypatch.setattr(client_factory, "create_model_client", create_model_client)
+    selection = DetectionModelSelection(
+        entity_detector=detector, entity_validator=[validator], entity_augmenter=augmenter, latent_detector=augmenter
+    )
+    adapter = NddAdapter(data_designer=DataDesigner(artifact_path=tmp_path, model_providers=[PROVIDER]))
+    frame = pd.DataFrame({COL_TEXT: ["Ayse came. Aysenin bag.", "Nothing to see."], RECORD_ID_COLUMN: ["r1", "clean"]})
+    result = EntityDetectionWorkflow(adapter=adapter).detect_and_validate_entities(
+        frame,
+        options=Detect().resolve(),
+        context=detection_context([model(detector), model(validator), model(augmenter)], selection),
+    )
+
+    assert result.failed_records == []
+    row = result.dataframe.set_index(RECORD_ID_COLUMN).loc["r1"]
+    detected = [(e["value"], e["start_position"]) for e in row[COL_DETECTED_ENTITIES]["entities"]]
+    assert detected == [("Ayse", 0), ("Ayse", 11)]
