@@ -924,7 +924,7 @@ released. A target that is not released stays unavailable, so its source text is
 **Composing a copy of a graph target returns the graph's own text.** When no operation on a target's path outputs
 `text`, `compose`, `reconstruct` and `assemble_regions` given a copy of the target with changed text (for example
 `dataclasses.replace(target, text=...)`) returned the copy's text, which no verifier checked. They now return the
-text the graph was built with.
+text the graph was built with (#506).
 - What to do: nothing; pass the target the graph was built with.
 
 **A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
