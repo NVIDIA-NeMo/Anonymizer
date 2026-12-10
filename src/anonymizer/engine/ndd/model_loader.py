@@ -3,14 +3,15 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum, auto
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from data_designer.config.models import ModelConfig, ModelProvider, load_model_configs
-from data_designer.config.utils.io_helpers import load_config_file
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from anonymizer.config.models import (
     DetectionModelSelection,
@@ -19,17 +20,18 @@ from anonymizer.config.models import (
     ReplaceModelSelection,
     RewriteModelSelection,
 )
+from anonymizer.folds import value_key
 
 DEFAULT_CONFIG_DIR = Path(__file__).resolve().parents[2] / "config" / "default_model_configs"
 
 _ModelSelectionT = TypeVar("_ModelSelectionT", bound=BaseModel)
 
 
-class WorkflowName(str, Enum):
-    detection = "detection"
-    replace = "replace"
-    rewrite = "rewrite"
-    evaluate = "evaluate"
+class WorkflowName(StrEnum):
+    detection = auto()
+    replace = auto()
+    rewrite = auto()
+    evaluate = auto()
 
 
 @dataclass(frozen=True)
@@ -65,7 +67,14 @@ def parse_model_configs(raw: str | Path | None) -> ParsedModelConfigs:
 
     user_selections = parsed.pop("selected_models", None)
     _validate_raw_model_configs_have_provider(parsed)
-    model_configs = load_model_configs(parsed)  # ty: ignore[invalid-argument-type]
+    # Raised outside the handler so the error has no __context__ either: pydantic's error holds the entries' values.
+    problem = ""
+    try:
+        model_configs = load_model_configs(parsed)  # ty: ignore[invalid-argument-type]
+    except ValidationError as exc:
+        problem = _describe_validation_error(exc, parsed)
+    if problem:
+        raise ValueError(f"Invalid model config: {problem}")
     return ParsedModelConfigs(
         model_configs=model_configs,
         selected_models=_merge_selections(user_selections),
@@ -112,13 +121,19 @@ def parse_model_providers(raw: list[ModelProvider] | str | Path | None) -> list[
             if not candidate.is_file():
                 raise FileNotFoundError(f"Providers config file not found: {candidate}")
             raw = candidate
-    config_dict = load_config_file(raw)  # ty: ignore[invalid-argument-type]
+    config_dict = _load_yaml_dict(raw) if isinstance(raw, Path) else _parse_yaml_string(raw, "model_providers")
     raw_providers = config_dict.get("providers")
     if not isinstance(raw_providers, list):
         raise ValueError("model_providers YAML must contain a top-level 'providers' list.")
     if not raw_providers:
         raise ValueError("model_providers must contain at least one provider.")
-    return [ModelProvider.model_validate(provider) for provider in raw_providers]
+    # Raised outside the handler so the error has no __context__ either: pydantic's error holds the entries' values.
+    problem = ""
+    try:
+        return [ModelProvider.model_validate(provider) for provider in raw_providers]
+    except ValidationError as exc:
+        problem = _describe_validation_error(exc, raw_providers)
+    raise ValueError(f"Invalid model provider: {problem}")
 
 
 def load_models_config(config_dir: Path | None = None) -> dict[str, Any]:
@@ -416,10 +431,93 @@ def _validate_raw_model_configs_have_provider(parsed: dict[str, Any]) -> None:
         )
 
 
-def _parse_yaml_string(raw: str) -> dict[str, Any]:
+# A string value at least this long also counts as quoted when a message holds any run of this many of its characters.
+_FRAGMENT = 8
+
+
+def _scalar_texts(given: object) -> set[str]:
+    """Every scalar value in ``given`` as a message could print it, folded with ``value_key``: a string as written, a
+    number in Python's spelling (a whole float also as an int), a bool as true or false. Mapping keys are names."""
+    texts: set[str] = set()
+    seen: set[int] = set()  # containers already walked: a YAML alias can make one contain itself
+    stack = [given]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (Mapping, list, tuple)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+        if isinstance(item, Mapping):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif isinstance(item, bool):
+            texts.add(value_key(str(item)))
+        elif isinstance(item, float):
+            texts.add(repr(item))
+            if item.is_integer():
+                texts.add(str(int(item)))
+        elif isinstance(item, (int, str)):
+            if text := value_key(str(item)):
+                texts.add(text)
+    return texts
+
+
+def _quotes_any(message: str, texts: set[str]) -> bool:
+    """Whether ``message`` holds one of ``texts`` as a whole token (not inside a word or a longer number), or any
+    ``_FRAGMENT``-character run of one at least that long."""
+    folded = value_key(message)
+    for text in texts:
+        if re.search(rf"(?<!\w)(?<!\d\.){re.escape(text)}(?!\w)(?!\.\d)", folded):
+            return True
+        if len(text) >= _FRAGMENT and any(text[i : i + _FRAGMENT] in folded for i in range(len(text) - _FRAGMENT + 1)):
+            return True
+    return False
+
+
+def _describe_validation_error(exc: ValidationError, given: object) -> str:
+    """Each error's field path and problem, never the input: an entry can hold an API key.
+
+    pydantic's built-in messages are shown as they are. A validator's own message (``value_error``,
+    ``assertion_error``) is shown only when it holds none of the scalar values in ``given``, matched as whole tokens
+    after folding, or any 8-character run of a string at least 8 long; otherwise its error type is shown. ``given`` is every
+    entry, not just the failing one, since DataDesigner does not say which entry failed. The rule fails closed on a
+    coincidence (``temperature: 0.0`` hides a range message that prints ``0.0``), and it has a limit: a value printed
+    in another spelling, such as ``1e-05`` as ``0.00001``, is not matched.
+    """
+    texts = _scalar_texts(given)
+    parts = []
+    for item in exc.errors(include_input=False, include_url=False, include_context=False):
+        where = ".".join(str(part) for part in item["loc"]) or "value"
+        problem = item["msg"]
+        if item["type"] in ("value_error", "assertion_error"):
+            own = problem.removeprefix("Value error, ").removeprefix("Assertion failed, ")
+            problem = item["type"] if _quotes_any(own, texts) else own
+        parts.append(f"{where}: {problem}")
+    return "; ".join(parts)
+
+
+def _safe_load_yaml(text: str, source: str) -> object:
+    """``text`` read as YAML; an error names ``source``, the position and the error class only.
+
+    yaml's message quotes the offending line or token (a tag or an alias), which may hold an API key, so none of it is
+    printed, and the error is raised outside the handler so it has no ``__context__`` either. The position is where
+    the problem starts (``context_mark``) when yaml gives one, else where it was found (``problem_mark``).
+    """
     import yaml
 
-    parsed = yaml.safe_load(raw)
+    problem = ""
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "context_mark", None) or getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        problem = f"{source} is not valid YAML{where}: {type(exc).__name__}"
+    raise ValueError(problem)
+
+
+def _parse_yaml_string(raw: str, source: str = "Model config") -> dict[str, Any]:
+    parsed = _safe_load_yaml(raw, source)
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected YAML mapping, got {type(parsed).__name__}")
     return parsed
@@ -428,7 +526,9 @@ def _parse_yaml_string(raw: str) -> dict[str, Any]:
 def _load_yaml_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"Config file not found: {path}")
-    data = load_config_file(path)
+    data = _safe_load_yaml(path.read_text(encoding="utf-8"), f"Config file {path.name}")
+    if data is None:
+        raise ValueError(f"Configuration file is empty: {path}")
     if not isinstance(data, dict):
         raise ValueError(f"Expected mapping in {path}, got {type(data).__name__}")
     return data

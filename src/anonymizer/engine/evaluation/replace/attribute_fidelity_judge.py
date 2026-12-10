@@ -3,23 +3,20 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime
 from typing import ClassVar, cast
 
-import pandas as pd
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from anonymizer.engine.constants import (
     COL_ATTRIBUTE_FIDELITY_INVALID_ENTITIES,
     COL_ATTRIBUTE_FIDELITY_JUDGE,
     COL_ATTRIBUTE_FIDELITY_VALID,
-    COL_REPLACEMENT_MAP,
 )
-from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
+from anonymizer.engine.evaluation.judge_base import _VerdictSchema
+from anonymizer.engine.evaluation.replace.replace_judge import _ReplaceJudgeWorkflow
 from anonymizer.engine.prompt_utils import substitute_placeholders
-from anonymizer.engine.schemas import EntityReplacementMapSchema
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeKind
 
 logger = logging.getLogger("anonymizer.evaluation.replace.attribute_fidelity_judge")
@@ -51,7 +48,11 @@ class AttributeCheck(BaseModel):
     )
 
 
-class AttributeFidelityJudgmentSchema(BaseModel):
+class AttributeFidelityJudgmentSchema(_VerdictSchema):
+    VERDICT: ClassVar[str] = "all_valid"
+    DETAILS: ClassVar[str] = "entities"
+    DETAILS_ARE_CHECKS: ClassVar[bool] = True
+
     all_valid: bool = Field(
         description=("True only if every entry in `entities` has passes=true. False if even one fails.")
     )
@@ -62,22 +63,6 @@ class AttributeFidelityJudgmentSchema(BaseModel):
             "Triples with no salient attributes (opaque identifiers) are omitted."
         ),
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_positive_null_details(cls, value: object) -> object:
-        if not isinstance(value, dict) or value.get("all_valid") is not True or value.get("entities") is not None:
-            return value
-        return {**value, "entities": []}
-
-    @model_validator(mode="after")
-    def validate_verdict_details_consistency(self) -> AttributeFidelityJudgmentSchema:
-        has_failure = any(not entity.passes for entity in self.entities)
-        if self.all_valid and has_failure:
-            raise ValueError("entities must not contain a failing check when all_valid is True.")
-        if not self.all_valid and not has_failure:
-            raise ValueError("entities must contain at least one failing check when all_valid is False.")
-        return self
 
 
 # ---------------------------------------------------------------------------
@@ -193,36 +178,11 @@ outside the JSON object. Your entire response must be a single valid JSON object
 
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _replacements_for_judge(raw_map: object) -> list[dict[str, str]]:
-    """Flatten COL_REPLACEMENT_MAP into Jinja-friendly dicts."""
-    if raw_map is None:
-        return []
-    if isinstance(raw_map, BaseModel):
-        raw_map = raw_map.model_dump(mode="python")
-    if isinstance(raw_map, str):
-        try:
-            raw_map = json.loads(raw_map)
-        except (json.JSONDecodeError, ValueError):
-            return []
-    if not isinstance(raw_map, dict):
-        return []
-    try:
-        parsed = EntityReplacementMapSchema.model_validate(raw_map)
-    except Exception:
-        return []
-    return [{"original": r.original, "label": r.label, "synthetic": r.synthetic} for r in parsed.replacements]
-
-
-# ---------------------------------------------------------------------------
 # Workflow
 # ---------------------------------------------------------------------------
 
 
-class AttributeFidelityJudgeWorkflow(_BaseJudgeWorkflow):
+class AttributeFidelityJudgeWorkflow(_ReplaceJudgeWorkflow):
     """LLM-as-judge evaluator that checks per-entity attribute preservation.
 
     Runs after Substitute generates the replacement map. Output columns:
@@ -240,15 +200,8 @@ class AttributeFidelityJudgeWorkflow(_BaseJudgeWorkflow):
     VERDICT_FIELD: ClassVar[str] = "all_valid"
     DEFAULT_PAYLOAD: ClassVar[dict] = {"all_valid": True, "entities": []}
     MODEL_ROLE: ClassVar[str] = "replace_attribute_fidelity_judge"
+    PAIRS_COL: ClassVar[str] = _REPLACEMENTS_FOR_JUDGE_COL
     WORKFLOW_NAME: ClassVar[str] = "replace-attribute-fidelity-judge"
-
-    def prepare(self, dataframe: pd.DataFrame) -> pd.DataFrame:
-        working_df = dataframe.copy()
-        working_df[_REPLACEMENTS_FOR_JUDGE_COL] = working_df[COL_REPLACEMENT_MAP].apply(_replacements_for_judge)
-        return working_df
-
-    def _passthrough_mask(self, dataframe: pd.DataFrame) -> pd.Series:
-        return dataframe[_REPLACEMENTS_FOR_JUDGE_COL].apply(lambda items: items is None or len(items) == 0)
 
     @classmethod
     def _build_prompt(cls) -> str:

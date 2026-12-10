@@ -46,26 +46,30 @@ Public-API changes (re-exports, signatures, kwargs, default values) may require 
 
 ```
 input_df
-  → EntityDetectionWorkflow.run()              # engine/detection/detection_workflow.py
-        GLiNER detection
-        → parse + tag
-        → LLM validation    (keep / drop candidates)
-        → LLM augmentation  (add entities GLiNER missed)
-        → merge + finalize  → COL_DETECTED_ENTITIES, COL_FINAL_ENTITIES
-  → ReplacementWorkflow.run()                  # engine/replace/replace_runner.py
-        Redact / Annotate / Hash  → applied locally, no LLM
-        Substitute                → LlmReplaceWorkflow → NddAdapter
+  → one graph invocation: run_replace_pipeline()   # engine/replace/route.py
+      detect (phase-scoped step)              → mentions per row
+        EntityDetectionWorkflow.run()              # engine/detection/detection_workflow.py
+            GLiNER detection
+            → parse + tag
+            → LLM validation    (keep / drop candidates)
+            → LLM augmentation  (add entities GLiNER missed)
+            → merge + finalize  → COL_DETECTED_ENTITIES, COL_FINAL_ENTITIES
+      substitute-map (Substitute only)             → LlmReplaceWorkflow → NddAdapter
+      replace → verify-patches (per row)           # Redact / Annotate / Hash apply locally, no LLM
+        → verify-no-original (not Annotate)        # advisory check, not required
   → output: {text_col}_replaced, {text_col}_with_spans, final_entities
 ```
 
-Validation runs before augmentation, not after: GLiNER is high-recall/low-precision, so its candidates need an LLM validation pass; the augmenter is itself an LLM finding what GLiNER missed, so its output is already high-precision and is not re-validated. Augmented entities are appended straight onto the validated set in `apply_augmented_entities` — see `resolve_overlaps()` in `engine/detection/postprocess.py` for how conflicting spans between the two are resolved.
+Validation runs before augmentation, not after: GLiNER is high-recall/low-precision, so its candidates need an LLM validation pass; the augmenter is itself an LLM finding what GLiNER missed, so its output is already high-precision and is not re-validated. Augmented candidates are merged with the validated ones in `merge_and_build_candidates` (`engine/detection/custom_columns.py`); `reconcile_candidates()` in `engine/detection/candidates.py` resolves conflicting spans between the two (longer spans first, then earlier starts; a later overlapping candidate is discarded).
 
 ### Rewrite mode — `AnonymizerConfig(rewrite=...)`
 
 ```
 input_df
-  → EntityDetectionWorkflow.run()              # same as above, plus latent entity tagging
-  → RewriteWorkflow.run()                      # engine/rewrite/rewrite_workflow.py
+  → one graph invocation: RewriteWorkflow.run_with_detection()   # engine/rewrite/rewrite_workflow.py
+      detect (phase-scoped step)          # engine/detection/detect_step.py; EntityDetectionWorkflow.run(),
+                                          # same as above, plus latent entity tagging
+      rewrite (rows with an explicit or latent entity only; the rest keep default metrics)
         LlmReplaceWorkflow.generate_map_only() # build replacement map for prompt
         → single NDD adapter call (pipeline_columns):
               DomainClassificationWorkflow    → _domain, _domain_supplement
@@ -84,7 +88,7 @@ Later, `Anonymizer.evaluate()` runs the non-critical judge steps:
                                               (only when EvaluateConfig.compute_detection_validity=True)
 ```
 
-Records with no detected entities skip all LLM sub-workflows and pass through with default metrics (utility=1.0, leakage=0.0).
+Records with neither explicit nor latent entities skip all LLM sub-workflows and pass through with default metrics (utility=1.0, leakage=0.0); a record with only latent entities is rewritten under the privacy goal. A runner that overrides `run()` keeps the older path: the facade calls `EntityDetectionWorkflow.run()` and then that `run()` with the detection frame.
 
 ## Config Pattern
 

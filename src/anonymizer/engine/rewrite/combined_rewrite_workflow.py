@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-import pandas as pd
 from data_designer.config import SkipConfig, custom_column_generator
 from data_designer.config.column_configs import CustomColumnConfig, LLMStructuredColumnConfig
 from data_designer.config.column_types import ColumnConfigT
@@ -22,10 +22,12 @@ from anonymizer.engine.constants import (
     COL_ENTITIES_FOR_REPLACE,
     COL_ENTITIES_FOR_REPLACE_JSON,
     COL_ENTITY_EXAMPLES,
+    COL_EVALUATION_UNAVAILABLE,
     COL_LEAKAGE_MASS,
     COL_LEAKED_PRIVACY_ITEMS,
     COL_NEEDS_HUMAN_REVIEW,
     COL_NEEDS_REPAIR,
+    COL_PRIVACY_ITEMS_OMITTED,
     COL_PRIVACY_QA_REANSWER,
     COL_QUALITY_QA_COMPARE,
     COL_QUALITY_QA_REANSWER,
@@ -39,40 +41,36 @@ from anonymizer.engine.constants import (
     COL_REWRITTEN_TEXT_NEXT,
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
-    RECORD_ID_COLUMN,
 )
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
+from anonymizer.engine.ndd.model_response import step_names
+from anonymizer.engine.ndd.workflow_utils import run_columns
 from anonymizer.engine.replace.llm_replace_workflow import (
     REPLACEMENT_MAP_SOURCE_LLM,
     _create_entity_examples,
     _enrich_entities_for_template,
     _filter_replacement_map_to_input_entities,
+    _fold_replacement_maps,
     _get_replacement_mapping_prompt,
+    _requested_values,
 )
 from anonymizer.engine.rewrite.domain_classification import DomainClassificationWorkflow
-from anonymizer.engine.rewrite.entity_classification import EntityClassificationWorkflow
 from anonymizer.engine.rewrite.evaluate import EvaluateWorkflow
-from anonymizer.engine.rewrite.findings import needs_human_review
 from anonymizer.engine.rewrite.parsers import normalize_payload
 from anonymizer.engine.rewrite.qa_generation import QAGenerationWorkflow
 from anonymizer.engine.rewrite.repair import RepairWorkflow
+from anonymizer.engine.rewrite.response_summary import evaluation_unavailable
 from anonymizer.engine.rewrite.rewrite_generation import (
     RewriteGenerationWorkflow,
-    restore_empty_skipped_span_label_counts,
 )
 from anonymizer.engine.rewrite.rewrite_workflow import (
-    RewriteResult,
     RewriteWorkflow,
-    _apply_passthrough_defaults,
-    _has_entities,
     _join_new_columns,
+    _Rows,
 )
 from anonymizer.engine.rewrite.sensitivity_disposition import SensitivityDispositionWorkflow
-from anonymizer.engine.rewrite.workflow_utils import derive_seed_columns, select_seed_cols
-from anonymizer.engine.row_partitioning import merge_and_reorder, split_rows
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntityReplacementMapSchema
-from anonymizer.measurement import stage_timer
 
 logger = logging.getLogger("anonymizer.rewrite.combined_workflow")
 
@@ -83,6 +81,7 @@ class EvaluationState:
     rewritten_text: str
     quality_reanswer: str
     privacy_reanswer: str
+    privacy_omitted: str
     quality_compare: str
     utility_score: str
     leakage_mass: str
@@ -116,6 +115,7 @@ def _evaluation_state(iteration: int, rewritten_text: str) -> EvaluationState:
         rewritten_text=rewritten_text,
         quality_reanswer=_iteration_column(COL_QUALITY_QA_REANSWER, iteration),
         privacy_reanswer=_iteration_column(COL_PRIVACY_QA_REANSWER, iteration),
+        privacy_omitted=_iteration_column(COL_PRIVACY_ITEMS_OMITTED, iteration),
         quality_compare=_iteration_column(COL_QUALITY_QA_COMPARE, iteration),
         utility_score=_iteration_column(COL_UTILITY_SCORE, iteration),
         leakage_mass=_iteration_column(COL_LEAKAGE_MASS, iteration),
@@ -150,11 +150,13 @@ def _prepare_replacement_inputs(row: dict[str, Any]) -> dict[str, Any]:
     side_effect_columns=[COL_REPLACEMENT_MAP_SOURCE],
 )
 def _filter_replacement_map(row: dict[str, Any]) -> dict[str, Any]:
-    row[COL_REPLACEMENT_MAP] = _filter_replacement_map_to_input_entities(
-        raw_map=row.get(COL_REPLACEMENT_MAP_RAW, {"replacements": []}),
-        parsed_entities=EntitiesByValueSchema.from_raw(row.get(COL_ENTITIES_BY_VALUE)),
-        record_id=str(row.get(RECORD_ID_COLUMN, "")),
+    parsed = EntitiesByValueSchema.from_raw(row.get(COL_ENTITIES_BY_VALUE))
+    requested = bool(parsed.entities_by_value)  # a row with no entity skipped the request
+    filtered = _filter_replacement_map_to_input_entities(
+        raw_map=row.get(COL_REPLACEMENT_MAP_RAW, {"replacements": []}) if requested else {"replacements": []},
+        parsed_entities=parsed,
     )
+    row[COL_REPLACEMENT_MAP] = _fold_replacement_maps([filtered], "record", [_requested_values(parsed)])[0]
     row[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
     return row
 
@@ -171,10 +173,13 @@ def _replacement_columns(selected_models: ReplaceModelSelection) -> list[ColumnC
             prompt=_get_replacement_mapping_prompt(entities_column=COL_ENTITIES_FOR_REPLACE),
             model_alias=replace_alias,
             output_format=EntityReplacementMapSchema,
+            # A row with only latent entities has nothing to replace: no request, and no unparsed map to drop it.
+            skip=SkipConfig(when=f"{{{{ not {COL_ENTITIES_FOR_REPLACE} }}}}"),
         ),
         CustomColumnConfig(
             name=COL_REPLACEMENT_MAP,
             generator_function=_filter_replacement_map,
+            propagate_skip=False,  # a skipped request's row still gets its (empty) map
         ),
     ]
 
@@ -222,7 +227,8 @@ def _remap_custom_column(
             model_aliases=model_aliases,
         )
         async def remapped_generator(row: dict[str, Any], generator_params: Any, models: dict) -> dict[str, Any]:
-            generated = await generator(_canonical_row(row, mapping), generator_params, models)
+            with step_names(mapping):  # each round's requests count in that round's window
+                generated = await generator(_canonical_row(row, mapping), generator_params, models)
             return _copy_remapped_outputs(row, generated, outputs, mapping)
 
     elif column.generator_params is not None:
@@ -265,6 +271,7 @@ def _evaluation_columns(
         COL_REWRITTEN_TEXT: state.rewritten_text,
         COL_QUALITY_QA_REANSWER: state.quality_reanswer,
         COL_PRIVACY_QA_REANSWER: state.privacy_reanswer,
+        COL_PRIVACY_ITEMS_OMITTED: state.privacy_omitted,  # one marker per round; ``finalize`` reads the chosen one
         COL_QUALITY_QA_COMPARE: state.quality_compare,
         COL_UTILITY_SCORE: state.utility_score,
         COL_LEAKAGE_MASS: state.leakage_mass,
@@ -289,6 +296,7 @@ def _repair_columns(
     evaluation: EvaluationCriteria,
     previous: EvaluationState,
     state: RepairState,
+    instructions: str | None = None,
 ) -> list[ColumnConfigT]:
     mapping = {
         COL_PRIVACY_QA_REANSWER: previous.privacy_reanswer,
@@ -304,6 +312,7 @@ def _repair_columns(
         selected_models=selected_models,
         privacy_goal=privacy_goal,
         effective_threshold=evaluation.repair_threshold,
+        instructions=instructions,
     )
     condition = SkipConfig(when=f"{{{{ not {previous.needs_repair} }}}}")
     return [
@@ -312,10 +321,7 @@ def _repair_columns(
     ]
 
 
-def _finalization_column(
-    states: list[EvaluationState],
-    evaluation: EvaluationCriteria,
-) -> CustomColumnConfig:
+def _finalization_column(states: list[EvaluationState]) -> CustomColumnConfig:
     required_columns = list(
         dict.fromkeys(
             column
@@ -324,6 +330,7 @@ def _finalization_column(
                 state.rewritten_text,
                 state.quality_reanswer,
                 state.privacy_reanswer,
+                state.privacy_omitted,
                 state.quality_compare,
                 state.utility_score,
                 state.leakage_mass,
@@ -335,6 +342,8 @@ def _finalization_column(
     )
     required_columns.append(COL_REWRITE_REPLACEMENT_READY)
     side_effect_columns = [
+        COL_EVALUATION_UNAVAILABLE,
+        COL_PRIVACY_ITEMS_OMITTED,
         COL_QUALITY_QA_REANSWER,
         COL_PRIVACY_QA_REANSWER,
         COL_QUALITY_QA_COMPARE,
@@ -345,17 +354,33 @@ def _finalization_column(
         COL_NEEDS_REPAIR,
         COL_REPAIR_ITERATIONS,
         COL_NEEDS_HUMAN_REVIEW,
+        COL_REWRITTEN_TEXT_NEXT,
     ]
 
     @custom_column_generator(
         required_columns=required_columns,
         side_effect_columns=side_effect_columns,
     )
-    def finalize(row: dict[str, Any], generator_params: EvaluationCriteria) -> dict[str, Any]:
+    def finalize(row: dict[str, Any]) -> dict[str, Any]:
         state = next(
             (candidate for candidate in reversed(states) if row.get(candidate.needs_repair) is not None),
             states[0],
         )
+        # The rounds before the chosen one are dropped with the internal columns: keep which steps had no response.
+        # ``_quality_qa`` is not required: the evaluation columns already wait for it, and a graph may lack it.
+        unavailable = 0
+        for earlier in states[: states.index(state) + 1]:
+            unavailable |= evaluation_unavailable(
+                row,
+                rewritten_text=earlier.rewritten_text,
+                quality_reanswer=earlier.quality_reanswer,
+                quality_compare=earlier.quality_compare,
+                privacy_reanswer=earlier.privacy_reanswer,
+                privacy_omitted=earlier.privacy_omitted,
+            )
+        row[COL_EVALUATION_UNAVAILABLE] = unavailable
+        # Only the chosen round's omission counts against its candidate; earlier ones are in the summary bit above.
+        row[COL_PRIVACY_ITEMS_OMITTED] = row.get(state.privacy_omitted)
         row[COL_REWRITTEN_TEXT] = row.get(state.rewritten_text)
         row[COL_QUALITY_QA_REANSWER] = normalize_payload(row.get(state.quality_reanswer))
         row[COL_PRIVACY_QA_REANSWER] = normalize_payload(row.get(state.privacy_reanswer))
@@ -366,19 +391,23 @@ def _finalization_column(
         row[COL_ANY_HIGH_LEAKED] = row.get(state.any_high_leaked)
         row[COL_NEEDS_REPAIR] = row.get(state.needs_repair)
         row[COL_REPAIR_ITERATIONS] = state.iteration
-        row[COL_NEEDS_HUMAN_REVIEW] = needs_human_review(row, generator_params)
+        # As staged keeps ``_rewritten_text__next``: the candidate of the round chosen above, None before any repair.
+        row[COL_REWRITTEN_TEXT_NEXT] = row.get(state.rewritten_text) if state.iteration > 0 else None
+        # A placeholder that keeps the column's place and type: ``_flag_review`` assigns the flag after the final checks.
+        row[COL_NEEDS_HUMAN_REVIEW] = False
         return row
 
     return CustomColumnConfig(
         name=COL_REWRITTEN_TEXT,
         generator_function=finalize,
-        generator_params=evaluation,
         propagate_skip=False,
     )
 
 
 class CombinedRewriteWorkflow(RewriteWorkflow):
     """Proof-of-concept rewrite workflow executed as one DataDesigner graph."""
+
+    _stage = "CombinedRewriteWorkflow.run"
 
     def __init__(self, adapter: NddAdapter) -> None:
         super().__init__(adapter)
@@ -392,14 +421,11 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
         evaluation: EvaluationCriteria,
         data_summary: str | None = None,
         strict_entity_protection: bool = False,
-        label_categories: dict[str, str] | None = None,
+        instructions: str | None = None,
     ) -> CombinedRewriteGraph:
         columns = _replacement_columns(replace_model_selection)
         columns.extend(
             DomainClassificationWorkflow().columns(selected_models=selected_models, data_summary=data_summary)
-        )
-        columns.extend(
-            EntityClassificationWorkflow().columns(selected_models=selected_models, label_categories=label_categories)
         )
         columns.extend(
             SensitivityDispositionWorkflow().columns(
@@ -415,6 +441,7 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
             selected_models=selected_models,
             privacy_goal=privacy_goal,
             data_summary=data_summary,
+            instructions=instructions,
         )
         columns.extend(
             _remap_custom_column(column, {COL_REWRITTEN_TEXT: COL_REWRITTEN_TEXT_INITIAL})
@@ -445,6 +472,7 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
                     evaluation=evaluation,
                     previous=evaluation_states[-1],
                     state=repair_state,
+                    instructions=instructions,
                 )
             )
             evaluation_state = _evaluation_state(iteration + 1, repair_state.rewritten_text)
@@ -458,7 +486,7 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
                 )
             )
 
-        columns.append(_finalization_column(evaluation_states, evaluation))
+        columns.append(_finalization_column(evaluation_states))
         internal_columns = [
             COL_ENTITY_EXAMPLES,
             COL_ENTITIES_FOR_REPLACE,
@@ -475,9 +503,9 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
             internal_columns=list(dict.fromkeys(internal_columns)),
         )
 
-    def run(
+    def _produce(
         self,
-        dataframe: pd.DataFrame,
+        rows: _Rows,
         *,
         model_configs: list[ModelConfig],
         selected_models: RewriteModelSelection,
@@ -487,25 +515,14 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
         data_summary: str | None = None,
         preview_num_records: int | None = None,
         strict_entity_protection: bool = False,
-    ) -> RewriteResult:
-        with stage_timer("CombinedRewriteWorkflow.run", input_row_count=len(dataframe)) as measurement:
-            entity_rows, passthrough_rows = split_rows(
-                dataframe,
-                column=COL_ENTITIES_BY_VALUE,
-                predicate=_has_entities,
-            )
-            measurement.update(
-                entity_row_count=len(entity_rows),
-                passthrough_row_count=len(passthrough_rows),
-            )
-            if entity_rows.empty:
-                _apply_passthrough_defaults(passthrough_rows)
-                result = RewriteResult(dataframe=merge_and_reorder(passthrough_rows), failed_records=[])
-                measurement.update(output_row_count=len(result.dataframe), failed_record_count=0)
-                return result
+        instructions: str | None = None,
+    ) -> Callable[[], None]:
+        """Label classification, then one combined workflow call over ``rows``, leaving the final candidates in
+        ``rows.frame``."""
 
-            label_categories = self._entity_classification_wf.classify_dataset(
-                entity_rows, adapter=self._adapter, model_configs=model_configs, selected_models=selected_models
+        def generate() -> None:
+            self._entity_classification_wf.classify_rows(
+                rows.frame, adapter=self._adapter, model_configs=model_configs, selected_models=selected_models
             )
             graph = self.build_graph(
                 selected_models=selected_models,
@@ -514,26 +531,20 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
                 evaluation=evaluation,
                 data_summary=data_summary,
                 strict_entity_protection=strict_entity_protection,
-                label_categories=label_categories,
+                # Only when set: a caller's build_graph override may keep the 0.4.0 signature, which lacks it.
+                **({"instructions": instructions} if instructions else {}),
             )
-            seed = select_seed_cols(entity_rows, derive_seed_columns(graph.columns, entity_rows))
-            run_result = self._adapter.run_workflow(
-                seed,
+            run_result, _ = run_columns(
+                self._adapter,
+                rows.frame,
+                graph.columns,
                 model_configs=model_configs,
-                columns=graph.columns,
                 workflow_name="rewrite-combined",
                 preview_num_records=preview_num_records,
             )
-            restore_empty_skipped_span_label_counts(run_result.dataframe)
-            entity_rows = _join_new_columns(entity_rows, run_result.dataframe)
-            entity_rows = entity_rows.drop(columns=graph.internal_columns, errors="ignore")
-            _apply_passthrough_defaults(passthrough_rows)
-            result = RewriteResult(
-                dataframe=merge_and_reorder(entity_rows, passthrough_rows),
-                failed_records=run_result.failed_records,
-            )
-            measurement.update(
-                output_row_count=len(result.dataframe),
-                failed_record_count=len(result.failed_records),
-            )
-            return result
+            rows.frame = _join_new_columns(
+                rows.frame, run_result.dataframe, source_positions=run_result.source_positions
+            ).drop(columns=graph.internal_columns, errors="ignore")
+            rows.failed.extend(run_result.failed_records)
+
+        return generate

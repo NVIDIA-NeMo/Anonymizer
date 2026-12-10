@@ -1087,7 +1087,7 @@ class TestChunkedValidateRowFailurePropagation:
         """With failover enabled, a chunk only fails when *every* pool member raises.
 
         Downstream DD reporting then turns that row into a FailedRecord via
-        ``NddAdapter._detect_missing_records`` — no unscrubbed passthrough.
+        ``NddAdapter.run_workflow`` source-position accounting — no unscrubbed passthrough.
         """
         spans = [
             _lifecycle_observation("a", "Alice", "first_name", 0, 5),
@@ -1114,7 +1114,7 @@ def test_dispatch_requires_assigned_aliases() -> None:
 
 
 @pytest.mark.parametrize("recover", [False, True])
-def test_failover_logs_exception_type_without_source_text(recover: bool, caplog: pytest.LogCaptureFixture) -> None:
+def test_failover_logs_carry_no_exception_alias_or_source_text(recover: bool, caplog: pytest.LogCaptureFixture) -> None:
     secret = "sensitive-exception-message"
 
     def fail(_prompt: str) -> dict[str, Any]:
@@ -1140,8 +1140,9 @@ def test_failover_logs_exception_type_without_source_text(recover: bool, caplog:
             with pytest.raises(RuntimeError, match=secret):
                 run()
 
-    assert "RuntimeError" in caplog.text
-    assert secret not in caplog.text
+    for private in (secret, "RuntimeError", "primary", "Alice"):
+        assert private not in caplog.text
+    assert "request failed" in caplog.text
 
 
 class TestChunkedValidateRowCrossAliasFailover:
@@ -1412,3 +1413,145 @@ class TestChunkedValidationRegression:
                 ("Eve", "first_name"),
             ]
         )
+
+
+_DUPLICATE = {"decisions": [{"id": "c1", "decision": "drop"}, {"id": "c1", "decision": "keep"}]}
+_VALID = {"decisions": [{"id": "c1", "decision": "keep"}]}
+
+
+def _scripted_facade(alias: str, outcomes: list[dict[str, Any] | None]) -> FakeFacade:
+    """Facade that replays ``outcomes`` in call order; ``None`` raises."""
+    remaining = iter(outcomes)
+
+    def respond(_prompt: str) -> dict[str, Any]:
+        outcome = next(remaining)
+        if outcome is None:
+            raise RuntimeError(f"scripted failure from {alias}")
+        return outcome
+
+    return FakeFacade(alias, response=respond)
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_calls", "expected_logs", "recovers"),
+    [
+        pytest.param(
+            {"v0": [_DUPLICATE, _VALID]},
+            [("v0", 0), ("v0", 1)],
+            [
+                (logging.WARNING, "validator chunk 3: response repeated assigned aliases; retrying same request"),
+                (logging.INFO, "validator chunk 3: recovered after 1 prior attempt(s)"),
+            ],
+            True,
+            id="one-member-duplicate-then-valid",
+        ),
+        pytest.param(
+            {"v0": [_DUPLICATE, _DUPLICATE]},
+            [("v0", 0), ("v0", 1)],
+            [
+                (logging.WARNING, "validator chunk 3: response repeated assigned aliases; retrying same request"),
+                (logging.ERROR, "validator chunk 3: request failed; pool exhausted — row will be dropped"),
+            ],
+            False,
+            id="one-member-duplicate-twice",
+        ),
+        pytest.param(
+            {"v0": [None]},
+            [("v0", 0)],
+            [(logging.ERROR, "validator chunk 3: request failed; pool exhausted — row will be dropped")],
+            False,
+            id="one-member-raises-without-retry",
+        ),
+        pytest.param(
+            {"v0": [None], "v1": [_DUPLICATE], "v2": [_VALID]},
+            [("v0", 0), ("v1", 1), ("v2", 2)],
+            [
+                (logging.WARNING, "validator chunk 3: request failed; failing over to next pool member (2 remaining)"),
+                (logging.WARNING, "validator chunk 3: request failed; failing over to next pool member (1 remaining)"),
+                (logging.INFO, "validator chunk 3: recovered after 2 prior attempt(s)"),
+            ],
+            True,
+            id="pool-fails-over-then-recovers",
+        ),
+        pytest.param(
+            {"v0": [_DUPLICATE], "v1": [None]},
+            [("v0", 0), ("v1", 1)],
+            [
+                (logging.WARNING, "validator chunk 3: request failed; failing over to next pool member (1 remaining)"),
+                (logging.ERROR, "validator chunk 3: request failed; pool exhausted — row will be dropped"),
+            ],
+            False,
+            id="pool-exhausted",
+        ),
+        pytest.param(
+            {"v0": [_VALID], "v1": []},
+            [("v0", 0)],
+            [],
+            True,
+            id="first-attempt-succeeds",
+        ),
+    ],
+)
+def test_dispatch_attempt_sequence_purposes_and_logs(
+    script: dict[str, list[dict[str, Any] | None]],
+    expected_calls: list[tuple[str, int]],
+    expected_logs: list[tuple[int, str]],
+    recovers: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    facades = {alias: _scripted_facade(alias, outcomes) for alias, outcomes in script.items()}
+
+    def dispatch() -> Any:
+        return asyncio.run(
+            _dispatch_chunk_async(
+                facades=list(facades.items()),
+                prompt="prompt",
+                system_prompt=None,
+                chunk_index=3,
+                max_conversation_restarts=0,
+                max_correction_steps=0,
+                assigned_aliases=("c1",),
+            )
+        )
+
+    with caplog.at_level(logging.DEBUG, logger="anonymizer.detection.chunked_validation"):
+        if recovers:
+            assert [decision.id for decision in dispatch().decisions] == ["c1"]
+        else:
+            with pytest.raises(RuntimeError):
+                dispatch()
+
+    calls = sorted((call["purpose"], alias) for alias, facade in facades.items() for call in facade.calls)
+    assert calls == [(f"entity-validation-chunk-3-attempt-{index}", alias) for alias, index in expected_calls]
+    assert [(record.levelno, record.getMessage()) for record in dict.fromkeys(caplog.records)] == expected_logs
+
+
+def test_dispatch_rejects_empty_pool() -> None:
+    with pytest.raises(RuntimeError, match="empty facades list"):
+        asyncio.run(
+            _dispatch_chunk_async(
+                facades=[],
+                prompt="prompt",
+                system_prompt=None,
+                chunk_index=0,
+                max_conversation_restarts=0,
+                max_correction_steps=0,
+                assigned_aliases=("c1",),
+            )
+        )
+
+
+def test_queued_chunks_do_not_send_after_a_chunk_fails() -> None:
+    spans = [_lifecycle_observation(f"e{i}", chr(ord("A") + i), "first_name", i * 2, i * 2 + 1) for i in range(13)]
+    row = _build_row(text=" ".join(chr(ord("A") + i) for i in range(13)), observations=spans)
+    facade = AsyncTrackingFacade("v0", raise_on_call=True)
+    params = ChunkedValidationParams(
+        pool=["v0"],
+        max_entities_per_call=1,
+        excerpt_window_chars=50,
+        max_parallel_chunks=1,
+        prompt_template=_MINIMAL_TEMPLATE,
+    )
+    with pytest.raises(Exception):
+        asyncio.run(chunked_validate_row_async(row, params, {"v0": facade}))
+    assert len(facade.calls) == 1

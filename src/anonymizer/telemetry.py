@@ -27,7 +27,7 @@ import os
 import platform
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel, Field
@@ -45,36 +45,36 @@ MAX_RETRIES = 3
 CPU_ARCHITECTURE = platform.uname().machine
 
 
-class NemoSourceEnum(str, Enum):
-    ANONYMIZER = "anonymizer"
-    UNDEFINED = "undefined"
+class NemoSourceEnum(StrEnum):
+    ANONYMIZER = auto()
+    UNDEFINED = auto()
 
 
-class TaskEnum(str, Enum):
-    BATCH = "batch"
-    PREVIEW = "preview"
+class TaskEnum(StrEnum):
+    BATCH = auto()
+    PREVIEW = auto()
 
 
-class TaskStatusEnum(str, Enum):
-    COMPLETED = "completed"
-    ERROR = "error"
-    CANCELED = "canceled"
+class TaskStatusEnum(StrEnum):
+    COMPLETED = auto()
+    ERROR = auto()
+    CANCELED = auto()
 
 
-class DeploymentTypeEnum(str, Enum):
-    CLI = "cli"
-    SDK = "sdk"
-    NMP = "nmp"
+class DeploymentTypeEnum(StrEnum):
+    CLI = auto()
+    SDK = auto()
+    NMP = auto()
     NVIDIA_INTERNAL = "nvidia-internal"
-    UNDEFINED = "undefined"
+    UNDEFINED = auto()
 
 
-class ModelHostEnum(str, Enum):
+class ModelHostEnum(StrEnum):
     NVIDIA_BUILD = "nvidia-build"
     NVIDIA_INTERNAL = "nvidia-internal"
-    OPENROUTER = "openrouter"
-    LOCAL = "local"
-    OTHER = "other"
+    OPENROUTER = auto()
+    LOCAL = auto()
+    OTHER = auto()
 
 
 NOT_APPLICABLE = "not_applicable"
@@ -344,7 +344,7 @@ class TelemetryHandler:
             # Telemetry is best-effort; never raise into the caller's pipeline.
             # Logged at DEBUG so it's surfaceable via `logging.getLogger("anonymizer")`
             # without spamming default-level output.
-            logger.debug("Telemetry flush failed", exc_info=True)
+            logger.debug("Telemetry flush failed")
 
     @staticmethod
     def _run_sync(coro: Any) -> Any:

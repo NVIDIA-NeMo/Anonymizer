@@ -33,7 +33,7 @@ regulatory and business context.
 - **Always preview before running the full pipeline.** Preview is cheap; a full run can be expensive and slow.
 - **If `result.failed_records` is non-empty after preview, inspect each failure's `step` and `reason` before quality tuning.** Failed rows can indicate model/provider/infra issues (rate limits, auth, etc.) or invalid or incomplete substitution maps. Treat them as failed records, not successful anonymization. See `docs/troubleshooting.md` "Did the run actually complete cleanly?" or the [published troubleshooting guide](https://nvidia-nemo.github.io/Anonymizer/dev/troubleshooting/).
 - **Ask the user which mode.** Briefly describe both: Replace detects entities and replaces each in place (faster, cheaper, keeps shape); Rewrite transforms the full text to also remove inferable identifiers (more expensive, may restructure). Use the data shape as a hint — free-text with implicit identifiers (clinical notes, biographies, depositions) leans Rewrite; structured records / log lines lean Replace — but the user picks.
-- **For cross-record consistency** (same value → same replacement everywhere), use `Hash`, not `Substitute`. `Substitute` is consistent within a row only.
+- **For cross-record consistency** (same value → same replacement everywhere), use `Hash` (it needs a secret key: write `Hash(key=os.environ["ANONYMIZER_HASH_KEY"])` and never put the key itself in the script), or `Substitute(consistency="session")` when linking records across the output is acceptable. Default `Substitute` is consistent within a row only.
 - **In Replace mode, default to `Substitute`** if the user hasn't specified a strategy. It's the most general-purpose choice and matches the bulk of production usage.
 - **`Substitute` can fail a record whose replacement map stays incomplete.** If the model omits an entity, Anonymizer retries the missing entities once; a record still incomplete is reported in `failed_records` with step `replace-map-generation`. Re-run those records; don't treat them as anonymized.
 - **`Annotate` is for inspection, not production.** Its output keeps the original entity text and is not privacy-safe. Use it during iteration to confirm detection is working, then switch.
@@ -53,7 +53,7 @@ regulatory and business context.
 - **An entity for a label whose enabled rules set `detect_additional_matches=False` must match regex evidence at the exact label and character span.** Model reclassification and derived spans cannot create entities for that label without matching regex evidence.
 - **Discover supported built-in regex labels with `from anonymizer import BUILTIN_REGEX_LABELS`.** This immutable tuple describes supported recognizers, not which labels are active in a config; detection scope and exclusions still apply.
 - **`Detect.regex_limits`** accepts `RegexLimits` (importable from `anonymizer`) for built-in and custom rules. Defaults are `max_matches_per_rule=10_000` locally validated matches and a per-rule, per-record timeout of `max(0.05, len(text) / 1_000_000)` seconds, measured in Unicode code points. Configure `min_timeout_seconds` and `timeout_seconds_per_million_characters` to change that budget. Exhaustion fails the record rather than returning partial protection; review custom pattern/validator efficiency before raising limits. Settings are preserved in exported workflows.
-- **`Rewrite.instructions` is a dead field today** — it exists on the model but the rewrite engine never reads it. Do not use it. Put rewriter guidance in `privacy_goal.protect` / `privacy_goal.preserve` instead.
+- **`Rewrite.instructions` steers the rewrite and repair models only** (style, format, domain hints such as "keep clinical terminology"). The evaluator and judges never see it, and the privacy goal wins on conflict, so put what to protect or keep in `privacy_goal.protect` / `privacy_goal.preserve`, not in `instructions`.
 - **`risk_tolerance` only applies to Rewrite mode**, not Replace.
 - **`PrivacyGoal.protect` and `.preserve` must each be 10–1000 chars and at least 3 words.** Be specific (categories, named identifiers, structural facets); avoid generic phrasing like "preserve meaning".
 - **Validator pool is the only model role with built-in load-spreading.** Set `entity_validator: [a, b, c]` in `models.yaml` if rate limits drop rows. Other roles (rewriter, evaluator, etc.) are single-alias.
@@ -148,7 +148,7 @@ def build_config() -> tuple[AnonymizerInput, AnonymizerConfig]:
 
     # ---- Pick ONE of the two strategies below ----
 
-    # Replace mode (Substitute | Redact | Annotate | Hash):
+    # Replace mode (Substitute | Redact | Annotate | Hash; a Redact template must render nonempty text):
     # config = AnonymizerConfig(detect=detect, replace=Substitute(
     #     instructions="TODO: short hint about the domain (e.g. names should remain plausible "
     #                  "for the original cultural context)",

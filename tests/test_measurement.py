@@ -17,9 +17,11 @@ import pandas as pd
 import pytest
 from data_designer.config.column_configs import CustomColumnConfig, LLMStructuredColumnConfig, LLMTextColumnConfig
 from data_designer.config.column_types import ColumnConfigT
+from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.custom_column import custom_column_generator
-from data_designer.config.models import ModelConfig
+from data_designer.config.models import ModelConfig, ModelProvider
 from data_designer.config.run_config import RunConfig
+from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.utils.constants import TRACE_COLUMN_POSTFIX
 from data_designer.config.utils.trace_type import TraceType
 from data_designer.engine.column_generators.generators.custom import CustomColumnGenerator
@@ -34,8 +36,10 @@ from anonymizer.config.anonymizer_config import (
     TextRecord,
     TextRecordsInput,
 )
+from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.replace_strategies import Redact
+from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
     COL_AUGMENTED_ENTITIES,
@@ -57,7 +61,8 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult, _extract_workflow_model_aliases
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
@@ -77,7 +82,10 @@ from anonymizer.measurement import (
     record_run_metadata,
     stage_timer,
 )
+from anonymizer.measurement.metrics.entities import _entity_relaxed_ground_truth_metrics
 from anonymizer.measurement.metrics.rewrite import _output_contains_original_value
+from tests.conftest import detection_context, stub_run_with_detection
+from tests.detector_results import returns_detector_result
 
 
 class _FailingSink:
@@ -108,16 +116,63 @@ def test_original_value_leak_matching_accepts_standalone_and_punctuation(output:
         ("New York", "Near New York.", True),
         ("José", "José\u2003arrived", True),
         ("key", "key_suffix", True),
-        ("Acme", "acme", False),
     ],
 )
 def test_original_value_leak_matching_documents_boundary_policy(value: str, output: str, expected: bool) -> None:
     assert _output_contains_original_value(output, value) is expected
 
 
+@pytest.mark.parametrize(
+    ("value", "output"),
+    [
+        ("Acme", "acme sold it"),
+        ("José", "JOSE arrived"),
+        ("Ana", "An\u00ada arrived"),
+    ],
+)
+def test_original_value_leak_counts_folded_variants_as_the_matcher_does(value: str, output: str) -> None:
+    """The leak metric is an audit, so it uses the matcher's ``MatchMode.FOLDED`` rule, as ``leftovers()`` does."""
+    assert _output_contains_original_value(output, value)
+
+
+def test_original_value_leak_folds_the_output_once_per_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The leak count normalizes a row's output once, however many entities it checks."""
+    from anonymizer.engine import value_matching
+    from anonymizer.engine.constants import COL_REWRITTEN_TEXT
+    from anonymizer.measurement.metrics.rewrite import _original_value_leak_record_fields
+
+    output = "Alice met Bob and Carol in Paris; José stayed."
+    calls: list[str] = []
+    views = value_matching._Pipeline.views
+
+    def counted(self: Any, text: str) -> Any:
+        calls.append(text)
+        return views(self, text)
+
+    monkeypatch.setattr(value_matching._Pipeline, "views", counted)
+    entities = [{"value": v, "label": "first_name"} for v in ("Alice", "Bob", "Carol", "Dana", "Jose", "alice")]
+    record = _original_value_leak_record_fields(
+        {COL_REWRITTEN_TEXT: output}, columns={COL_REWRITTEN_TEXT}, final_entities=entities
+    )
+    assert calls.count(output) == 1
+    assert record["original_value_leak_source_entity_occurrence_count"] == 5
+
+
+def test_original_value_leak_ignores_a_value_continued_by_a_combining_mark() -> None:
+    """A vowel sign after "राम" continues the word "रामायण", so the name is not in the output."""
+    assert not _output_contains_original_value("ने रामायण पढ़ी।", "राम")
+    assert _output_contains_original_value("राम ने पढ़ी।", "राम")
+
+
 @pytest.fixture
 def trace_input_df() -> pd.DataFrame:
     return pd.DataFrame({"text": ["Alice works at Acme"], RECORD_ID_COLUMN: ["record-a"]})
+
+
+def _seed_frame(builder: object, count: int) -> pd.DataFrame:
+    seed = cast(DataDesignerConfigBuilder, builder).get_seed_config()
+    assert seed is not None and isinstance(seed.source, LocalFileSeedSource)
+    return pd.read_parquet(seed.source.path).iloc[:count].copy()
 
 
 def _trace_model_configs() -> list[ModelConfig]:
@@ -150,7 +205,7 @@ def test_ndd_adapter_records_workflow_measurement_without_raw_text() -> None:
         }
     )
     mock_dd = Mock(spec=DataDesigner)
-    mock_dd.preview.return_value = SimpleNamespace(dataset=input_df.iloc[[0]].copy())
+    mock_dd.preview.side_effect = lambda builder, **kwargs: SimpleNamespace(dataset=_seed_frame(builder, 1))
     adapter = NddAdapter(data_designer=mock_dd)
     collector = MeasurementCollector(record_hash_key="test-key")
 
@@ -221,7 +276,7 @@ def test_ndd_adapter_records_datadesigner_model_usage() -> None:
 
         def preview(self, _config_builder: object, *, num_records: int) -> SimpleNamespace:
             self._create_resource_provider("preview-dataset", _config_builder)
-            return SimpleNamespace(dataset=input_df.iloc[:num_records].copy())
+            return SimpleNamespace(dataset=_seed_frame(_config_builder, num_records))
 
     adapter = NddAdapter(data_designer=cast(DataDesigner, UsageDataDesigner()))
     collector = MeasurementCollector(record_hash_key="test-key")
@@ -316,7 +371,7 @@ def test_ndd_adapter_records_datadesigner_model_usage_by_alias_for_shared_model_
 
         def preview(self, _config_builder: object, *, num_records: int) -> SimpleNamespace:
             self._create_resource_provider("preview-dataset", _config_builder)
-            return SimpleNamespace(dataset=input_df.iloc[:num_records].copy())
+            return SimpleNamespace(dataset=_seed_frame(_config_builder, num_records))
 
     adapter = NddAdapter(data_designer=cast(DataDesigner, UsageDataDesigner()))
     collector = MeasurementCollector(record_hash_key="test-key")
@@ -414,8 +469,8 @@ def test_anonymizer_records_per_record_measurement_without_raw_pii(tmp_path: Pat
             {"value": "Acme", "label": "company_name"},
         ]
     }
-    detection_workflow = Mock(spec=EntityDetectionWorkflow)
-    detection_workflow.run.return_value = EntityDetectionResult(
+    detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
+    detection_workflow.run.return_value = DetectionFrame(
         dataframe=pd.DataFrame(
             {
                 COL_TEXT: ["Alice works at Acme"],
@@ -426,6 +481,7 @@ def test_anonymizer_records_per_record_measurement_without_raw_pii(tmp_path: Pat
         failed_records=[],
     )
     replace_runner = Mock(spec=ReplacementWorkflow)
+    stub_run_with_detection(replace_runner)
     replace_runner.run.return_value = ReplacementResult(
         dataframe=pd.DataFrame(
             {
@@ -438,6 +494,7 @@ def test_anonymizer_records_per_record_measurement_without_raw_pii(tmp_path: Pat
         failed_records=[],
     )
     rewrite_runner = Mock(spec=RewriteWorkflow)
+    stub_run_with_detection(rewrite_runner)
     rewrite_runner.run.return_value = RewriteResult(dataframe=pd.DataFrame(), failed_records=[])
     anonymizer = Anonymizer(
         detection_workflow=detection_workflow,
@@ -569,8 +626,8 @@ def test_anonymizer_measurement_config_writes_jsonl(tmp_path: Path) -> None:
             {"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5},
         ]
     }
-    detection_workflow = Mock(spec=EntityDetectionWorkflow)
-    detection_workflow.run.return_value = EntityDetectionResult(
+    detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
+    detection_workflow.run.return_value = DetectionFrame(
         dataframe=pd.DataFrame(
             {
                 COL_TEXT: ["Alice works at Acme"],
@@ -581,6 +638,7 @@ def test_anonymizer_measurement_config_writes_jsonl(tmp_path: Path) -> None:
         failed_records=[],
     )
     replace_runner = Mock(spec=ReplacementWorkflow)
+    stub_run_with_detection(replace_runner)
     replace_runner.run.return_value = ReplacementResult(
         dataframe=pd.DataFrame(
             {
@@ -912,7 +970,7 @@ def test_ndd_adapter_writes_native_dd_message_trace_and_strips_trace_columns(
         def preview(self, config_builder: object, *, num_records: int) -> SimpleNamespace:
             traced_column = cast(Any, config_builder).get_column_config("raw_detected")
             captured_columns.append(traced_column)
-            output = input_df.iloc[:num_records].copy()
+            output = _seed_frame(config_builder, num_records)
             output["raw_detected"] = "[]"
             output[f"raw_detected{TRACE_COLUMN_POSTFIX}"] = [
                 np.array(
@@ -996,11 +1054,19 @@ class _TraceModelRegistry:
     def get_model(self, *, model_alias: str) -> _TraceModelFacade:
         return self._models[model_alias]
 
+    def get_model_config(self, *, model_alias: str) -> ModelConfig:
+        return ModelConfig(alias=model_alias, model="dummy-model", provider="provider")
+
+    def get_model_provider(self, *, model_alias: str) -> ModelProvider:
+        return ModelProvider(name="provider", endpoint="http://provider/v1")
+
 
 class _CustomTraceDataDesigner:
-    def __init__(self, input_df: pd.DataFrame, *, facade: Any | None = None) -> None:
-        self.input_df = input_df
-        self.resource_provider = SimpleNamespace(model_registry=_TraceModelRegistry(facade))
+    def __init__(self, *, facade: Any | None = None) -> None:
+        self.resource_provider = SimpleNamespace(
+            model_registry=_TraceModelRegistry(facade),
+            run_config=RunConfig(max_conversation_restarts=0, max_conversation_correction_steps=0),
+        )
 
     def _create_resource_provider(self, *_args: Any, **_kwargs: Any) -> SimpleNamespace:
         return self.resource_provider
@@ -1011,7 +1077,7 @@ class _CustomTraceDataDesigner:
 
     async def _preview(self, config_builder: object, *, num_records: int) -> SimpleNamespace:
         resource_provider = self.resource_provider
-        output = self.input_df.iloc[:num_records].copy()
+        output = _seed_frame(config_builder, num_records)
         for column in cast(Any, config_builder).get_column_configs():
             generator = CustomColumnGenerator(column, resource_provider=cast(Any, resource_provider))
             for row_index, row in output.iterrows():
@@ -1024,12 +1090,10 @@ class _CustomTraceDataDesigner:
 class _TaskTraceDataDesigner:
     def __init__(
         self,
-        input_df: pd.DataFrame,
         *,
         task_traces: list[Any] | None = None,
         error: Exception | None = None,
     ) -> None:
-        self.input_df = input_df
         self.task_traces = task_traces or []
         self.error = error
         self.run_config = RunConfig(async_trace=False)
@@ -1039,11 +1103,14 @@ class _TaskTraceDataDesigner:
         self.async_trace_values.append(run_config.async_trace)
         self.run_config = run_config
 
+    def _create_resource_provider(self, *_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(run_config=self.run_config)
+
     def preview(self, _config_builder: object, *, num_records: int) -> SimpleNamespace:
-        assert self.run_config.async_trace is True
+        assert self._create_resource_provider("preview-dataset", _config_builder).run_config.async_trace is True
         if self.error is not None:
             raise self.error
-        return SimpleNamespace(dataset=self.input_df.iloc[:num_records].copy(), task_traces=self.task_traces)
+        return SimpleNamespace(dataset=_seed_frame(_config_builder, num_records), task_traces=self.task_traces)
 
 
 class _AugmentationTraceFacade(_TraceModelFacade):
@@ -1082,7 +1149,7 @@ class _AugmentationTraceFacade(_TraceModelFacade):
 class _PluginTraceDataDesigner(_CustomTraceDataDesigner):
     def preview(self, config_builder: object, *, num_records: int) -> SimpleNamespace:
         provider = self._create_resource_provider()
-        output = self.input_df.iloc[:num_records].copy()
+        output = _seed_frame(config_builder, num_records)
         for column in cast(Any, config_builder).get_column_configs():
             for row_index, row in output.iterrows():
                 token = runtime_correlation_provider.set(
@@ -1153,7 +1220,7 @@ def test_ndd_adapter_traces_augmentation_plugin_calls(
             "text": ["Alice works at Acme"],
         }
     )
-    designer = _PluginTraceDataDesigner(input_df, facade=facade)
+    designer = _PluginTraceDataDesigner(facade=facade)
     adapter = NddAdapter(data_designer=cast(DataDesigner, designer))
     trace_path = tmp_path / "trace.jsonl"
     measurement_path = tmp_path / "measurement.jsonl"
@@ -1286,7 +1353,7 @@ def test_ndd_adapter_writes_custom_column_private_model_facade_dd_trace(
     trace_input_df: pd.DataFrame,
     async_columns: bool,
 ) -> None:
-    adapter = NddAdapter(data_designer=cast(DataDesigner, _CustomTraceDataDesigner(trace_input_df)))
+    adapter = NddAdapter(data_designer=cast(DataDesigner, _CustomTraceDataDesigner()))
     trace_path = tmp_path / "trace.jsonl"
 
     with configured_measurement_session(
@@ -1351,7 +1418,7 @@ def test_ndd_adapter_reports_untraced_custom_columns_in_dd_trace_coverage(
     tmp_path: Path,
     trace_input_df: pd.DataFrame,
 ) -> None:
-    adapter = NddAdapter(data_designer=cast(DataDesigner, _CustomTraceDataDesigner(trace_input_df)))
+    adapter = NddAdapter(data_designer=cast(DataDesigner, _CustomTraceDataDesigner()))
     trace_path = tmp_path / "trace.jsonl"
 
     with configured_measurement_session(
@@ -1381,7 +1448,7 @@ def test_ndd_adapter_reports_untraced_custom_columns_in_dd_trace_coverage(
 def test_ndd_adapter_private_model_facade_trace_write_error_is_not_wrapped(
     trace_input_df: pd.DataFrame,
 ) -> None:
-    adapter = NddAdapter(data_designer=cast(DataDesigner, _CustomTraceDataDesigner(trace_input_df)))
+    adapter = NddAdapter(data_designer=cast(DataDesigner, _CustomTraceDataDesigner()))
     collector = MeasurementCollector(
         dd_trace_mode="all_messages",
         dd_trace_sink=_FailingSink("private trace sidecar unavailable"),
@@ -1405,9 +1472,7 @@ def test_ndd_adapter_flushes_private_model_facade_error_trace_when_workflow_fail
             raise RuntimeError("custom model call failed")
 
     trace_path = tmp_path / "trace.jsonl"
-    adapter = NddAdapter(
-        data_designer=cast(DataDesigner, _CustomTraceDataDesigner(trace_input_df, facade=FailingTraceModelFacade()))
-    )
+    adapter = NddAdapter(data_designer=cast(DataDesigner, _CustomTraceDataDesigner(facade=FailingTraceModelFacade())))
 
     with pytest.raises(AnonymizerWorkflowError, match="Workflow failed"):
         with configured_measurement_session(
@@ -1443,9 +1508,7 @@ def test_ndd_adapter_private_model_facade_trace_write_error_does_not_mask_workfl
         def completion(self, _messages: list[dict[str, Any]]) -> SimpleNamespace:
             raise RuntimeError("custom model call failed")
 
-    adapter = NddAdapter(
-        data_designer=cast(DataDesigner, _CustomTraceDataDesigner(trace_input_df, facade=FailingTraceModelFacade()))
-    )
+    adapter = NddAdapter(data_designer=cast(DataDesigner, _CustomTraceDataDesigner(facade=FailingTraceModelFacade())))
     collector = MeasurementCollector(
         dd_trace_mode="all_messages",
         dd_trace_sink=_FailingSink("private trace sidecar unavailable"),
@@ -1460,7 +1523,7 @@ def test_ndd_adapter_private_model_facade_trace_write_error_does_not_mask_workfl
         )
 
 
-def test_ndd_adapter_writes_sanitized_dd_task_traces_and_restores_run_config(
+def test_ndd_adapter_writes_sanitized_dd_task_traces_and_leaves_designer_run_config(
     tmp_path: Path,
     trace_input_df: pd.DataFrame,
 ) -> None:
@@ -1475,7 +1538,7 @@ def test_ndd_adapter_writes_sanitized_dd_task_traces_and_restores_run_config(
         status="error",
         error="raw secret token Alice",
     )
-    data_designer = _TaskTraceDataDesigner(trace_input_df, task_traces=[task_trace])
+    data_designer = _TaskTraceDataDesigner(task_traces=[task_trace])
     adapter = NddAdapter(data_designer=cast(DataDesigner, data_designer))
     task_trace_path = tmp_path / "task-trace.jsonl"
 
@@ -1488,7 +1551,7 @@ def test_ndd_adapter_writes_sanitized_dd_task_traces_and_restores_run_config(
             [_raw_detected_text_column()],
         )
 
-    assert data_designer.async_trace_values == [True, False]
+    assert data_designer.async_trace_values == []
     assert data_designer.run_config.async_trace is False
     task_trace = json.loads(task_trace_path.read_text(encoding="utf-8").strip())
     assert task_trace["record_type"] == "dd_task_trace"
@@ -1546,9 +1609,7 @@ def test_ndd_adapter_task_trace_handles_mapping_and_invalid_timestamps(
         },
     ]
     task_trace_path = tmp_path / "task-trace.jsonl"
-    adapter = NddAdapter(
-        data_designer=cast(DataDesigner, _TaskTraceDataDesigner(trace_input_df, task_traces=task_traces))
-    )
+    adapter = NddAdapter(data_designer=cast(DataDesigner, _TaskTraceDataDesigner(task_traces=task_traces)))
 
     with configured_measurement_session(
         MeasurementConfig(output_path=tmp_path / "measurements.jsonl", dd_task_trace_path=task_trace_path)
@@ -1601,9 +1662,7 @@ def test_ndd_adapter_task_trace_write_error_is_not_wrapped_as_workflow_error(
         status="completed",
         error=None,
     )
-    adapter = NddAdapter(
-        data_designer=cast(DataDesigner, _TaskTraceDataDesigner(trace_input_df, task_traces=[task_trace]))
-    )
+    adapter = NddAdapter(data_designer=cast(DataDesigner, _TaskTraceDataDesigner(task_traces=[task_trace])))
     collector = MeasurementCollector(
         dd_task_trace_sink=_FailingSink("task trace sidecar unavailable"),
         fail_on_write_error=True,
@@ -1622,7 +1681,7 @@ def test_ndd_adapter_trace_write_error_is_not_wrapped_as_workflow_error(
 ) -> None:
     class TraceDataDesigner:
         def preview(self, _config_builder: object, *, num_records: int) -> SimpleNamespace:
-            output = trace_input_df.iloc[:num_records].copy()
+            output = _seed_frame(_config_builder, num_records)
             output["raw_detected"] = "[]"
             output[f"raw_detected{TRACE_COLUMN_POSTFIX}"] = [
                 [
@@ -1647,11 +1706,11 @@ def test_ndd_adapter_trace_write_error_is_not_wrapped_as_workflow_error(
         )
 
 
-def test_ndd_adapter_restores_run_config_when_task_traced_workflow_fails(
+def test_ndd_adapter_leaves_designer_run_config_when_task_traced_workflow_fails(
     tmp_path: Path,
     trace_input_df: pd.DataFrame,
 ) -> None:
-    data_designer = _TaskTraceDataDesigner(trace_input_df, error=RuntimeError("raw secret failure"))
+    data_designer = _TaskTraceDataDesigner(error=RuntimeError("raw secret failure"))
     adapter = NddAdapter(data_designer=cast(DataDesigner, data_designer))
 
     with pytest.raises(AnonymizerWorkflowError, match="Workflow failed"):
@@ -1664,7 +1723,7 @@ def test_ndd_adapter_restores_run_config_when_task_traced_workflow_fails(
                 [_raw_detected_text_column()],
             )
 
-    assert data_designer.async_trace_values == [True, False]
+    assert data_designer.async_trace_values == []
     assert data_designer.run_config.async_trace is False
 
 
@@ -1896,7 +1955,12 @@ def test_record_metrics_counts_missing_replacement_map_entries_without_raw_value
     assert "Maya" not in serialized
 
 
-def test_record_metrics_separates_map_entries_from_span_application() -> None:
+@pytest.mark.parametrize(
+    "label_counts",
+    [{"first_name": 1}, json.dumps({"first_name": 1}, sort_keys=True)],
+    ids=["dict", "json-text"],
+)
+def test_record_metrics_separates_map_entries_from_span_application(label_counts: object) -> None:
     dataframe = pd.DataFrame(
         {
             COL_TEXT: ["Alice met Alice and Alice"],
@@ -1918,7 +1982,7 @@ def test_record_metrics_separates_map_entries_from_span_application() -> None:
                     "targeted_span_count": 3,
                     "applied_span_count": 2,
                     "skipped_span_count": 1,
-                    "skipped_span_label_counts": {"first_name": 1},
+                    "skipped_span_label_counts": label_counts,
                 }
             ],
         }
@@ -2125,33 +2189,39 @@ def test_record_hash_uses_run_scoped_secret_by_default() -> None:
 
 
 def test_stage_timer_records_errors() -> None:
-    workflow = EntityDetectionWorkflow(adapter=Mock(spec=NddAdapter))
+    adapter = Mock(spec=NddAdapter)
+    adapter.run_workflow.side_effect = ValueError("boom")
+    workflow = EntityDetectionWorkflow(adapter=adapter)
     collector = MeasurementCollector(record_hash_key="test-key")
+    goal = PrivacyGoal(protect="Protect names from disclosure.", preserve="Keep the meaning of the text.")
 
-    with measurement_session(collector), pytest.raises(ValueError, match="privacy_goal is required"):
+    with measurement_session(collector), pytest.raises(ValueError, match="boom"):
         workflow.run(
             pd.DataFrame({COL_TEXT: ["Alice"]}),
-            model_configs=[],
-            selected_models=DetectionModelSelection(
-                entity_detector="detector",
-                entity_validator=["validator"],
-                entity_augmenter="augmenter",
-                latent_detector="latent",
+            options=Detect(gliner_threshold=0.3).resolve(),
+            context=detection_context(
+                [],
+                DetectionModelSelection(
+                    entity_detector="detector",
+                    entity_validator=["validator"],
+                    entity_augmenter="augmenter",
+                    latent_detector="latent",
+                ),
             ),
-            gliner_detection_threshold=0.3,
-            tag_latent_entities=True,
-            privacy_goal=None,
+            latent_goal=goal,
         )
 
-    stage_records = [record for record in collector.records if record["record_type"] == "stage"]
+    stage_records = [
+        record
+        for record in collector.records
+        if record["record_type"] == "stage" and record["stage"] == "EntityDetectionWorkflow.run"
+    ]
     assert len(stage_records) == 1
     record = stage_records[0]
     assert record["schema_version"] == MEASUREMENT_SCHEMA_VERSION
-    assert record["record_type"] == "stage"
     assert record["run_id"] == collector.run_id
     assert record["run_tags"] == {}
     assert isinstance(record["timestamp_unix_sec"], float)
-    assert record["stage"] == "EntityDetectionWorkflow.run"
     assert record["status"] == "error"
     assert record["elapsed_sec"] >= 0
     assert record["input_row_count"] == 1
@@ -2198,3 +2268,55 @@ def test_rewrite_llm_call_estimate_skips_rewrite_body_without_entities() -> None
         "rewrite_repair": 0,
         "rewrite_final_judge": 0,
     }
+
+
+def test_a_non_ascii_custom_label_matches_ground_truth_under_the_detection_fold() -> None:
+    """Detection keys a label with ``normalize_entity_label`` (casefold), so a custom ``Straße`` is ``strasse``;
+    measurement folds the ground-truth label the same way, so the two are label-compatible."""
+    detected = [
+        {"value": "Hauptstraße", "label": normalize_entity_label("Straße"), "start_position": 0, "end_position": 11}
+    ]
+    ground_truth = [{"value": "Hauptstraße", "label": "Straße", "start_position": 0, "end_position": 11}]
+
+    metrics = _entity_relaxed_ground_truth_metrics(detected, ground_truth)
+
+    assert metrics["entity_relaxed_label_compatible_gt_found_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "Alice met ALICE and alice; José, Jose and An­a left. राम ने रामायण पढ़ी। 田中さん and 李.",
+        "Midwestern lawyers, (Midwest), key_suffix, New York.",
+        "",
+    ],
+)
+def test_original_value_leak_batch_equals_one_value_at_a_time(output: str) -> None:
+    """Matching every value in one call gives the same answer per value as matching each value on its own."""
+    from anonymizer.engine.value_matching import MatchMode, matcher
+    from anonymizer.measurement.metrics.rewrite import _values_in_output
+
+    values = {
+        "Alice",
+        "alice",
+        "Jose",
+        "José",
+        "Ana",
+        "राम",
+        "田中",
+        "李",
+        "Midwest",
+        "lawyer",
+        "key",
+        "New York",
+        "Zed",
+    }
+    rule = matcher(MatchMode.FOLDED)
+
+    def alone(value: str) -> bool:
+        if not rule.judges(value):
+            return value in output
+        hit = rule.match([value], "", output).get(rule.key(value))
+        return hit is not None and bool(hit.output)
+
+    assert _values_in_output(output, values) == {value for value in values if alone(value)}

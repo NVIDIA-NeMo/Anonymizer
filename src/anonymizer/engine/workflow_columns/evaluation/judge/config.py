@@ -3,17 +3,17 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum, auto
 from typing import Literal
 
 from data_designer.config.column_configs import LLMTextColumnConfig
 
 
-class JudgeKind(str, Enum):
-    DETECTION = "detection"
-    TYPE_FIDELITY = "type_fidelity"
-    ATTRIBUTE_FIDELITY = "attribute_fidelity"
-    RELATIONAL_CONSISTENCY = "relational_consistency"
+class JudgeKind(StrEnum):
+    DETECTION = auto()
+    TYPE_FIDELITY = auto()
+    ATTRIBUTE_FIDELITY = auto()
+    RELATIONAL_CONSISTENCY = auto()
 
 
 class JudgeColumnConfig(LLMTextColumnConfig):

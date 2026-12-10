@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum, auto
 from typing import ClassVar, Literal
 
 from data_designer.config.base import SingleColumnConfig
@@ -16,6 +16,7 @@ from anonymizer.engine.constants import (
     COL_AUGMENTATION_ADMISSION_RESULTS,
     COL_AUGMENTATION_ATTEMPTS,
     COL_AUGMENTATION_DETECTION_RESULT,
+    COL_AUGMENTATION_RESPONSE_FORMAT,
     COL_AUGMENTED_CANDIDATES,
     COL_INITIAL_TAGGED_TEXT,
     COL_RAW_DETECTED,
@@ -69,20 +70,21 @@ class AugmentationConfig(SingleColumnConfig):
             COL_AUGMENTATION_ADMISSION_RESULTS,
             COL_AUGMENTATION_ATTEMPTS,
             COL_AUGMENTED_CANDIDATES,
+            COL_AUGMENTATION_RESPONSE_FORMAT,
         ]
 
     def get_model_aliases(self) -> list[str]:
         return [self.model_alias]
 
 
-class DetectionTransformOperation(str, Enum):
-    PREPARE_DETECTOR_SOURCE = "prepare_detector_source"
-    PARSE_DETECTED_ENTITIES = "parse_detected_entities"
-    PREPARE_VALIDATION_INPUTS = "prepare_validation_inputs"
-    ADMIT_VALIDATION_DECISIONS = "admit_validation_decisions"
-    APPLY_VALIDATION_TO_SEED_ENTITIES = "apply_validation_to_seed_entities"
-    MERGE_AND_BUILD_CANDIDATES = "merge_and_build_candidates"
-    FINALIZE_ENTITIES = "finalize_entities"
+class DetectionTransformOperation(StrEnum):
+    PREPARE_DETECTOR_SOURCE = auto()
+    PARSE_DETECTED_ENTITIES = auto()
+    PREPARE_VALIDATION_INPUTS = auto()
+    ADMIT_VALIDATION_DECISIONS = auto()
+    APPLY_VALIDATION_TO_SEED_ENTITIES = auto()
+    MERGE_AND_BUILD_CANDIDATES = auto()
+    FINALIZE_ENTITIES = auto()
 
 
 class DetectionTransformConfig(SingleColumnConfig):
@@ -196,9 +198,14 @@ class RegexDetectionConfig(SingleColumnConfig):
 
     column_type: Literal["anonymizer-regex-detection"] = "anonymizer-regex-detection"  # ty: ignore[invalid-mutable-override]
     rules: list[ResolvedRegexRule]
-    timeout_seconds: float = Field(gt=0, allow_inf_nan=False)
+    timeout_seconds: float = Field(
+        gt=0, allow_inf_nan=False, description="Smallest per-rule, per-record budget, in CPU seconds."
+    )
     timeout_seconds_per_million_characters: float = Field(
-        default=DEFAULT_REGEX_TIMEOUT_SECONDS_PER_MILLION_CHARACTERS, gt=0, allow_inf_nan=False
+        default=DEFAULT_REGEX_TIMEOUT_SECONDS_PER_MILLION_CHARACTERS,
+        gt=0,
+        allow_inf_nan=False,
+        description="Per-rule budget in CPU seconds per million Unicode code points of the record.",
     )
     max_matches_per_rule: int = Field(gt=0)
 

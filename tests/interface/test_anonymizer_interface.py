@@ -3,34 +3,39 @@
 
 from __future__ import annotations
 
-import functools
-import inspect
-import sys
+import contextvars
+import dataclasses
 from collections.abc import Callable
-from contextlib import nullcontext
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
+import yaml
 from data_designer.config.models import ModelConfig
+from pydantic import ValidationError
 
 from anonymizer import RunConfig
 from anonymizer.config.anonymizer_config import (
     AnonymizerConfig,
     AnonymizerInput,
     Detect,
+    DetectionScope,
     EvaluateConfig,
     Rewrite,
     TextRecord,
     TextRecordsInput,
 )
 from anonymizer.config.models import ModelSelection, ReplaceModelSelection
+from anonymizer.config.options import DetectionOptions, RunContext
 from anonymizer.config.regex import RegexLimits, RegexRule
-from anonymizer.config.replace_strategies import Redact, Substitute
+from anonymizer.config.replace_strategies import Annotate, Hash, Redact, ReplaceMethod, Substitute
+from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
+    COL_ATTRIBUTE_FIDELITY_VALID,
     COL_DETECTED_ENTITIES,
     COL_DETECTION_VALID,
     COL_ENTITIES_BY_VALUE,
@@ -39,20 +44,38 @@ from anonymizer.engine.constants import (
     COL_JUDGE_EVALUATION,
     COL_MISSED_ENTITIES,
     COL_NEEDS_HUMAN_REVIEW,
+    COL_RELATIONAL_CONSISTENCY_VALID,
     COL_REPLACED_TEXT,
     COL_REPLACEMENT_MAP,
     COL_REWRITTEN_TEXT,
     COL_TAGGED_TEXT,
     COL_TEXT,
+    COL_TYPE_FIDELITY_VALID,
     RECORD_ID_COLUMN,
+    RESERVED_INPUT_COLUMNS,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionResult, EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _build_entities_by_value
+from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
+from anonymizer.engine.graph_core.execution import Advisory, Reason, TargetOutcome
+from anonymizer.engine.graph_core.kernel import run_in_frame
+from anonymizer.engine.graph_core.public_kernel import CancelToken
 from anonymizer.engine.ndd.adapter import FailedRecord
-from anonymizer.engine.ndd.model_loader import load_default_model_providers, validate_model_alias_references
+from anonymizer.engine.ndd.model_loader import (
+    load_default_model_providers,
+    load_models_config,
+    parse_model_providers,
+    validate_model_alias_references,
+)
+from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
-from anonymizer.interface.anonymizer import Anonymizer, _accepts_entity_label_examples, _resolve_model_providers
-from anonymizer.interface.errors import InvalidConfigError, InvalidInputError
+from anonymizer.interface.anonymizer import Anonymizer
+from anonymizer.interface.errors import AnonymizerWorkflowError, InvalidConfigError, InvalidInputError
+from anonymizer.interface.results import AnonymizerResult
+from anonymizer.interface.workflows import DetectionWorkflow
+from tests.conftest import stub_run_with_detection
+from tests.detector_results import as_detector_result, returns_detector_result
 
 
 @pytest.fixture
@@ -63,12 +86,12 @@ def stub_input(tmp_path: Path) -> AnonymizerInput:
 
 
 def _make_anonymizer(
-    detection_return: EntityDetectionResult | None = None,
+    detection_return: DetectionFrame | None = None,
     replace_return: ReplacementResult | None = None,
     rewrite_return: RewriteResult | None = None,
 ) -> tuple[Anonymizer, Mock, Mock, Mock]:
-    detection_workflow = Mock(spec=EntityDetectionWorkflow)
-    detection_workflow.run.return_value = detection_return or EntityDetectionResult(
+    detection_workflow = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
+    detection_workflow.run.return_value = detection_return or DetectionFrame(
         dataframe=pd.DataFrame({COL_TEXT: ["Alice works at Acme"], COL_FINAL_ENTITIES: [{"entities": []}]}),
         failed_records=[],
     )
@@ -76,6 +99,7 @@ def _make_anonymizer(
         {COL_TEXT: ["Alice works at Acme"], COL_REPLACED_TEXT: ["[REDACTED] works at [REDACTED]"]}
     )
     replace_runner = Mock(spec=ReplacementWorkflow)
+    stub_run_with_detection(replace_runner)
     replace_runner.run.return_value = replace_return or ReplacementResult(
         dataframe=_replace_df,
         failed_records=[],
@@ -92,6 +116,7 @@ def _make_anonymizer(
         }
     )
     rewrite_runner = Mock(spec=RewriteWorkflow)
+    stub_run_with_detection(rewrite_runner)
     rewrite_runner.run.return_value = rewrite_return or RewriteResult(
         dataframe=_rewrite_df,
         failed_records=[],
@@ -111,7 +136,7 @@ def test_run_merges_failed_records_from_both_stages(
     detection_failures = [FailedRecord(record_id="r1", step="detection", reason="timeout")]
     replace_failures = [FailedRecord(record_id="r2", step="replace", reason="parse error")]
 
-    detection_result = EntityDetectionResult(
+    detection_result = DetectionFrame(
         dataframe=pd.DataFrame({COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}]}),
         failed_records=detection_failures,
     )
@@ -141,7 +166,7 @@ def test_run_in_memory_records_exposes_ids_and_entities_in_public_dataframe() ->
         }
     )
     anonymizer, detection_workflow, _, _ = _make_anonymizer(
-        detection_return=EntityDetectionResult(dataframe=detected, failed_records=[]),
+        detection_return=DetectionFrame(dataframe=detected, failed_records=[]),
         replace_return=ReplacementResult(dataframe=replaced, failed_records=[]),
     )
 
@@ -174,8 +199,16 @@ def test_run_in_memory_records_tracks_dropped_caller_id_and_survivor_order() -> 
             COL_TAGGED_TEXT: surviving_texts,
         }
     )
+
+    def create(config_builder, **_kwargs):
+        seed = pd.read_parquet(config_builder.get_seed_config().source.path)
+        key_column = next(c for c in seed.columns if c.startswith("_anonymizer_source_"))
+        survivors = seed[seed[RECORD_ID_COLUMN].isin(surviving_ids)]
+        echoed = detected.assign(**{key_column: survivors[key_column].tolist()})
+        return SimpleNamespace(load_dataset=Mock(return_value=echoed))
+
     data_designer = Mock(spec=DataDesigner)
-    data_designer.create.return_value = SimpleNamespace(load_dataset=Mock(return_value=detected))
+    data_designer.create.side_effect = create
 
     result = Anonymizer(data_designer=data_designer).run(
         config=AnonymizerConfig(replace=Redact(), emit_telemetry=False),
@@ -195,11 +228,12 @@ def test_run_in_memory_records_tracks_dropped_caller_id_and_survivor_order() -> 
 
 
 def test_run_enables_latent_detection_when_rewrite_configured(stub_input: AnonymizerInput) -> None:
-    config = AnonymizerConfig(rewrite=Rewrite())
+    rewrite = Rewrite()
+    config = AnonymizerConfig(rewrite=rewrite)
     anonymizer, detection_wf, _, _ = _make_anonymizer()
     anonymizer.run(config=config, data=stub_input)
 
-    assert detection_wf.run.call_args.kwargs["tag_latent_entities"] is True
+    assert detection_wf.run.call_args.kwargs["latent_goal"] == rewrite.privacy_goal
 
 
 def test_run_disables_latent_detection_without_rewrite(
@@ -209,7 +243,7 @@ def test_run_disables_latent_detection_without_rewrite(
     anonymizer, detection_wf, _, _ = _make_anonymizer()
     anonymizer.run(config=stub_anonymizer_config, data=stub_input)
 
-    assert detection_wf.run.call_args.kwargs["tag_latent_entities"] is False
+    assert detection_wf.run.call_args.kwargs["latent_goal"] is None
 
 
 def test_run_passes_detect_entity_labels_to_detection_workflow(stub_input: AnonymizerInput) -> None:
@@ -218,7 +252,7 @@ def test_run_passes_detect_entity_labels_to_detection_workflow(stub_input: Anony
 
     anonymizer.run(config=config, data=stub_input)
 
-    assert detection_wf.run.call_args.kwargs["entity_labels"] == ["server_name"]
+    assert detection_wf.run.call_args.kwargs["options"].entity_labels == ("server_name",)
 
 
 def test_run_passes_entity_label_examples_only_to_detection_workflow(stub_input: AnonymizerInput) -> None:
@@ -231,10 +265,10 @@ def test_run_passes_entity_label_examples_only_to_detection_workflow(stub_input:
 
     result = anonymizer.run(config=config, data=stub_input)
 
-    assert detection_wf.run.call_args.kwargs["entity_label_examples"] == examples
+    assert detection_wf.run.call_args.kwargs["options"].augmenter_examples == {"vendor_api_key": ("acme_live_abc123",)}
     assert result.entity_labels == ["vendor_api_key"]
     assert not hasattr(result, "entity_label_examples")
-    assert "entity_label_examples" not in replace_runner.run.call_args.kwargs
+    assert "entity_label_examples" not in replace_runner.run_with_detection.call_args.kwargs
     assert "acme_live_abc123" not in (result.dataframe.to_json() or "")
 
 
@@ -248,10 +282,10 @@ def test_rewrite_run_passes_entity_label_examples_to_detection_workflow(stub_inp
 
     result = anonymizer.run(config=config, data=stub_input)
 
-    assert detection_wf.run.call_args.kwargs["entity_label_examples"] == examples
-    assert detection_wf.run.call_args.kwargs["tag_latent_entities"] is True
+    assert detection_wf.run.call_args.kwargs["options"].augmenter_examples == {"vendor_api_key": ("acme_live_abc123",)}
+    assert detection_wf.run.call_args.kwargs["latent_goal"] is not None
     assert result.entity_labels == ["vendor_api_key"]
-    assert "entity_label_examples" not in rewrite_runner.run.call_args.kwargs
+    assert "entity_label_examples" not in rewrite_runner.run_with_detection.call_args.kwargs
     assert "acme_live_abc123" not in (result.dataframe.to_json() or "")
 
 
@@ -262,18 +296,14 @@ def test_preview_passes_entity_label_examples_to_detection_workflow(stub_input: 
 
     anonymizer.preview(config=config, data=stub_input, num_records=1)
 
-    assert detection_wf.run.call_args.kwargs["entity_label_examples"] == examples
+    assert detection_wf.run.call_args.kwargs["options"].augmenter_examples == {"api_key": ("sk-ant-api03-abc123",)}
 
 
 class _Replay040DetectionWorkflow:
-    """Duck-types v0.4.0's EntityDetectionWorkflow.run()/build_* signatures exactly: no
-    entity_label_examples parameter, no **kwargs to swallow it (added in #275, after v0.4.0)."""
+    """A detection workflow written against the pre-v1 keyword list: no `options`, `context` or `latent_goal`."""
 
-    def __init__(self, result: EntityDetectionResult) -> None:
-        self._result = result
+    def __init__(self) -> None:
         self.calls: list[str] = []
-        self.config_sentinel = Mock(name="config_sentinel")
-        self.builder_sentinel = Mock(name="builder_sentinel")
 
     def run(
         self,
@@ -282,19 +312,12 @@ class _Replay040DetectionWorkflow:
         model_configs: list[ModelConfig],
         selected_models: object,
         gliner_detection_threshold: float,
-        validation_max_entities_per_call: int = 20,
-        validation_excerpt_window_chars: int = 200,
-        validation_single_chunk_full_text: bool = True,
         entity_labels: list[str] | None = None,
-        excluded_entity_labels: list[str] | None = None,
         privacy_goal: object | None = None,
-        data_summary: str | None = None,
         tag_latent_entities: bool = True,
-        compute_grouped_entities: bool | None = None,
-        preview_num_records: int | None = None,
-    ) -> EntityDetectionResult:
+    ) -> DetectorResult:
         self.calls.append("run")
-        return self._result
+        raise AssertionError("unreachable")
 
     def build_detection_config(
         self,
@@ -303,109 +326,125 @@ class _Replay040DetectionWorkflow:
         seed_path: str | Path,
         model_configs: list[ModelConfig],
         selected_models: object,
-        gliner_detection_threshold: float,
-        validation_max_entities_per_call: int = 100,
-        validation_excerpt_window_chars: int = 500,
-        validation_single_chunk_full_text: bool = True,
-        entity_labels: list[str] | None = None,
-        excluded_entity_labels: list[str] | None = None,
-        data_summary: str | None = None,
     ) -> Mock:
         self.calls.append("config")
-        return self.config_sentinel
+        return Mock()
 
     def build_detection_builder_for_seed(
-        self,
-        *,
-        seed_path: str | Path,
-        model_configs: list[ModelConfig],
-        selected_models: object,
-        gliner_detection_threshold: float,
-        validation_max_entities_per_call: int = 100,
-        validation_excerpt_window_chars: int = 500,
-        validation_single_chunk_full_text: bool = True,
-        entity_labels: list[str] | None = None,
-        excluded_entity_labels: list[str] | None = None,
-        data_summary: str | None = None,
-        job_index: int = 0,
-        num_jobs: int = 1,
+        self, *, seed_path: str | Path, model_configs: list[ModelConfig], selected_models: object
     ) -> Mock:
         self.calls.append("builder")
-        return self.builder_sentinel
+        return Mock()
 
 
-# #311 supports legacy injection without examples; configured examples must be honored or rejected.
+class _RunOnlyDetectionWorkflow:
+    def run(
+        self,
+        dataframe: pd.DataFrame,
+        *,
+        options: DetectionOptions,
+        context: RunContext,
+        latent_goal: PrivacyGoal | None = None,
+    ) -> DetectorResult:
+        raise AssertionError("unreachable")
+
+
 @pytest.mark.parametrize("mode", ["run", "preview"])
 @pytest.mark.parametrize("rewrite", [False, True], ids=["replace", "rewrite"])
-def test_legacy_detection_workflow_without_examples(stub_input: AnonymizerInput, mode: str, rewrite: bool) -> None:
-    config = AnonymizerConfig(rewrite=Rewrite()) if rewrite else AnonymizerConfig(replace=Redact())
-    frame = pd.DataFrame({COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}], COL_ENTITIES_BY_VALUE: [{}]})
-    detector = _Replay040DetectionWorkflow(EntityDetectionResult(dataframe=frame, failed_records=[]))
-    anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, detector))
-
-    result = getattr(anonymizer, mode)(config=config, data=stub_input)
-
-    assert result.dataframe["text"].tolist() == ["Alice"]
-    assert result.failed_records == []
-    assert detector.calls == ["run"]
-
-
-def test_legacy_detection_exports_without_examples(stub_input: AnonymizerInput, tmp_path: Path) -> None:
-    config = AnonymizerConfig(replace=Redact())
-    detector = _Replay040DetectionWorkflow(
-        EntityDetectionResult(
-            dataframe=pd.DataFrame(
-                {COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}], COL_ENTITIES_BY_VALUE: [{}]}
-            ),
-            failed_records=[],
-        )
-    )
-    anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, detector))
-    seed_path = tmp_path / "seed.parquet"
-
-    assert anonymizer.export_detection_config(config=config, data=stub_input, seed_path=seed_path) is (
-        detector.config_sentinel
-    )
-    assert anonymizer.export_detection_builder_for_seed(config=config, seed_path=seed_path) is (
-        detector.builder_sentinel
-    )
-    assert detector.calls == ["config", "builder"]
-
-
-@pytest.mark.parametrize("mode", ["run", "preview", "export_detection_config", "export_detection_builder_for_seed"])
-@pytest.mark.parametrize("rewrite", [False, True], ids=["replace", "rewrite"])
-def test_legacy_detection_workflow_rejects_configured_examples(
-    stub_input: AnonymizerInput, tmp_path: Path, mode: str, rewrite: bool, caplog: pytest.LogCaptureFixture
+def test_keyword_list_detection_workflow_fails_at_first_call(
+    stub_input: AnonymizerInput, mode: str, rewrite: bool
 ) -> None:
-    examples = {"vendor_api_key": ["acme_live_x"]}
+    config = AnonymizerConfig(rewrite=Rewrite()) if rewrite else AnonymizerConfig(replace=Redact())
+    from data_designer.interface.data_designer import DataDesigner
+
+    detector = _Replay040DetectionWorkflow()
+    data_designer = Mock(spec=DataDesigner)
+    anonymizer = Anonymizer(data_designer=data_designer, detection_workflow=cast(DetectionWorkflow, detector))
+
+    with pytest.raises(TypeError, match="options"):
+        getattr(anonymizer, mode)(config=config, data=stub_input)
+
+    assert detector.calls == []
+    data_designer.create.assert_not_called()
+    data_designer.preview.assert_not_called()
+
+
+def test_keyword_list_detection_workflow_fails_on_export(stub_input: AnonymizerInput, tmp_path: Path) -> None:
+    config = AnonymizerConfig(replace=Redact())
+    detector = _Replay040DetectionWorkflow()
+    anonymizer = Anonymizer(detection_workflow=cast(DetectionWorkflow, detector))
+
+    with pytest.raises(TypeError, match="options"):
+        anonymizer.export_detection_config(config=config, data=stub_input, seed_path=tmp_path / "seed.parquet")
+    with pytest.raises(TypeError, match="options"):
+        anonymizer.export_detection_builder_for_seed(config=config, seed_path=tmp_path / "seed.parquet")
+    assert detector.calls == []
+
+
+@pytest.mark.parametrize("method", ["export_detection_config", "export_detection_builder_for_seed"])
+def test_export_needs_a_workflow_that_supports_export(stub_input: AnonymizerInput, tmp_path: Path, method: str) -> None:
+    anonymizer = Anonymizer(detection_workflow=_RunOnlyDetectionWorkflow())
+    seed_path = tmp_path / "seed.parquet"
+    kwargs: dict[str, Any] = {"config": AnonymizerConfig(replace=Redact()), "seed_path": seed_path}
+    if method == "export_detection_config":
+        kwargs["data"] = stub_input
+
+    with pytest.raises(InvalidConfigError, match="does not support export"):
+        getattr(anonymizer, method)(**kwargs)
+    assert not seed_path.exists()
+
+
+@pytest.mark.parametrize("mode", ["run", "preview"])
+@pytest.mark.parametrize("rewrite", [False, True], ids=["replace", "rewrite"])
+def test_detection_workflow_receives_options_and_context(tmp_path: Path, mode: str, rewrite: bool) -> None:
+    csv_path = tmp_path / "input.csv"
+    pd.DataFrame({"text": ["Alice", "Bob", "Carol"]}).to_csv(csv_path, index=False)
+    data = AnonymizerInput(source=str(csv_path), data_summary="Support tickets")
     config = AnonymizerConfig(
-        detect={"entity_labels": ["vendor_api_key"], "entity_label_examples": examples},
+        detect=Detect(excluded_entity_labels=["email"]),
         replace=None if rewrite else Redact(),
         rewrite=Rewrite() if rewrite else None,
     )
-    detector = _Replay040DetectionWorkflow(
-        EntityDetectionResult(
-            dataframe=pd.DataFrame(
-                {COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}], COL_ENTITIES_BY_VALUE: [{}]}
-            ),
-            failed_records=[],
-        )
+    anonymizer, detection_wf, _, _ = _make_anonymizer()
+
+    if mode == "run":
+        anonymizer.run(config=config, data=data)
+    else:
+        anonymizer.preview(config=config, data=data, num_records=5)
+
+    kwargs = detection_wf.run.call_args.kwargs
+    assert set(kwargs) == {"options", "context", "latent_goal"}
+    assert kwargs["options"] == config.detect.resolve()
+    context = kwargs["context"]
+    assert isinstance(context, RunContext)
+    assert context.data_summary == "Support tickets"
+    assert context.preview_num_records == (None if mode == "run" else 3)
+    assert context.model_configs == tuple(anonymizer._model_configs)
+    assert all(a is b for a, b in zip(context.model_configs, anonymizer._model_configs, strict=True))
+    assert context.models is anonymizer._selected_models
+
+
+def test_export_paths_pass_options_and_context(stub_input: AnonymizerInput, tmp_path: Path) -> None:
+    config = AnonymizerConfig(detect=Detect(gliner_threshold=0.4), replace=Redact())
+    anonymizer, detection_wf, _, _ = _make_anonymizer()
+    seed_path = tmp_path / "seed.parquet"
+
+    anonymizer.export_detection_config(config=config, data=stub_input, seed_path=seed_path)
+    anonymizer.export_detection_builder_for_seed(
+        config=config, seed_path=seed_path, job_index=2, num_jobs=4, data_summary="Notes"
     )
-    anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, detector))
 
-    with pytest.raises(InvalidConfigError, match="does not accept entity_label_examples") as exc_info:
-        if mode == "export_detection_config":
-            anonymizer.export_detection_config(config=config, data=stub_input, seed_path=tmp_path / "seed.parquet")
-        elif mode == "export_detection_builder_for_seed":
-            anonymizer.export_detection_builder_for_seed(config=config, seed_path=tmp_path / "seed.parquet")
-        else:
-            getattr(anonymizer, mode)(config=config, data=stub_input)
-
-    assert detector.calls == []
-    assert "acme_live_x" not in str(exc_info.value)
-    assert "acme_live_x" not in caplog.text
-    assert "vendor_api_key" not in str(exc_info.value)
-    assert not (tmp_path / "seed.parquet").exists()
+    config_kwargs = detection_wf.build_detection_config.call_args.kwargs
+    assert set(config_kwargs) == {"seed_path", "options", "context"}
+    assert config_kwargs["seed_path"] == seed_path
+    assert config_kwargs["options"] == config.detect.resolve()
+    assert config_kwargs["context"].preview_num_records is None
+    seed_kwargs = detection_wf.build_detection_builder_for_seed.call_args.kwargs
+    assert set(seed_kwargs) == {"seed_path", "options", "context", "job_index", "num_jobs"}
+    assert (seed_kwargs["job_index"], seed_kwargs["num_jobs"]) == (2, 4)
+    assert seed_kwargs["options"] == config.detect.resolve()
+    assert seed_kwargs["context"].data_summary == "Notes"
+    assert seed_kwargs["context"].preview_num_records is None
 
 
 @pytest.mark.parametrize("mode", ["run", "preview", "export_detection_config", "export_detection_builder_for_seed"])
@@ -422,7 +461,7 @@ def test_legacy_detection_workflow_rejects_configured_examples(
         ),
     ],
 )
-def test_detection_entrypoints_forward_supported_regex_options(
+def test_detection_entrypoints_pass_regex_options(
     stub_input: AnonymizerInput, tmp_path: Path, mode: str, detect: Detect
 ) -> None:
     anonymizer, detector, _, _ = _make_anonymizer()
@@ -438,132 +477,30 @@ def test_detection_entrypoints_forward_supported_regex_options(
         getattr(anonymizer, mode)(config=config, data=stub_input)
         call = detector.run.call_args
 
-    assert call.kwargs["builtin_regexes"] is detect.builtin_regexes
-    assert call.kwargs["regex_rules"] == detect.regex_rules
-    assert call.kwargs["regex_limits"] == detect.regex_limits
-
-
-@pytest.mark.parametrize("mode", ["run", "preview", "export_detection_config", "export_detection_builder_for_seed"])
-@pytest.mark.parametrize(
-    ("detect", "reject"),
-    [
-        (Detect(builtin_regexes=False), False),
-        (Detect(builtin_regexes=True), True),
-        (Detect(regex_rules=[RegexRule(label="ticket", pattern=r"TKT-\d+")]), True),
-    ],
-)
-def test_detection_entrypoints_require_support_for_requested_regex_options(
-    stub_input: AnonymizerInput, tmp_path: Path, mode: str, detect: Detect, reject: bool
-) -> None:
-    frame = pd.DataFrame({COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}], COL_ENTITIES_BY_VALUE: [{}]})
-    detector = _Replay040DetectionWorkflow(EntityDetectionResult(dataframe=frame, failed_records=[]))
-    anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, detector))
-    config = AnonymizerConfig(detect=detect, replace=Redact())
-
-    with (
-        pytest.raises(InvalidConfigError, match="does not accept builtin_regexes and regex_rules")
-        if reject
-        else nullcontext()
-    ):
-        if mode == "export_detection_config":
-            anonymizer.export_detection_config(config=config, data=stub_input, seed_path=tmp_path / "seed.parquet")
-        elif mode == "export_detection_builder_for_seed":
-            anonymizer.export_detection_builder_for_seed(config=config, seed_path=tmp_path / "seed.parquet")
-        else:
-            getattr(anonymizer, mode)(config=config, data=stub_input)
-
-    assert detector.calls == (
-        []
-        if reject
-        else [{"export_detection_config": "config", "export_detection_builder_for_seed": "builder"}.get(mode, "run")]
-    )
-
-
-class _DetectorSignatures:
-    @staticmethod
-    def keyword(*, entity_label_examples: object) -> None:
-        pass
-
-    @staticmethod
-    def positional_or_keyword(entity_label_examples: object) -> None:
-        pass
-
-    @staticmethod
-    def kwargs(**kwargs: object) -> None:
-        pass
-
-    @staticmethod
-    def positional_only(entity_label_examples: object, /) -> None:
-        pass
-
-    @staticmethod
-    def positional_only_with_kwargs(entity_label_examples: object, /, **kwargs: object) -> None:
-        pass
-
-    @staticmethod
-    def varargs(*entity_label_examples: object) -> None:
-        pass
+    options = call.kwargs["options"]
+    assert options.builtin_regexes is detect.builtin_regexes
+    assert options.regex_rules == tuple(detect.regex_rules)
+    assert options.regex_limits == detect.regex_limits
 
 
 @pytest.mark.parametrize(
-    ("name", "accepts"),
-    [
-        ("keyword", True),
-        ("positional_or_keyword", True),
-        ("kwargs", True),
-        ("positional_only", False),
-        ("positional_only_with_kwargs", True),
-        ("varargs", False),
-    ],
+    "strategy", [Redact(), Substitute(), Annotate(), Hash(key="s3cr3t")], ids=lambda s: type(s).__name__
 )
-def test_detector_signature_keyword_acceptance(name: str, accepts: bool) -> None:
-    assert _accepts_entity_label_examples(getattr(_DetectorSignatures, name)) is accepts
+def test_latent_goal_is_none_without_latent_stage(stub_input: AnonymizerInput, strategy: ReplaceMethod) -> None:
+    anonymizer, detection_wf, _, _ = _make_anonymizer()
+
+    anonymizer.run(config=AnonymizerConfig(replace=strategy), data=stub_input)
+
+    assert detection_wf.run.call_args.kwargs["latent_goal"] is None
 
 
-@pytest.mark.skipif(sys.version_info < (3, 14), reason="needs PEP 649 lazy annotations")
-@pytest.mark.parametrize(("name", "accepts"), [("keyword", True), ("positional_only", False)])
-def test_detector_signature_ignores_unresolvable_lazy_annotations(name: str, accepts: bool) -> None:
-    # Compile without this module's future import so annotations stay lazy, like a TYPE_CHECKING-only type.
-    source = (
-        "def keyword(dataframe: Missing, *, entity_label_examples: Missing) -> None: ...\n"
-        "def positional_only(dataframe: Missing, /) -> None: ...\n"
-    )
-    namespace: dict[str, Callable[..., object]] = {}
-    exec(compile(source, "<detector>", "exec", dont_inherit=True), namespace)
+def test_latent_goal_is_the_rewrite_goal(stub_input: AnonymizerInput) -> None:
+    goal = PrivacyGoal(protect="Names and employers", preserve="The meaning of each ticket")
+    anonymizer, detection_wf, _, _ = _make_anonymizer()
 
-    assert _accepts_entity_label_examples(namespace[name]) is accepts
+    anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite(privacy_goal=goal)), data=stub_input)
 
-
-def _invalid_signature(run: Mock) -> Callable[..., object]:
-    run.__signature__ = object()
-    return run
-
-
-def _misbound_partial(run: Mock) -> Callable[..., object]:
-    run.__signature__ = inspect.Signature()
-    return functools.partial(run, unbound=None)
-
-
-@pytest.mark.parametrize(
-    ("error", "make_opaque"),
-    [(TypeError, _invalid_signature), (ValueError, _misbound_partial)],
-)
-def test_non_introspectable_detector_keeps_configured_examples(
-    stub_input: AnonymizerInput,
-    error: type[Exception],
-    make_opaque: Callable[[Mock], Callable[..., object]],
-) -> None:
-    examples = {"api_key": ["acme_live_x"]}
-    config = AnonymizerConfig(detect={"entity_label_examples": examples}, replace=Redact())
-    anonymizer, detector, _, _ = _make_anonymizer()
-    run = detector.run
-    detector.run = make_opaque(run)
-    with pytest.raises(error):
-        inspect.signature(detector.run)
-
-    anonymizer.run(config=config, data=stub_input)
-
-    assert run.call_args.kwargs["entity_label_examples"] == examples
+    assert detection_wf.run.call_args.kwargs["latent_goal"] == goal
 
 
 def test_export_detection_paths_pass_entity_label_examples(
@@ -583,8 +520,9 @@ def test_export_detection_paths_pass_entity_label_examples(
     anonymizer.export_detection_config(config=config, data=stub_input, seed_path=seed_path)
     anonymizer.export_detection_builder_for_seed(config=config, seed_path=seed_path)
 
-    assert detection_wf.build_detection_config.call_args.kwargs["entity_label_examples"] == examples
-    assert detection_wf.build_detection_builder_for_seed.call_args.kwargs["entity_label_examples"] == examples
+    expected = {"vendor_api_key": ("acme_live_abc123",)}
+    assert detection_wf.build_detection_config.call_args.kwargs["options"].augmenter_examples == expected
+    assert detection_wf.build_detection_builder_for_seed.call_args.kwargs["options"].augmenter_examples == expected
 
 
 def test_run_propagates_excluded_entity_labels(stub_input: AnonymizerInput) -> None:
@@ -593,7 +531,7 @@ def test_run_propagates_excluded_entity_labels(stub_input: AnonymizerInput) -> N
 
     result = anonymizer.run(config=config, data=stub_input)
 
-    assert detection_wf.run.call_args.kwargs["excluded_entity_labels"] == ["email"]
+    assert detection_wf.run.call_args.kwargs["options"].excluded_labels == ("email",)
     assert result.excluded_entity_labels == ["email"]
 
 
@@ -603,16 +541,16 @@ def test_preview_propagates_excluded_entity_labels(stub_input: AnonymizerInput) 
 
     result = anonymizer.preview(config=config, data=stub_input, num_records=1)
 
-    assert detection_wf.run.call_args.kwargs["excluded_entity_labels"] == ["email"]
+    assert detection_wf.run.call_args.kwargs["options"].excluded_labels == ("email",)
     assert result.excluded_entity_labels == ["email"]
 
 
-def test_resolve_model_providers_raises_on_invalid_yaml(tmp_path: Path) -> None:
+def test_parse_model_providers_raises_on_invalid_yaml(tmp_path: Path) -> None:
     yaml_path = tmp_path / "bad.yaml"
     yaml_path.write_text("not_providers: []")
 
     with pytest.raises(ValueError, match="providers"):
-        _resolve_model_providers(yaml_path)
+        parse_model_providers(yaml_path)
 
 
 def test_anonymizer_default_passes_bundled_providers_to_data_designer() -> None:
@@ -864,7 +802,7 @@ def test_run_ignores_workflow_output_attrs_for_text_column_resolution(
     replace_df.attrs.update({"resolved_text_column": "WRONG_COL", "extra": "noise"})
 
     anonymizer, _, _, _ = _make_anonymizer(
-        detection_return=EntityDetectionResult(dataframe=detection_df, failed_records=[]),
+        detection_return=DetectionFrame(dataframe=detection_df, failed_records=[]),
         replace_return=ReplacementResult(dataframe=replace_df, failed_records=[]),
     )
 
@@ -907,6 +845,26 @@ def test_run_with_colliding_internal_text_column_raises(
             config=stub_anonymizer_config,
             data=AnonymizerInput(source=str(input_csv), text_column="bio"),
         )
+
+
+@pytest.mark.parametrize("method", ["run", "preview"])
+@pytest.mark.parametrize("column", sorted(RESERVED_INPUT_COLUMNS))
+def test_input_column_named_like_internal_column_is_rejected(
+    method: str,
+    column: str,
+    stub_anonymizer_config: AnonymizerConfig,
+    tmp_path: Path,
+) -> None:
+    input_csv = tmp_path / "input.csv"
+    pd.DataFrame({"bio": ["Alice bio text"], column: ["note"]}).to_csv(input_csv, index=False)
+    anonymizer, detection_workflow, _, _ = _make_anonymizer()
+
+    with pytest.raises(InvalidInputError, match=f"reserved internal column.*{column}"):
+        getattr(anonymizer, method)(
+            config=stub_anonymizer_config,
+            data=AnonymizerInput(source=str(input_csv), text_column="bio"),
+        )
+    detection_workflow.run.assert_not_called()
 
 
 def test_run_with_colliding_output_column_renames_input_and_warns(
@@ -1005,6 +963,16 @@ def test_validate_config_passes_for_valid_substitute_config() -> None:
 def test_validate_config_passes_for_valid_rewrite_config() -> None:
     anonymizer, _, _, _ = _make_anonymizer()
     anonymizer.validate_config(AnonymizerConfig(rewrite=Rewrite()))
+
+
+def test_validate_config_refuses_a_hash_copied_from_a_result() -> None:
+    anonymizer, _, _, _ = _make_anonymizer()
+    # model_copy skips validation, as reusing a result's strategy through a copied config would.
+    config = AnonymizerConfig(replace=Hash(key="s3cr3t")).model_copy(
+        update={"replace": Hash(key="s3cr3t").without_key()}
+    )
+    with pytest.raises(InvalidConfigError, match="Hash requires a secret key"):
+        anonymizer.validate_config(config)
 
 
 def test_validate_config_raises_on_unknown_detection_alias(
@@ -1145,7 +1113,7 @@ def test_run_raises_invalid_config_before_workflows(
         anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=stub_input)
 
     detection_wf.run.assert_not_called()
-    replace_runner.run.assert_not_called()
+    replace_runner.run_with_detection.assert_not_called()
 
 
 def test_preview_raises_invalid_config_before_workflows(
@@ -1164,7 +1132,7 @@ def test_preview_raises_invalid_config_before_workflows(
         anonymizer.preview(config=AnonymizerConfig(rewrite=Rewrite()), data=stub_input, num_records=1)
 
     detection_wf.run.assert_not_called()
-    replace_runner.run.assert_not_called()
+    replace_runner.run_with_detection.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1178,8 +1146,8 @@ def test_run_rewrite_calls_rewrite_runner(stub_input: AnonymizerInput) -> None:
 
     anonymizer.run(config=config, data=stub_input)
 
-    rewrite_runner.run.assert_called_once()
-    call_kwargs = rewrite_runner.run.call_args.kwargs
+    rewrite_runner.run_with_detection.assert_called_once()
+    call_kwargs = rewrite_runner.run_with_detection.call_args.kwargs
     assert config.rewrite is not None
     assert call_kwargs["privacy_goal"] == config.rewrite.privacy_goal
     assert call_kwargs["evaluation"] == config.rewrite.evaluation
@@ -1189,26 +1157,14 @@ def test_run_rewrite_uses_combined_runner_when_enabled(stub_input: AnonymizerInp
     config = AnonymizerConfig(rewrite=Rewrite(use_combined_graph=True))
     anonymizer, _, _, rewrite_runner = _make_anonymizer()
     combined_runner = Mock(spec=RewriteWorkflow)
+    stub_run_with_detection(combined_runner)
     combined_runner.run.return_value = rewrite_runner.run.return_value
     anonymizer._combined_rewrite_runner = combined_runner
 
     anonymizer.run(config=config, data=stub_input)
 
-    rewrite_runner.run.assert_not_called()
-    combined_runner.run.assert_called_once()
-
-
-def test_run_rewrite_rejects_missing_privacy_goal_before_workflows(stub_input: AnonymizerInput) -> None:
-    config = AnonymizerConfig(rewrite=Rewrite())
-    assert config.rewrite is not None
-    config.rewrite.privacy_goal = None
-    anonymizer, detection_workflow, _, rewrite_runner = _make_anonymizer()
-
-    with pytest.raises(InvalidConfigError, match="privacy_goal"):
-        anonymizer.run(config=config, data=stub_input)
-
-    detection_workflow.run.assert_not_called()
-    rewrite_runner.run.assert_not_called()
+    rewrite_runner.run_with_detection.assert_not_called()
+    combined_runner.run_with_detection.assert_called_once()
 
 
 def test_run_rewrite_output_columns(stub_input: AnonymizerInput) -> None:
@@ -1255,7 +1211,7 @@ def test_run_rewrite_merges_failed_records(stub_input: AnonymizerInput) -> None:
     detection_failures = [FailedRecord(record_id="r1", step="detection", reason="timeout")]
     rewrite_failures = [FailedRecord(record_id="r2", step="rewrite", reason="parse error")]
 
-    detection_result = EntityDetectionResult(
+    detection_result = DetectionFrame(
         dataframe=pd.DataFrame({COL_TEXT: ["Alice"], COL_FINAL_ENTITIES: [{"entities": []}]}),
         failed_records=detection_failures,
     )
@@ -1279,15 +1235,6 @@ def test_run_rewrite_merges_failed_records(stub_input: AnonymizerInput) -> None:
     assert len(result.failed_records) == 2
     assert result.failed_records[0].step == "detection"
     assert result.failed_records[1].step == "rewrite"
-
-
-def test_run_rewrite_passes_compute_grouped_entities(stub_input: AnonymizerInput) -> None:
-    config = AnonymizerConfig(rewrite=Rewrite())
-    anonymizer, detection_wf, _, _ = _make_anonymizer()
-
-    anonymizer.run(config=config, data=stub_input)
-
-    assert detection_wf.run.call_args.kwargs["compute_grouped_entities"] is True
 
 
 def test_validate_config_raises_on_unknown_replace_alias_in_rewrite_mode(
@@ -1400,6 +1347,240 @@ def test_evaluate_rewrite_result_adds_detection_valid(stub_input: AnonymizerInpu
     evaluated = anonymizer.evaluate(run_result, config=EvaluateConfig(compute_detection_validity=True))
 
     assert COL_DETECTION_VALID in evaluated.dataframe.columns
+
+
+def _assessments(result: object, row: int) -> dict[str, tuple[str, str]]:
+    outcome = result.outcome(row)  # ty: ignore[unresolved-attribute]
+    assert outcome.qualification == "not_assessed" and not outcome.protected
+    assert outcome.reasons == ()
+    return {advisory.check: (advisory.status, advisory.cause) for advisory in outcome.advisories}
+
+
+def _with_record_id(run_result: AnonymizerResult) -> AnonymizerResult:
+    """``run_result`` with record id ``r1`` on its one trace row, as every built-in route carries one."""
+    return dataclasses.replace(
+        run_result, trace_dataframe=run_result.trace_dataframe.assign(**{RECORD_ID_COLUMN: ["r1"]})
+    )
+
+
+def test_evaluate_replace_reports_each_judge_through_outcome(stub_input: AnonymizerInput) -> None:
+    anonymizer, _, replace_runner, _ = _make_anonymizer()
+    run_result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=stub_input)
+    run_result = _with_record_id(run_result)
+    before = (run_result._outcomes, run_result.dataframe.copy(), run_result.trace_dataframe.copy())
+    eval_df = pd.DataFrame(
+        {
+            COL_TEXT: ["Alice works at Acme"],
+            RECORD_ID_COLUMN: ["r1"],
+            COL_REPLACED_TEXT: ["Beth works at Globex"],
+            COL_ENTITY_COVERAGE: [1.0],
+            COL_TYPE_FIDELITY_VALID: [True],
+            COL_RELATIONAL_CONSISTENCY_VALID: [False],
+            COL_ATTRIBUTE_FIDELITY_VALID: [None],
+        }
+    )
+    replace_runner.evaluate.return_value = ReplacementResult(dataframe=eval_df, failed_records=[])
+
+    evaluated = anonymizer.evaluate(run_result)
+
+    assert _assessments(evaluated, 0) == {
+        "coverage": ("passed", ""),
+        "type-fidelity": ("passed", ""),
+        "relational-consistency": ("failed", "relational_inconsistent"),
+        "attribute-fidelity": ("could_not_assess", "judge_unavailable"),
+    }
+    assert run_result._outcomes is before[0]
+    pd.testing.assert_frame_equal(run_result.dataframe, before[1])
+    pd.testing.assert_frame_equal(run_result.trace_dataframe, before[2])
+
+
+def test_evaluate_keeps_the_run_outcome_of_a_row(stub_input: AnonymizerInput) -> None:
+    anonymizer, _, replace_runner, _ = _make_anonymizer()
+    run_result = anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=stub_input)
+    ran = TargetOutcome(
+        "success",
+        "not_met",
+        True,
+        False,
+        (Reason("failed", "replacements_applied", "verify-replaced"),),
+        advisories=(Advisory("no_detected_value_outside_replacements", "verify-no-original", "failed"),),
+    )
+    run_result = dataclasses.replace(
+        run_result,
+        trace_dataframe=run_result.trace_dataframe.assign(**{RECORD_ID_COLUMN: ["r1"]}),
+        _outcomes=(ran,),
+        _outcome_ids=("r1",),
+    )
+    eval_df = pd.DataFrame(
+        {
+            COL_TEXT: ["Alice works at Acme"],
+            RECORD_ID_COLUMN: ["r1"],
+            COL_REPLACED_TEXT: ["Beth works at Globex"],
+            COL_ENTITY_COVERAGE: [1.0],
+        }
+    )
+    replace_runner.evaluate.return_value = ReplacementResult(dataframe=eval_df, failed_records=[])
+
+    outcome = anonymizer.evaluate(run_result).outcome(0)
+
+    assert outcome == dataclasses.replace(ran, advisories=(*ran.advisories, Advisory("coverage", "coverage", "passed")))
+    assert outcome.reason == "failed"
+
+
+def test_evaluate_reports_a_raising_verifier_as_its_advisory(stub_input: AnonymizerInput) -> None:
+    class Unreadable:
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("unreadable verdict")
+
+    anonymizer, _, replace_runner, _ = _make_anonymizer()
+    run_result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=stub_input)
+    run_result = _with_record_id(run_result)
+    eval_df = pd.DataFrame(
+        {
+            COL_TEXT: ["Alice works at Acme"],
+            RECORD_ID_COLUMN: ["r1"],
+            COL_REPLACED_TEXT: ["Beth works at Globex"],
+            COL_ENTITY_COVERAGE: [1.0],
+            COL_TYPE_FIDELITY_VALID: [Unreadable()],
+        }
+    )
+    replace_runner.evaluate.return_value = ReplacementResult(dataframe=eval_df, failed_records=[])
+
+    outcome = anonymizer.evaluate(run_result).outcome(0)
+
+    assert (outcome.terminal, outcome.qualification, outcome.reasons) == ("success", "not_assessed", ())
+    assert [(a.check, a.status, a.cause) for a in outcome.advisories] == [
+        ("coverage", "passed", ""),
+        ("type-fidelity", "could_not_assess", "raised"),
+        ("relational-consistency", "could_not_assess", "blocked"),
+        ("attribute-fidelity", "could_not_assess", "blocked"),
+    ]
+
+
+class _Unreadable:
+    __hash__ = object.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError("unreadable verdict")
+
+
+@pytest.mark.parametrize("column", [COL_DETECTION_VALID, COL_ENTITY_COVERAGE], ids=["detection", "coverage"])
+def test_evaluate_rewrite_reports_an_unreadable_judge_value_as_its_advisory(
+    stub_input: AnonymizerInput, column: str
+) -> None:
+    anonymizer, _, _, rewrite_runner = _make_anonymizer()
+    run_result = _with_record_id(anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=stub_input))
+    eval_df = pd.DataFrame(
+        {
+            COL_TEXT: ["Alice works at Acme"],
+            RECORD_ID_COLUMN: ["r1"],
+            COL_REWRITTEN_TEXT: ["Alice works at Globex"],
+            COL_NEEDS_HUMAN_REVIEW: pd.array([False], dtype="boolean"),
+            COL_JUDGE_EVALUATION: [None],
+            COL_DETECTION_VALID: pd.Series([True], dtype=object),
+        }
+    )
+    coverage = {COL_ENTITY_COVERAGE: [0.5], COL_MISSED_ENTITIES: [[{"value": "Alice", "label": "first_name"}]]}
+    if column == COL_DETECTION_VALID:
+        eval_df[COL_DETECTION_VALID] = pd.Series([_Unreadable()], dtype=object)
+    else:
+        coverage[COL_ENTITY_COVERAGE] = pd.Series([_Unreadable()], dtype=object)
+    rewrite_runner.evaluate.return_value = RewriteResult(dataframe=eval_df, failed_records=[])
+    with patch("anonymizer.interface.anonymizer.EntityCoverageWorkflow") as coverage_workflow:
+        coverage_workflow.return_value.run_non_critical.return_value = (eval_df.assign(**coverage), [])
+        outcome = anonymizer.evaluate(run_result, config=EvaluateConfig(compute_detection_validity=True)).outcome(0)
+
+    check = "detection-validity" if column == COL_DETECTION_VALID else "coverage"
+    assert (check, "could_not_assess", "raised") in [(a.check, a.status, a.cause) for a in outcome.advisories]
+
+
+def test_evaluate_rewrite_reports_each_judge_through_outcome(stub_input: AnonymizerInput) -> None:
+    anonymizer, _, _, rewrite_runner = _make_anonymizer()
+    run_result = anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=stub_input)
+    run_result = _with_record_id(run_result)
+    eval_df = pd.DataFrame(
+        {
+            COL_TEXT: ["Alice works at Acme"],
+            RECORD_ID_COLUMN: ["r1"],
+            COL_REWRITTEN_TEXT: ["Alice works at Globex"],
+            COL_NEEDS_HUMAN_REVIEW: pd.array([False], dtype="boolean"),
+            COL_JUDGE_EVALUATION: [None],
+            COL_DETECTION_VALID: [1.0],
+        }
+    )
+    rewrite_runner.evaluate.return_value = RewriteResult(dataframe=eval_df, failed_records=[])
+    coverage_df = eval_df.assign(
+        **{COL_ENTITY_COVERAGE: [0.5], COL_MISSED_ENTITIES: [[{"value": "Alice", "label": "first_name"}]]}
+    )
+
+    with patch("anonymizer.interface.anonymizer.EntityCoverageWorkflow") as mock_coverage_wf:
+        mock_coverage_wf.return_value.run_non_critical.return_value = (coverage_df, [])
+        evaluated = anonymizer.evaluate(run_result, config=EvaluateConfig(compute_detection_validity=True))
+
+    assert _assessments(evaluated, 0) == {
+        "coverage": ("failed", "entities_leaked"),
+        "rewrite-judge": ("could_not_assess", "judge_unavailable"),
+        "detection-validity": ("passed", ""),
+    }
+    assert [a.check for a in evaluated.outcome(0).advisories] == ["coverage", "rewrite-judge", "detection-validity"]
+    assert evaluated.outcome(0).reason == ""
+    assert run_result.dataframe[COL_NEEDS_HUMAN_REVIEW].tolist() == [False]
+
+
+def test_evaluate_reports_a_scoring_rewrite_judge_as_scored(stub_input: AnonymizerInput) -> None:
+    anonymizer, _, _, rewrite_runner = _make_anonymizer()
+    run_result = anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=stub_input)
+    run_result = _with_record_id(run_result)
+    eval_df = pd.DataFrame(
+        {
+            COL_TEXT: ["Alice works at Acme"],
+            RECORD_ID_COLUMN: ["r1"],
+            COL_REWRITTEN_TEXT: ["Beth works at Globex"],
+            COL_JUDGE_EVALUATION: [{"privacy": {"score": "low"}}],
+            COL_DETECTION_VALID: [1.0],
+        }
+    )
+    rewrite_runner.evaluate.return_value = RewriteResult(dataframe=eval_df, failed_records=[])
+    outcomes = []
+    for coverage in (1.0, 0.5):
+        coverage_df = eval_df.assign(**{COL_ENTITY_COVERAGE: [coverage], COL_MISSED_ENTITIES: [[]]})
+        with patch("anonymizer.interface.anonymizer.EntityCoverageWorkflow") as mock_coverage_wf:
+            mock_coverage_wf.return_value.run_non_critical.return_value = (coverage_df, [])
+            evaluated = anonymizer.evaluate(run_result, config=EvaluateConfig(compute_detection_validity=True))
+        outcomes.append((_assessments(evaluated, 0), evaluated.outcome(0).reason))
+
+    assert outcomes[0][0] == {
+        "coverage": ("passed", ""),
+        "rewrite-judge": ("scored", ""),
+        "detection-validity": ("passed", ""),
+    }
+    assert outcomes[1][0]["rewrite-judge"] == ("scored", "")
+    assert outcomes[1][0]["coverage"] == ("failed", "entities_leaked")
+    assert [reason for _, reason in outcomes] == ["", ""]
+
+
+def test_evaluate_reports_a_skipped_rewrite_judge_as_not_applicable(stub_input: AnonymizerInput) -> None:
+    anonymizer, _, _, rewrite_runner = _make_anonymizer()
+    run_result = anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=stub_input)
+    run_result = _with_record_id(run_result)
+    judged = {}
+    for name, entities in (("none", []), ("alice", [{"value": "Alice", "labels": ["first_name"]}])):
+        eval_df = pd.DataFrame(
+            {
+                COL_TEXT: ["Alice works at Acme"],
+                RECORD_ID_COLUMN: ["r1"],
+                COL_REWRITTEN_TEXT: ["Beth works at Globex"],
+                COL_ENTITIES_BY_VALUE: [{"entities_by_value": entities}],
+                COL_JUDGE_EVALUATION: [None],
+            }
+        )
+        rewrite_runner.evaluate.return_value = RewriteResult(dataframe=eval_df, failed_records=[])
+        coverage_df = eval_df.assign(**{COL_ENTITY_COVERAGE: [1.0], COL_MISSED_ENTITIES: [[]]})
+        with patch("anonymizer.interface.anonymizer.EntityCoverageWorkflow") as mock_coverage_wf:
+            mock_coverage_wf.return_value.run_non_critical.return_value = (coverage_df, [])
+            judged[name] = _assessments(anonymizer.evaluate(run_result), 0)["rewrite-judge"]
+
+    assert judged == {"none": ("not_applicable", ""), "alice": ("could_not_assess", "judge_unavailable")}
 
 
 def test_evaluate_config_detection_validity_defaults_off() -> None:
@@ -1543,6 +1724,54 @@ def test_run_and_preview_persist_data_summary(stub_input: AnonymizerInput) -> No
     assert "ticket" in result.effective_entity_labels
 
 
+def test_effective_entity_labels_match_detection_scope_on_run_and_preview(stub_input: AnonymizerInput) -> None:
+    config = AnonymizerConfig(
+        detect={
+            "excluded_entity_labels": ["email"],
+            "regex_rules": [RegexRule(label="ticket", pattern=r"TICKET-\d+")],
+        },
+        replace=Redact(),
+    )
+    anonymizer, _, _, _ = _make_anonymizer()
+
+    result = anonymizer.run(config=config, data=stub_input)
+    preview = anonymizer.preview(config=config, data=stub_input, num_records=1)
+
+    for output in (result, preview):
+        assert output.detection_scope is not None
+        assert output.effective_entity_labels is not None
+        assert set(output.effective_entity_labels) == set(output.detection_scope.effective_labels)
+        assert "ticket" in output.effective_entity_labels
+        assert "email" not in output.effective_entity_labels
+
+
+def test_run_detects_custom_regex_rule_entity_through_the_facade(tmp_path: Path) -> None:
+    """A custom rule reaches the detection run: it needs no model, so every model request is refused."""
+    rule = RegexRule(
+        label="ticket", pattern=r"TKT-[0-9]+", validate_matches_with_llm=False, detect_additional_matches=False
+    )
+    config = AnonymizerConfig(
+        detect=Detect(entity_labels=["ticket"], builtin_regexes=False, regex_rules=[rule]), replace=Redact()
+    )
+    data = TextRecordsInput(records=[TextRecord(id="a", text="Escalate TKT-4821 today.")])
+    models = load_models_config()["model_configs"]
+    models_yaml = tmp_path / "models.yaml"
+    models_yaml.write_text(yaml.safe_dump({"model_configs": [{**m, "skip_health_check": True} for m in models]}))
+    anonymizer = Anonymizer(model_configs=models_yaml, artifact_path=tmp_path / "artifacts")
+
+    with (
+        patch("httpx.Client.send", side_effect=AssertionError("unexpected synchronous model request")),
+        patch("httpx.AsyncClient.send", side_effect=AssertionError("unexpected asynchronous model request")),
+    ):
+        result = anonymizer.run(config=config, data=data)
+
+    assert result.failed_records == []
+    assert [(e["value"], e["label"]) for e in result.dataframe["final_entities"].iloc[0]["entities"]] == [
+        ("TKT-4821", "ticket")
+    ]
+    assert result.dataframe["text_replaced"].tolist() == ["Escalate [REDACTED_TICKET] today."]
+
+
 def test_evaluate_passes_detection_context_to_coverage_judge(stub_input: AnonymizerInput) -> None:
     """evaluate() must forward persisted detection context to EntityCoverageWorkflow."""
     data = stub_input.model_copy(update={"data_summary": "Customer support transcripts."})
@@ -1617,3 +1846,491 @@ def test_evaluate_rewrite_flags_rows_with_missed_entities(
     assert evaluated.dataframe[COL_NEEDS_HUMAN_REVIEW].tolist() == [expected_flag]
     assert str(evaluated.dataframe[COL_NEEDS_HUMAN_REVIEW].dtype) == "boolean"
     assert run_result.dataframe[COL_NEEDS_HUMAN_REVIEW].tolist() == [False] * len(run_result.dataframe)
+
+
+def test_detection_scope_is_immutable_and_hashable(stub_input: AnonymizerInput) -> None:
+    anonymizer, _, _, _ = _make_anonymizer()
+
+    scope = anonymizer.preview(config=AnonymizerConfig(replace=Redact()), data=stub_input).detection_scope
+
+    assert scope is not None
+    hash(scope)
+    assert not hasattr(scope.effective_labels, "append")
+    assert not hasattr(scope.effective_labels, "clear")
+
+
+def test_preview_reports_scope_with_exclusions(stub_input: AnonymizerInput) -> None:
+    detect = {
+        "entity_labels": ["first_name", "email"],
+        "excluded_entity_labels": ["email"],
+    }
+    anonymizer, _, _, _ = _make_anonymizer()
+
+    result = anonymizer.preview(config=AnonymizerConfig(detect=detect, replace=Redact()), data=stub_input)
+
+    assert result.detection_scope is not None
+    assert result.detection_scope.effective_labels == ("first_name",)
+    assert result.detection_scope.allowed_labels == ("first_name",)
+    assert result.detection_scope.excluded_labels == ("email",)
+    assert not hasattr(result.detection_scope, "augmentation_may_add_labels")
+
+
+def test_result_scope_is_the_resolved_scope(stub_input: AnonymizerInput) -> None:
+    detect = Detect(regex_rules=[RegexRule(label="case_id", pattern=r"CASE-\d+")], excluded_entity_labels=["ssn"])
+    anonymizer, _, _, _ = _make_anonymizer()
+
+    scope = anonymizer.preview(
+        config=AnonymizerConfig(detect=detect, replace=Redact()), data=stub_input
+    ).detection_scope
+
+    assert scope == DetectionScope.of(detect.resolve())
+
+
+@pytest.mark.parametrize("method", ["run", "preview"])
+def test_in_place_edit_after_call_start_does_not_change_the_call(stub_input: AnonymizerInput, method: str) -> None:
+    config = AnonymizerConfig(
+        detect=Detect(entity_labels=["first_name", "email"], entity_label_examples={"email": ["a@b.example"]}),
+        replace=Redact(),
+    )
+    scope_before = DetectionScope.of(config.detect.resolve())
+    anonymizer, detection_workflow, _, _ = _make_anonymizer()
+    original_side_effect = detection_workflow.run.side_effect
+    original_return = detection_workflow.run.return_value
+    received: dict[str, Any] = {}
+
+    def edit_mid_call(*args: Any, **kwargs: Any) -> Any:
+        received["entity_labels"] = kwargs["options"].entity_labels
+        assert config.detect.entity_labels is not None
+        config.detect.entity_labels.append("zz_late")
+        config.detect.entity_label_examples["first_name"] = ["Zed"]
+        if original_side_effect is not None:
+            return original_side_effect(*args, **kwargs)
+        return original_return
+
+    detection_workflow.run.side_effect = edit_mid_call
+    result = getattr(anonymizer, method)(config=config, data=stub_input)
+
+    assert "zz_late" in (config.detect.entity_labels or [])
+    assert "zz_late" not in received["entity_labels"]
+    assert result.entity_labels is not None and "zz_late" not in result.entity_labels
+    assert result.detection_scope == scope_before
+
+
+@pytest.mark.parametrize("method", ["run", "preview"])
+def test_regex_rules_reach_the_workflow_as_given(stub_input: AnonymizerInput, method: str) -> None:
+    rule = RegexRule(label="ticket", pattern=r"TKT-\d+", validator=lambda candidate: bool(candidate.value))
+    config = AnonymizerConfig(detect=Detect(regex_rules=[rule]), replace=Redact())
+    anonymizer, detection_wf, _, _ = _make_anonymizer()
+
+    getattr(anonymizer, method)(config=config, data=stub_input)
+
+    assert detection_wf.run.call_args.kwargs["options"].regex_rules[0] is rule
+
+
+@pytest.mark.parametrize("method", ["run", "preview", "export_detection_config", "export_detection_builder_for_seed"])
+def test_workflow_cannot_change_the_caller_config(stub_input: AnonymizerInput, method: str, tmp_path: Path) -> None:
+    config = AnonymizerConfig(
+        detect=Detect(entity_labels=["first_name", "email"], entity_label_examples={"email": ["a@b.example"]}),
+        replace=Redact(),
+    )
+    snapshot = config.model_dump()
+    anonymizer, detection_workflow, _, _ = _make_anonymizer()
+    target = {
+        "run": detection_workflow.run,
+        "preview": detection_workflow.run,
+        "export_detection_config": detection_workflow.build_detection_config,
+        "export_detection_builder_for_seed": detection_workflow.build_detection_builder_for_seed,
+    }[method]
+    original_side_effect = target.side_effect
+    original_return = target.return_value
+
+    def mutate(*args: Any, **kwargs: Any) -> Any:
+        options = kwargs["options"]
+        with pytest.raises(FrozenInstanceError):
+            options.entity_labels = ("zz_workflow",)
+        with pytest.raises(TypeError):
+            options.validator_examples["email"] = ("zz_workflow",)
+        with pytest.raises(ValidationError, match="frozen"):
+            options.regex_limits.max_matches_per_rule = 1
+        if original_side_effect is not None:
+            return original_side_effect(*args, **kwargs)
+        return original_return
+
+    target.side_effect = mutate
+    if method in ("run", "preview"):
+        getattr(anonymizer, method)(config=config, data=stub_input)
+    elif method == "export_detection_config":
+        anonymizer.export_detection_config(config=config, data=stub_input, seed_path=tmp_path / "seed.parquet")
+    else:
+        anonymizer.export_detection_builder_for_seed(config=config, seed_path=tmp_path / "seed.parquet")
+
+    assert target.call_count == 1
+    assert config.model_dump() == snapshot
+
+
+def test_rewrite_goal_reaching_the_detector_matches_the_caller_goal(stub_input: AnonymizerInput) -> None:
+    goal = PrivacyGoal(protect="Names and street addresses", preserve="Clinical meaning of the note")
+    config = AnonymizerConfig(rewrite=Rewrite(privacy_goal=goal))
+    anonymizer, detection_workflow, _, rewrite_runner = _make_anonymizer()
+
+    anonymizer.run(config=config, data=stub_input)
+
+    received = detection_workflow.run.call_args.kwargs["latent_goal"]
+    assert received == goal
+    assert rewrite_runner.run_with_detection.call_args.kwargs["privacy_goal"] == goal
+
+
+class _FirstWordDetector:
+    """Detects each row's first word as a ``first_name``; records the row count of every call. With ``record_ids``
+    each row carries a record ID, as rows that went through the NDD adapter do."""
+
+    def __init__(self, record_ids: bool = False) -> None:
+        self.calls: list[int] = []
+        self.record_ids = record_ids
+
+    def run(self, dataframe: pd.DataFrame, **kwargs: object) -> DetectorResult:
+
+        return as_detector_result(dataframe, self.frame(dataframe))
+
+    def frame(self, dataframe: pd.DataFrame) -> DetectionFrame:
+        self.calls.append(len(dataframe))
+        frame = dataframe.copy()
+        if self.record_ids:
+            frame[RECORD_ID_COLUMN] = [f"rid-{i}" for i in range(len(frame))]
+        names = [str(text).split()[0] for text in frame[COL_TEXT]]
+        entities = [
+            {"entities": [{"id": "a", "value": n, "label": "first_name", "start_position": 0, "end_position": len(n)}]}
+            for n in names
+        ]
+        frame[COL_FINAL_ENTITIES] = entities
+        frame[COL_ENTITIES_BY_VALUE] = [_build_entities_by_value(e) for e in entities]
+        return DetectionFrame(frame, [], tuple(range(len(frame))))
+
+
+def _dropped(dataframe: pd.DataFrame, row: int) -> list[FailedRecord]:
+    ids = dataframe[RECORD_ID_COLUMN] if RECORD_ID_COLUMN in dataframe.columns else dataframe.index
+    return [FailedRecord(str(list(ids)[row]), "judge", "dropped")]
+
+
+class _PartialReplaceRunner(ReplacementWorkflow):
+    """``evaluate`` keeps row ``keep`` of two and fails the other."""
+
+    def __init__(self, keep: int = 0) -> None:
+        super().__init__()
+        self.keep = keep
+
+    def evaluate(self, dataframe: pd.DataFrame, **_: object) -> ReplacementResult:
+        kept = dataframe.iloc[[self.keep]].copy()
+        kept[COL_ENTITY_COVERAGE] = 1.0
+        return ReplacementResult(dataframe=kept, failed_records=_dropped(dataframe, 1 - self.keep))
+
+
+class _StubRewriteRunner(RewriteWorkflow):
+    """Rewrite with the model stages stubbed; ``evaluate`` keeps row ``keep`` of two and fails the other."""
+
+    def __init__(self, adapter: Mock, keep: int = 0) -> None:
+        super().__init__(adapter)
+        self.keep = keep
+
+    def _produce(self, rows, **options):
+        def produce() -> None:
+            rows.frame[COL_REWRITTEN_TEXT] = [f"R<{t}>" for t in rows.frame[COL_TEXT]]
+            for column in ("utility_score", "leakage_mass", "weighted_leakage_rate"):
+                rows.frame[column] = 1.0 if column == "utility_score" else 0.0
+            rows.frame["any_high_leaked"] = False
+
+        return produce
+
+    def evaluate(self, dataframe: pd.DataFrame, **_: object) -> RewriteResult:  # ty: ignore[invalid-method-override]
+        kept = dataframe.iloc[[self.keep]].copy()
+        kept[COL_JUDGE_EVALUATION] = [{"privacy": 1}]
+        return RewriteResult(kept, _dropped(dataframe, 1 - self.keep))
+
+
+def _two_row_anonymizer(
+    tmp_path: Path, *, keep: int = 0, record_ids: bool = False
+) -> tuple[Anonymizer, _FirstWordDetector, AnonymizerInput]:
+    csv_path = tmp_path / "input.csv"
+    pd.DataFrame({"text": ["Alice Smith lives here", "Bob Jones is here"]}).to_csv(csv_path, index=False)
+    detector = _FirstWordDetector(record_ids)
+    anonymizer = Anonymizer(
+        artifact_path=tmp_path / "artifacts",
+        detection_workflow=cast(EntityDetectionWorkflow, detector),
+        replace_runner=_PartialReplaceRunner(keep),
+        rewrite_runner=_StubRewriteRunner(Mock(), keep),
+    )
+    return anonymizer, detector, AnonymizerInput(source=str(csv_path))
+
+
+def _stub_coverage(_self: object, dataframe: pd.DataFrame, **_: object) -> tuple[pd.DataFrame, list[FailedRecord]]:
+    return dataframe.assign(**{COL_ENTITY_COVERAGE: 1.0}), []
+
+
+_MODES = {"replace": AnonymizerConfig(replace=Redact()), "rewrite": AnonymizerConfig(rewrite=Rewrite())}
+
+
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_evaluate_keeps_partial_result_from_custom_runner(tmp_path: Path, mode: str) -> None:
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    run_result = anonymizer.run(config=_MODES[mode], data=data)
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        evaluated = anonymizer.evaluate(run_result)
+
+    assert len(evaluated.dataframe) == 1
+    assert [(r.step, r.reason) for r in evaluated.failed_records] == [("judge", "dropped")]
+
+
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_evaluate_outcome_describes_the_surviving_row(tmp_path: Path, mode: str) -> None:
+    anonymizer, _, data = _two_row_anonymizer(tmp_path, keep=1, record_ids=True)
+    run_result = _with_outcomes(anonymizer.run(config=_MODES[mode], data=data))
+
+    def coverage_zero_for_alice(_self: object, dataframe: pd.DataFrame, **_: object):
+        scores = [0.0 if "Alice" in str(t) else 1.0 for t in dataframe[COL_TEXT]]
+        return dataframe.assign(**{COL_ENTITY_COVERAGE: scores}), []
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", coverage_zero_for_alice):
+        evaluated = anonymizer.evaluate(run_result)
+
+    assert len(evaluated.dataframe) == 1
+    assert "Bob" in str(evaluated.dataframe["text"].iloc[0])
+    ran, outcome = _BOB, evaluated.outcome(0)
+    assert (outcome.terminal, outcome.qualification, outcome.available, outcome.protected, outcome.reasons) == (
+        ran.terminal,
+        ran.qualification,
+        ran.available,
+        ran.protected,
+        ran.reasons,
+    )
+    assert {a.check: a.status for a in outcome.advisories}["coverage"] == "passed"
+    with pytest.raises(IndexError):
+        evaluated.outcome(1)
+
+
+_ALICE = TargetOutcome("success", "not_met", True, False, (Reason("failed", "replacements_applied", "v"),))
+_BOB = TargetOutcome("success", "met", True, True)
+
+
+def _with_outcomes(run_result: AnonymizerResult) -> AnonymizerResult:
+    """``run_result`` with distinct outcomes for its two rows: Alice ``not_met``, Bob ``met``."""
+    assert run_result.trace_dataframe["text"].str.startswith("Alice").tolist() == [True, False]
+    return dataclasses.replace(run_result, _outcomes=(_ALICE, _BOB))
+
+
+class _AllRowsReplaceRunner(ReplacementWorkflow):
+    """``evaluate`` scores every row it is given."""
+
+    def evaluate(self, dataframe: pd.DataFrame, **_: object) -> ReplacementResult:
+        return ReplacementResult(dataframe=dataframe.assign(**{COL_ENTITY_COVERAGE: 1.0}), failed_records=[])
+
+
+def _reversed(trace: pd.DataFrame) -> pd.DataFrame:
+    return trace.iloc[::-1].reset_index(drop=True)
+
+
+def _other_ids(trace: pd.DataFrame) -> pd.DataFrame:
+    return trace.assign(**{RECORD_ID_COLUMN: ["other-0", "other-1"]})
+
+
+def _bob_only(trace: pd.DataFrame) -> pd.DataFrame:
+    return trace.iloc[[1]].reset_index(drop=True)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (_reversed, {"Bob": _BOB, "Alice": _ALICE}),
+        (_other_ids, {"Alice": None, "Bob": None}),
+        (_bob_only, {"Bob": _BOB}),
+    ],
+    ids=["reversed", "other-frame", "filtered"],
+)
+def test_evaluate_matches_run_outcomes_by_record_id(
+    tmp_path: Path, change: Callable[[pd.DataFrame], pd.DataFrame], expected: dict[str, TargetOutcome | None]
+) -> None:
+    anonymizer, _, data = _two_row_anonymizer(tmp_path, record_ids=True)
+    anonymizer._replace_runner = _AllRowsReplaceRunner()
+    run_result = _with_outcomes(anonymizer.run(config=_MODES["replace"], data=data))
+    changed = dataclasses.replace(run_result, trace_dataframe=change(run_result.trace_dataframe))
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        evaluated = anonymizer.evaluate(changed)
+
+    unassessed = TargetOutcome("success", "not_assessed", False, False)
+    observed = {
+        str(text).split()[0]: dataclasses.replace(evaluated.outcome(i), advisories=())
+        for i, text in enumerate(evaluated.trace_dataframe["text"])
+    }
+    assert observed == {name: outcome or unassessed for name, outcome in expected.items()}
+
+
+class _ReversingReplaceRunner(ReplacementWorkflow):
+    """``evaluate`` scores every row and returns them in reverse order."""
+
+    def evaluate(self, dataframe: pd.DataFrame, **_: object) -> ReplacementResult:
+        return ReplacementResult(_reversed(dataframe.assign(**{COL_ENTITY_COVERAGE: 1.0})), failed_records=[])
+
+
+class _ReversingRewriteRunner(_StubRewriteRunner):
+    """``evaluate`` scores every row and returns them in reverse order."""
+
+    def evaluate(self, dataframe: pd.DataFrame, **_: object) -> RewriteResult:
+        return RewriteResult(_reversed(dataframe.assign(**{COL_JUDGE_EVALUATION: [{"privacy": 1}] * 2})), [])
+
+
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_evaluate_keeps_each_run_outcome_when_the_judge_reorders_rows(tmp_path: Path, mode: str) -> None:
+    anonymizer, _, data = _two_row_anonymizer(tmp_path, record_ids=True)
+    anonymizer._replace_runner = _ReversingReplaceRunner()
+    anonymizer._rewrite_runner = _ReversingRewriteRunner(Mock())
+    run_result = _with_outcomes(anonymizer.run(config=_MODES[mode], data=data))
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        evaluated = anonymizer.evaluate(run_result)
+
+    observed = {
+        str(text).split()[0]: dataclasses.replace(evaluated.outcome(i), advisories=())
+        for i, text in enumerate(evaluated.trace_dataframe["text"])
+    }
+    assert observed == {"Bob": _BOB, "Alice": _ALICE}
+
+
+class _ReversingRunnerWithoutIds(ReplacementWorkflow):
+    """``evaluate`` scores every row, returns them in reverse order and drops the record ids."""
+
+    def evaluate(self, dataframe: pd.DataFrame, **_: object) -> ReplacementResult:
+        scored = _reversed(dataframe.assign(**{COL_ENTITY_COVERAGE: 1.0})).drop(columns=[RECORD_ID_COLUMN])
+        return ReplacementResult(scored, failed_records=[])
+
+
+def test_evaluate_does_not_guess_outcomes_for_reordered_rows_without_ids(tmp_path: Path) -> None:
+    anonymizer, _, data = _two_row_anonymizer(tmp_path, record_ids=True)
+    anonymizer._replace_runner = _ReversingRunnerWithoutIds()
+    run_result = _with_outcomes(anonymizer.run(config=_MODES["replace"], data=data))
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        evaluated = anonymizer.evaluate(run_result)
+
+    # No row can be placed without its record id, so no outcome is guessed: each row is unassessed and unplaced.
+    unassessed = TargetOutcome("success", "not_assessed", False, False)
+    for i in range(2):
+        assert dataclasses.replace(evaluated.outcome(i), advisories=()) == unassessed
+        assert {(a.status, a.cause) for a in evaluated.outcome(i).advisories} == {("could_not_assess", "unplaced")}
+
+
+def test_reevaluating_replaces_the_judge_advisories(tmp_path: Path) -> None:
+    anonymizer, _, data = _two_row_anonymizer(tmp_path, record_ids=True)
+    anonymizer._replace_runner = _AllRowsReplaceRunner()
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        once = anonymizer.evaluate(run_result)
+        twice = anonymizer.evaluate(once)
+
+    assert [a.check for a in once.outcome(0).advisories].count("coverage") == 1
+    assert twice.outcome(0) == once.outcome(0)
+
+
+@pytest.mark.parametrize("mode", list(_MODES))
+def test_run_calls_the_detector_on_empty_input(tmp_path: Path, mode: str) -> None:
+    anonymizer, detector, data = _two_row_anonymizer(tmp_path)
+    pd.DataFrame({"text": []}).to_csv(tmp_path / "input.csv", index=False)
+
+    result = anonymizer.run(config=_MODES[mode], data=data)
+
+    assert result.dataframe.empty
+    assert detector.calls == [0]
+
+
+def _cancelled_token() -> CancelToken:
+    token = CancelToken()
+    token.cancel()
+    return token
+
+
+_NESTED_MODES = {**_MODES, "rewrite-combined": AnonymizerConfig(rewrite=Rewrite(use_combined_graph=True))}
+
+
+@pytest.mark.parametrize("mode", list(_NESTED_MODES))
+def test_nested_run_in_cancelled_frame_raises_without_detecting(tmp_path: Path, mode: str) -> None:
+    anonymizer, detector, data = _two_row_anonymizer(tmp_path)
+
+    with pytest.raises(AnonymizerWorkflowError, match="cancelled"):
+        run_in_frame(anonymizer.run, config=_NESTED_MODES[mode], data=data, token=_cancelled_token())
+
+    assert detector.calls == []
+
+
+def test_nested_evaluate_in_cancelled_frame_raises_without_judging(tmp_path: Path) -> None:
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    run_result = anonymizer.run(config=_MODES["replace"], data=data)
+
+    with patch.object(_PartialReplaceRunner, "evaluate") as judge:
+        with pytest.raises(AnonymizerWorkflowError, match="cancelled"):
+            run_in_frame(anonymizer.evaluate, run_result, token=_cancelled_token())
+
+    judge.assert_not_called()
+
+
+@pytest.mark.parametrize("method", [Redact(), Substitute()], ids=["local", "substitute"])
+def test_replace_route_in_cancelled_frame_raises(method: Redact | Substitute) -> None:
+    entities = [
+        {"entities": [{"id": "a", "value": n, "label": "first_name", "start_position": 0, "end_position": len(n)}]}
+        for n in ("Alice", "Bob")
+    ]
+    frame = pd.DataFrame(
+        {
+            COL_TEXT: ["Alice Smith", "Bob Jones"],
+            COL_FINAL_ENTITIES: entities,
+            COL_ENTITIES_BY_VALUE: [_build_entities_by_value(e) for e in entities],
+        }
+    )
+    llm_workflow = Mock(spec=LlmReplaceWorkflow)
+
+    with pytest.raises(AnonymizerWorkflowError, match="cancelled"):
+        run_in_frame(
+            ReplacementWorkflow(llm_workflow=llm_workflow).run,
+            frame,
+            replace_method=method,
+            model_configs=[],
+            selected_models=ReplaceModelSelection(replacement_generator="x"),
+            token=_cancelled_token(),
+        )
+
+    llm_workflow.generate_validated_maps.assert_not_called()
+
+
+_BINDING: contextvars.ContextVar[str] = contextvars.ContextVar("test_facade_binding", default="caller")
+
+
+class _BindingReplaceRunner(_PartialReplaceRunner):
+    """An overridden runner whose run and evaluate set a context value."""
+
+    def run(self, dataframe: pd.DataFrame, **_: object) -> ReplacementResult:
+        _BINDING.set("run")
+        return ReplacementResult(dataframe=dataframe.assign(**{COL_REPLACED_TEXT: "[REDACTED]"}), failed_records=[])
+
+    def evaluate(self, dataframe: pd.DataFrame, **options: object) -> ReplacementResult:
+        _BINDING.set("evaluate")
+        return super().evaluate(dataframe, **options)
+
+
+@pytest.mark.parametrize("entry", ["run", "preview", "evaluate"])
+def test_entries_do_not_leak_context_values_set_by_a_runner(tmp_path: Path, entry: str) -> None:
+    anonymizer, _, data = _two_row_anonymizer(tmp_path)
+    anonymizer._replace_runner = _BindingReplaceRunner()
+    config = _MODES["replace"]
+    run_result = anonymizer.run(config=config, data=data)
+    token = _BINDING.set("caller")
+    try:
+        if entry == "evaluate":
+            with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+                anonymizer.evaluate(run_result)
+        elif entry == "preview":
+            anonymizer.preview(config=config, data=data, num_records=2)
+        else:
+            anonymizer.run(config=config, data=data)
+        assert _BINDING.get() == "caller"
+    finally:
+        _BINDING.reset(token)

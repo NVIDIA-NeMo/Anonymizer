@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import logging
+import pickle
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,26 +16,174 @@ from anonymizer.config.anonymizer_config import (
     AnonymizerConfig,
     AnonymizerInput,
     Detect,
+    DetectionScope,
+    EvaluateConfig,
     Rewrite,
     TextRecord,
     TextRecordsInput,
     infer_input_source_suffix,
     resolve_effective_detection_labels,
 )
-from anonymizer.config.regex import BuiltinRegex, RegexCandidate, RegexRule, RegexValidationResult
+from anonymizer.config.regex import BuiltinRegex, RegexCandidate, RegexLimits, RegexRule, RegexValidationResult
 from anonymizer.config.replace_strategies import (
     Annotate,
     Hash,
     Redact,
     Substitute,
 )
+from anonymizer.config.rewrite import PrivacyGoal, RiskTolerance
 from anonymizer.engine.constants import DEFAULT_ENTITY_LABELS
 
 
 def test_hash_is_deterministic() -> None:
-    strategy = Hash()
+    strategy = Hash(key="s3cr3t")
     value = strategy.replace(text="alice@example.com", label="email")
     assert value == strategy.replace(text="alice@example.com", label="email")
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Hash(),  # ty: ignore[missing-argument]
+        lambda: Hash(key=None),
+        lambda: AnonymizerConfig.model_validate({"replace": {"kind": "hash"}}),
+        lambda: AnonymizerConfig.model_validate({"replace": {"kind": "hash", "key": None}}),
+    ],
+    ids=["no-key", "key-none", "dict-no-key", "dict-key-none"],
+)
+def test_hash_without_key_fails_and_names_the_fix(build: Any) -> None:
+    with pytest.raises(ValidationError, match=r"Hash requires a secret key: pass Hash\(key=\.\.\.\)") as exc_info:
+        build()
+    assert "ANONYMIZER_HASH_KEY" in str(exc_info.value)
+
+
+def test_hash_copy_without_key_cannot_hash() -> None:
+    stripped = Hash(key="s3cr3t").without_key()
+    assert stripped.key is None
+    with pytest.raises(ValueError, match="Hash requires a secret key"):
+        stripped.replace(text="Alice", label="first_name")
+
+
+_KEY = "s3cr3t-key-material"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Hash.model_validate({"key": _KEY, "algorithm": "md5"}),
+        lambda: Hash(key=_KEY, digest_length=3),
+        lambda: Hash(key=_KEY, format_template="<HASH>"),
+        lambda: Hash.model_validate({"key": _KEY, "kind": "redact"}),
+        lambda: AnonymizerConfig(replace=Hash(key=_KEY), rewrite=Rewrite()),
+        lambda: AnonymizerConfig.model_validate({"replace": {"kind": "hash", "key": _KEY}, "rewrite": {}}),
+        lambda: AnonymizerConfig.model_validate_json(
+            f'{{"replace": {{"kind": "hash", "key": "{_KEY}"}}, "rewrite": {{}}}}'
+        ),
+        lambda: AnonymizerConfig.model_validate({"replace": {"kind": "hash", "key": _KEY, "algorithm": "sha1"}}),
+        lambda: AnonymizerConfig.model_validate(
+            {"replace": {"kind": "hash", "key": _KEY}, "detect": {"gliner_threshold": 5}}
+        ),
+        lambda: AnonymizerConfig.model_validate({"replace": {"kind": "hash", "key": _KEY}, "emit_telemetry": "maybe"}),
+        lambda: AnonymizerConfig.model_validate({"replace": {"kind": "hsh", "key": _KEY}}),
+        lambda: AnonymizerConfig.model_validate({"replace": {"key": _KEY}}),
+        lambda: AnonymizerConfig.model_validate({"replace": {"kind": 5, "key": _KEY}}),
+        lambda: AnonymizerConfig.model_validate_json(f'{{"replace": {{"kind": "hsh", "key": "{_KEY}"}}}}'),
+        lambda: AnonymizerConfig.model_validate({"replace": [{"kind": "hash", "key": _KEY}]}),
+        lambda: AnonymizerConfig.model_validate({"replace": ({"kind": "hash", "key": _KEY},)}),
+        lambda: Hash.model_validate({"key": [_KEY]}),
+        lambda: Hash.model_validate({"key": {"k": _KEY}}),
+        lambda: Hash.model_validate({"key": _KEY.encode() + b"\xff"}),
+        lambda: AnonymizerConfig.model_validate({"replace": {"kind": "hash", "key": 1234567}}),
+        lambda: AnonymizerConfig.model_validate_json('{"replace": {"kind": "hash", "key": 1234567.5}}'),
+    ],
+    ids=[
+        "algorithm",
+        "digest-length",
+        "template",
+        "kind",
+        "both-modes-instance",
+        "both-modes-dict",
+        "both-modes-json",
+        "config-algorithm",
+        "config-detect",
+        "config-telemetry",
+        "bad-kind",
+        "no-kind",
+        "int-kind",
+        "bad-kind-json",
+        "replace-list",
+        "replace-tuple",
+        "key-list",
+        "key-dict",
+        "key-bad-bytes",
+        "key-int",
+        "key-float-json",
+    ],
+)
+def test_validation_errors_carry_no_key(build: Any) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        build()
+    error = exc_info.value
+    for secret in (_KEY, "1234567"):
+        assert secret not in str(error)
+        assert secret not in repr(error.errors())
+        assert secret not in error.json()
+        assert secret.encode() not in pickle.dumps(error)
+
+
+def test_hash_rejects_a_key_that_is_not_utf8_without_echoing_it() -> None:
+    key = "s3cr3t-key-material-\udcff"
+    with pytest.raises(ValidationError, match="encodes as UTF-8") as exc_info:
+        Hash(key=key)
+    error = exc_info.value
+    assert _KEY not in str(error) and _KEY not in repr(error.errors()) and _KEY not in error.json()
+
+
+def test_config_refuses_a_hash_copied_from_a_result() -> None:
+    with pytest.raises(ValidationError, match="Hash requires a secret key"):
+        AnonymizerConfig(replace=Hash(key=_KEY).without_key())
+
+
+def test_keyed_hash_folds_case_and_whitespace_and_depends_on_key() -> None:
+    keyed = Hash(key="s3cr3t")
+    token = keyed.replace(text="Acme  Corp", label="company_name")
+    assert token == keyed.replace(text="ACME\u202fcorp", label="company_name")
+    assert token != Hash(key="other").replace(text="Acme  Corp", label="company_name")
+    assert "s3cr3t" not in repr(keyed)
+
+
+def test_keyed_hash_output_is_hmac_sha256_of_folded_text() -> None:
+    # From `printf 'acme corp' | openssl dgst -sha256 -hmac s3cr3t`, first 12 hex characters.
+    expected = "<HASH_COMPANY_NAME_44cf69ecb37f>"
+    tokens = {Hash(key="s3cr3t").replace(text="Acme  Corp", label="company_name") for _ in range(2)}
+    assert tokens == {expected}
+
+
+@pytest.mark.parametrize("key", ["", "   ", "\t\n"], ids=["empty", "spaces", "whitespace"])
+def test_hash_rejects_blank_key(key: str) -> None:
+    with pytest.raises(ValidationError, match="key must not be empty"):
+        Hash(key=key)
+
+
+def test_keyed_hash_config_does_not_reload_from_json_with_masked_key() -> None:
+    dumped = AnonymizerConfig(replace=Hash(key="s3cr3t")).model_dump_json()
+    assert "s3cr3t" not in dumped
+    with pytest.raises(ValidationError, match="masked placeholder"):
+        AnonymizerConfig.model_validate_json(dumped)
+
+
+@pytest.mark.parametrize("algorithm", ["sha1", "md5"])
+def test_keyed_hash_rejects_non_default_algorithm(algorithm: str) -> None:
+    with pytest.raises(ValidationError, match="HMAC-SHA256") as exc_info:
+        Hash.model_validate({"key": "s3cr3t", "algorithm": algorithm})
+    assert "s3cr3t" not in str(exc_info.value)
+
+
+def test_hash_algorithm_type_lists_only_sha256() -> None:
+    """The schema and the CLI help offer only the algorithm Hash uses."""
+    schema = Hash.model_json_schema()["properties"]["algorithm"]
+    assert schema.get("const") == "sha256"
+    assert "enum" not in schema
 
 
 def test_rewrite_defaults_privacy_goal() -> None:
@@ -116,6 +266,33 @@ def test_redact_defaults_to_label_aware_output() -> None:
 def test_redact_allows_constant_template() -> None:
     strategy = Redact(format_template="****")
     assert strategy.replace(text="Alice", label="first_name") == "****"
+
+
+@pytest.mark.parametrize("template", ["", "{label:.0}", "{label:.0s}{label:.0}"])
+def test_redact_rejects_empty_static_render(template: str) -> None:
+    with pytest.raises(ValueError, match="must produce a nonempty replacement"):
+        Redact(format_template=template)
+
+
+@pytest.mark.parametrize("template", ["{}", "{label:d}", "{label!z}"])
+def test_redact_rejects_malformed_static_format_before_render(template: str) -> None:
+    with pytest.raises(ValueError, match="Invalid redaction template"):
+        Redact(format_template=template)
+
+
+@pytest.mark.parametrize("template,expected", [(" ", " "), ("\t", "\t"), ("{label:1.0}", " "), ("{{}}", "{}")])
+def test_redact_preserves_nonempty_constant_and_padded_render(template: str, expected: str) -> None:
+    assert Redact(format_template=template).replace(text="Alice", label="first_name") == expected
+
+
+def test_redact_checks_label_dependent_render_without_restricting_valid_labels() -> None:
+    strategy = Redact(format_template="{label:.{label}}")
+    assert strategy.replace(text="Alice", label="1") == "1"
+    with pytest.raises(ValueError, match="must produce a nonempty replacement"):
+        strategy.replace(text="Alice", label="0")
+    assert Redact(format_template="{label:{label}}", normalize_label=False).replace(text="Alice", label="3") == "3  "
+    with pytest.raises(ValueError, match="must produce a nonempty replacement"):
+        Redact(format_template="{label}", normalize_label=False).replace(text="Alice", label="")
 
 
 def test_entity_labels_defaults_to_none() -> None:
@@ -230,7 +407,8 @@ def test_entity_label_examples_exclusion_wins_over_explicit_mismatch(
 
     assert detect.entity_labels == ["email"]
     assert detect.entity_label_examples == {"vendor_api_key": ["acme_live_abc123"]}
-    assert "vendor_api_key" in caplog.text
+    assert "vendor_api_key" not in caplog.text
+    assert "ignored (1 labels)" in caplog.text
     assert "acme_live_abc123" not in caplog.text
 
 
@@ -363,11 +541,14 @@ def test_excluded_entity_labels_whitespace_only_raises() -> None:
 
 def test_excluded_entity_labels_overlap_with_entity_labels_warns(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="anonymizer"):
-        AnonymizerConfig(
+        config = AnonymizerConfig(
             detect={"entity_labels": ["email", "city"], "excluded_entity_labels": ["email"]},
             replace=Redact(),
         )
-    assert "email" in caplog.text
+    assert config.detect.entity_labels == ["city", "email"]
+    assert config.detect.excluded_entity_labels == ["email"]
+    assert "email" not in caplog.text
+    assert "share 1 labels" in caplog.text
     assert "will never be detected" in caplog.text
 
 
@@ -533,6 +714,41 @@ def test_regex_rule_rejects_invalid_and_zero_width_patterns() -> None:
     ):
         with pytest.raises(ValidationError, match="must not produce zero-width matches"):
             RegexRule(label="case_id", pattern=pattern)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "message"),
+    [
+        ("SECRET-4111-(1111", "Invalid regex pattern: missing ) at position 17."),
+        (r"SECRET-4111\q", "Invalid regex pattern: bad escape at position 13."),
+        ("(?:SECRET-4111)?", "Regex pattern must not produce zero-width matches."),
+    ],
+)
+def test_regex_rule_errors_do_not_quote_the_pattern(pattern: str, message: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        RegexRule(label="case_id", pattern=pattern)
+    assert [error["msg"] for error in exc_info.value.errors()] == [f"Value error, {message}"]
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda pattern: RegexRule(label="case_id", pattern=pattern),
+        lambda pattern: Detect(regex_rules=[{"label": "case_id", "pattern": pattern}]),
+    ],
+    ids=["RegexRule", "Detect"],
+)
+@pytest.mark.parametrize("pattern", ["SECRET-MARKER-7731-(", r"SECRET-MARKER-7731\q", "(?:SECRET-MARKER-7731)?"])
+def test_a_refused_pattern_never_appears_in_the_error(build: Callable[[str], object], pattern: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        build(pattern)
+    assert "SECRET-MARKER-7731" not in str(exc_info.value)
+
+
+def test_builtin_regex_error_does_not_quote_the_label() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        BuiltinRegex(label="patient_mrn")
+    assert "patient_mrn" not in exc_info.value.errors(include_input=False)[0]["msg"]
 
 
 @pytest.mark.parametrize(
@@ -852,7 +1068,8 @@ def test_builtin_regex_rejects_unknown_label() -> None:
     [("annotate", Annotate), ("redact", Redact), ("hash", Hash), ("substitute", Substitute)],
 )
 def test_replace_dict_resolves_by_kind(kind: str, expected_type: type) -> None:
-    config = AnonymizerConfig.model_validate({"replace": {"kind": kind}})
+    extra = {"key": "s3cr3t"} if kind == "hash" else {}
+    config = AnonymizerConfig.model_validate({"replace": {"kind": kind, **extra}})
     assert type(config.replace) is expected_type
 
 
@@ -862,7 +1079,7 @@ def test_replace_dict_kind_is_case_insensitive() -> None:
 
 
 def test_replace_instance_needs_no_explicit_kind() -> None:
-    config = AnonymizerConfig(replace=Hash(digest_length=8))
+    config = AnonymizerConfig(replace=Hash(key="s3cr3t", digest_length=8))
     assert isinstance(config.replace, Hash)
     assert config.replace.kind == "hash"
 
@@ -878,8 +1095,9 @@ def test_replace_instance_kind_cannot_be_overridden() -> None:
         Redact.model_validate({"kind": "hash"})
 
 
-@pytest.mark.parametrize("replace", [Annotate(), Redact(), Hash(), Substitute(instructions="Keep it short.")])
-def test_replace_config_round_trips_through_json(replace: Annotate | Redact | Hash | Substitute) -> None:
+# A keyed Hash does not round-trip: its key is masked (see the masked-placeholder test).
+@pytest.mark.parametrize("replace", [Annotate(), Redact(), Substitute(instructions="Keep it short.")])
+def test_replace_config_round_trips_through_json(replace: Annotate | Redact | Substitute) -> None:
     config = AnonymizerConfig(replace=replace)
     assert AnonymizerConfig.model_validate_json(config.model_dump_json()) == config
 
@@ -888,3 +1106,206 @@ def test_replace_json_schema_declares_kind_discriminator() -> None:
     replace_schema = AnonymizerConfig.model_json_schema()["properties"]["replace"]["anyOf"][0]
     assert replace_schema["discriminator"]["propertyName"] == "kind"
     assert set(replace_schema["discriminator"]["mapping"]) == {"annotate", "redact", "hash", "substitute"}
+
+
+# ── frozen models and derived values ──────────────────────────────────────────
+
+
+_FROZEN_FIELDS: list[tuple[Any, str, Any]] = [
+    (AnonymizerConfig(replace=Redact()), "emit_telemetry", False),
+    (AnonymizerConfig(replace=Redact()), "detect", Detect()),
+    (Detect(), "gliner_threshold", 0.5),
+    (Detect(), "entity_labels", ["first_name"]),
+    (Rewrite(), "privacy_goal", None),
+    (Rewrite(), "max_repair_iterations", 1),
+    (PrivacyGoal(), "protect", "Something else entirely"),
+    (Substitute(), "instructions", "x"),
+    (Redact(), "format_template", "[{label}]"),
+    (Annotate(), "format_template", "<{text}|{label}>"),
+    (Hash(key="s3cr3t"), "digest_length", 8),
+    (RegexLimits(), "max_matches_per_rule", 7),
+    (BuiltinRegex(label="email"), "enabled", False),
+    (RegexRule(label="case_id", pattern=r"CASE-\d+"), "label", "other"),
+    (
+        DetectionScope(effective_labels=(), allowed_labels=None, excluded_labels=(), gliner_threshold=0.3),
+        "gliner_threshold",
+        0.5,
+    ),
+]
+
+
+@pytest.mark.parametrize(("model", "field", "value"), _FROZEN_FIELDS)
+def test_config_models_reject_field_assignment(model: Any, field: str, value: Any) -> None:
+    with pytest.raises(ValidationError, match="frozen"):
+        setattr(model, field, value)
+
+
+@pytest.mark.parametrize(("model", "field", "_value"), _FROZEN_FIELDS)
+def test_frozen_assignment_error_does_not_echo_the_value(model: Any, field: str, _value: Any) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        setattr(model, field, "SECRET-VALUE John Smith 555-1234")
+    assert "SECRET-VALUE" not in str(excinfo.value)
+
+
+def test_frozen_assignment_is_a_type_error() -> None:
+    config = AnonymizerConfig(replace=Redact())
+    with pytest.raises(ValidationError):
+        config.detect.gliner_threshold = 0.5  # ty: ignore[invalid-assignment]
+
+
+_PICKLED: list[Any] = [
+    AnonymizerConfig(
+        detect=Detect(
+            entity_labels=["first_name", "email", "vendor_key"],
+            entity_label_examples={"vendor_key": ["acme_live_1"]},
+            excluded_entity_labels=["email"],
+            gliner_threshold=0.4,
+        ),
+        replace=Redact(),
+    ),
+    AnonymizerConfig(
+        rewrite=Rewrite(
+            privacy_goal=PrivacyGoal(protect="Names and street addresses", preserve="Clinical meaning of the note"),
+            risk_tolerance=RiskTolerance.minimal,
+        )
+    ),
+    Substitute(instructions="Keep it short"),
+    Redact(),
+    Annotate(),
+    Hash(key="s3cr3t", digest_length=8),
+    PrivacyGoal(),
+]
+
+
+@pytest.mark.parametrize("original", _PICKLED, ids=lambda m: type(m).__name__)
+def test_frozen_config_models_pickle_round_trip(original: Any) -> None:
+    restored = pickle.loads(pickle.dumps(original))
+    assert type(restored) is type(original)
+    assert restored == original
+    field = next(iter(type(original).model_fields))
+    with pytest.raises(ValidationError, match="frozen"):
+        setattr(restored, field, getattr(restored, field))
+    if isinstance(original, AnonymizerConfig):
+        assert restored.detect.resolve() == original.detect.resolve()
+
+
+def test_rewrite_none_goal_yields_the_default() -> None:
+    assert Rewrite(privacy_goal=None).privacy_goal == PrivacyGoal()
+    assert Rewrite.model_validate({"privacy_goal": None}).privacy_goal == PrivacyGoal()
+
+    def _protect(rewrite: Rewrite) -> str:
+        return rewrite.privacy_goal.protect
+
+    assert _protect(Rewrite()) == PrivacyGoal().protect
+
+
+# ── unknown keys ──────────────────────────────────────────────────────────────
+
+_REMOTE_SOURCE = "https://example.invalid/data.csv"
+_GOAL = {"protect": "Names and street addresses", "preserve": "Clinical meaning of the note"}
+
+_UNKNOWN_KEY_CASES: list[tuple[Any, dict[str, Any], str]] = [
+    (AnonymizerConfig, {"replace": {"kind": "redact"}}, "AnonymizerConfig"),
+    (Detect, {}, "Detect"),
+    (Rewrite, {}, "Rewrite"),
+    (PrivacyGoal, dict(_GOAL), "PrivacyGoal"),
+    (Substitute, {}, "Substitute"),
+    (Redact, {}, "Redact"),
+    (Annotate, {}, "Annotate"),
+    (Hash, {"key": "s3cr3t"}, "Hash"),
+    (EvaluateConfig, {}, "EvaluateConfig"),
+    (AnonymizerInput, {"source": _REMOTE_SOURCE}, "AnonymizerInput"),
+    (TextRecordsInput, {"records": [{"id": "r1", "text": "Alice"}]}, "TextRecordsInput"),
+]
+
+
+@pytest.mark.parametrize(("model", "data", "title"), _UNKNOWN_KEY_CASES, ids=lambda v: v if isinstance(v, str) else "")
+def test_config_models_reject_unknown_keys_naming_key_and_model(model: Any, data: dict[str, Any], title: str) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        model.model_validate({**data, "unknown_knob": "SECRET-VALUE"})
+    message = str(excinfo.value)
+    assert f"validation error for {title}" in message
+    assert "unknown_knob" in message
+    assert "extra_forbidden" in message
+    assert "SECRET-VALUE" not in message
+
+
+def test_text_record_drops_extra_keys() -> None:
+    record = TextRecord.model_validate({"id": "r1", "text": "Alice", "source": "crm"})
+    assert record.model_dump() == {"id": "r1", "text": "Alice"}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"rewrite": {"unknown_knob": "SECRET-VALUE"}},
+        {"replace": {"kind": "hash", "key": "s3cr3t", "unknown_knob": "SECRET-VALUE"}},
+        {"replace": {"kind": "redact"}, "detect": {"unknown_knob": "SECRET-VALUE"}},
+        {"rewrite": {"privacy_goal": {**_GOAL, "unknown_knob": "SECRET-VALUE"}}},
+    ],
+)
+def test_nested_unknown_keys_are_rejected_with_their_path(data: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match=r"unknown_knob") as excinfo:
+        AnonymizerConfig.model_validate(data)
+    assert "SECRET-VALUE" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("name", ["detector", "detector_offset_unit", "detector_labels", "detector_labels_fixed"])
+def test_detector_declaration_keys_are_unknown_keys(name: str) -> None:
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        AnonymizerConfig.model_validate({"replace": {"kind": "redact"}, "detect": {name: None}})
+
+
+_CASE_ID_RULE = RegexRule(label="case_id", pattern=r"CASE-\d+")
+
+
+@pytest.mark.parametrize(
+    "detect",
+    [
+        Detect(),
+        Detect(entity_labels=["last_name", "first_name", "email"]),
+        Detect(excluded_entity_labels=["ssn", "email"]),
+        Detect(regex_rules=[_CASE_ID_RULE]),
+        Detect(regex_rules=[_CASE_ID_RULE], excluded_entity_labels=["ssn"]),
+        Detect(entity_labels=["case_id", "first_name"], regex_rules=[_CASE_ID_RULE]),
+    ],
+)
+def test_ordered_labels_are_the_effective_detection_labels(detect: Detect) -> None:
+    effective = resolve_effective_detection_labels(
+        detect.entity_labels,
+        regex_rules=detect.regex_rules,
+        excluded_entity_labels=detect.excluded_entity_labels,
+    )
+    options = detect.resolve()
+    assert options.ordered_labels == tuple(effective)
+    assert DetectionScope.of(options).effective_labels == tuple(sorted(effective))
+    assert set(options.validator_examples) == set(effective)
+
+
+def test_custom_rule_label_reaches_the_detection_scope() -> None:
+    options = Detect(regex_rules=[_CASE_ID_RULE]).resolve()
+    assert options.ordered_labels[-1] == "case_id"
+    assert "case_id" in DetectionScope.of(options).effective_labels
+    assert DetectionScope.of(options).allowed_labels is None
+    assert not options.strict_labels
+
+
+@pytest.mark.parametrize("spelling", ["Key", "KEY", "key "])
+def test_a_mis_cased_hash_key_field_is_kept_out_of_the_error(spelling: str) -> None:
+    import pickle
+
+    from pydantic import ValidationError
+
+    from anonymizer.config.replace_strategies import Hash as HashStrategy
+
+    secret = "made-up-hash-key-9134"
+    for validate in (
+        lambda: HashStrategy.model_validate({spelling: secret}),
+        lambda: AnonymizerConfig.model_validate_json('{"replace": {"kind": "hash", "%s": "%s"}}' % (spelling, secret)),
+    ):
+        with pytest.raises(ValidationError) as raised:
+            validate()
+        error = raised.value
+        for shown in (str(error), repr(error), repr(error.errors()), error.json(), repr(pickle.dumps(error))):
+            assert secret not in shown
+        assert "spelled `key`" in str(error)

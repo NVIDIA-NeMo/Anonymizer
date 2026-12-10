@@ -1,0 +1,535 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Redact, Annotate, Hash and Substitute facade routes on the graph kernel.
+
+Each row lowers to one target datum whose exact, non-overlapping entity spans are its mentions. A row is a transform
+(``replace``: the 0.4.0 per-row replacement) followed by a verifier (``verify-patches``: one patch per accepted
+mention, checked by source-plus-patches reconstruction). Except under Annotate, a second verifier
+(``verify-no-original``) reports the non-required check ``no_detected_value_added`` as an advisory, and a third
+(``verify-undetected-kept``) the advisory ``undetected_value_kept``. The legacy DataFrame projection derives from the
+canonical result without rerunning work; Annotate output is an annotation result and is never Protected.
+
+Substitute runs as one invocation. Its phase-scoped ``substitute-map`` step makes one ``LlmReplaceWorkflow`` call
+over the whole frame (DataDesigner batches it) and returns each row's replacement map; a row DataDesigner dropped gets
+no map and fails at that step. ``replace`` then reads the map from its ``replacement_map`` input, and the patch verifier
+runs per row.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from itertools import repeat
+from typing import Any
+
+import pandas as pd
+
+from anonymizer.config.replace_strategies import Annotate, LocalReplaceMethod, Substitute
+from anonymizer.engine.constants import (
+    COL_FINAL_ENTITIES,
+    COL_PLACEHOLDER_IN_TEXT,
+    COL_REPLACED_TEXT,
+    COL_REPLACEMENT_APPLICATION,
+    COL_REPLACEMENT_MAP,
+    COL_REPLACEMENT_MAP_SOURCE,
+    COL_TEXT,
+    RECORD_ID_COLUMN,
+)
+from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
+from anonymizer.engine.detection.result import DetectionFrame
+from anonymizer.engine.edits import Edit, Edits
+from anonymizer.engine.graph_core.authoring import (
+    ASSESSOR,
+    DATUM,
+    MENTIONS,
+    TEXT,
+    Assessment,
+    Assessor,
+    Datum,
+    GraphScope,
+    Limits,
+    Mention,
+    Operation,
+    ProtectionGraph,
+    Requests,
+    Workflow,
+)
+from anonymizer.engine.graph_core.execution import ProtectionResult
+from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Decision, Session, SessionView
+from anonymizer.engine.ndd.adapter import FailedRecord
+from anonymizer.engine.ndd.backend import (
+    call_on_empty_input,
+    per_target,
+    register_plain_kind,
+    run_invocation,
+)
+from anonymizer.engine.protection_policy import FailureReason, FailureStep, ReviewFlag, missed_repeat
+from anonymizer.engine.replace.llm_replace_workflow import (
+    REPLACEMENT_MAP_SOURCE_LLM,
+    LlmReplaceResult,
+    LlmReplaceWorkflow,
+    answered_positions,
+    placeholder_in_text,
+)
+from anonymizer.engine.replace.replace_runner import ReplacementResult, _drop_malformed_entities
+from anonymizer.engine.replace.strategies import (
+    _build_local_replacement_map,
+    _parse_replacements,
+    apply_replacements_to_spans,
+)
+from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
+from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
+from anonymizer.engine.spans import Span
+from anonymizer.engine.value_matching import MatchMode, count_values, format_cause
+from anonymizer.logging import ProgressTracker
+from anonymizer.measurement import record_stage
+
+logger = logging.getLogger("anonymizer")
+
+REPLACEMENT_MAP = register_plain_kind("replacement-map")
+REPLACEMENT_APPLICATION = register_plain_kind("replacement-application")
+
+
+def run_local_route(
+    dataframe: pd.DataFrame,
+    *,
+    strategy: LocalReplaceMethod,
+    text_column: str = COL_TEXT,
+    entities_column: str = COL_FINAL_ENTITIES,
+) -> pd.DataFrame:
+    """Run one local strategy over every row as one graph invocation and project the 0.4.0 columns."""
+    output_df = dataframe.copy()
+    tracker = ProgressTracker(total=len(output_df), label="Replacement")
+
+    def build_map(position: int, entities: EntitiesSchema) -> dict[str, Any]:
+        tracker.record_success()
+        return _build_local_replacement_map(entities=entities, strategy=strategy)
+
+    graph = _lower(output_df, text_column, entities_column)
+    result = _protect_rows(graph, type(strategy).__name__.lower(), build_map, isinstance(strategy, Annotate))
+    output_df[COL_REPLACEMENT_MAP] = [result.value(d, "replacement_map") for d in graph.targets]
+    _log_stats(output_df[COL_REPLACEMENT_MAP])
+    output_df[COL_REPLACED_TEXT] = [result.value(d) for d in graph.targets]
+    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, "application") for d in graph.targets]
+    tracker.log_final()
+    return output_df
+
+
+def run_substitute_route(
+    dataframe: pd.DataFrame,
+    *,
+    llm_workflow: LlmReplaceWorkflow,
+    replace_method: Substitute,
+    map_arguments: dict[str, Any],
+    session: Session | None = None,
+) -> ReplacementResult:
+    """Run Substitute as one invocation: the whole-frame LLM map step, then ``replace`` and the verifier per row."""
+    failures: list[FailedRecord] = []
+    placeholders: Counter[str] = Counter()
+    map_step = _substitute_map_step(
+        llm_workflow, replace_method, map_arguments, failures, lambda target: (dataframe, target), placeholders
+    )
+    graph = _lower(dataframe, COL_TEXT, COL_FINAL_ENTITIES)
+    result = _protect_rows(graph, "substitute", None, False, map_step, session=session)
+    kept = [position for position, target in enumerate(graph.targets) if result.outcome(target).available]
+    output_df = dataframe.iloc[kept].reset_index(drop=True)
+    targets = [graph.targets[position] for position in kept]
+    output_df[COL_REPLACEMENT_MAP] = [result.value(d, "replacement_map") for d in targets]
+    output_df[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
+    output_df[COL_REPLACED_TEXT] = [result.value(d) for d in targets]
+    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, "application") for d in targets]
+    _flag_placeholders(output_df)
+    return ReplacementResult(
+        output_df, failures, session_changes=result.session_changes, placeholder_counts=dict(placeholders)
+    )
+
+
+def _flag_placeholders(output_df: pd.DataFrame) -> None:
+    """Set ``placeholder_in_text`` on every Substitute output row: whether its replaced text keeps a placeholder of its
+    own map. It flags the row and the row stays met. Every Substitute route calls it once."""
+    output_df[COL_PLACEHOLDER_IN_TEXT] = [
+        placeholder_in_text(str(text), rmap)
+        for text, rmap in zip(output_df[COL_REPLACED_TEXT], output_df[COL_REPLACEMENT_MAP])
+    ]
+
+
+def _unrepeated(result: LlmReplaceResult) -> tuple[pd.DataFrame, Sequence[tuple[Decision, ...]]]:
+    """``result``'s rows and decisions less every row whose record id repeats, when rows are placed by id: such a
+    row cannot be told from its copy, so its record gets no map and fails as unanswered."""
+    frame = result.dataframe
+    if result.source_positions is not None or RECORD_ID_COLUMN not in frame.columns:
+        return frame, result.decisions
+    ids = frame[RECORD_ID_COLUMN].astype(str).tolist()
+    counts = Counter(ids)
+    keep = [row for row, record_id in enumerate(ids) if counts[record_id] == 1]
+    if len(keep) == len(ids):
+        return frame, result.decisions
+    return frame.iloc[keep].reset_index(drop=True), [result.decisions[row] for row in keep] if result.decisions else ()
+
+
+def _unanswered(
+    source: pd.DataFrame, due: set[int], positions: Sequence[int], failed: list[FailedRecord]
+) -> list[FailedRecord]:
+    """A ``dropped_output`` failure at the map step for each ``source`` record at a ``due`` position that no placed
+    row answers and no failure names."""
+    if RECORD_ID_COLUMN not in source.columns:
+        return []
+    ids = [str(i) for i in source[RECORD_ID_COLUMN]]
+    named = {f.record_id for f in failed} | {ids[p] for p in positions}
+    return [
+        FailedRecord(ids[p], FailureStep.SUBSTITUTE_MAP, FailureReason.DROPPED_OUTPUT)
+        for p in sorted(due)
+        if ids[p] not in named
+    ]
+
+
+def _substitute_map_step(
+    llm_workflow: LlmReplaceWorkflow,
+    replace_method: Substitute,
+    map_arguments: dict[str, Any],
+    failures: list[FailedRecord],
+    frame: Callable[[tuple[Datum, ...]], tuple[pd.DataFrame, Sequence[Datum]]],
+    placeholders: Counter[str],
+) -> Operation:
+    """One ``generate_validated_maps`` call over ``frame(target)``'s frame and the target each of its rows belongs to.
+
+    Under a stable Session, each row's decisions go out on its target's ``decisions`` output."""
+
+    def generate_maps(target: tuple[Datum, ...], session: tuple[SessionView, ...]) -> list[dict[str, Any] | None]:
+        source, owners = frame(target)
+        if session and session[0].mode.stable_replacements:
+            # The fold reads rows in order and the first spelling of a value fixes its casing, so a stable Session
+            # sees the rows in target order, whatever order the detector returned them in.
+            order = {datum: i for i, datum in enumerate(target)}
+            rows = sorted(range(len(owners)), key=lambda row: order[owners[row]])
+            source, owners = source.iloc[rows], [owners[row] for row in rows]
+        # Only a stable view is passed: without one, an override with the signature before ``session`` is called
+        # exactly as before. ``consistency="session"`` arrives as that view, which the Anonymizer resolves in
+        # preflight, so the fold reads no public consistency value.
+        stable: dict[str, Any] = {"session": session[0]} if session and session[0].mode.stable_replacements else {}
+        # The map workflow gets a copy: rows are placed by id against ``source``, which it cannot reorder or drop.
+        result = llm_workflow.generate_validated_maps(
+            source.copy(),
+            instructions=replace_method.instructions,
+            **stable,
+            **map_arguments,
+        )
+        failures.extend(result.failed_records)
+        placeholders.update(result.placeholder_counts)
+        returned, decisions = _unrepeated(result)
+        positions = resolve_source_positions(source, returned, result.source_positions)
+        due = answered_positions(source, map_arguments.get("preview_num_records"))  # a preview answers its first rows
+        failures.extend(_unanswered(source, due, positions, result.failed_records))
+        maps = returned[COL_REPLACEMENT_MAP] if COL_REPLACEMENT_MAP in returned.columns else repeat({}, len(positions))
+        decisions = decisions or repeat((), len(positions))
+        entries = [
+            {"replacement_map": {"replacements": [dict(vars(r)) for r in _parse_replacements(rmap)]}, "decisions": d}
+            for rmap, d in zip(maps, decisions)
+        ]
+        by_owner = dict(zip(owners, per_target(entries, positions, len(owners))))
+        return [by_owner.get(datum) for datum in target]
+
+    return Operation.phase_scoped(
+        "substitute-map",
+        generate_maps,
+        {"target": DATUM, "session": SESSION_VIEW},
+        {"replacement_map": REPLACEMENT_MAP, "decisions": DECISIONS},
+        Requests.opaque(),
+    )
+
+
+def run_replace_pipeline(
+    dataframe: pd.DataFrame,
+    *,
+    detect: Callable[[pd.DataFrame], DetectionFrame],
+    replace_method: LocalReplaceMethod | Substitute,
+    llm_workflow: LlmReplaceWorkflow | None,
+    map_arguments: dict[str, Any],
+    session: Session | None = None,
+) -> ReplacementResult:
+    """Run ``detect``, the Substitute map step and the per-target replace and verify as one invocation.
+
+    A row the detector drops fails at ``detect`` and blocks the later steps. Output rows are the detection frame's
+    rows for the targets that reached the end; a row that fails at a step for any reason other than missing output
+    (which that step's workflow already reports) is returned as a failed record naming the step and the reason.
+    """
+    scope = GraphScope()
+    graph = ProtectionGraph(scope, tuple(scope.datum(cell_text(text)) for text in dataframe[COL_TEXT]))
+    state = DetectState()
+    failures, elapsed = state.failures, state.elapsed
+    malformed: list[FailedRecord] = []
+    placeholders: Counter[str] = Counter()
+
+    def detect_replaceable(frame: pd.DataFrame) -> DetectionFrame:
+        """``detect``, less the rows whose entity payload is malformed; those fail at ``replace``."""
+        result = detect(frame)
+        kept, failed = _drop_malformed_entities(result.dataframe.reset_index(drop=True))
+        if not failed:
+            return result
+        malformed.extend(failed)
+        positions = result.source_positions and tuple(result.source_positions[i] for i in kept.index)
+        return dataclasses.replace(result, dataframe=kept.reset_index(drop=True), source_positions=positions)
+
+    detect_op = detect_step(dataframe, detect_replaceable, state, repeats=missed_repeat("replace"))
+    tracker = ProgressTracker(total=len(graph.targets), label="Replacement")
+    map_step = build_map = None
+    if isinstance(replace_method, Substitute):
+        if llm_workflow is None:
+            raise ValueError("Substitute requires an llm_workflow, but none was provided.")
+        map_step = _substitute_map_step(
+            llm_workflow,
+            replace_method,
+            map_arguments,
+            failures,
+            lambda target: _ready_rows(state.detection.frame.dataframe, state.detection.owners, target),
+            placeholders,
+        )
+    else:
+
+        def build_map(position: int, entities: EntitiesSchema) -> dict[str, Any]:
+            tracker.record_success()
+            return _build_local_replacement_map(entities=entities, strategy=replace_method)
+
+    started = time.perf_counter()
+    result = _protect_rows(
+        graph,
+        type(replace_method).__name__.lower(),
+        build_map,
+        isinstance(replace_method, Annotate),
+        map_step,
+        detect_op,
+        session,
+    )
+    replace_elapsed = time.perf_counter() - started - sum(elapsed)  # detection records its own stage
+    failures.extend(malformed)
+    call_on_empty_input(graph, detect_op)
+    targets = [d for d in graph.targets if result.outcome(d).available]
+    available = set(targets)
+    detection = state.detection
+    row_of = {datum: row for row, datum in enumerate(detection.owners)}
+    frame = detection.frame.dataframe
+    # A returned row with no output is a failed record; ``missing_output`` rows were reported by their own step.
+    for a in result.attempts:
+        if a.status == "failed" and a.reason != "missing_output" and a.target in row_of and a.target not in available:
+            failures.append(FailedRecord(detection.rows[row_of[a.target]].record_id, a.operation, a.reason))
+    output_df = frame.iloc[[row_of[d] for d in targets]].reset_index(drop=True)
+    output_df[COL_REPLACEMENT_MAP] = [result.value(d, "replacement_map") for d in targets]
+    if map_step:
+        output_df[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
+    else:
+        _log_stats(output_df[COL_REPLACEMENT_MAP])
+    shown = output_df[COL_TEXT] if COL_TEXT in output_df.columns else repeat("", len(targets))
+    # A row whose detected text is missing keeps the detection frame's own stringification (``<NA>`` for ``pd.NA``).
+    output_df[COL_REPLACED_TEXT] = [str(text) if missing(text) else result.value(d) for d, text in zip(targets, shown)]
+    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, "application") for d in targets]
+    if map_step:  # only Substitute mints placeholders
+        _flag_placeholders(output_df)
+    tracker.log_final()
+    record_stage(
+        "ReplacementWorkflow.run",
+        elapsed_sec=replace_elapsed,
+        strategy=type(replace_method).__name__,
+        input_row_count=len(frame),
+        output_row_count=len(output_df),
+        failed_record_count=len(failures) - len(detection.frame.failed_records),
+    )
+    outcomes = tuple(result.outcome(d) for d in targets)
+    return ReplacementResult(
+        dataframe=output_df,
+        failed_records=failures,
+        detection=detection.frame,
+        detection_elapsed=elapsed[0],
+        outcomes=outcomes,
+        session_changes=result.session_changes,
+        placeholder_counts=dict(placeholders),
+    )
+
+
+def _ready_rows(
+    frame: pd.DataFrame, owners: Sequence[Datum], target: tuple[Datum, ...]
+) -> tuple[pd.DataFrame, list[Datum]]:
+    """``frame``'s rows (index kept) and their owners, for the owners in ``target``; rows that failed earlier drop."""
+    ready = set(target)
+    rows = [row for row, owner in enumerate(owners) if owner in ready]
+    return frame.iloc[rows], [owners[row] for row in rows]
+
+
+def _lower(dataframe: pd.DataFrame, text_column: str, entities_column: str) -> ProtectionGraph:
+    """One target per row (``cell_text(text)``) with its accepted entity spans as mentions."""
+    n = len(dataframe)
+    texts = dataframe[text_column] if text_column in dataframe.columns else repeat("", n)
+    raw_entities = dataframe[entities_column] if entities_column in dataframe.columns else repeat({}, n)
+    scope = GraphScope()
+    targets: list[Datum] = []
+    mentions: list[Mention] = []
+    for text, raw in zip(texts, raw_entities):
+        targets.append(datum := scope.datum(cell_text(text)))
+        mentions.extend(accepted_mentions(datum, EntitiesSchema.from_raw(raw, strict=True)))
+    return ProtectionGraph(scope, tuple(targets), tuple(mentions))
+
+
+def _protect_rows(
+    graph: ProtectionGraph,
+    name: str,
+    build_map: Callable[[int, EntitiesSchema], dict[str, Any]] | None,
+    annotate: bool,
+    map_step: Operation | None = None,
+    detect_op: Operation | None = None,
+    session: Session | None = None,
+) -> ProtectionResult:
+    """Run ``replace`` then the patch verifier over every lowered row.
+
+    ``replace`` applies the row's accepted ``mentions``. Each row's map comes from ``map_step``'s
+    ``replacement_map`` input when there is one, else from ``build_map`` over those mentions; ``detect_op``, when
+    given, runs first and supplies the mentions the graph does not declare. ``session`` goes to ``prepare`` and
+    ``protect``; under a stable one, a local ``build_map`` decides nothing, so ``replace`` returns no decisions.
+    """
+    positions = {target: position for position, target in enumerate(graph.targets)}
+    local_under_session = map_step is None and session is not None and session.mode.stable_replacements
+
+    def replace(
+        text: str, target: Datum, mentions: tuple[Mention, ...], replacement_map: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        entities = EntitiesSchema(
+            entities=[
+                EntitySchema(value=m.text or "", label=m.label, start_position=m.start, end_position=m.end)
+                for m in mentions
+            ]
+        )
+        if map_step is None:
+            assert build_map is not None, "a workflow without a map step needs build_map"
+            rmap = build_map(positions[target], entities)
+        else:
+            rmap = replacement_map
+        replaced, application = apply_replacements_to_spans(
+            text=text, entities=entities, replacements=_parse_replacements(rmap), allow_value_fallback=True
+        )
+        out = {"text": replaced, "replacement_map": rmap, "application": application.to_metrics()}
+        return {**out, "decisions": ()} if local_under_session else out
+
+    replace_outputs = {"text": TEXT, "replacement_map": REPLACEMENT_MAP, "application": REPLACEMENT_APPLICATION}
+    if local_under_session:
+        replace_outputs["decisions"] = DECISIONS
+    replace_inputs = {"text": TEXT, "target": DATUM, "mentions": MENTIONS}
+    if map_step is not None:
+        replace_inputs["replacement_map"] = REPLACEMENT_MAP
+    operations = (
+        Operation(
+            "replace",
+            replace,
+            replace_inputs,
+            replace_outputs,
+        ),
+        Operation.verifier(
+            "verify-patches",
+            _verify_patches,
+            {
+                "text": TEXT,
+                "source": TEXT,
+                "mentions": MENTIONS,
+                "replacement_map": REPLACEMENT_MAP,
+                "application": REPLACEMENT_APPLICATION,
+                "assess": ASSESSOR,
+            },
+            checks=("replacements_applied",),
+            subject=("text",),
+        ),
+    )
+    if not annotate:  # Annotate keeps each original inside its label by design
+        no_original = Operation.verifier(
+            "verify-no-original",
+            _verify_no_original,
+            {"text": TEXT, "source": TEXT, "mentions": MENTIONS, "assess": ASSESSOR},
+            checks=("no_detected_value_added",),
+            subject=("text",),
+        )
+        kept = Operation.verifier(
+            "verify-undetected-kept",
+            _verify_undetected_kept,
+            {"text": TEXT, "source": TEXT, "mentions": MENTIONS, "assess": ASSESSOR},
+            checks=(ReviewFlag.UNDETECTED_VALUE_KEPT.value,),
+            subject=("text",),
+        )
+        operations = (*operations, no_original, kept)
+    operations = (*(s for s in (detect_op, map_step) if s is not None), *operations)
+    release = "annotation" if annotate else "protected"
+    workflow = Workflow(name, operations, release=release, requires=("replacements_applied",))
+    # The facade admits the workload it was given, as 0.4.0 did: its limits are sized to the input.
+    limits = Limits(
+        max_operations=len(operations),
+        max_targets=len(graph.targets),
+        max_mentions=sum(len(d.text) for d in graph.targets),
+        max_context_items=0,
+    )
+    return run_invocation(graph, workflow, limits, session=session)
+
+
+def _verify_patches(
+    text: str,
+    source: str,
+    mentions: tuple[Mention, ...],
+    replacement_map: dict,
+    application: dict,
+    assess: Assessor,
+) -> Assessment:
+    """Reconstruct source-plus-patches, one patch per accepted mention, and compare with the candidate."""
+    patches = _patches(source, mentions, replacement_map)
+    if any(synthetic is None for synthetic in patches):
+        return assess(False, "unpatched_mention")
+    # The kernel admits only in-range mentions that do not overlap, so these edits always stand together.
+    edits = Edits(source, (Edit(Span(m.start, m.end), p, m.label) for m, p in zip(mentions, patches) if p is not None))
+    satisfied = edits.apply() == text and application.get("skipped_span_count") == 0
+    return assess(satisfied, "" if satisfied else "reconstruction_mismatch")
+
+
+def _patches(source: str, mentions: tuple[Mention, ...], replacement_map: dict) -> list[str | None]:
+    """Each mention's substitute in ``replacement_map`` (``None`` when the map has none): the verifiers' one read of
+    the map."""
+    patches = {(r.original, r.label): r.synthetic for r in _parse_replacements(replacement_map)}
+    return [patches.get((source[m.start : m.end], m.label)) for m in mentions]
+
+
+def _verify_no_original(text: str, source: str, mentions: tuple[Mention, ...], assess: Assessor) -> Assessment:
+    """Whether the replaced text, substitutes included, holds no accepted mention's value more often than the source
+    holds it outside every mention (``count_values``, the rule Rewrite's ``replacements_applied`` uses); the reason
+    names each value over that bound. Never raises: an error could not be assessed."""
+    try:
+        ordered = sorted(mentions, key=lambda m: m.start)
+        leftovers = count_values(
+            source, [(Span(m.start, m.end), m.label) for m in ordered], text, mode=MatchMode.FOLDED
+        )
+        over = [x for x in leftovers if x.over_bound]
+        return assess(not over, format_cause(over))
+    except Exception:
+        return assess(None, "check_error")
+
+
+def _verify_undetected_kept(text: str, source: str, mentions: tuple[Mention, ...], assess: Assessor) -> Assessment:
+    """Whether the replaced text keeps no detected value that the source also holds outside every mention, counted
+    folded (``count_values``, ``MatchMode.FOLDED``): a case or accent variant ("may" after a detected ``May``) that
+    no span replaced fails this advisory, as Rewrite's ``undetected_value_kept`` flags it. Edits nothing. Never
+    raises: an error could not be assessed."""
+    try:
+        ordered = sorted(mentions, key=lambda m: m.start)
+        leftovers = count_values(
+            source, [(Span(m.start, m.end), m.label) for m in ordered], text, mode=MatchMode.FOLDED
+        )
+        kept = [x for x in leftovers if x.undetected_kept]
+        return assess(not kept, format_cause(kept))
+    except Exception:
+        return assess(None, "check_error")
+
+
+def _log_stats(maps: pd.Series) -> None:
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+    total = 0
+    for rmap in maps:
+        n = len(rmap.get("replacements", []))
+        total += n
+        logger.debug("  record replacement count: %d", n)
+    logger.debug("replacement stats: %d unique entities replaced", total)

@@ -32,7 +32,7 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
     _jinja,
 )
-from anonymizer.engine.detection.augmentation import augment_row, augment_row_async
+from anonymizer.engine.detection.augmentation import augment_row_async
 from anonymizer.engine.detection.backend import load_seed_detection_results
 from anonymizer.engine.detection.chunked_validation import prepare_validation_requests
 from anonymizer.engine.detection.custom_columns import (
@@ -426,11 +426,8 @@ class _Augmenter:
         return self.generate(**kwargs)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("validate_matches", [False, True])
-def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(
-    asynchronous: bool, validate_matches: bool
-) -> None:
+def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(validate_matches: bool) -> None:
     row = _row(
         "allow:ABC deny:ABC",
         [
@@ -465,10 +462,7 @@ def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(
         "excluded_entity_labels": [],
         "regex_constrained_entity_labels": ["token"],
     }
-    if asynchronous:
-        asyncio.run(augment_row_async(**kwargs))
-    else:
-        augment_row(**kwargs)
+    asyncio.run(augment_row_async(**kwargs))
     admissions = AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS]).results
     assert [result.status for result in admissions] == [AdmissionStatus.accepted, AdmissionStatus.rejected]
     assert admissions[1].reason is AdmissionReason.missing_regex_evidence
@@ -476,8 +470,7 @@ def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(
     assert model.calls == 1
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_disabled_augmentation_still_publishes_empty_lifecycle(asynchronous: bool) -> None:
+def test_disabled_augmentation_still_publishes_empty_lifecycle() -> None:
     row = _row("ABC", [RegexRule(label="token", pattern="ABC", validate_matches_with_llm=False)])
     _admit(row, [])
     model = _Augmenter([])
@@ -490,10 +483,7 @@ def test_disabled_augmentation_still_publishes_empty_lifecycle(asynchronous: boo
         "excluded_entity_labels": [],
         "enabled": False,
     }
-    if asynchronous:
-        asyncio.run(augment_row_async(**kwargs))
-    else:
-        augment_row(**kwargs)
+    asyncio.run(augment_row_async(**kwargs))
     assert model.calls == 0
     assert row[COL_AUGMENTED_CANDIDATES] == {"candidates": []}
     assert [entity["value"] for entity in _finalize(row)] == ["ABC"]

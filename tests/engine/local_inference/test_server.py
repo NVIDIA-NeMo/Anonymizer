@@ -17,11 +17,11 @@ from fastapi.testclient import TestClient
 
 from anonymizer.engine.local_inference.gliner2 import MODEL_ID, MODEL_REVISION, server
 from anonymizer.engine.local_inference.gliner2.backend import LoadedModel
-from anonymizer.engine.local_inference.gliner2.contract import DetectedEntity, DetectionRequest, Label, Span
+from anonymizer.engine.local_inference.gliner2.contract import DetectionRequest, GlinerEntity, Label, WireSpan
 
 
-def _entity(text: str, label: str = "pii", score: float = 0.9) -> DetectedEntity:
-    return DetectedEntity(span=Span(0, len(text)), label=Label(label), text=text, score=score)
+def _entity(text: str, label: str = "pii", score: float = 0.9) -> GlinerEntity:
+    return GlinerEntity(span=WireSpan(0, len(text)), label=Label(label), text=text, score=score)
 
 
 def _loaded() -> LoadedModel:

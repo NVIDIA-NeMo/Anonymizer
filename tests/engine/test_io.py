@@ -11,7 +11,16 @@ import pytest
 from pydantic import ValidationError
 
 from anonymizer.config.anonymizer_config import AnonymizerInput, TextRecord, TextRecordsInput
-from anonymizer.engine.constants import COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine import constants
+from anonymizer.engine.constants import (
+    COL_FINAL_ENTITIES,
+    COL_REWRITTEN_TEXT,
+    COL_TEXT,
+    COL_UTILITY_SCORE,
+    RECORD_ID_COLUMN,
+    RESERVED_INPUT_COLUMNS,
+    RESULT_COLUMNS,
+)
 from anonymizer.engine.io.reader import read_input
 from anonymizer.engine.io.writer import write_output
 from anonymizer.interface.errors import AnonymizerIOError, InvalidInputError
@@ -167,6 +176,51 @@ def test_read_input_internal_text_collision_raises(tmp_path: Path) -> None:
         read_input(inp)
 
 
+def test_read_input_names_every_reserved_column(tmp_path: Path) -> None:
+    inp = _write_input(
+        pd.DataFrame({"bio": ["text"], COL_REWRITTEN_TEXT: ["note"], RECORD_ID_COLUMN: ["r1"]}),
+        tmp_path,
+        text_column="bio",
+    )
+    with pytest.raises(InvalidInputError, match="reserved internal column") as excinfo:
+        read_input(inp)
+    assert COL_REWRITTEN_TEXT in str(excinfo.value)
+    assert RECORD_ID_COLUMN in str(excinfo.value)
+
+
+def test_read_input_keeps_user_columns_and_documented_output_names(tmp_path: Path) -> None:
+    inp = _write_input(
+        pd.DataFrame({"doc_id": ["a"], "bio": ["text"], COL_FINAL_ENTITIES: ["x"], COL_UTILITY_SCORE: [1.0]}),
+        tmp_path,
+        text_column="bio",
+        id_column="doc_id",
+    )
+    columns = set(read_input(inp).dataframe.columns)
+    assert {"doc_id", f"{COL_FINAL_ENTITIES}__input", f"{COL_UTILITY_SCORE}__input"} <= columns
+    assert RESERVED_INPUT_COLUMNS.isdisjoint({"doc_id", "bio", COL_FINAL_ENTITIES, COL_UTILITY_SCORE})
+
+
+@pytest.mark.parametrize("text_column", [COL_TEXT, COL_REWRITTEN_TEXT])
+def test_read_input_allows_a_reserved_name_as_the_text_column(tmp_path: Path, text_column: str) -> None:
+    inp = _write_input(pd.DataFrame({text_column: ["hello"]}), tmp_path, text_column=text_column)
+    assert read_input(inp).dataframe[COL_TEXT].tolist() == ["hello"]
+
+
+@pytest.mark.parametrize("column", sorted(RESULT_COLUMNS))
+def test_read_input_renames_every_result_column(tmp_path: Path, column: str) -> None:
+    inp = _write_input(pd.DataFrame({"bio": ["text"], column: ["input"]}), tmp_path, text_column="bio")
+    columns = set(read_input(inp).dataframe.columns)
+    assert f"{column}__input" in columns
+    assert column not in columns
+
+
+def test_every_internal_column_constant_is_reserved() -> None:
+    """A ``COL_*`` defined below the set in ``constants.py`` would silently escape it."""
+    internal = {v for k, v in vars(constants).items() if k.startswith("COL_") and isinstance(v, str) and v[0] == "_"}
+    assert internal <= RESERVED_INPUT_COLUMNS
+    assert RESULT_COLUMNS.isdisjoint(RESERVED_INPUT_COLUMNS)
+
+
 @pytest.mark.parametrize("suffix", ["_replaced", "_with_spans", "_rewritten"])
 def test_read_input_output_column_collision_renames_with_warning(
     tmp_path: Path, suffix: str, caplog: pytest.LogCaptureFixture
@@ -313,8 +367,9 @@ def test_read_input_output_column_collision_renames_all(tmp_path: Path, caplog: 
     warning = next(
         rec.message for rec in caplog.records if "collide with Anonymizer output column names" in rec.message
     )
+    assert "Renamed 3 input column(s)" in warning
     for original in ("bio_replaced", "bio_rewritten", "final_entities"):
-        assert f"'{original}'" in warning
+        assert original not in warning
 
 
 def test_read_input_output_column_collision_disambiguates_when_input_suffix_taken(
@@ -368,6 +423,30 @@ def test_anonymizer_input_missing_path_raises_validation_error(tmp_path: Path) -
     missing_file = tmp_path / "missing" / "data.csv"
     with pytest.raises(ValidationError, match="Input path does not exist"):
         AnonymizerInput(source=str(missing_file))
+
+
+def test_anonymizer_input_names_where_a_relative_path_was_looked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "folder.csv").mkdir()
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source="data.csv")
+    assert exc_info.value.errors()[0]["msg"] == (
+        f"Value error, Input path does not exist: data.csv (resolved from the working directory: {tmp_path / 'data.csv'})"
+    )
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source="folder.csv")
+    assert exc_info.value.errors()[0]["msg"] == (
+        "Value error, Input path is not a file: folder.csv "
+        f"(resolved from the working directory: {tmp_path / 'folder.csv'})"
+    )
+
+
+def test_anonymizer_input_names_an_absolute_path_as_given(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerInput(source=str(tmp_path / "data.csv"))
+    assert exc_info.value.errors()[0]["msg"] == f"Value error, Input path does not exist: {tmp_path / 'data.csv'}"
 
 
 def test_write_output_creates_parent_directories(stub_dataframe: pd.DataFrame, tmp_path: Path) -> None:
@@ -505,3 +584,121 @@ def test_read_input_empty_parquet_returns_empty(tmp_path: Path) -> None:
     result = read_input(inp, nrows=5)
     assert len(result.dataframe) == 0
     assert COL_TEXT in result.dataframe.columns
+
+
+@pytest.mark.parametrize("column", [f"{COL_REWRITTEN_TEXT}__iteration_0", f"{COL_REWRITTEN_TEXT}__iteration_12"])
+def test_read_input_reserves_combined_rewrite_round_columns(tmp_path: Path, column: str) -> None:
+    inp = _write_input(pd.DataFrame({"bio": ["text"], column: ["note"]}), tmp_path, text_column="bio")
+    with pytest.raises(InvalidInputError, match="reserved internal column") as excinfo:
+        read_input(inp)
+    assert column in str(excinfo.value)
+
+
+def test_read_input_keeps_a_round_like_name_without_a_round_number(tmp_path: Path) -> None:
+    column = f"{COL_REWRITTEN_TEXT}__iteration_notes"
+    inp = _write_input(pd.DataFrame({"bio": ["text"], column: ["note"]}), tmp_path, text_column="bio")
+    assert column in read_input(inp).dataframe.columns
+
+
+def test_read_input_uses_the_id_column_as_the_record_id(tmp_path: Path) -> None:
+    inp = _write_input(pd.DataFrame({"doc_id": [7, 3], "text": ["a", "b"]}), tmp_path, id_column="doc_id")
+    resolved = read_input(inp)
+    assert resolved.dataframe[RECORD_ID_COLUMN].tolist() == ["7", "3"]
+    assert resolved.resolved_id_column == "doc_id"
+
+
+@pytest.mark.parametrize(
+    ("frame", "message"),
+    [
+        (pd.DataFrame({"text": ["a"]}), "not found"),
+        (pd.DataFrame({"doc_id": ["x", None], "text": ["a", "b"]}), "empty values"),
+        (pd.DataFrame({"doc_id": ["x", "x"], "text": ["a", "b"]}), "duplicate ids"),
+    ],
+)
+def test_read_input_rejects_an_unusable_id_column(tmp_path: Path, frame: pd.DataFrame, message: str) -> None:
+    inp = _write_input(frame, tmp_path, id_column="doc_id")
+    with pytest.raises(InvalidInputError, match=message):
+        read_input(inp)
+
+
+def test_read_input_keeps_csv_ids_as_written(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("doc,text\n001,a\n1,b\n", encoding="utf-8")
+    resolved = read_input(AnonymizerInput(source=str(path), id_column="doc"))
+    assert resolved.dataframe[RECORD_ID_COLUMN].tolist() == ["001", "1"]
+    assert resolved.dataframe["doc"].tolist() == ["001", "1"]
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_read_input_refuses_blank_ids(tmp_path: Path, blank: str) -> None:
+    inp = _write_input(pd.DataFrame({"doc": [blank, "x"], "text": ["a", "b"]}), tmp_path, ".parquet", id_column="doc")
+    with pytest.raises(InvalidInputError, match="empty values"):
+        read_input(inp)
+
+
+def test_read_input_refuses_a_whitespace_csv_id(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text('doc,text\n"  ",a\nx,b\n', encoding="utf-8")
+    with pytest.raises(InvalidInputError, match="empty values"):
+        read_input(AnonymizerInput(source=str(path), id_column="doc"))
+
+
+def test_read_input_keeps_csv_ids_that_pandas_reads_as_missing(tmp_path: Path) -> None:
+    """Only the id column is read as written; other columns keep pandas' missing-value reading."""
+    path = tmp_path / "data.csv"
+    path.write_text('doc,text,note\nNA,a,NA\nnull,b,null\nN/A,c,x\nNaN,d,x\n"None",e,x\n', encoding="utf-8")
+    resolved = read_input(AnonymizerInput(source=str(path), id_column="doc"))
+    assert resolved.dataframe[RECORD_ID_COLUMN].tolist() == ["NA", "null", "N/A", "NaN", "None"]
+    assert resolved.dataframe["doc"].tolist() == ["NA", "null", "N/A", "NaN", "None"]
+    assert resolved.dataframe["note"].isna().tolist() == [True, True, False, False, False]
+
+
+@pytest.mark.parametrize("cell", ["", '""'])
+def test_read_input_refuses_an_empty_csv_id(tmp_path: Path, cell: str) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(f"doc,text\n{cell},a\nx,b\n", encoding="utf-8")
+    with pytest.raises(InvalidInputError, match="empty values"):
+        read_input(AnonymizerInput(source=str(path), id_column="doc"))
+
+
+def test_read_input_keeps_parquet_ids_that_csv_would_read_as_missing(tmp_path: Path) -> None:
+    inp = _write_input(pd.DataFrame({"doc": ["NA", "null"], "text": ["a", "b"]}), tmp_path, ".parquet", id_column="doc")
+    assert read_input(inp).dataframe[RECORD_ID_COLUMN].tolist() == ["NA", "null"]
+
+
+def test_read_input_without_an_id_column_keeps_pandas_missing_values(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("doc,text\nNA,a\n001,b\n", encoding="utf-8")
+    resolved = read_input(AnonymizerInput(source=str(path)))
+    assert RECORD_ID_COLUMN not in resolved.dataframe.columns
+    assert resolved.dataframe["doc"].isna().tolist() == [True, False]
+
+
+@pytest.mark.parametrize(("column", "row"), [("case_id", 1), ("text", 2)])
+def test_a_csv_with_a_nul_byte_is_refused_without_its_value(tmp_path: Path, column: str, row: int) -> None:
+    cells = {"case_id": ["customer", "other"], "text": ["Ticket one.", "Ticket two."]}
+    cells[column][row - 1] = cells[column][row - 1][:3] + "\x00private-value-77"
+    path = tmp_path / "nul.csv"
+    pd.DataFrame(cells).to_csv(path, index=False)
+    with pytest.raises(InvalidInputError) as raised:
+        read_input(AnonymizerInput(source=str(path), text_column="text", id_column="case_id"))
+    message = str(raised.value)
+    assert f"column {column!r}, row {row}" in message
+    assert "private-value-77" not in message
+
+
+def test_a_csv_without_a_nul_byte_reads_as_before(tmp_path: Path) -> None:
+    path = tmp_path / "clean.csv"
+    pd.DataFrame({"case_id": ["001", "NA"], "text": ["a\x01b", "c"]}).to_csv(path, index=False)
+    result = read_input(AnonymizerInput(source=str(path), text_column="text", id_column="case_id"))
+    assert result.dataframe[COL_TEXT].tolist() == ["a\x01b", "c"]
+    assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["001", "NA"]
+
+
+def test_a_text_column_named_like_an_internal_column_is_renamed(tmp_path: Path) -> None:
+    inp = _write_input(
+        pd.DataFrame({"_replacement_application": ["hello"]}), tmp_path, text_column="_replacement_application"
+    )
+    result = read_input(inp)
+    assert result.resolved_text_column == "_replacement_application__input"
+    assert result.dataframe[COL_TEXT].tolist() == ["hello"]

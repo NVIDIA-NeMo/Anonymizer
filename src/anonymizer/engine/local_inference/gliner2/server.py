@@ -42,10 +42,10 @@ try:
         TOKEN_ENV,
         ChatChoice,
         ChatMessage,
-        DetectedEntity,
         DetectionContent,
         DetectionRequest,
         DetectionResponse,
+        GlinerEntity,
         ModelCard,
         ModelList,
     )
@@ -66,10 +66,10 @@ except ImportError:  # Direct execution inside the isolated server environment.
         TOKEN_ENV,
         ChatChoice,
         ChatMessage,
-        DetectedEntity,
         DetectionContent,
         DetectionRequest,
         DetectionResponse,
+        GlinerEntity,
         ModelCard,
         ModelList,
     )
@@ -105,7 +105,7 @@ class DetectJob:
 
     text: str
     params: DetectParams
-    future: asyncio.Future[list[DetectedEntity]]
+    future: asyncio.Future[list[GlinerEntity]]
 
 
 class BatchDetector:
@@ -129,9 +129,9 @@ class BatchDetector:
         self._executor.shutdown(wait=True)
         self._worker_task = None
 
-    async def detect(self, text: str, params: DetectParams) -> list[DetectedEntity]:
+    async def detect(self, text: str, params: DetectParams) -> list[GlinerEntity]:
         loop = asyncio.get_running_loop()
-        future: asyncio.Future[list[DetectedEntity]] = loop.create_future()
+        future: asyncio.Future[list[GlinerEntity]] = loop.create_future()
         await self._queue.put(DetectJob(text=text, params=params, future=future))
         return await future
 

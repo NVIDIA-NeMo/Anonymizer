@@ -37,6 +37,16 @@ Use `Field()` only when you need constraints (`ge`, `le`), descriptions, or `def
 
 ---
 
+## Enums
+
+String enums subclass the standard library's `StrEnum`, so `str()` and f-strings give the member's value. Use
+`auto()` when the value is the member's name in lowercase, and write the value out otherwise.
+
+A member that carries extra fields defines `__new__` on its own class, as `FailureStep` and `TagNotation` do. There is
+no shared enum base class: the `__new__` is a few lines, and repeating it keeps each enum readable on its own.
+
+---
+
 ## Error Handling
 
 Wrap exceptions from NDD and other third-party calls at module boundaries into canonical types from `interface/errors.py`. Callers should never see raw NDD exceptions.
@@ -159,6 +169,18 @@ def process_file(filename: str) -> None:
     from pathlib import Path
     path = Path(filename)
 ```
+
+### Optional engine dependencies
+
+A dependency that only some users need (today `gliner2`, in the `notebooks` extra, which brings `torch` with it) follows one pattern,
+the one `engine/local_inference/gliner2/backend.py` uses:
+
+- List it in a `[project.optional-dependencies]` extra in `pyproject.toml`, never in `dependencies`.
+- Import it inside the function that needs it. This is the exception to module-level imports: `import anonymizer` and
+  every module that does not use the dependency must work without it installed.
+- Add the module to a `[[tool.ty.overrides]]` entry with `allowed-unresolved-imports`, instead of inline ignores,
+  which fail when the extra is installed.
+- Keep a code path that does not need it as the default, and test that path without the extra.
 
 ---
 

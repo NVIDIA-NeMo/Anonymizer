@@ -14,12 +14,12 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_JUDGE,
     COL_TYPE_FIDELITY_VALID,
 )
+from anonymizer.engine.evaluation.replace.replace_judge import replacement_pairs
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import (
     TypeFidelityJudgeWorkflow,
     TypeFidelityJudgmentSchema,
     _judge_prompt,
     _label_examples_for_judge,
-    _replacements_for_judge,
 )
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeColumnConfig, JudgeKind
 
@@ -75,7 +75,7 @@ def test_replacements_for_judge_flattens_dict_form() -> None:
             {"original": "Acme", "label": "company_name", "synthetic": "NovaCorp"},
         ]
     }
-    assert _replacements_for_judge(raw) == [
+    assert replacement_pairs(raw) == [
         {"original": "Alice", "label": "first_name", "synthetic": "Maya"},
         {"original": "Acme", "label": "company_name", "synthetic": "NovaCorp"},
     ]
@@ -83,14 +83,14 @@ def test_replacements_for_judge_flattens_dict_form() -> None:
 
 def test_replacements_for_judge_accepts_json_string() -> None:
     payload = '{"replacements":[{"original":"Alice","label":"first_name","synthetic":"Maya"}]}'
-    assert _replacements_for_judge(payload) == [{"original": "Alice", "label": "first_name", "synthetic": "Maya"}]
+    assert replacement_pairs(payload) == [{"original": "Alice", "label": "first_name", "synthetic": "Maya"}]
 
 
 def test_replacements_for_judge_returns_empty_for_malformed() -> None:
-    assert _replacements_for_judge(None) == []
-    assert _replacements_for_judge("not json") == []
-    assert _replacements_for_judge(42) == []
-    assert _replacements_for_judge({"replacements": "oops"}) == []
+    assert replacement_pairs(None) == []
+    assert replacement_pairs("not json") == []
+    assert replacement_pairs(42) == []
+    assert replacement_pairs({"replacements": "oops"}) == []
 
 
 def test_label_examples_for_judge_only_includes_labels_in_replacements() -> None:
@@ -268,6 +268,8 @@ def test_evaluate_invokes_adapter_with_correct_alias_and_schema(
             class _Result:
                 dataframe = out
                 failed_records: list = []
+                source_positions = tuple(range(len(dataframe)))
+                observed_requests = None
 
             return _Result()
 
@@ -313,6 +315,8 @@ def test_evaluate_preserves_row_order_when_mixing_empty_and_populated_maps(
             class _Result:
                 dataframe = out
                 failed_records: list = []
+                source_positions = tuple(range(len(dataframe)))
+                observed_requests = None
 
             return _Result()
 
@@ -337,6 +341,8 @@ def test_evaluate_marks_unavailable_for_malformed_payload(
             class _Result:
                 dataframe = out
                 failed_records: list = []
+                source_positions = tuple(range(len(dataframe)))
+                observed_requests = None
 
             return _Result()
 
