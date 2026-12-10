@@ -783,7 +783,7 @@ def test_substitute_filter_does_not_fill_from_another_label(
     filtered = _filter_replacement_map_to_input_entities(
         raw_map={"replacements": replacements},
         parsed_entities=EntitiesByValueSchema.from_raw(_TWO_LABEL_ENTITIES),
-        reconcile_unicode_whitespace=True,
+        retry_unfilled=True,
     )
     assert filtered == {"replacements": expected}
 
@@ -817,7 +817,7 @@ def test_unicode_whitespace_reconcile_log_omits_record_id(
             input_df, model_configs=stub_model_configs, selected_models=stub_replace_model_selection
         )
 
-    assert "Replacement map reconciled Unicode whitespace" in caplog.text
+    assert "Replacement map matched folded originals" in caplog.text
     assert "reconciled=1" in caplog.text
     assert "john-doe-medical-123" not in caplog.text
     _assert_no_pii_in_logs(caplog, extra_secrets=("Alice", "Carol Jones"))
@@ -865,6 +865,6 @@ def test_map_log_lines_omit_model_written_labels(
 
     assert len(calls) == 2
     assert result.failed_records == []
-    assert "Replacement map reconciled Unicode whitespace" in caplog.text
+    assert "Replacement map matched folded originals" in caplog.text
     assert "Substitution maps incomplete" in caplog.text
     assert label not in caplog.text.lower()
