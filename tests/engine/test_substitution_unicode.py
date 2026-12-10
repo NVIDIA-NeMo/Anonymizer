@@ -243,10 +243,12 @@ def test_rewrite_map_generation_matches_under_the_value_fold(
     ("requested", "echoed"),
     [
         pytest.param("Acme\nCorp", "Acme Corp", id="line-break"),
+        pytest.param("Acme\tCorp", "Acme Corp", id="tab"),
         pytest.param("Acme\r\nCorp", "Acme Corp", id="crlf"),
         pytest.param("Acme   Corp", "Acme Corp", id="run-of-spaces"),
         pytest.param("Acme Corp", " Acme Corp\n", id="edge-whitespace-returned"),
         pytest.param(" Acme Corp", "Acme Corp", id="edge-whitespace-requested"),
+        pytest.param("Acme Corp", "acme corp", id="case"),
         pytest.param("Acme Corp", "Acme Corp", id="no-break-space-control"),
     ],
 )
