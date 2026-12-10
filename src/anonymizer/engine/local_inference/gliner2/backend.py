@@ -503,7 +503,7 @@ def _synthetic_text(processor: _TokenizingProcessor, text_tokens: int) -> str:
 
 # --- Bounded windows and batches -----------------------------------------------------------------------------------
 
-_WINDOW_TOKENS = 512
+_WINDOW_TOKENS = 1024
 """Most text tokens in one model window; a word window over it is split into overlapping parts."""
 _WINDOW_OVERLAP_TOKENS = 128
 """Text tokens consecutive parts of a split window share."""
