@@ -419,7 +419,7 @@ def _fold_frame(
 
 
 # Labels that follow the name rule in ``_identifying``: a single word under them is often a common word or another
-# person's first name, so only a multi-word or digit-bearing value is in the call-wide set.
+# person's first name, so only a multi-word value or one with an ID token (``_has_id_token``) is in the call-wide set.
 _NAME_LABELS = frozenset({"first_name", "last_name", "user_name"})
 
 # The shortest identifier, in folded characters, that the call-wide set refuses.
@@ -451,11 +451,19 @@ def _long_enough_to_refuse(value: str) -> bool:
     return len(normalized(value).strip()) >= _MIN_REFUSED_IDENTIFIER_LENGTH
 
 
-def _full_form(value: str) -> bool:
-    """A full form, not a fragment: "Erin Quill" (two words) and "W3916020" (digits, long enough) are; "Carol", "jdoe"
-    and "Dr." are not."""
-    has_digit = any(c.isdecimal() for c in normalized(value))
-    return word_runs(value) >= 2 or (has_digit and _long_enough_to_refuse(value))
+def _has_id_token(value: str) -> bool:
+    """Whether some whitespace-separated token of ``value``'s ``normalized`` form has a digit and at least
+    ``_MIN_REFUSED_IDENTIFIER_LENGTH`` characters: "W3916020", "jdoe_42" and "555 0199" do; "Room 12" and
+    "type 2 diabetes" do not."""
+    return any(
+        len(token) >= _MIN_REFUSED_IDENTIFIER_LENGTH and any(c.isdecimal() for c in token)
+        for token in normalized(value).split()
+    )
+
+
+def _name_like(label: str) -> bool:
+    """Whether a label outside the table names a name: its ``label_key`` ends in "name" (``pet_name``, ``full_name``)."""
+    return label_key(label).endswith("name")
 
 
 def _identifying(value: str, label: str) -> bool:
@@ -466,8 +474,10 @@ def _identifying(value: str, label: str) -> bool:
             return False
         case _LabelKind.IDENTIFIER:
             return _long_enough_to_refuse(value)
-        case _LabelKind.NAME | _LabelKind.UNKNOWN:
-            return _full_form(value)
+        case _LabelKind.NAME:
+            return word_runs(value) >= 2 or _has_id_token(value)
+        case _LabelKind.UNKNOWN:
+            return _has_id_token(value) or (_name_like(label) and word_runs(value) >= 2)
         case kind:
             assert_never(kind)
 

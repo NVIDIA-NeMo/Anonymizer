@@ -117,7 +117,7 @@ def test_another_records_title_is_kept(tmp_path: Path, monkeypatch: pytest.Monke
         ("Dr.", "title", False),
         ("マイケル", "first_name", False),
         ("マイケル・ジョーダン", "first_name", True),
-        ("type 2 diabetes", "medical_condition", True),
+        ("type 2 diabetes", "medical_condition", False),
         ("****", "password", True),
         ("Sofia Hernandez", "full_name", True),
         ("New York City", "city", False),
@@ -125,6 +125,31 @@ def test_another_records_title_is_kept(tmp_path: Path, monkeypatch: pytest.Monke
     ],
 )
 def test_the_scope_rule(value: str, label: str, expected: bool) -> None:
+    assert _identifying(value, label) is expected
+
+
+@pytest.mark.parametrize(
+    ("value", "label", "expected"),
+    [
+        # A custom label: a token of four or more characters with a digit, or two words under a label ending in name.
+        ("W3916020", "case_id", True),
+        ("jdoe_42", "case_id", True),
+        ("555 0199", "case_id", True),
+        ("type 2 diabetes", "case_id", False),
+        ("24 years old", "case_id", False),
+        ("Room 12", "case_id", False),
+        ("Rex Barker", "pet_name", True),
+        ("Rex", "pet_name", False),
+        ("type 2 diabetes", "diagnosis", False),
+        # A name label: two words, or a token of four or more characters with a digit.
+        ("jdoe_42", "user_name", True),
+        ("Anna", "first_name", False),
+        ("Anna Maria", "first_name", True),
+        ("Quill 2024", "last_name", True),
+        ("Room 12", "first_name", True),  # two words; the name rule keeps its two-word clause
+    ],
+)
+def test_the_custom_and_name_label_rule(value: str, label: str, expected: bool) -> None:
     assert _identifying(value, label) is expected
 
 

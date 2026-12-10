@@ -78,11 +78,12 @@ class Substitute(ReplaceMethodBase):
             " a fresh Session; in Python, pass the same stable Session to run or preview to share it across calls. A"
             " substitute equal to a real value of the record is replaced by [SUBSTITUTE_<LABEL>_<n>], and so is one"
             " that holds, as a whole word, a value detected in another record of the call that is a name of two or"
-            " more words, an email, phone number, ID, address or other direct identifier, or any value of two or more"
-            " words under a label outside the built-in list; in 'session', so is a substitute another value"
-            " already uses. A mention can still get a different substitute where the"
-            " shared one would clash with another value, or another value's substitute, in the same record; in"
-            " 'record' this happens only to case or whitespace variants."
+            " more words, an email, phone number, ID, address or other direct identifier, a value under a name label"
+            " or a label outside the built-in list that has a space-separated part of four or more characters"
+            " holding a digit, or a value of two or more words under a label outside the built-in list whose name"
+            " ends in 'name'; in 'session', so is a substitute another value already uses. A mention can still get a"
+            " different substitute where the shared one would clash with another value, or another value's"
+            " substitute, in the same record; in 'record' this happens only to case or whitespace variants."
         ),
     )
 
