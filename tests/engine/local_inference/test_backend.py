@@ -1038,3 +1038,32 @@ def test_build_budget_follows_the_device_and_the_limit(fake_cuda: _FakeCuda, mon
     assert isinstance(cuda, backend.CudaBudget)
     assert cuda.cap == 2 << 30 and cuda.baseline_reserved == fake_cuda.reserved
     assert cuda.cost.per_token_squared == pytest.approx(300 * 1.25, rel=1e-3)
+
+
+def test_host_available_memory_survives_a_cgroup_file_that_is_not_utf8(tmp_path: Path) -> None:
+    root = _cgroup_root(tmp_path, None, {"memory.max": "900\n", "memory.current": "100\n"})
+    (root / "proc/self/cgroup").write_bytes(b"0::/\xff\xfe\n")
+    assert backend._host_available_memory(root) == 800
+
+
+def test_a_long_run_of_combining_marks_is_cut_at_the_limit_with_bounded_probing() -> None:
+    word, limit = "a" + "́" * 5_000, 10
+    probed = [0]
+
+    def probe(part: str) -> int:
+        probed[0] += len(part)
+        return len(part)
+
+    pieces = backend._cut_word(word, backend._Unit(0, len(word), len(word)), limit, probe)
+    assert pieces[0].start == 0 and pieces[-1].end == len(word)
+    assert all(piece.end - piece.start <= limit for piece in pieces)
+    assert len(pieces) <= len(word) // limit + 1
+    assert probed[0] <= 12 * len(word)
+
+
+@pytest.mark.parametrize("marks", [1, 5, 31])
+def test_clusters_within_the_back_off_are_never_split(marks: int) -> None:
+    word = ("a" + "́" * marks) * 40
+    pieces = backend._cut_word(word, backend._Unit(0, len(word), len(word)), 40, len)
+    for piece in pieces[1:]:
+        assert not unicodedata.category(word[piece.start]).startswith("M")
