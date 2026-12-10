@@ -550,7 +550,8 @@ def _cut_word(text: str, unit: _Unit, limit: int, count_text: Callable[[str], in
     """Cut a word over ``limit`` tokens by characters into the longest pieces of at most ``limit`` tokens.
 
     Each piece gallops from its start (``limit``, then twice as many characters, ...) before bisecting, so the text
-    probed is proportional to the piece, not to the rest of the word. Cuts never split a grapheme cluster.
+    probed is proportional to the piece, not to the rest of the word. Cuts avoid separating a combining mark from its
+    base or splitting at a zero-width joiner, within 32 code points.
     """
 
     def fits(end: int) -> bool:
