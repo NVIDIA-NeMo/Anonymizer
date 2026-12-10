@@ -407,7 +407,7 @@ def _own_cgroups(root: Path) -> list[Path]:
         for line in (root / "proc/self/cgroup").read_text().splitlines():
             if line.startswith("0::/") and line.strip() != "0::/":
                 groups.append(base / line.strip()[4:])
-    except OSError:
+    except (OSError, ValueError):  # ValueError covers a file that is not UTF-8.
         pass
     return [*groups, base]
 
@@ -579,13 +579,27 @@ def _cut_word(text: str, unit: _Unit, limit: int, count_text: Callable[[str], in
     return pieces
 
 
+_GRAPHEME_BACKOFF = 32
+
+
 def _grapheme_boundary(text: str, start: int, cut: int, end: int) -> int:
-    """Move a cut back while it would separate a combining mark or a zero-width joiner from its base."""
-    while start + 1 < cut < end and (
-        unicodedata.category(text[cut]).startswith("M") or "\u200d" in (text[cut], text[cut - 1])
-    ):
-        cut -= 1
-    return cut
+    """Move a cut back while it would separate a combining mark or a zero-width joiner from its base.
+
+    The back-off stops after ``_GRAPHEME_BACKOFF`` code points or at the piece start; then (a long run of marks with
+    no base) the original cut stands, so such a run is not cut into one-character pieces.
+    """
+
+    def inside(position: int) -> bool:
+        return unicodedata.category(text[position]).startswith("M") or "\u200d" in (text[position], text[position - 1])
+
+    if not start < cut < end:
+        return cut
+    moved = cut
+    while inside(moved):
+        moved -= 1
+        if moved <= start or cut - moved > _GRAPHEME_BACKOFF:
+            return cut  # No boundary close enough: keep the piece full rather than cut it short.
+    return moved
 
 
 def _split_window(
