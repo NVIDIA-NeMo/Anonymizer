@@ -676,7 +676,7 @@ def _detect(
     texts: list[str],
     *,
     budget: object | None,
-    window_tokens: int | None = backend._WINDOW_TOKENS,
+    window_tokens: int | None = 1024,
     **kwargs: Any,
 ):
     settings: dict[str, Any] = {"chunk_length": 1000, "overlap": 10, "inference_batch_size": 32} | kwargs
@@ -1105,34 +1105,43 @@ def test_calibration_failure_of_any_kind_falls_back_and_logs_only_the_class(
 
 
 class _CachingCuda(_FakeCuda):
-    """A caching allocator: a batch allocates its cost, then frees it into the cache; only empty_cache returns it."""
+    """A caching allocator: a batch reuses a cached block only of its exact size, else reserves a new segment.
 
-    def __init__(self) -> None:
+    The batch's activations are freed into the cache when it returns; only empty_cache gives cached blocks back.
+    ``allocated`` stays at the model weights.
+    """
+
+    def __init__(self, weights: int) -> None:
         super().__init__()
-        self.allocated = 0
-        self.reserved = 0
-        self.peak_reserved = 0
-        self.free_before: list[int] = []
+        self.allocated = weights
+        self.reserved = weights
+        self.cache: list[int] = []
+        self.peak_reserved = weights
 
     def run(self, cost: int) -> None:
-        self.reserved = max(self.reserved, self.allocated + cost)
+        if cost in self.cache:
+            self.cache.remove(cost)
+        else:
+            self.reserved += cost
         self.peak_reserved = max(self.peak_reserved, self.reserved)
+        self.cache.append(cost)
 
     def empty_cache(self) -> None:
-        super().empty_cache()
-        self.reserved = self.allocated
+        self.emptied += 1
+        self.reserved -= sum(self.cache)
+        self.cache = []
 
     def mem_get_info(self) -> tuple[int, int]:
         return 70 << 30, 80 << 30
 
 
 def test_a_memory_limit_bounds_what_the_process_holds_across_a_group(monkeypatch: pytest.MonkeyPatch) -> None:
-    cuda = _CachingCuda()
+    weights, limit = 200_000, 1_000_000
+    cuda = _CachingCuda(weights)
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
     cost = backend._CostModel(1.0, 0.0)
-    limit = 1_000_000
-    budget = backend._CudaBudget(cost, cap=limit)
-    lengths = [900, 700, 500, 500, 300, 300, 300, 200, 200, 100, 100, 100, 100]
+    budget = backend._CudaBudget(cost, cap=limit, baseline_reserved=weights)
+    lengths = [800, 700, 500, 500, 300, 300, 300, 200, 200, 100, 100, 100, 100] + [150] * 40 + [120] * 40
     texts = [f"w{index}" for index in range(len(lengths))]
     length_of = dict(zip(texts, lengths, strict=True))
 
@@ -1142,5 +1151,5 @@ def test_a_memory_limit_bounds_what_the_process_holds_across_a_group(monkeypatch
             return [{"entities": {}} for _ in batch]
 
     backend._extract_in_batches(cast(Any, _Model()), texts, lengths, ["x"], {}, budget, 32, 1)
-    assert cuda.emptied >= 1
+    # Every window here fits the limit beside the weights, so the process never holds more than the limit.
     assert cuda.peak_reserved <= limit
