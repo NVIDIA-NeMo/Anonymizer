@@ -540,7 +540,7 @@ def _serving_with_a_real_budget(model: object) -> Generator[TestClient]:
         yield client
 
 
-_BOUNDED_TEXT = "t400 t400 Alice b c Alice"
+_BOUNDED_TEXT = "t600 t600 Alice b c Alice"
 
 
 def _detect_body(text: str) -> dict[str, object]:
@@ -561,7 +561,7 @@ def test_server_with_a_real_budget_splits_a_long_window_and_keeps_document_offse
     starts = [index for index in range(len(_BOUNDED_TEXT)) if _BOUNDED_TEXT.startswith("Alice", index)]
     assert [(e["start"], e["end"], e["text"]) for e in entities] == [(s, s + 5, "Alice") for s in starts]
     sent = [text for call in model.calls for text in call]
-    assert "t400 t400 Alice" not in sent  # The 800-token window went to the model in parts.
+    assert "t600 t600 Alice" not in sent  # The 1,201-token window went to the model in parts.
     assert "b c Alice" in sent
 
 

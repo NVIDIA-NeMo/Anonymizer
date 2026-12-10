@@ -668,7 +668,14 @@ class _FakeBudget:
         self.groups += 1
 
 
-def _detect(model: object, texts: list[str], *, budget: object | None, window_tokens: int | None = 512, **kwargs: Any):
+def _detect(
+    model: object,
+    texts: list[str],
+    *,
+    budget: object | None,
+    window_tokens: int | None = backend._WINDOW_TOKENS,
+    **kwargs: Any,
+):
     settings: dict[str, Any] = {"chunk_length": 1000, "overlap": 10, "inference_batch_size": 32} | kwargs
     return detect_entities_for_texts(
         cast(Any, model),

@@ -900,11 +900,11 @@ detection failures answer 500 naming only the error class; invalid input still a
 - Changed in: #501.
 
 **The local GLiNER2 server keeps each batch within the device's free memory.** It groups text windows by length in model
-tokens so each batch fits the memory free when it starts, and splits a window of more than 512 model tokens of text into
-overlapping parts. Text with many model tokens per word (long URLs, identifiers, encoded data) is much less likely to
-run out of memory. `batch_size` is now an upper bound. Prose windows stay under the limit and give the same entities,
+tokens so each batch fits the memory free when it starts, and splits a window of more than 1024 model tokens of text
+into overlapping parts. Text with many model tokens per word (long URLs, identifiers, encoded data) is much less likely
+to run out of memory. `batch_size` is now an upper bound. Prose windows stay under the limit and give the same entities,
 with scores equal to within rounding. Entities in split windows can differ: on synthetic machine text (hashes,
-identifiers, long URLs, with names and emails mixed in) about the same names and every email were found, but about 60%
+identifiers, long URLs, with names and emails mixed in) about the same names and every email were found, but about 25%
 more low-confidence entities came back on the machine strings themselves, some under different labels, and scores
 changed by up to 0.6. `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` caps the memory the server plans for.
 - What to do: nothing; on a shared device, set the variable to leave room for other processes.
