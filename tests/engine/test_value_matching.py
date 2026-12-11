@@ -21,12 +21,14 @@ from anonymizer.engine.replace.route import _verify_no_original
 from anonymizer.engine.schemas import EntitySchema
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import (
+    FoldedValues,
     Leftover,
     Matcher,
     MatchMode,
     count_values,
     entity_spans,
     format_cause,
+    word_runs,
 )
 from anonymizer.engine.value_matching import (
     normalized as _normalized,
@@ -825,3 +827,92 @@ def test_leftover_key_type_has_a_public_name_and_is_documented() -> None:
         text = (docs / page).read_text(encoding="utf-8")
         listing = text[text.index("`result.leftovers(row)` returns") :][:1200]
         assert all(f"`{name}`" in listing for name in fields), page
+
+
+@pytest.mark.parametrize(
+    ("value", "runs"),
+    [
+        ("Patel", 1),
+        ("Ruiz-Castillo", 2),
+        ("O'Brien", 2),
+        ("J. Smith", 2),
+        ("jdoe_42", 2),
+        ("  Erin \n Quill ", 2),
+        ("José-María", 2),
+        ("山田太郎", 2),
+        ("太郎", 1),
+        ("健太郎", 2),
+        ("マイケル", 1),
+        ("マイケル・ジョーダン", 2),
+        ("สมชาย ใจดี", 2),
+        ("carol@example.com", 3),
+        ("", 0),
+    ],
+)
+def test_word_runs_counts_the_folded_words(value: str, runs: int) -> None:
+    assert word_runs(value) == runs
+
+
+_SET_VALUES = [
+    "Erin Quill",
+    "carol@example.com",
+    "O'Brien",
+    "W3916020",
+    "山田太郎",
+    "ID",
+    "José Ruiz",
+    "****",
+    "---",
+    "Mira\U0001d16d\u093a\u1b44 Smith",  # normalizing twice reorders its marks
+]
+_SET_TEXTS = [
+    "Zed Erin Quill",
+    "zed erin  quill.",
+    "ErinQuill",
+    "Erin Quills",
+    "mail CAROL@Example.com now",
+    "carol@example.community",
+    "o'brien",
+    "OBrien",
+    "w3916020x",
+    "order W3916020",
+    "山田太郎さん",
+    "my ID",
+    "my id",
+    "Jose ruiz",
+    "Erin​Quill",
+    "Erin­Quill",
+    "Zed Mira\U0001d16d\u093a\u1b44 Smith called",
+    "",
+]
+
+
+@pytest.mark.parametrize("text", _SET_TEXTS)
+def test_folded_values_agree_with_the_folded_matcher(text: str) -> None:
+    folded = value_matching.matcher(MatchMode.FOLDED)
+    expected = any(found.source for found in folded.match(_SET_VALUES, text, "").values())
+    assert FoldedValues(_SET_VALUES).holds(text) is expected
+    for value in _SET_VALUES:
+        found = folded.match([value], text, "").get(folded.key(value))
+        single = found is not None and bool(found.source)
+        assert FoldedValues([value]).holds(text) is single
+
+
+def test_folded_values_agree_with_the_folded_matcher_on_random_mark_orders() -> None:
+    # Random values over marks of ``_ALPHABET``, a virama, a zero-width space and a soft hyphen; fixed seed.
+    alphabet = [
+        *"aBé -_\u0301\U0001d165\U0001d16d\U0001d16e\U0001d160\u302e\u1715\ua953\U00016ff0\u093a\ufe0f\u1b44\u200b\u00ad"
+    ]
+    folded, rng = value_matching.matcher(MatchMode.FOLDED), random.Random(7)
+    for _ in range(500):
+        value = "Mi" + "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 6))) + rng.choice(["", " Smith"])
+        if not folded.judges(value):
+            continue
+        for text in (f"Zed {value} called.", value, f"x{value}y"):
+            found = folded.match([value], text, "").get(folded.key(value))
+            assert FoldedValues([value]).holds(text) is (found is not None and bool(found.source)), (value, text)
+
+
+def test_folded_values_holds_nothing_when_empty() -> None:
+    assert not FoldedValues([]).holds("anything")
+    assert not FoldedValues(["", " "])

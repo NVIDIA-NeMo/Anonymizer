@@ -10,9 +10,10 @@ import sys
 from collections import Counter
 from collections.abc import Container, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum, auto
 from functools import cache
 from math import inf
-from typing import Literal
+from typing import Literal, assert_never
 
 import pandas as pd
 from data_designer.config.column_configs import LLMStructuredColumnConfig
@@ -30,6 +31,8 @@ from anonymizer.engine.constants import (
     COL_REPLACEMENT_MAP,
     COL_REPLACEMENT_MAP_SOURCE,
     COL_REPLACEMENT_RETRY_CONTEXT,
+    COL_TEXT,
+    DEFAULT_ENTITY_LABEL_CATEGORY,
     ENTITY_LABEL_EXAMPLES,
     RECORD_ID_COLUMN,
     _jinja,
@@ -44,6 +47,8 @@ from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholder
 from anonymizer.engine.protection_policy import FailureStep
 from anonymizer.engine.row_partitioning import ROW_ORDER_COL, merge_and_reorder, split_rows
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntityReplacementMapSchema
+from anonymizer.engine.value_matching import FoldedValues, normalized, word_runs
+from anonymizer.folds import label_key
 from anonymizer.measurement import record_stage, stage_timer
 
 logger = logging.getLogger("anonymizer.replace.llm_workflow")
@@ -130,6 +135,7 @@ class LlmReplaceWorkflow:
         if RECORD_ID_COLUMN not in source and not source.empty:
             raise AnonymizerWorkflowError(f"The Substitute map step's input has no {RECORD_ID_COLUMN} column")
         expected = [EntitiesByValueSchema.from_raw(raw) for raw in source[entities_column]]
+        identifiers = _call_identifiers(source, expected)
         missing = [entity_pairs(entities) for entities in expected]
         accepted: list[dict[str, list[dict[str, str]]]] = [{"replacements": []} for _ in expected]
         pending = _pending(missing, preview_num_records)
@@ -242,7 +248,7 @@ class LlmReplaceWorkflow:
         output[COL_REPLACEMENT_MAP] = pd.Series([accepted[position] for position in kept], dtype=object)
         output[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
         output[COL_REPLACEMENT_MAP], decisions, placeholder_counts = _fold_frame(
-            output, entities_column, consistency, view
+            output, entities_column, consistency, view, identifiers
         )
         return LlmReplaceResult(
             dataframe=output,
@@ -314,6 +320,7 @@ class LlmReplaceWorkflow:
         # Input positions of the rows that came back, in output order: the rows the LLM dropped are absent.
         positions = tuple(sorted((*passthrough_rows[ROW_ORDER_COL], *output_df[ROW_ORDER_COL])))
         combined = merge_and_reorder(output_df, passthrough_rows)
+        # Rewrite's map: no call-wide identifier set (the fold refuses only the record's own values here).
         combined[COL_REPLACEMENT_MAP], _, _ = _fold_frame(combined, entities_column, consistency)
         return LlmReplaceResult(
             dataframe=combined.drop(columns=list(_INTERNAL_COLUMNS), errors="ignore"),
@@ -377,9 +384,11 @@ def _fold_frame(
     entities_column: str,
     consistency: Literal["record", "run"],
     view: SessionView | None = None,
+    identifiers: Sequence[str] = (),
 ) -> tuple[list[dict], tuple[tuple[Decision, ...], ...], dict[str, int]]:
     """``_fold_replacement_maps`` over ``frame``'s maps, recorded as the ``LlmReplaceWorkflow.fold`` stage: the maps,
-    each row's decisions under ``view`` and the placeholders minted, by cause."""
+    each row's decisions under ``view`` and the placeholders minted, by cause. ``identifiers`` is the call's
+    ``_call_identifiers``."""
     requested = [_requested_values(EntitiesByValueSchema.from_raw(v)) for v in frame[entities_column]]
     spans = None
     if view is not None and COL_FINAL_ENTITIES in frame.columns:
@@ -389,7 +398,14 @@ def _fold_frame(
     placeholder_counts: Counter[str] = Counter()
     with stage_timer("LlmReplaceWorkflow.fold", consistency=consistency, input_row_count=len(frame)) as fields:
         maps = _fold_replacement_maps(
-            frame[COL_REPLACEMENT_MAP].tolist(), consistency, requested, tally, view, decisions, spans
+            frame[COL_REPLACEMENT_MAP].tolist(),
+            consistency,
+            requested,
+            tally,
+            view,
+            decisions,
+            spans,
+            FoldedValues(identifiers),
         )
         fields["entry_count"] = sum(len(m.get("replacements", [])) for m in maps)
         fields["records_with_placeholder"] = tally.pop(("records_with_placeholder",), 0)
@@ -400,6 +416,110 @@ def _fold_frame(
                 placeholder_counts[step.removeprefix("placeholder_")] += n
         fields["fallback_counts"] = fallbacks
     return maps, tuple(decisions), dict(placeholder_counts)
+
+
+# Labels that follow the name rule in ``_identifying``: a single word under them is often a common word or another
+# person's first name, so only a multi-word value or one with an ID token (``_has_id_token``) is in the call-wide set.
+_NAME_LABELS = frozenset({"first_name", "last_name", "user_name"})
+
+# The shortest identifier, in folded characters, that the call-wide set refuses.
+_MIN_REFUSED_IDENTIFIER_LENGTH = 4
+
+
+class _LabelKind(StrEnum):
+    ATTRIBUTE = auto()  # a quasi-identifier of ``DEFAULT_ENTITY_LABEL_CATEGORY``
+    IDENTIFIER = auto()  # a direct identifier of the table other than a name label
+    NAME = auto()  # ``_NAME_LABELS``
+    UNKNOWN = auto()  # a label outside the table
+
+
+def _label_kind(label: str) -> _LabelKind:
+    key = label_key(label)
+    if key in _NAME_LABELS:
+        return _LabelKind.NAME
+    match DEFAULT_ENTITY_LABEL_CATEGORY.get(key):
+        case "quasi_identifier":
+            return _LabelKind.ATTRIBUTE
+        case "direct_identifier":
+            return _LabelKind.IDENTIFIER
+        case _:
+            return _LabelKind.UNKNOWN
+
+
+def _long_enough_to_refuse(value: str) -> bool:
+    """An identifier too short to refuse would block every substitute holding it as a word: a CVV "123" is not."""
+    return len(normalized(value).strip()) >= _MIN_REFUSED_IDENTIFIER_LENGTH
+
+
+def _has_id_token(value: str) -> bool:
+    """Whether some whitespace-separated token of ``value``'s ``normalized`` form has a digit and at least
+    ``_MIN_REFUSED_IDENTIFIER_LENGTH`` characters: "W3916020", "jdoe_42" and "555 0199" do; "Room 12" and
+    "type 2 diabetes" do not."""
+    return any(
+        len(token) >= _MIN_REFUSED_IDENTIFIER_LENGTH and any(c.isdecimal() for c in token)
+        for token in normalized(value).split()
+    )
+
+
+def _name_like(label: str) -> bool:
+    """Whether a label outside the table names a name: its ``label_key`` ends in "name" (``pet_name``, ``full_name``).
+
+    It also matches labels such as ``filename`` or ``hostname``; a two-word value under those is refused too.
+    """
+    return label_key(label).endswith("name")
+
+
+def _identifying(value: str, label: str) -> bool:
+    """Whether ``value`` detected under ``label`` in one record is refused as a substitute in every record of the
+    call (``_call_identifiers``)."""
+    match _label_kind(label):
+        case _LabelKind.ATTRIBUTE:
+            return False
+        case _LabelKind.IDENTIFIER:
+            return _long_enough_to_refuse(value)
+        case _LabelKind.NAME:
+            return word_runs(value) >= 2 or _has_id_token(value)
+        case _LabelKind.UNKNOWN:
+            return _has_id_token(value) or (_name_like(label) and word_runs(value) >= 2)
+        case kind:
+            assert_never(kind)
+
+
+def _call_identifiers(frame: pd.DataFrame, entities: Sequence[EntitiesByValueSchema]) -> tuple[str, ...]:
+    """The values no substitute of the call may hold (``FoldedValues``), in first-seen order: every record's detected
+    values that are ``_identifying`` (``entities``, one per row of ``frame``), and each composed full name, the source
+    text of a ``first_name`` mention followed by a ``last_name`` mention with only whitespace between
+    (``COL_FINAL_ENTITIES`` offsets in ``COL_TEXT``). Plain values, so the same set can go to
+    ``count_values(..., values=...)``."""
+    values: dict[str, None] = {}
+    for parsed in entities:
+        for entity in parsed.entities_by_value:
+            if entity.value and any(_identifying(entity.value, label) for label in entity.labels):
+                values.setdefault(entity.value)
+    if COL_TEXT in frame.columns and COL_FINAL_ENTITIES in frame.columns:
+        for text, raw in zip(frame[COL_TEXT], frame[COL_FINAL_ENTITIES]):
+            for name in _composed_names(str(text), raw):
+                values.setdefault(name)
+    return tuple(values)
+
+
+def _composed_names(text: str, raw: object) -> list[str]:
+    """``text`` from each ``first_name`` mention's start to the end of a ``last_name`` mention that follows it with
+    only whitespace between."""
+    entities = EntitiesSchema.from_raw(raw).entities
+    mentions = [e for e in entities if (span := e.span_in(text)) is not None and text[span.slice] == e.value]
+    lasts = {e.start_position: e for e in mentions if label_key(e.label) == "last_name"}
+    names = []
+    for first in mentions:
+        if label_key(first.label) != "first_name":
+            continue
+        start = first.end_position
+        while start < len(text) and text[start].isspace():
+            start += 1
+        last = lasts.get(start)
+        if start > first.end_position and last is not None:
+            names.append(text[first.start_position : last.end_position])
+    return names
 
 
 def _first_offsets(raw: object) -> dict[str, int]:
@@ -430,6 +550,7 @@ def _fold_replacement_maps(
     view: SessionView | None = None,
     decisions: list[tuple[Decision, ...]] | None = None,
     spans: list[dict[str, int]] | None = None,
+    identifiers: FoldedValues | None = None,
 ) -> list[dict]:
     """Give entries with the same (label, case- and whitespace-folded value) one substitute, re-cased to each original
     (a placeholder is never re-cased).
@@ -476,6 +597,11 @@ def _fold_replacement_maps(
     gets one tuple per map: a decision for each key first used in that map, holding the key's run-wide substitute, and
     one for each record-local substitute not marked before, under the fallback subject and keyed by that substitute, so
     later calls treat it as taken.
+
+    ``identifiers`` (``_call_identifiers``) are values of the call's records that no substitute may hold: a substitute,
+    as rendered, that holds one of them as a whole word, case and accents folded (``FoldedValues.holds``), collides in
+    both modes, and its fallback becomes a placeholder with cause ``protected`` when it holds one too. This keeps a
+    record from being given another record's full name or identifier.
     """
     run_wide: dict[tuple[str, str], tuple[str, str]] = {}
     taken: dict[str, set[tuple[str, str]]] = {}
@@ -494,6 +620,13 @@ def _fold_replacement_maps(
     # the label: the Session holds a fallback against every other slot.
     emitted_stable: dict[str, set[tuple[str, str]]] = {}
     emitted_local: dict[str, set[tuple[str, str]]] = {}
+
+    minted: set[str] = set()  # the placeholders this fold minted (``_collision_safe_synthetic``)
+
+    def foreign(synthetic: str) -> bool:
+        """Whether ``synthetic`` holds a value of the call's ``identifiers``. Only a placeholder this fold minted is
+        exempt: a placeholder-shaped proposal or held value is checked like any other."""
+        return identifiers is not None and synthetic not in minted and identifiers.holds(synthetic)
 
     def collides_in_view(value: str, key: tuple[str, str], *, fixes: bool) -> bool:
         """Whether the run-wide view holds ``value`` for another slot, or holds it as an original that ``key`` does
@@ -550,7 +683,7 @@ def _fold_replacement_maps(
             first = key not in record
             source = record.setdefault(key, held(key, reference.get(key, own)))
             synthetic = render(source, entry)
-            if collides(_fold(synthetic), key, shared=True):
+            if collides(_fold(synthetic), key, shared=True) or foreign(synthetic):
                 step = "own" if entry["synthetic"] != synthetic else None
                 source = own
                 synthetic = entry["synthetic"]
@@ -562,10 +695,11 @@ def _fold_replacement_maps(
                 value = _fold(synthetic)
                 # The fallback becomes the key's run-wide substitute only when the key has none yet.
                 fixes = first and key not in run_wide
-                if value in originals if consistency == "record" else collides(value, key, shared=False, fixes=fixes):
+                refused = value in originals or foreign(synthetic)
+                if refused or (consistency == "run" and collides(value, key, shared=False, fixes=fixes)):
                     rival = any(other[1] != key[1] for other in emitted.get(value, set()) | taken.get(value, set()))
                     rival = rival or (view is not None and across_labels(value, key, fixes=fixes))
-                    cause = "protected" if value in originals else "taken" if rival else "session"
+                    cause = "protected" if refused else "taken" if rival else "session"
                     step = f"placeholder_{cause}"
                     placeholders[entry["label"]] += 1
                     used += 1
@@ -575,6 +709,7 @@ def _fold_replacement_maps(
                     synthetic = _collision_safe_synthetic(
                         entry["label"], index=placeholders[entry["label"]], protected_original_values=protected
                     )
+                    minted.add(synthetic)
                     source = (entry["original"], synthetic)
                 if first:
                     record[key] = source
