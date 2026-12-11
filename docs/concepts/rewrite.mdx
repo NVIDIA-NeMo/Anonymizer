@@ -196,7 +196,7 @@ flagged[["utility_score", "leakage_mass", "any_high_leaked"]].head()
 
 ## Known limits
 
-- In Thai, Lao, Khmer, Myanmar, Chinese and Japanese text, which is written without spaces, the `replacements_applied` check finds a value of two or more characters inside a longer word, so a rewrite that uses a different word containing a value the policy replaces fails `replacements_applied` and is withheld; `result.outcome(row)` shows the failed check and `trace_dataframe` keeps the withheld candidate.
+- In Thai, Lao, Khmer, Myanmar, Chinese and Japanese text, which is written without spaces, the `replacements_applied` check can find a value of two or more characters inside a longer word, so a rewrite that uses a different word containing a value the policy replaces fails `replacements_applied` and is withheld; `result.outcome(row)` shows the failed check and `trace_dataframe` keeps the withheld candidate.
 - The replacement map given to the rewriter avoids only the originals of the same record, so a proposed replacement can be another record's detected original, such as a name or place from elsewhere in the dataset, and the row can still be released as `met`.
 
 ## Model roles
