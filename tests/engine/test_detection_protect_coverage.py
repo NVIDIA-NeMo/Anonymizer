@@ -17,6 +17,7 @@ from anonymizer.engine.detection.candidates import (
     reconcile_candidates,
 )
 from anonymizer.engine.schemas import (
+    AdmissionReason,
     AdmissionResults,
     AdmissionRoute,
     DetectionResult,
@@ -50,6 +51,7 @@ def _obs(
     label: str,
     tier: LocateTier | None = None,
     route: AdmissionRoute = AdmissionRoute.llm_validation,
+    context_verified: bool | None = None,
 ) -> Observation:
     return Observation(
         detection_result_id=result_id,
@@ -63,6 +65,7 @@ def _obs(
         source_instance=kind,
         admission_route=route,
         locate_tier=tier,
+        context_verified=context_verified,
     )
 
 
@@ -74,7 +77,8 @@ def _covered(
     protect: bool,
     allowed_labels: list[str] | None = None,
     proposed_labels: dict[ObservationRef, str] | None = None,
-) -> set[int]:
+) -> tuple[set[int], dict[ObservationRef, AdmissionReason]]:
+    """The characters the final candidates cover, and each observation's admission reason."""
     view = SourceView(source_text_ref=_REF, start_position=0, end_position=len(text))
     by_result: dict[str, list[Observation]] = {}
     for observation in observations:
@@ -150,7 +154,8 @@ def _covered(
             )
         )
     )
-    return {i for c in final for i in range(c.start_position, c.end_position)}
+    covered = {i for c in final for i in range(c.start_position, c.end_position)}
+    return covered, {result.observation_ref: result.reason for result in admissions}
 
 
 def _random_case(
@@ -197,6 +202,7 @@ def _random_case(
                     start + len(value),
                     rng.choice(_LABELS),
                     tier or rng.choice([t for t in LocateTier if t is not LocateTier.exact]),
+                    context_verified=True if tier else None,
                 )
             )
     seen: set[ObservationRef] = set()
@@ -213,16 +219,20 @@ def test_protected_augmenter_value_does_not_release_a_validator_kept_name() -> N
     text = "Mary Ann Lee Jo"
     first = _obs("det", "o1", "initial_detector", text, 0, 8, "first_name")
     last = _obs("det", "o2", "initial_detector", text, 9, 12, "last_name")
-    augmented = _obs("aug", "o1", SOURCE_KIND_AUGMENTER, text, 5, 15, "last_name", LocateTier.exact)
+    augmented = _obs(
+        "aug", "o1", SOURCE_KIND_AUGMENTER, text, 5, 15, "last_name", LocateTier.exact, context_verified=True
+    )
     decisions = {
         first.ref: ValidationChoice.keep,
         last.ref: ValidationChoice.keep,
         augmented.ref: ValidationChoice.drop,
     }
 
-    validated = _covered(text, [first, last, augmented], decisions, protect=False)
-    protected = _covered(text, [first, last, augmented], decisions, protect=True)
+    validated, validated_reasons = _covered(text, [first, last, augmented], decisions, protect=False)
+    protected, protected_reasons = _covered(text, [first, last, augmented], decisions, protect=True)
 
+    assert validated_reasons[augmented.ref] is AdmissionReason.validator_drop
+    assert protected_reasons[augmented.ref] is AdmissionReason.augmenter_protected
     assert set(range(4)) <= protected  # "Mary"
     assert validated <= protected
 
@@ -231,7 +241,9 @@ def test_protected_value_reclassed_out_of_scope_does_not_release_a_validator_kep
     text = "Mary Ann Lee Jo"
     first = _obs("det", "o1", "initial_detector", text, 0, 8, "first_name")
     last = _obs("det", "o2", "initial_detector", text, 9, 12, "last_name")
-    augmented = _obs("aug", "o1", SOURCE_KIND_AUGMENTER, text, 5, 15, "last_name", LocateTier.exact)
+    augmented = _obs(
+        "aug", "o1", SOURCE_KIND_AUGMENTER, text, 5, 15, "last_name", LocateTier.exact, context_verified=True
+    )
     decisions = {
         first.ref: ValidationChoice.keep,
         last.ref: ValidationChoice.keep,
@@ -239,9 +251,11 @@ def test_protected_value_reclassed_out_of_scope_does_not_release_a_validator_kep
     }
     kwargs = {"allowed_labels": _LABELS, "proposed_labels": {augmented.ref: "organization_name"}}
 
-    validated = _covered(text, [first, last, augmented], decisions, protect=False, **kwargs)
-    protected = _covered(text, [first, last, augmented], decisions, protect=True, **kwargs)
+    validated, validated_reasons = _covered(text, [first, last, augmented], decisions, protect=False, **kwargs)
+    protected, protected_reasons = _covered(text, [first, last, augmented], decisions, protect=True, **kwargs)
 
+    assert validated_reasons[augmented.ref] is AdmissionReason.ineligible_label
+    assert protected_reasons[augmented.ref] is AdmissionReason.ineligible_reclass_fallback
     assert set(range(4)) <= protected  # "Mary"
     assert validated <= protected
 
@@ -250,13 +264,16 @@ def test_protected_value_reclassed_out_of_scope_does_not_release_a_validator_kep
 def test_protect_covers_at_least_what_validate_covers(word_aligned: bool) -> None:
     rng = random.Random(1234 + word_aligned)
     failures = []
+    protect_only = 0
     for _ in range(600):
         text, observations, decisions = _random_case(rng, word_aligned=word_aligned)
         if not observations:
             continue
-        lost = _covered(text, observations, decisions, protect=False) - _covered(
-            text, observations, decisions, protect=True
-        )
+        validated, _ = _covered(text, observations, decisions, protect=False)
+        protected, reasons = _covered(text, observations, decisions, protect=True)
+        protect_only += sum(reason is AdmissionReason.augmenter_protected for reason in reasons.values())
+        lost = validated - protected
         if lost:
             failures.append((text, sorted(lost)))
     assert not failures, failures[:3]
+    assert protect_only > 0  # protect engaged: some dropped augmenter values were kept only under protect
