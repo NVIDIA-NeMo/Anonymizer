@@ -23,6 +23,8 @@ def test_example_role_configuration_routes_each_model_to_the_profile_serving_it(
     served_by_port = {spec.port: spec.backend.model_name for spec in map(load_profile, PROFILES.glob("*.toml"))}
     endpoint_by_provider = {provider.name: provider.endpoint for provider in providers}
     for config in parsed.model_configs:
+        if not config.provider.startswith("local-"):
+            continue  # hosted (the decision model has no local serving profile yet)
         port = httpx.URL(endpoint_by_provider[config.provider]).port
         assert port is not None, config.provider
         assert served_by_port[port] == config.model, config.alias

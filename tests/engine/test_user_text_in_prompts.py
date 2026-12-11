@@ -340,7 +340,6 @@ def _data_summary_prompts(summary: str) -> dict[str, str]:
     from anonymizer.engine.rewrite.sensitivity_disposition import _get_sensitivity_disposition_prompt
 
     return {
-        "validation": detection._get_validation_prompt(data_summary=summary, labels=["first_name"]),
         "augmentation": detection._get_augment_prompt(data_summary=summary, labels=["first_name"]),
         "latent": detection._get_latent_prompt(data_summary=summary, privacy_goal=_GOAL),
         "domain": _get_domain_classification_prompt(summary),
@@ -411,7 +410,6 @@ def _label_prompts(label: str) -> dict[str, str]:
         "augment_strict": detection._get_augment_prompt(
             data_summary=None, labels=["first_name", label], strict_labels=True
         ),
-        "validation": detection._get_validation_prompt(data_summary=None, labels=["first_name", label]),
         "latent_excluded": detection._get_latent_prompt(
             data_summary=None, privacy_goal=_GOAL, excluded_entity_labels=[label]
         ),
@@ -440,7 +438,6 @@ _DEFAULT_PROMPT_SHA256 = {
     "latent": "c7a1bcd368b60f2a90cd32037f94121b20900f09c5c8d639aba1063bd567160d",
     "latent_excluded": "af9690c3521b56d1daee29b2731ee600a065b5179b5aa95ef5e707c72bd63c4b",
     "rewrite": "75d6b102d39341773ef7c3b8f0c4547a18b8e9ffb6e66bec97626c2ab507585f",
-    "validation": "a313578e68d7e7f5c7c273529fe823ddaddd721f67b259898fe5c3901c4e4d97",
 }
 
 
@@ -462,7 +459,6 @@ def _default_prompts() -> dict[str, str]:
         "latent_excluded": detection._get_latent_prompt(
             data_summary=None, privacy_goal=goal, excluded_entity_labels=["occupation"]
         ),
-        "validation": detection._get_validation_prompt(data_summary=None, labels=labels),
         "augment": detection._get_augment_prompt(data_summary=None, labels=labels),
         "augment_strict": detection._get_augment_prompt(data_summary=None, labels=labels, strict_labels=True),
         "coverage_all": _coverage_prompt(entity_labels=None, excluded_entity_labels=["occupation"]),

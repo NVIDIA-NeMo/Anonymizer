@@ -26,6 +26,7 @@ from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
+    COL_RELEASED_OCCURRENCES,
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
@@ -47,7 +48,13 @@ from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
-from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, LatentEntitiesSchema, LatentEntitySchema
+from anonymizer.engine.schemas import (
+    EntitiesByValueSchema,
+    EntitiesSchema,
+    EntitySchema,
+    LatentEntitiesSchema,
+    LatentEntitySchema,
+)
 from anonymizer.engine.spans import Spans
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, plain_outside
 
@@ -141,14 +148,21 @@ class DetectState:
 
 
 def normalize_row(
-    datum: Datum, record_id: RecordId, raw: object, listed: object, latent: object, repeats: RepeatHandling
+    datum: Datum,
+    record_id: RecordId,
+    raw: object,
+    listed: object,
+    latent: object,
+    repeats: RepeatHandling,
+    released: object = None,
 ) -> RowNormalization:
     """Parse one returned row (``raw`` entities, ``listed`` by-value view, ``latent`` cell), collapse its spans, check
     the span contract and compute its view's extra pairs. The one builder of ``RowNormalization``.
 
     Every value the detector reported (its spans' values, collapsed spans included, and its pairs) must lie inside a
-    kept span wherever it occurs, unless ``repeats`` is ``"release"``. A span that breaks the contract fails the row
-    with its own reason first, so a row is checked for missed repeats only when its spans are sound.
+    kept span wherever it occurs, unless ``repeats`` is ``"release"``, or inside a range the detector ``released``
+    (``DetectorRow.released``: an occurrence it judged and chose not to span). A span that breaks the contract fails
+    the row with its own reason first, so a row is checked for missed repeats only when its spans are sound.
     """
     found = _latent(latent)
     try:  # the parse Replace applies, so a malformed payload fails its record in every mode
@@ -189,7 +203,9 @@ def normalize_row(
     unspanned = (
         repeats is not RepeatHandling.RELEASE
         and sound
-        and bool(values_outside_spans(datum.text, entities, values, MatchMode.EXACT))
+        and bool(
+            values_outside_spans(datum.text, _with_released(datum.text, entities, released), values, MatchMode.EXACT)
+        )
     )
     return RowNormalization(
         record_id,
@@ -225,9 +241,39 @@ def normalize_rows(
     raw_entities = frame.get(COL_FINAL_ENTITIES, repeat({}, n))
     by_value = frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n))
     latent = frame.get(COL_LATENT_ENTITIES, repeat(None, n))
+    released = frame.get(COL_RELEASED_OCCURRENCES, repeat(None, n))
     return [
-        normalize_row(datum, record_id, raw, listed, cell, repeats)
-        for datum, record_id, raw, listed, cell in zip(datums, record_ids, raw_entities, by_value, latent)
+        normalize_row(datum, record_id, raw, listed, cell, repeats, held)
+        for datum, record_id, raw, listed, cell, held in zip(
+            datums, record_ids, raw_entities, by_value, latent, released
+        )
+    ]
+
+
+def _with_released(text: str, entities: EntitiesSchema, released: object) -> EntitiesSchema:
+    """``entities`` plus one placeholder span per ``released`` range (a ``_released_occurrences`` cell), for the
+    ``unspanned_value`` check only: an occurrence the detector judged and released is not a missed repeat."""
+    ranges = _released_ranges(released)
+    if not ranges:
+        return entities
+    held = [
+        EntitySchema(value=text[start:end], label="released", start_position=start, end_position=end)
+        for start, end in ranges
+        if 0 <= start < end <= len(text)
+    ]
+    return EntitiesSchema(entities=[*entities.entities, *held])
+
+
+def _released_ranges(cell: object) -> list[tuple[int, int]]:
+    """The ``(start, end)`` ranges of a ``_released_occurrences`` cell; none for a missing or malformed cell."""
+    if _absent(cell):
+        return []
+    payload = to_python(json.loads(cell) if isinstance(cell, str) else cell)
+    pairs = payload.get("released", []) if isinstance(payload, dict) else []
+    return [
+        (int(pair[0]), int(pair[1]))
+        for pair in pairs
+        if isinstance(pair, (list, tuple)) and len(pair) == 2 and all(isinstance(v, int) for v in pair)
     ]
 
 

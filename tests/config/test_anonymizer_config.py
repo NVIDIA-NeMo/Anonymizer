@@ -24,6 +24,7 @@ from anonymizer.config.anonymizer_config import (
     infer_input_source_suffix,
     resolve_effective_detection_labels,
 )
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.config.regex import BuiltinRegex, RegexCandidate, RegexLimits, RegexRule, RegexValidationResult
 from anonymizer.config.replace_strategies import (
     Annotate,
@@ -473,32 +474,28 @@ def test_both_modes_set_exits() -> None:
         AnonymizerConfig(replace=Redact(), rewrite=Rewrite())
 
 
-def test_detect_chunked_validation_defaults() -> None:
-    config = AnonymizerConfig(replace=Redact())
-    assert config.detect.validation_max_entities_per_call == 100
-    assert config.detect.validation_excerpt_window_chars == 500
+def test_detect_decision_profile_defaults_to_the_models_calibration() -> None:
+    assert AnonymizerConfig(replace=Redact()).detect.decision is None
 
 
-def test_detect_chunked_validation_accepts_overrides() -> None:
+def test_detect_accepts_a_decision_profile_override() -> None:
     config = AnonymizerConfig(
-        detect={
-            "validation_max_entities_per_call": 25,
-            "validation_excerpt_window_chars": 1000,
-        },
+        detect={"decision": {"keep_threshold": 0.3, "relabel_margin": 0.1, "context_chars": 800}},
         replace=Redact(),
     )
-    assert config.detect.validation_max_entities_per_call == 25
-    assert config.detect.validation_excerpt_window_chars == 1000
+    assert config.detect.decision == DecisionProfile(keep_threshold=0.3, relabel_margin=0.1, context_chars=800)
 
 
-def test_detect_validation_max_entities_per_call_must_be_positive() -> None:
+@pytest.mark.parametrize("field", ["validation_max_entities_per_call", "validation_excerpt_window_chars"])
+def test_detect_rejects_removed_validation_fields_with_a_pointer(field: str) -> None:
+    with pytest.raises(ValidationError, match="DecisionProfile"):
+        AnonymizerConfig(detect={field: 100}, replace=Redact())
+
+
+@pytest.mark.parametrize("bad", [{"keep_threshold": 1.5}, {"context_chars": 0}, {"question_set": "other"}])
+def test_detect_decision_profile_rejects_invalid_values(bad: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
-        AnonymizerConfig(detect={"validation_max_entities_per_call": 0}, replace=Redact())
-
-
-def test_detect_validation_excerpt_window_chars_must_be_positive() -> None:
-    with pytest.raises(ValidationError):
-        AnonymizerConfig(detect={"validation_excerpt_window_chars": 0}, replace=Redact())
+        AnonymizerConfig(detect={"decision": bad}, replace=Redact())
 
 
 # ── excluded_entity_labels ────────────────────────────────────────────────────

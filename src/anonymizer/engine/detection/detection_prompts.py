@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prompt builders for the detection validation, augmentation and latent-entity stages."""
+"""Prompt builders for the detection augmentation and latent-entity stages (the decision model's questions are in
+``anonymizer.engine.detection.decision.questions``)."""
 
 from __future__ import annotations
 
@@ -14,11 +15,8 @@ from anonymizer.engine.constants import (
     COL_TAG_NOTATION,
     COL_TAGGED_TEXT,
     COL_TEXT,
-    COL_VALIDATION_SKELETON,
-    ENTITY_LABEL_EXAMPLES,
     _jinja,
 )
-from anonymizer.engine.detection.chunked_validation import VALIDATION_EXCERPT_VAR
 from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholders
 
 
@@ -32,221 +30,6 @@ def _prompt_safe_configured_value(value: str) -> str:
     """
     escaped = json.dumps(value, ensure_ascii=False)[1:-1]
     return escaped.replace("{", r"\u007b").replace("}", r"\u007d")
-
-
-def _format_label_examples(
-    labels: list[str],
-    examples_by_label: Mapping[str, Sequence[str]] | None = None,
-    configured_examples: Mapping[str, Sequence[str]] | None = None,
-) -> str:
-    """Build a formatted list of entity classes with examples.
-
-    ``examples_by_label`` supplies the resolved built-in and configured examples.
-    Labels without resolved examples still appear so the LLM knows they are valid.
-    """
-    examples_by_label = ENTITY_LABEL_EXAMPLES if examples_by_label is None else examples_by_label
-    configured_examples = configured_examples or {}
-    lines: list[str] = []
-    for label in labels:
-        examples = examples_by_label.get(label)
-        rendered_label = _prompt_safe_configured_value(label) if label in configured_examples else jinja_literal(label)
-        if examples:
-            configured_for_label = set(configured_examples.get(label, []))
-            rendered = [
-                _prompt_safe_configured_value(example) if example in configured_for_label else example
-                for example in examples
-            ]
-            lines.append(f"- {rendered_label}: {', '.join(rendered)}")
-        else:
-            lines.append(f"- {rendered_label}")
-    return "\n".join(lines)
-
-
-def _get_validation_prompt(
-    *,
-    data_summary: str | None,
-    labels: list[str],
-    examples_by_label: Mapping[str, Sequence[str]] | None = None,
-    configured_examples: Mapping[str, Sequence[str]] | None = None,
-    excluded_entity_labels: list[str] | None = None,
-) -> str:
-    prompt = """Validate entity tags for privacy-sensitive information. For each entity in the template below, fill in the "decision" and "reason" fields. Fill in "proposed_label" only when decision is "reclass".
-
-Use surrounding text and field names to determine what the candidate actually represents. Keep or reclassify it only when the context supports both its entity label and its sensitivity under the guidance in this prompt. If it is not sensitive, drop it rather than reclassifying it.
-<<DATA_SUMMARY>>
-
-Here are all the valid entity classes with examples (only classes from this list can be proposed):
-<<LABEL_EXAMPLES>>
-
-What to KEEP:
-- Direct identifiers: names, emails, IDs, phone numbers, addresses, SSNs
-- Quasi-identifiers: age, locations (cities, states, regions), occupations, dates, company names, education
-- Technical data: credentials, URLs, device IDs, account numbers
-- Demographics: gender, race, religion, language, etc.
-
-What to RECLASS (reclassify):
-- Entity IS privacy-relevant but has the WRONG label
-- Set decision="reclass" and proposed_label to the correct label from the valid labels list
-- Example: "San Diego" labeled as "country" → reclass to "city"
-
-What to DROP:
-- Universally famous entities ONLY (e.g., "Barack Obama")
-  Note: Most cities/companies ARE quasi-identifiers and should be KEPT (Portland, London, Brasilia, etc.)
-- Placeholders or label names (e.g., "name", "email", "date")
-- Syntax/metadata in structured formats (field names, column headers, keywords)
-- Vague time references (e.g., "today", "now", "soon")
-- Kinship and family-role terms used as relationship descriptors are not quasi-identifiers.
-- Filenames that are system executables or binaries (e.g., ending in .exe, .dll, .sys).
-<<EXCLUDED_DROP>>
-PERSONAL NAMES:
-- Keep a supplied first_name or last_name label when context supports that personal-name use. Names can be short or written in lowercase, uppercase, or mixed case; capitalization alone neither proves nor rules out a name.
-- Personal initials, with or without a period, can identify people in signatures, greetings, name sequences, or running text where they stand in for a person (e.g., "the lease was signed by K.M. on the tenant's behalf"). Do not drop an initial solely because no surname follows.
-- Use context to distinguish given names from surnames; do not infer that role solely from word order. Never expand an initial into an inferred name.
-- In structured data (JSON, forms, tables), a value in a name field is a name even when it is short (e.g., "surname": "Ng"); the field name itself is not.
-- Drop name tags on variables, grades, units, list markers, ordinary words, or chat abbreviations when they are not being used as personal names.
-- Examples: "First initial: Q." and "hi rose, can you review?" support personal-name uses; "a rose in the garden", "Grade: A", "4 m", and "thx for the help" do not.
-
-PARTIAL-TOKEN RULE (HARD DROP):
-- If the tagged value is only a substring of a larger contiguous token (letters, digits, underscore with no whitespace boundary), DROP it.
-- A contiguous token means adjacent letters, digits, or underscore with no whitespace boundary.
-- If characters immediately before or after the tagged span are alphanumeric, or underscore, the tag is a partial token and must be dropped.
-- Example:
-    {%- if <<TAG_NOTATION>> == "xml" -%}
-    "internal_<unique_id>procID</unique_id>_id" → drop, because "procID" is inside "internal_procID_id"
-    {%- elif <<TAG_NOTATION>> == "bracket" -%}
-    "internal_[[procID|unique_id]]_id" → drop, because "procID" is inside "internal_procID_id"
-    {%- elif <<TAG_NOTATION>> == "paren" -%}
-    "internal_((SENSITIVE:unique_id|procID))_id" → drop, because "procID" is inside "internal_procID_id"
-    {%- else -%}
-    "internal_<<SENSITIVE:unique_id>>procID<</SENSITIVE:unique_id>>_id" → drop, because "procID" is inside "internal_procID_id"
-    {%- endif -%}
-- Example:
-    {%- if <<TAG_NOTATION>> == "xml" -%}
-    "<political_view>dem</political_view>eanor" → drop, because "dem" is inside "demeanor"
-    {%- elif <<TAG_NOTATION>> == "bracket" -%}
-    "[[dem|political_view]]eanor" → drop, because "dem" is inside "demeanor"
-    {%- elif <<TAG_NOTATION>> == "paren" -%}
-    "((SENSITIVE:political_view|dem))eanor" → drop, because "dem" is inside "demeanor"
-    {%- else -%}
-    "<<SENSITIVE:political_view>>dem<</SENSITIVE:political_view>>eanor" → drop, because "dem" is inside "demeanor"
-    {%- endif -%}
-- Apply this even if the substring itself looks privacy-relevant.
-
-AGE RULE:
-- Keep "age" only when the number clearly refers to a person's age (e.g., "35 years old", "35-year-old", "aged 35", "John, 35, ...")
-- Patterns like "X years", "X months", or "X days" describing how long something happened indicate duration, not age.
-- If the number refers to time, duration, counts, prices, measurements, codes, or dates — it is NOT age.
-- If unclear, drop the tag.
-
-DATE RULE:
-- Keep complete and partial calendar dates under "date"; a day, month, and year are NOT all required.
-- Keep named months, calendar years, and month/year combinations when context establishes calendar meaning: "March" in "The appointment is in March", "2024" in "She joined in 2024", and "March 2024" in "We met in March 2024".
-- Keep a day of the month only with clear date context: "the 15th" in "The appointment is on the 15th". Standalone numbers without date context are not dates.
-- Do not treat "March" in "March forward", a quantity such as "2024 items", or vague time words such as "today", "now", and "soon" as dates.
-
-
-Additional rules:
-- Check context matches label (not just format)
-- Prefer ssn over national_id or account_number if ambiguous
-- Prefer phone_number over fax_number unless "fax" is explicit
-- VIN length 17 is vehicle_identifier, shorter is license_plate (check context for regional variations)
-- Numbers preceded by '$' are monetary values, not entities like age or account number
-- If classified as date_of_birth, verify context is appropriate; otherwise use date
-- The word "straight" rarely has the label "sexuality"; if the context doesn't absolutely imply "sexuality", drop this tag
-- The entity label "occupation" refers only to a specific paid job title or profession (e.g., "registered nurse", "software engineer", "retail salesperson", "teacher", "bartender"). Do NOT label generic roles, activities, or vague work-related nouns as occupations (e.g., "volunteer", "mentor", "guide", "partner", "supplier", "helper")
-- You MUST fill in a decision for EVERY entry in the template — do not skip any
-- Return ONLY the entries from the template — do not add new entries for entities not already in the template
-- Copy ids exactly as given; never modify entries
-- A tag named NAGROUP_gN marks one region with overlapping alternatives. Use the template's conflict_group_id, value, label, and offsets to decide each alternative independently.
-- Template start_position and end_position are zero-based character offsets within the source excerpt, ignoring inserted tag markup. The start is inclusive and the end is exclusive. Return decisions using the supplied ids; do not generate or modify offsets.
-
-Example:
-{%- if <<TAG_NOTATION>> == "xml" -%}
-Input text: My <first_name>name</first_name> is <first_name>Amy</first_name>, <age>35</age> in <NAGROUP_g1>San Diego</NAGROUP_g1>, <state>California</state>.
-{%- elif <<TAG_NOTATION>> == "bracket" -%}
-Input text: My [[name|first_name]] is [[Amy|first_name]], [[35|age]] in [[San Diego|NAGROUP_g1]], [[California|state]].
-{%- elif <<TAG_NOTATION>> == "paren" -%}
-Input text: My ((SENSITIVE:first_name|name)) is ((SENSITIVE:first_name|Amy)), ((SENSITIVE:age|35)) in ((SENSITIVE:NAGROUP_g1|San Diego)), ((SENSITIVE:state|California)).
-{%- else -%}
-Input text: My <<SENSITIVE:first_name>>name<</SENSITIVE:first_name>> is <<SENSITIVE:first_name>>Amy<</SENSITIVE:first_name>>, <<SENSITIVE:age>>35<</SENSITIVE:age>> in <<SENSITIVE:NAGROUP_g1>>San Diego<</SENSITIVE:NAGROUP_g1>>, <<SENSITIVE:state>>California<</SENSITIVE:state>>.
-{%- endif -%}
-Template: {"decisions": [{"id": "ex1", "conflict_group_id": null, "value": "name", "label": "first_name", "start_position": 3, "end_position": 7, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex2", "conflict_group_id": null, "value": "Amy", "label": "first_name", "start_position": 11, "end_position": 14, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex3", "conflict_group_id": null, "value": "35", "label": "age", "start_position": 16, "end_position": 18, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex4", "conflict_group_id": "g1", "value": "San Diego", "label": "country", "start_position": 22, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex5", "conflict_group_id": "g1", "value": "Diego", "label": "first_name", "start_position": 26, "end_position": 31, "decision": null, "proposed_label": null, "reason": null}, {"id": "ex6", "conflict_group_id": null, "value": "California", "label": "state", "start_position": 33, "end_position": 43, "decision": null, "proposed_label": null, "reason": null}]}
-Output: <<VALIDATION_EXAMPLE_OUTPUT>>
-
----
-The example above only shows the format; its ids (ex1-ex6) and decisions are not part of your answer.
-Decide each entry of the template below from the input text below, and answer with exactly the ids of that template.
-Input text: <<TAGGED_TEXT>>
-Template: <<VALIDATION_SKELETON>>
-"""
-    context_section = (
-        "\nThe data summary may describe the dataset and provide sensitivity rules. "
-        "Follow its explicit sensitivity rules when they conflict with the generic guidance or examples below. "
-        "For categories or situations it does not address, use the generic guidance below. "
-        "Do not infer that a value is non-sensitive merely because the data summary does not mention it. "
-        "An allowed entity label defines what can be detected; "
-        "it does not mean every instance of that category is sensitive.\n\n"
-        "Keep or reclassify a candidate only when its value is sensitive in the context shown, "
-        "applying explicit sensitivity rules from the data summary where provided "
-        "and otherwise using the generic guidance below. "
-        "Drop candidates that the data summary explicitly identifies as not sensitive, "
-        "even when their entity label is correct.\n\n"
-        f"Data summary: {jinja_literal(data_summary)}\n"
-        if data_summary
-        else ""
-    )
-    excluded = sorted(label_keys(excluded_entity_labels))
-    excluded_drop = (
-        "- Excluded entity types: drop these and close synonyms of them; do not return keep or reclass for: "
-        + ", ".join(_prompt_safe_configured_value(label) for label in excluded)
-        + "\n"
-        if excluded
-        else ""
-    )
-    return substitute_placeholders(
-        prompt,
-        {
-            "<<EXCLUDED_DROP>>": excluded_drop,
-            "<<VALIDATION_EXAMPLE_OUTPUT>>": _validation_example_output(labels=labels, excluded=set(excluded)),
-            "<<TAG_NOTATION>>": COL_TAG_NOTATION,
-            "<<TAGGED_TEXT>>": _jinja(VALIDATION_EXCERPT_VAR),
-            "<<VALIDATION_SKELETON>>": _jinja(COL_VALIDATION_SKELETON),
-            "<<LABEL_EXAMPLES>>": _format_label_examples(
-                labels,
-                examples_by_label=examples_by_label,
-                configured_examples=configured_examples,
-            ),
-            "<<DATA_SUMMARY>>": context_section,
-        },
-    )
-
-
-# Validator worked example: (id, label the decision depends on, decision, proposed_label, reason). Each reason names
-# the example's own values.
-# The ids can never be a request alias (``ValidationInventoryEntry.alias`` is ``c<n>``), so the decisions of a response
-# that copies the example are ignored rather than applied to real candidates.
-_VALIDATION_EXAMPLE_DECISIONS: tuple[tuple[str, str | None, str, str, str], ...] = (
-    ("ex1", None, "drop", "", "name is a plain word here, not a person"),
-    ("ex2", "first_name", "keep", "", "Amy is the first name of the speaker"),
-    ("ex3", "age", "keep", "", "35 is the age of Amy"),
-    ("ex4", "city", "reclass", "city", "San Diego is a city, not a country"),
-    ("ex5", None, "drop", "", "Diego is part of the city San Diego, not a person"),
-    ("ex6", "state", "keep", "", "California is the state Amy lives in"),
-)
-
-
-def _validation_example_output(*, labels: list[str], excluded: set[str]) -> str:
-    """Example decisions that never keep or reclass to a label the prompt does not permit."""
-    permitted = set(labels) - excluded
-    decisions = []
-    for decision_id, needs, decision, proposed, reason in _VALIDATION_EXAMPLE_DECISIONS:
-        if needs is not None and needs not in permitted:
-            decision, proposed, reason = "drop", "", f"{needs} is not an allowed label here"
-        decisions.append({"id": decision_id, "decision": decision, "proposed_label": proposed, "reason": reason})
-    output = json.dumps({"decisions": decisions}, ensure_ascii=False)
-    if all(item["decision"] == "drop" for item in decisions):
-        return f"{output}\n(None of these labels is allowed here, so every candidate is dropped.)"
-    return output
 
 
 _AUGMENT_EXAMPLE_TEXT = "Jane Doe lives in Santa Clara. She works full-time."

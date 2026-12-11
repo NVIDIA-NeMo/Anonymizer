@@ -230,7 +230,7 @@ def test_unparseable_reply_logs_carry_no_sentinel(
     monkeypatch.setattr(client_factory, "create_model_client", create_model_client)
     selection = DetectionModelSelection(
         entity_detector=_DETECTOR,
-        entity_validator=[_VALIDATOR],
+        entity_decider=_VALIDATOR,
         entity_augmenter=_AUGMENTER,
         latent_detector=_AUGMENTER,
     )
@@ -239,7 +239,19 @@ def test_unparseable_reply_logs_carry_no_sentinel(
     result = EntityDetectionWorkflow(adapter=adapter).detect_and_validate_entities(
         frame,
         options=Detect(gliner_threshold=0.3).resolve(),
-        context=detection_context([model(_DETECTOR), model(_VALIDATOR), model(_AUGMENTER)], selection),
+        context=detection_context(
+            [
+                model(_DETECTOR),
+                ModelConfig(
+                    alias=_VALIDATOR,
+                    model="perplexity/pplx-decider-v1.2",
+                    provider=PROVIDER.name,
+                    skip_health_check=True,
+                ),
+                model(_AUGMENTER),
+            ],
+            selection,
+        ),
     )
 
     assert [r.step for r in result.failed_records] == ["entity-detection"]
@@ -388,18 +400,3 @@ def test_model_provider_error_carries_no_secret(
 
     _assert_logs_clean(captured, (SECRET,))
     _assert_exception_clean(raised.value, (SECRET,))
-
-
-def test_duplicate_validator_aliases_are_the_allowed_named_exception(captured: pytest.LogCaptureFixture) -> None:
-    """The CHANGELOG lets the duplicate validator alias warning name the configured aliases, and nothing else."""
-    alias = f"{LABEL}alias"
-    DetectionModelSelection(
-        entity_detector=_DETECTOR,
-        entity_validator=[alias, alias],
-        entity_augmenter=_AUGMENTER,
-        latent_detector=_AUGMENTER,
-    )
-
-    warning = [r for r in captured.records if r.name == "anonymizer.config.models" and r.levelno == logging.WARNING]
-    assert len(warning) == 1 and alias in warning[0].getMessage()
-    _assert_logs_clean(captured, (RECORD_ID, VALUE))

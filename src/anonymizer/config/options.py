@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.config.models import ModelSelection
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 
@@ -30,8 +31,8 @@ class DetectionOptions:
     augmenter_examples: Mapping[str, tuple[str, ...]]
     """Configured examples, for the effective labels that have them."""
     gliner_threshold: float
-    validation_max_entities_per_call: int
-    validation_excerpt_window_chars: int
+    decision: DecisionProfile | None
+    """`Detect.decision`: overrides the decision model's calibrated profile; None uses the calibrated one."""
     builtin_regexes: bool
     regex_rules: tuple[BuiltinRegex | RegexRule, ...]
     regex_limits: RegexLimits

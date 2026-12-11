@@ -35,7 +35,7 @@ anonymizer = "anonymizer.interface.cli.main:main"
 
 [project.entry-points."data_designer.plugins"]
 anonymizer-detection-transform = "anonymizer.engine.workflow_columns.detection.plugins:detection_transform_plugin"
-anonymizer-chunked-validation = "anonymizer.engine.workflow_columns.detection.plugins:chunked_validation_plugin"
+anonymizer-decision-validation = "anonymizer.engine.workflow_columns.detection.plugins:decision_validation_plugin"
 anonymizer-regex-detection = "anonymizer.engine.workflow_columns.detection.plugins:regex_detection_plugin"
 anonymizer-augmentation = "anonymizer.engine.workflow_columns.detection.plugins:augmentation_plugin"
 anonymizer-evaluation-judge = "anonymizer.engine.workflow_columns.evaluation.judge.plugins:judge_column_plugin"
@@ -102,6 +102,7 @@ pythonpath = ["tools"]
 markers = [
     "e2e: end-to-end tests",
     "integration: integration tests",
+    "real_decision_client: use the real System One client instead of the default keep-everything fake",
 ]
 
 [tool.ty.src]

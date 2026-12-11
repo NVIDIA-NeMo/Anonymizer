@@ -27,10 +27,6 @@ from anonymizer.engine.detection.augmentation import (
     build_response_format_switch,
     reply_char_limit,
 )
-from anonymizer.engine.detection.chunked_validation import (
-    ChunkedValidationParams,
-    chunked_validate_row_async,
-)
 from anonymizer.engine.detection.custom_columns import (
     admit_validation_decisions,
     apply_validation_to_seed_entities,
@@ -40,6 +36,8 @@ from anonymizer.engine.detection.custom_columns import (
     prepare_detector_source,
     prepare_validation_inputs,
 )
+from anonymizer.engine.detection.decision.client import SystemOneClient, resolve_api_key, system_one_url
+from anonymizer.engine.detection.decision.validation import DecisionValidationParams, decision_validate_row_async
 from anonymizer.engine.detection.regex_detection import (
     build_regex_detection_results,
     calculate_regex_timeout,
@@ -49,7 +47,7 @@ from anonymizer.engine.ndd.adapter import effective_max_tokens
 from anonymizer.engine.schemas import EntitiesSchema, SourceTextRef
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
-    ChunkedValidationConfig,
+    DecisionValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
     RegexDetectionConfig,
@@ -84,32 +82,43 @@ class DetectionTransformGenerator(ColumnGeneratorCellByCell[DetectionTransformCo
         return _TRANSFORMS[operation](data)
 
 
-class ChunkedValidationGenerator(ColumnGeneratorWithModelRegistry[ChunkedValidationConfig]):
+class DecisionValidationGenerator(ColumnGeneratorWithModelRegistry[DecisionValidationConfig]):
+    """Judge every candidate of a row with the configured decision model."""
+
     @staticmethod
     def get_generation_strategy() -> GenerationStrategy:
         return GenerationStrategy.CELL_BY_CELL
 
-    def _params(self, models: dict[str, Any]) -> ChunkedValidationParams:
-        return ChunkedValidationParams(
-            pool=list(self.config.pool),
-            max_entities_per_call=self.config.max_entities_per_call,
-            excerpt_window_chars=self.config.excerpt_window_chars,
-            max_parallel_chunks=self.config.max_parallel_chunks or _derive_max_parallel_chunks(models),
-            max_conversation_restarts=self.resource_provider.run_config.max_conversation_restarts,
-            max_correction_steps=self.resource_provider.run_config.max_conversation_correction_steps,
-            single_chunk_full_text=self.config.single_chunk_full_text,
-            prompt_template=self.config.prompt_template,
-            system_prompt=self.config.system_prompt,
+    @cached_property
+    def _client(self) -> SystemOneClient:
+        """One client per generator, so its request cap applies across every row it serves."""
+        alias = self.config.model_alias
+        model_config = self.get_model_config(alias)
+        provider = self.model_registry.get_model_provider(model_alias=alias)
+        return SystemOneClient(
+            url=system_one_url(provider.endpoint),
+            model=model_config.model,
+            api_key=resolve_api_key(provider.api_key),
+            max_parallel_requests=model_config.inference_parameters.max_parallel_requests,
+            timeout=float(model_config.inference_parameters.timeout or 120),
+            extra_headers=dict(provider.extra_headers or {}),
+        )
+
+    @cached_property
+    def _params(self) -> DecisionValidationParams:
+        return DecisionValidationParams(
+            profile=self.config.profile,
+            labels=list(self.config.labels),
+            label_examples=dict(self.config.label_examples),
             allowed_entity_labels=self.config.allowed_entity_labels,
-            excluded_entity_labels=self.config.excluded_entity_labels,
+            excluded_entity_labels=list(self.config.excluded_entity_labels),
         )
 
     def generate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
-        raise NotImplementedError("ChunkedValidationGenerator is async-only; use agenerate().")
+        raise NotImplementedError("DecisionValidationGenerator is async-only; use agenerate().")
 
     async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
-        models = {alias: self.get_model(alias) for alias in self.config.pool}
-        return await chunked_validate_row_async(data, self._params(models), models)
+        return await decision_validate_row_async(data, self._params, self._client)
 
 
 class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]):
@@ -144,13 +153,10 @@ class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]
             prompt_template=self.config.prompt_template,
             model_alias=self.config.model_alias,
             facade=self.get_model(self.config.model_alias),
-            allowed_entity_labels=self.config.allowed_entity_labels,
-            excluded_entity_labels=self.config.excluded_entity_labels,
             system_prompt=self.config.system_prompt,
             max_conversation_restarts=self.resource_provider.run_config.max_conversation_restarts,
             max_correction_steps=self.resource_provider.run_config.max_conversation_correction_steps,
             enabled=self.config.enabled,
-            regex_constrained_entity_labels=self.config.regex_constrained_entity_labels,
             response_format=self._response_format if self.config.enabled else None,
             max_reply_chars=self._max_reply_chars if self.config.enabled else reply_char_limit(None),
         )
@@ -187,7 +193,3 @@ class RegexDetectionGenerator(ColumnGeneratorCellByCell[RegexDetectionConfig]):
             )
         ]
         return data
-
-
-def _derive_max_parallel_chunks(models: dict[str, Any]) -> int:
-    return max(1, sum(max(1, int(getattr(model, "max_parallel_requests", 1) or 1)) for model in models.values()))

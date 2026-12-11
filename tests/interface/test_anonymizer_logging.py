@@ -128,7 +128,7 @@ def test_run_logs_pipeline_stages(stub_input: AnonymizerInput, caplog: pytest.Lo
     messages = caplog.text
     assert "📂 Loaded 2 records" in messages
     assert "🔎 detector configured" in messages
-    assert "✅ validator pool size:" in messages
+    assert "✅ decision model:" in messages
     assert "🧩 augmenter configured" in messages
     assert "🔍 Running entity detection on 2 records" in messages
     assert "📋 Detection complete" in messages

@@ -7,22 +7,25 @@ import asyncio
 import json
 from typing import Any
 
+import httpx
 import pytest
 from data_designer.engine.models.recipes.response_recipes import PydanticResponseRecipe
 from pydantic import ValidationError
 
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.engine.constants import (
     AUGMENTATION_DETECTION_RESULT_ID,
+    COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTATION_ADMISSION_RESULTS,
     COL_AUGMENTATION_ATTEMPTS,
     COL_AUGMENTATION_DETECTION_RESULT,
-    COL_AUGMENTED_CANDIDATES,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_INITIAL_TAGGED_TEXT,
     COL_MERGED_ENTITIES,
     COL_RECONCILED_CANDIDATES,
+    COL_REGEX_DETECTION_RESULTS,
+    COL_SEED_DETECTION_RESULT,
     COL_SEED_ENTITIES_JSON,
     COL_TAG_NOTATION,
     COL_TEXT,
@@ -36,11 +39,18 @@ from anonymizer.engine.detection.augmentation import (
     _repair_message,
     augment_row_async,
 )
-from anonymizer.engine.detection.custom_columns import finalize_entities, merge_and_build_candidates
+from anonymizer.engine.detection.custom_columns import (
+    admit_validation_decisions,
+    apply_validation_to_seed_entities,
+    finalize_entities,
+    merge_and_build_candidates,
+)
+from anonymizer.engine.detection.decision.validation import DecisionValidationParams, decision_validate_row_async
 from anonymizer.engine.detection.detection_prompts import _get_augment_prompt
 from anonymizer.engine.detection.postprocess import EntitySpan, TagNotation, build_conflict_aware_tagged_text
 from anonymizer.engine.schemas import (
     AcceptedOrigin,
+    AdmissionReason,
     AdmissionResults,
     AdmissionRoute,
     AdmissionStatus,
@@ -53,6 +63,7 @@ from anonymizer.engine.schemas import (
     AugmentationGroundingFailureCategory,
     AugmentedEntitiesSchema,
     DetectionResult,
+    Observation,
     ObservationRef,
     SourceTextRef,
     SourceView,
@@ -168,18 +179,70 @@ def _output(*entities: dict[str, str]) -> AugmentedEntitiesSchema:
 def _run_augmentation(
     row: dict[str, Any],
     facade: _FakeFacade,
-    *,
-    allowed_entity_labels: tuple[str, ...] = ("first_name",),
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "row": row,
         "prompt_template": "Source: {{ __nemo_anonymizer_text_input__ }}",
         "model_alias": "augmenter-model",
         "facade": facade,
-        "allowed_entity_labels": list(allowed_entity_labels),
-        "excluded_entity_labels": [],
     }
     return asyncio.run(augment_row_async(**kwargs))
+
+
+class _KeepAllDecider:
+    """A decision model that keeps every candidate with its proposed label."""
+
+    async def decide(self, http: httpx.AsyncClient, *, state: dict[str, Any], questions: dict[str, Any]) -> dict:
+        answers: dict[str, Any] = {"keep": {"type": "noul", "noul": 0.9}}
+        if "label" in questions:
+            answers["label"] = {"probabilities": {state["detector_label"]: 1.0}}
+        return answers
+
+
+def _empty_seed(text: str) -> dict[str, Any]:
+    return DetectionResult(
+        detection_result_id=SEED_DETECTION_RESULT_ID,
+        source_view=_view(text),
+        source_kind="initial_detector",
+        source_instance="gliner",
+    ).model_dump(mode="json")
+
+
+def _seed_result(text: str, value: str, label: str) -> dict[str, Any]:
+    start = text.index(value)
+    observation = Observation(
+        detection_result_id=SEED_DETECTION_RESULT_ID,
+        observation_id="o1",
+        source_text_ref=_view(text).source_text_ref,
+        value=value,
+        label=label,
+        start_position=start,
+        end_position=start + len(value),
+        source_kind="initial_detector",
+        source_instance="gliner",
+        admission_route=AdmissionRoute.llm_validation,
+    )
+    return DetectionResult(
+        detection_result_id=SEED_DETECTION_RESULT_ID,
+        source_view=_view(text),
+        source_kind="initial_detector",
+        source_instance="gliner",
+        observations=(observation,),
+    ).model_dump(mode="json")
+
+
+def _decide_and_admit(row: dict[str, Any], *, allowed: list[str] | None = None) -> dict[str, Any]:
+    """Judge every candidate with a keep-all decision model, admit, and materialize admitted candidates."""
+    row.setdefault(COL_SEED_DETECTION_RESULT, _empty_seed(row[COL_TEXT]))
+    row.setdefault(COL_REGEX_DETECTION_RESULTS, [])
+    params = DecisionValidationParams(
+        profile=DecisionProfile(),
+        labels=["first_name", "last_name", "full_name", "city", "organization"],
+        allowed_entity_labels=allowed,
+    )
+    asyncio.run(decision_validate_row_async(row, params, _KeepAllDecider()))  # ty: ignore[invalid-argument-type]
+    admit_validation_decisions(row, allowed_entity_labels=allowed)
+    return apply_validation_to_seed_entities(row)
 
 
 @pytest.mark.parametrize(
@@ -207,8 +270,6 @@ def test_plain_prompt_ignores_seed_spans_and_preserves_literal_source(
         "prompt_template": _get_augment_prompt(data_summary=None, labels=["city", "first_name", "last_name"]),
         "model_alias": "augmenter-model",
         "facade": facade,
-        "allowed_entity_labels": None,
-        "excluded_entity_labels": [],
     }
     result = asyncio.run(augment_row_async(**kwargs))
     prompt = facade.calls[0]["prompt"]
@@ -260,28 +321,29 @@ def test_whitespace_only_value_is_an_ungroundable_item() -> None:
     )
 
 
-@pytest.mark.parametrize("excluded", [[], ["first_name"]])
-def test_augmentation_publishes_its_detection_result_and_admissions(excluded: list[str]) -> None:
+def test_augmentation_publishes_its_detection_result_as_decision_candidates() -> None:
     text = "Ask May now"
     output = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
+    facade = _FakeFacade([output])
     row = asyncio.run(
         augment_row_async(
             row={RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
-            facade=_FakeFacade([output]),
+            facade=facade,
             prompt_template="Source: {{ __nemo_anonymizer_text_input__ }}",
             model_alias="augmenter-model",
-            allowed_entity_labels=["first_name"],
-            excluded_entity_labels=excluded,
+            system_prompt="Augmentation rules",
         )
     )
 
+    assert len(facade.calls) == 1
+    assert "Source: Ask May now" in facade.calls[0]["prompt"]
     result = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT])
     assert result.source_view == _view(text)
     assert result.detection_result_id == AUGMENTATION_DETECTION_RESULT_ID
     assert AUGMENTATION_DETECTION_RESULT_ID != SEED_DETECTION_RESULT_ID
-    admissions = AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS])
-    expected = AdmissionStatus.rejected if excluded else AdmissionStatus.accepted
-    assert admissions.results[0].status is expected
+    # Augmenter observations are candidates for the decision model, never admitted directly.
+    assert [item.admission_route for item in result.observations] == [AdmissionRoute.llm_validation]
+    assert COL_ADMITTED_CANDIDATES not in row
 
 
 def test_grounding_materializes_every_exact_contextual_occurrence() -> None:
@@ -407,9 +469,8 @@ def test_augmentation_retries_failed_items_once_and_publishes_lifecycle_state() 
     assert "MAY" in correction
     assert result[COL_AUGMENTED_ENTITIES] == good.model_dump(mode="json")
     assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations[0].value == "May"
-    admissions = AdmissionResults.model_validate(result[COL_AUGMENTATION_ADMISSION_RESULTS])
-    assert admissions.results[0].status is AdmissionStatus.accepted
-    assert len(AdmittedCandidates.model_validate(result[COL_AUGMENTED_CANDIDATES]).candidates) == 1
+    observations = DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations
+    assert [item.admission_route for item in observations] == [AdmissionRoute.llm_validation]
     attempts = AugmentationAttempts.model_validate(result[COL_AUGMENTATION_ATTEMPTS])
     assert [
         (item.outcome.value, tuple(failure.category for failure in item.failures)) for item in attempts.attempts
@@ -460,10 +521,7 @@ def test_targeted_retry_preserves_grounded_items_and_records_only_safe_diagnosti
     assert [item.observation_id for item in detection.observations] == [
         f"o{i}" for i in range(1, len(expected[retry_result]) + 1)
     ]
-    assert all(
-        item.status is AdmissionStatus.accepted
-        for item in AdmissionResults.model_validate(result[COL_AUGMENTATION_ADMISSION_RESULTS]).results
-    )
+    assert all(item.admission_route is AdmissionRoute.llm_validation for item in detection.observations)
     trace = result[COL_AUGMENTATION_ATTEMPTS]
     assert trace["attempts"][0]["outcome"] == "partial_grounding"
     assert trace["attempts"][0]["failures"] == [
@@ -566,27 +624,27 @@ def test_real_augmentation_failures_still_raise(failure_kind: str, on_retry: boo
         )
 
 
-def test_out_of_scope_augmentation_label_is_rejected_without_retry() -> None:
+def test_out_of_scope_augmentation_label_is_rejected_at_admission_without_retry() -> None:
     output = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "month"})
     facade = _FakeFacade([output])
     row: dict[str, Any] = {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"}
 
-    result = _run_augmentation(row, facade)
+    _run_augmentation(row, facade)
+    result = _decide_and_admit(row, allowed=["first_name"])
 
     assert len(facade.calls) == 1
-    admissions = AdmissionResults.model_validate(result[COL_AUGMENTATION_ADMISSION_RESULTS])
-    assert admissions.results[0].status is AdmissionStatus.rejected
-    assert AdmittedCandidates.model_validate(result[COL_AUGMENTED_CANDIDATES]).candidates == ()
+    admissions = AdmissionResults.model_validate(result[COL_ADMISSION_RESULTS])
+    assert [(item.status, item.reason) for item in admissions.results] == [
+        (AdmissionStatus.rejected, AdmissionReason.ineligible_label)
+    ]
+    assert AdmittedCandidates.model_validate(result[COL_ADMITTED_CANDIDATES]).candidates == ()
 
 
-def test_merge_consumes_grounded_augmentation_candidates() -> None:
+def test_merge_consumes_augmentation_candidates_the_decision_model_kept() -> None:
     output = _output({"value": "May", "context_before": "Ask ", "context_after": " now", "label": "first_name"})
-    row: dict[str, Any] = {
-        RECORD_ID_COLUMN: "record-1",
-        COL_TEXT: "Ask May now",
-        COL_ADMITTED_CANDIDATES: {"candidates": []},
-    }
+    row: dict[str, Any] = {RECORD_ID_COLUMN: "record-1", COL_TEXT: "Ask May now"}
     _run_augmentation(row, _FakeFacade([output]))
+    _decide_and_admit(row)
 
     merge_and_build_candidates(row)
 
@@ -606,16 +664,9 @@ def test_finalization_does_not_propagate_equal_values_or_split_full_names() -> N
             "label": "full_name",
         }
     )
-    row: dict[str, Any] = {
-        RECORD_ID_COLUMN: "record-1",
-        COL_TEXT: text,
-        COL_ADMITTED_CANDIDATES: {"candidates": []},
-    }
-    _run_augmentation(
-        row,
-        _FakeFacade([output]),
-        allowed_entity_labels=("full_name", "first_name", "last_name"),
-    )
+    row: dict[str, Any] = {RECORD_ID_COLUMN: "record-1", COL_TEXT: text}
+    _run_augmentation(row, _FakeFacade([output]))
+    _decide_and_admit(row)
     merge_and_build_candidates(row)
 
     finalize_entities(row)
@@ -644,28 +695,10 @@ def test_plain_rediscovery_uses_shared_reconciliation(
     origin_count: int,
 ) -> None:
     text = "Santa Clara office"
-    ref = ObservationRef(detection_result_id=SEED_DETECTION_RESULT_ID, observation_id="o1")
-    seed = AdmittedCandidate(
-        source_text_ref=_view(text).source_text_ref,
-        value="Clara",
-        label="city",
-        start_position=6,
-        end_position=11,
-        lineage=(ref,),
-        accepted_origins=(
-            AcceptedOrigin(
-                observation_ref=ref,
-                source_kind="initial_detector",
-                source_instance="gliner",
-                route=AdmissionRoute.llm_validation,
-            ),
-        ),
-        has_fallback_protection=False,
-    )
     row: dict[str, Any] = {
         RECORD_ID_COLUMN: "record-1",
         COL_TEXT: text,
-        COL_ADMITTED_CANDIDATES: AdmittedCandidates(candidates=(seed,)).model_dump(mode="json"),
+        COL_SEED_DETECTION_RESULT: _seed_result(text, "Clara", "city"),
     }
     asyncio.run(
         augment_row_async(
@@ -675,10 +708,9 @@ def test_plain_rediscovery_uses_shared_reconciliation(
             facade=_FakeFacade(
                 [_output({"value": value, "label": label, "context_before": before, "context_after": after})]
             ),
-            allowed_entity_labels=["city", "first_name"],
-            excluded_entity_labels=[],
         )
     )
+    _decide_and_admit(row)
     merge_and_build_candidates(row)
     finalize_entities(row)
     candidates = AdmittedCandidates.model_validate(row[COL_RECONCILED_CANDIDATES]).candidates
@@ -701,19 +733,14 @@ def test_organization_control_omission_is_distinct_from_reconciliation(omit_orga
     )
     row = asyncio.run(
         augment_row_async(
-            row={
-                RECORD_ID_COLUMN: "record-1",
-                COL_TEXT: text,
-                COL_ADMITTED_CANDIDATES: AdmittedCandidates().model_dump(mode="json"),
-            },
+            row={RECORD_ID_COLUMN: "record-1", COL_TEXT: text},
             prompt_template=_get_augment_prompt(data_summary=None, labels=["organization"]),
             model_alias="augmenter-model",
             facade=_FakeFacade([output]),
-            allowed_entity_labels=["organization"],
-            excluded_entity_labels=[],
         )
     )
     observations = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations
+    _decide_and_admit(row, allowed=["organization"])
     merge_and_build_candidates(row)
     finalize_entities(row)
     expected = [] if omit_organization else ["Cedar Labs"]

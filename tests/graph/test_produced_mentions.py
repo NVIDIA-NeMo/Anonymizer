@@ -163,8 +163,6 @@ def test_augmenter_value_not_in_source_is_rejected() -> None:
             prompt_template="{{ " + COL_TEXT + " }}",
             model_alias="augmenter",
             facade=_Augmenter(),
-            allowed_entity_labels=["first_name"],
-            excluded_entity_labels=[],
         )
     )
     found = DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations

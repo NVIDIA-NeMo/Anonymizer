@@ -83,8 +83,6 @@ def _augment(facade: _ScriptedFacade, *, text: str = _TEXT, **kwargs: Any) -> di
         "prompt_template": "Source: {{ " + COL_TEXT + " }}",
         "model_alias": _ALIAS,
         "facade": facade,
-        "allowed_entity_labels": ["first_name"],
-        "excluded_entity_labels": [],
         **kwargs,
     }
     return asyncio.run(augment_row_async(**request))
@@ -185,7 +183,6 @@ def _run(
                         name=COL_AUGMENTED_ENTITIES,
                         model_alias=_ALIAS,
                         prompt_template="Source: {{ " + COL_TEXT + " }}",
-                        allowed_entity_labels=["first_name"],
                     ),
                 )
             ],

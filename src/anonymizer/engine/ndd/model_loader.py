@@ -153,8 +153,7 @@ def load_workflow_selections(
     """Load selected model aliases for a workflow.
 
     Scalar roles (e.g. ``entity_detector``) come back as strings and
-    list-valued roles (e.g. ``entity_validator``, which accepts a pool) come
-    back as ``list[str]``. Native types are preserved rather than stringified
+    list-valued roles come back as ``list[str]``. Native types are preserved rather than stringified
     so downstream Pydantic selection models see the shape the YAML actually
     declared — stringifying a list would silently collapse the pool to a
     single garbled alias.
@@ -218,8 +217,7 @@ def resolve_model_alias(
     The selection model is already populated with defaults from YAML
     (via ``load_default_model_selection``) or user overrides.
 
-    For list-valued roles (e.g. ``entity_validator``), use
-    ``resolve_model_aliases`` instead.
+    For list-valued roles, use ``resolve_model_aliases`` instead.
     """
     value = getattr(selection_model, role)
     if isinstance(value, list):
@@ -233,8 +231,7 @@ def resolve_model_aliases(
 ) -> list[str]:
     """Read model aliases from the selection model as a list.
 
-    Returns the stored list for list-valued roles (e.g. ``entity_validator``)
-    or a one-element list wrapping the scalar for scalar roles. Callers
+    Returns the stored list for list-valued roles or a one-element list wrapping the scalar for scalar roles. Callers
     that need to iterate a possible model pool should prefer this helper.
     """
     value = getattr(selection_model, role)
@@ -260,10 +257,8 @@ def _merge_selections(user_selections: dict[str, dict[str, str]] | None) -> Mode
 
     Re-validates via ``type(section).model_validate(merged)`` rather than
     ``model_copy(update=...)``. Pydantic v2's ``model_copy`` silently skips
-    field validators, which would let invalid pool configs (empty list,
-    duplicate aliases, whitespace-only entries) bypass
-    ``DetectionModelSelection.normalize_entity_validator`` at parse time
-    and surface as opaque runtime failures later.
+    field and model validators, which would let invalid or removed roles bypass
+    validation at parse time and surface as opaque runtime failures later.
     """
     defaults = load_default_model_selection()
     if not user_selections or not isinstance(user_selections, dict):
@@ -332,7 +327,7 @@ def validate_model_alias_references(
     detection_roles = selected_models.detection.model_dump()
 
     roles_to_check: dict[str, str] = {}
-    for role in ("entity_detector", "entity_validator", "entity_augmenter"):
+    for role in ("entity_detector", "entity_decider", "entity_augmenter"):
         _collect_role(roles_to_check, f"detection.{role}", detection_roles[role])
     if check_rewrite:
         _collect_role(roles_to_check, "detection.latent_detector", detection_roles["latent_detector"])

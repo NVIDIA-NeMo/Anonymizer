@@ -308,7 +308,7 @@ def test_rewrite_evaluate_with_entities_in_every_row_round_trips_through_parquet
     assert saved["judge_evaluation"].tolist() == expected
 
 
-def test_template_run_reaches_detector_validator_and_rewriter_through_custom_providers(
+def test_template_run_reaches_detector_augmenter_and_rewriter_through_custom_providers(
     run_template: Callable[..., str], endpoint: StubEndpoint
 ) -> None:
     run_template("rewrite", "--full")
@@ -320,7 +320,7 @@ def test_template_run_reaches_detector_validator_and_rewriter_through_custom_pro
     assert pool_by_alias[selected.detection.entity_detector] in endpoint.models_seen
     # These roles share a model; their response schemas prove both requests reached the stub (#352).
     assert frozenset({"rewritten_text"}) in endpoint.response_shapes_seen
-    assert frozenset({"decisions"}) in endpoint.response_shapes_seen
+    assert frozenset({"entities"}) in endpoint.response_shapes_seen  # the augmenter
 
 
 def test_custom_provider_setup_follows_the_skill_bullet(endpoint: StubEndpoint) -> None:

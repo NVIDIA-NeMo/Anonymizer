@@ -592,9 +592,10 @@ def test_detector_offset_mismatch_reason_is_reported(tmp_path: Path) -> None:
                 [
                     ModelConfig(alias="gliner", model="gliner", provider="stub"),
                     ModelConfig(alias="llm", model="llm", provider="stub"),
+                    ModelConfig(alias="decider", model="perplexity/pplx-decider-v1.2", provider="stub"),
                 ],
                 DetectionModelSelection(
-                    entity_detector="gliner", entity_validator="llm", entity_augmenter="llm", latent_detector="llm"
+                    entity_detector="gliner", entity_decider="decider", entity_augmenter="llm", latent_detector="llm"
                 ),
             ),
         )
@@ -627,7 +628,7 @@ def test_cut_off_augmenter_reply_names_the_column_alias_and_max_tokens(tmp_path:
             context=detection_context(
                 [
                     ModelConfig(alias="gliner", model="gliner", provider="stub"),
-                    ModelConfig(alias="validator", model="validator-model", provider="stub"),
+                    ModelConfig(alias="validator", model="perplexity/pplx-decider-v1.2", provider="stub"),
                     ModelConfig(
                         alias="augmenter",
                         model="augmenter-model",
@@ -637,7 +638,7 @@ def test_cut_off_augmenter_reply_names_the_column_alias_and_max_tokens(tmp_path:
                 ],
                 DetectionModelSelection(
                     entity_detector="gliner",
-                    entity_validator="validator",
+                    entity_decider="validator",
                     entity_augmenter="augmenter",
                     latent_detector="validator",
                 ),
@@ -674,9 +675,10 @@ def test_detector_span_past_text_reason_is_reported(tmp_path: Path) -> None:
                 [
                     ModelConfig(alias="gliner", model="gliner", provider="stub"),
                     ModelConfig(alias="llm", model="llm", provider="stub"),
+                    ModelConfig(alias="decider", model="perplexity/pplx-decider-v1.2", provider="stub"),
                 ],
                 DetectionModelSelection(
-                    entity_detector="gliner", entity_validator="llm", entity_augmenter="llm", latent_detector="llm"
+                    entity_detector="gliner", entity_decider="decider", entity_augmenter="llm", latent_detector="llm"
                 ),
             ),
         )

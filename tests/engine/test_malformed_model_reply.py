@@ -133,14 +133,26 @@ def _adapter(tmp_path: Path, run_config: RunConfig | None = None) -> NddAdapter:
 def _detect(tmp_path: Path, run_config: RunConfig | None = None):
     selection = DetectionModelSelection(
         entity_detector=_DETECTOR,
-        entity_validator=[_VALIDATOR],
+        entity_decider=_VALIDATOR,
         entity_augmenter=_AUGMENTER,
         latent_detector=_AUGMENTER,
     )
     return EntityDetectionWorkflow(adapter=_adapter(tmp_path, run_config)).detect_and_validate_entities(
         pd.DataFrame({COL_TEXT: [_TEXT, OTHER_TEXT]}),
         options=Detect(gliner_threshold=0.3).resolve(),
-        context=detection_context([model(_DETECTOR), model(_VALIDATOR), model(_AUGMENTER)], selection),
+        context=detection_context(
+            [
+                model(_DETECTOR),
+                ModelConfig(
+                    alias=_VALIDATOR,
+                    model="perplexity/pplx-decider-v1.2",
+                    provider=PROVIDER.name,
+                    skip_health_check=True,
+                ),
+                model(_AUGMENTER),
+            ],
+            selection,
+        ),
     )
 
 

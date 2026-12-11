@@ -36,6 +36,7 @@ from anonymizer.config.anonymizer_config import (
     TextRecord,
     TextRecordsInput,
 )
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.replace_strategies import Redact
@@ -66,7 +67,7 @@ from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult, _extract_workflow_model_aliases
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
-from anonymizer.engine.workflow_columns.detection.config import AugmentationConfig, ChunkedValidationConfig
+from anonymizer.engine.workflow_columns.detection.config import AugmentationConfig, DecisionValidationConfig
 from anonymizer.engine.workflow_columns.detection.impl import AugmentationGenerator
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import AnonymizerWorkflowError
@@ -505,7 +506,7 @@ def test_anonymizer_records_per_record_measurement_without_raw_pii(tmp_path: Pat
 
     with measurement_session(collector):
         anonymizer.run(
-            config=AnonymizerConfig(replace=Redact(), detect=Detect(validation_max_entities_per_call=2)),
+            config=AnonymizerConfig(replace=Redact(), detect=Detect()),
             data=AnonymizerInput(source=str(input_csv)),
         )
 
@@ -521,14 +522,14 @@ def test_anonymizer_records_per_record_measurement_without_raw_pii(tmp_path: Pat
     assert record["final_entity_count"] == 2
     assert record["final_entity_label_counts"] == {"company_name": 1, "first_name": 1}
     assert record["detected_candidate_count"] == 2
-    assert record["validation_chunk_count"] == 1
     assert record["original_value_leak_unique_value_count"] == 0
     assert record["original_value_leak_source_entity_occurrence_label_counts"] == {}
     assert record["llm_calls_estimated_by_stage"] == {
-        "entity_detection": 3,
+        "entity_detection": 2,
+        "entity_decision": 2,
         "replace_map_generation": 0,
     }
-    assert record["llm_calls_estimated_total"] == 3
+    assert record["llm_calls_estimated_total"] == 4
     assert len(record["record_hash"]) == 64
 
     stage_records = [record for record in collector.records if record["record_type"] == "stage"]
@@ -719,7 +720,6 @@ def test_measurement_config_record_level_false_skips_record_rows(tmp_path: Path)
             mode="replace",
             strategy="Redact",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     records = json.loads(output_json.read_text(encoding="utf-8"))
@@ -1294,12 +1294,11 @@ def test_ndd_adapter_discovers_plugin_model_aliases() -> None:
     columns: list[ColumnConfigT] = [
         cast(
             ColumnConfigT,
-            ChunkedValidationConfig(
+            DecisionValidationConfig(
                 name="validation",
-                pool=["validator-a", "validator-b"],
-                prompt_template="prompt",
-                max_entities_per_call=100,
-                excerpt_window_chars=500,
+                model_alias="decider",
+                profile=DecisionProfile(),
+                labels=["first_name"],
             ),
         ),
         cast(
@@ -1307,7 +1306,7 @@ def test_ndd_adapter_discovers_plugin_model_aliases() -> None:
             AugmentationConfig(name=COL_AUGMENTED_ENTITIES, model_alias="augmenter", prompt_template="prompt"),
         ),
     ]
-    assert _extract_workflow_model_aliases(columns) == ["validator-a", "validator-b", "augmenter"]
+    assert _extract_workflow_model_aliases(columns) == ["augmenter"]  # the decision model is not a chat alias
 
 
 def _custom_trace_column(name: str, *, prompt: str, value: str, async_column: bool = False) -> CustomColumnConfig:
@@ -1770,7 +1769,6 @@ def test_record_metrics_capture_generic_counts_without_raw_values() -> None:
             mode="rewrite",
             strategy="Rewrite",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=2,
         )
 
     record = collector.records[0]
@@ -1843,7 +1841,6 @@ def test_record_metrics_counts_duplicate_ground_truth_entities_by_occurrence() -
             mode="replace",
             strategy="Redact",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=2,
         )
 
     record = collector.records[0]
@@ -1887,7 +1884,6 @@ def test_record_metrics_capture_relaxed_gt_label_equivalence_without_raw_values(
             mode="replace",
             strategy="Redact",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=2,
         )
 
     record = collector.records[0]
@@ -1938,7 +1934,6 @@ def test_record_metrics_counts_missing_replacement_map_entries_without_raw_value
             mode="replace",
             strategy="Substitute",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     record = collector.records[0]
@@ -1995,7 +1990,6 @@ def test_record_metrics_separates_map_entries_from_span_application(label_counts
             mode="replace",
             strategy="Substitute",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     record = collector.records[0]
@@ -2034,7 +2028,6 @@ def test_record_metrics_counts_synthetic_original_collisions_without_raw_values(
             mode="replace",
             strategy="Substitute",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     record = collector.records[0]
@@ -2066,7 +2059,6 @@ def test_record_metrics_counts_original_value_replacement_leaks_without_raw_valu
             mode="replace",
             strategy="Hash",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     record = collector.records[0]
@@ -2099,7 +2091,6 @@ def test_record_metrics_separates_unique_leaked_values_from_source_entity_occurr
             mode="rewrite",
             strategy="Rewrite",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     record = collector.records[0]
@@ -2124,7 +2115,6 @@ def test_record_metrics_ignores_short_value_inside_hash_replacement_token() -> N
             mode="replace",
             strategy="Hash",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     record = collector.records[0]
@@ -2148,7 +2138,6 @@ def test_record_metrics_counts_standalone_short_value_replacement_leaks() -> Non
             mode="replace",
             strategy="Hash",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     record = collector.records[0]
@@ -2172,7 +2161,6 @@ def test_record_metrics_normalizes_integral_row_index_types() -> None:
             mode="replace",
             strategy="Redact",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=100,
         )
 
     assert collector.records[0]["row_index"] == 7
@@ -2200,10 +2188,10 @@ def test_stage_timer_records_errors() -> None:
             pd.DataFrame({COL_TEXT: ["Alice"]}),
             options=Detect(gliner_threshold=0.3).resolve(),
             context=detection_context(
-                [],
+                [ModelConfig(alias="decider", model="perplexity/pplx-decider-v1.2", provider="stub")],
                 DetectionModelSelection(
                     entity_detector="detector",
-                    entity_validator=["validator"],
+                    entity_decider="decider",
                     entity_augmenter="augmenter",
                     latent_detector="latent",
                 ),
@@ -2235,12 +2223,13 @@ def test_rewrite_llm_call_estimate_splits_by_stage() -> None:
         mode="rewrite",
         strategy="Rewrite",
         has_grouped_entities=True,
-        validation_chunk_count=2,
+        decision_request_count=2,
         repair_iterations=2,
     )
 
     assert calls == {
-        "entity_detection": 4,
+        "entity_detection": 2,
+        "entity_decision": 2,
         "latent_entity_detection": 1,
         "replace_map_generation": 1,
         "rewrite_pipeline": 5,
@@ -2255,12 +2244,13 @@ def test_rewrite_llm_call_estimate_skips_rewrite_body_without_entities() -> None
         mode="rewrite",
         strategy="Rewrite",
         has_grouped_entities=False,
-        validation_chunk_count=0,
+        decision_request_count=0,
         repair_iterations=2,
     )
 
     assert calls == {
         "entity_detection": 2,
+        "entity_decision": 0,
         "latent_entity_detection": 0,
         "replace_map_generation": 0,
         "rewrite_pipeline": 0,

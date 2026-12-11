@@ -26,26 +26,16 @@ from jinja2 import BaseLoader, Environment, StrictUndefined
 from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.engine.constants import (
     AUGMENTATION_DETECTION_RESULT_ID,
-    COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTATION_ADMISSION_RESULTS,
     COL_AUGMENTATION_ATTEMPTS,
     COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTATION_RESPONSE_FORMAT,
-    COL_AUGMENTED_CANDIDATES,
     COL_AUGMENTED_ENTITIES,
     COL_TEXT,
     RECORD_ID_COLUMN,
     SOURCE_KIND_AUGMENTER,
 )
-from anonymizer.engine.detection.admission import apply_validation_admission
-from anonymizer.engine.detection.candidates import (
-    coalesce_exact_candidates,
-    materialize_admitted_candidates,
-)
 from anonymizer.engine.schemas import (
-    AdmissionResults,
     AdmissionRoute,
-    AdmittedCandidates,
     AugmentationAttemptOutcome,
     AugmentationAttempts,
     AugmentationAttemptTrace,
@@ -53,11 +43,9 @@ from anonymizer.engine.schemas import (
     AugmentationGroundingFailureCategory,
     AugmentedEntitiesSchema,
     DetectionResult,
-    EffectiveLabelPolicy,
     Observation,
     SourceTextRef,
     SourceView,
-    ValidationRequestDecisionSets,
 )
 from anonymizer.engine.spans import Span
 
@@ -304,7 +292,6 @@ class _PreparedAugmentation:
     prompt: str
     canonical_text: str
     source_view: SourceView
-    label_policy: EffectiveLabelPolicy
 
 
 @dataclass(frozen=True)
@@ -383,7 +370,7 @@ def _to_detection_result(
             end_position=occurrence.span.end,
             source_kind=SOURCE_KIND_AUGMENTER,
             source_instance=source_instance,
-            admission_route=AdmissionRoute.direct_acceptance,
+            admission_route=AdmissionRoute.llm_validation,
         )
         for observation_index, occurrence in enumerate(ordered_occurrences, start=1)
     )
@@ -396,13 +383,7 @@ def _to_detection_result(
     )
 
 
-def _prepare_augmentation(
-    *,
-    row: dict[str, Any],
-    prompt_template: str,
-    allowed_entity_labels: list[str] | None,
-    excluded_entity_labels: list[str],
-) -> _PreparedAugmentation:
+def _prepare_augmentation(*, row: dict[str, Any], prompt_template: str) -> _PreparedAugmentation:
     """Prepare the inputs for one row's augmentation."""
     canonical_text = str(row.get(COL_TEXT, ""))
     return _PreparedAugmentation(
@@ -413,10 +394,6 @@ def _prepare_augmentation(
             start_position=0,
             end_position=len(canonical_text),
         ),
-        label_policy=EffectiveLabelPolicy.from_labels(
-            allowed_labels=allowed_entity_labels,
-            excluded_labels=excluded_entity_labels,
-        ),
     )
 
 
@@ -426,23 +403,15 @@ async def augment_row_async(
     prompt_template: str,
     model_alias: str,
     facade: Any,
-    allowed_entity_labels: list[str] | None,
-    excluded_entity_labels: list[str],
     system_prompt: str | None = None,
     max_conversation_restarts: int = 0,
     max_correction_steps: int = 0,
     enabled: bool = True,
-    regex_constrained_entity_labels: list[str] | None = None,
     response_format: _ResponseFormatSwitch | None = None,
     max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
 ) -> dict[str, Any]:
-    """Generate, ground, and directly admit one row's augmentation output."""
-    prepared = _prepare_augmentation(
-        row=row,
-        prompt_template=prompt_template,
-        allowed_entity_labels=allowed_entity_labels,
-        excluded_entity_labels=excluded_entity_labels,
-    )
+    """Generate and ground one row's augmentation output; its candidates go to the decision model."""
+    prepared = _prepare_augmentation(row=row, prompt_template=prompt_template)
     if not enabled:
         return _store_disabled_augmentation(row=row, prepared=prepared, model_alias=model_alias)
     grounded_entities, detection_result, attempts, mode = await _generate_and_ground_async(
@@ -461,10 +430,7 @@ async def augment_row_async(
         row=row,
         grounded_entities=grounded_entities,
         detection_result=detection_result,
-        canonical_text=prepared.canonical_text,
-        policy=prepared.label_policy,
         attempts=attempts,
-        regex_constrained_entity_labels=regex_constrained_entity_labels,
         response_format_mode=mode,
     )
 
@@ -483,8 +449,6 @@ def _store_disabled_augmentation(
             detection_result_id=AUGMENTATION_DETECTION_RESULT_ID,
             source_instance=model_alias,
         ),
-        canonical_text=prepared.canonical_text,
-        policy=prepared.label_policy,
         attempts=AugmentationAttempts(),
     )
 
@@ -635,36 +599,13 @@ def _store_augmentation_lifecycle(
     row: dict[str, Any],
     grounded_entities: AugmentedEntitiesSchema,
     detection_result: DetectionResult,
-    canonical_text: str,
-    policy: EffectiveLabelPolicy,
     attempts: AugmentationAttempts,
-    regex_constrained_entity_labels: list[str] | None = None,
     response_format_mode: ResponseFormatMode | None = None,
 ) -> dict[str, Any]:
-    admissions = AdmissionResults(
-        results=apply_validation_admission(
-            detection_result=detection_result,
-            inventories=(),
-            decision_sets=ValidationRequestDecisionSets(),
-            effective_label_policy=policy,
-            regex_constrained_entity_labels=regex_constrained_entity_labels or (),
-            regex_evidence_candidates=AdmittedCandidates.model_validate(
-                row.get(COL_ADMITTED_CANDIDATES, {"candidates": []})
-            ).candidates,
-        )
-    )
-    candidates = coalesce_exact_candidates(
-        materialize_admitted_candidates(
-            canonical_text=canonical_text,
-            detection_result=detection_result,
-            admission_results=admissions,
-        )
-    )
+    """Publish grounded suggestions; admission happens later, after the decision model judges each occurrence."""
     row[COL_AUGMENTED_ENTITIES] = grounded_entities.model_dump(mode="json")
     row[COL_AUGMENTATION_DETECTION_RESULT] = detection_result.model_dump(mode="json")
-    row[COL_AUGMENTATION_ADMISSION_RESULTS] = admissions.model_dump(mode="json")
     row[COL_AUGMENTATION_ATTEMPTS] = attempts.model_dump(mode="json")
-    row[COL_AUGMENTED_CANDIDATES] = AdmittedCandidates(candidates=candidates).model_dump(mode="json")
     row[COL_AUGMENTATION_RESPONSE_FORMAT] = response_format_mode
     return row
 

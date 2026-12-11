@@ -52,7 +52,6 @@ SCALAR_ADDITIVE_FIELDS = (
     "original_value_leak_unique_value_count",
     "original_value_leak_source_entity_occurrence_count",
     "detected_candidate_count",
-    "validation_chunk_count",
     "llm_calls_estimated_total",
     "detection_invalid_entity_count",
     "type_fidelity_invalid_replacement_count",

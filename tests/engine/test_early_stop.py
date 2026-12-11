@@ -36,7 +36,7 @@ from anonymizer.interface.errors import AnonymizerWorkflowError
 
 _ROLES = {
     "detector": ("detection", "entity_detector"),
-    "validator": ("detection", "entity_validator"),
+    "decider": ("detection", "entity_decider"),
     "augmenter": ("detection", "entity_augmenter"),
     "latent": ("detection", "latent_detector"),
     "replacer": ("replace", "replacement_generator"),
@@ -57,7 +57,6 @@ def _disposition(count: int) -> str:
 
 _GOOD = {
     "detector": '{"entities": []}',
-    "validator": '{"decisions": []}',
     "augmenter": '{"entities": [{"value": "7312", "context_before": "ending in ", '
     '"context_after": " will be charged", "label": "credit_debit_card"}]}',
     "latent": '{"latent_entities": []}',
@@ -212,7 +211,13 @@ def _model_configs() -> str:
     for role, (group, key) in _ROLES.items():
         selected.setdefault(group, {})[key] = f"scripted-{role}"
     configs = [
-        {"alias": f"scripted-{role}", "model": f"scripted-{role}", "provider": "scripted", "skip_health_check": True}
+        {
+            "alias": f"scripted-{role}",
+            # The decision model's calibrated profile is chosen by model id; its calls are faked in conftest.py.
+            "model": "perplexity/pplx-decider-v1.2" if role == "decider" else f"scripted-{role}",
+            "provider": "scripted",
+            "skip_health_check": True,
+        }
         for role in _ROLES
     ]
     return json.dumps({"selected_models": selected, "model_configs": configs})

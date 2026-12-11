@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import cast
 
 import pytest
@@ -15,7 +16,6 @@ from data_designer.engine.models.utils import GenerationTruncationReason
 
 from anonymizer.engine.constants import COL_QUALITY_QA_REANSWER, COL_VALIDATION_DECISIONS
 from anonymizer.engine.ndd.adapter import _column_models, _ColumnModel, _failure_reason
-from anonymizer.engine.workflow_columns.detection.config import ChunkedValidationConfig
 
 _SENSITIVE_TEXT = "Hollingsworth-Featherstonehaugh lives at Marlborough Crescent"
 
@@ -124,19 +124,18 @@ def test_parse_failure_names_the_column_and_alias_and_says_cut_off_only_when_tru
     assert _SENSITIVE_TEXT not in reason
 
 
+@dataclass(frozen=True)
+class _PoolColumn:
+    """A column served by two model aliases, as any column whose ``get_model_aliases`` names a pool."""
+
+    name: str
+
+    def get_model_aliases(self) -> list[str]:
+        return ["validator-a", "validator-b"]
+
+
 def _validator_pool(*max_tokens: int) -> dict[str, _ColumnModel]:
-    columns = cast(
-        list[ColumnConfigT],
-        [
-            ChunkedValidationConfig(
-                name=COL_VALIDATION_DECISIONS,
-                pool=["validator-a", "validator-b"],
-                max_entities_per_call=10,
-                excerpt_window_chars=100,
-                prompt_template="validate",
-            )
-        ],
-    )
+    columns = cast(list[ColumnConfigT], [_PoolColumn(name=COL_VALIDATION_DECISIONS)])
     configs = [
         ModelConfig(
             alias=alias,

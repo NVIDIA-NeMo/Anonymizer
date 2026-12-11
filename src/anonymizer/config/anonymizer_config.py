@@ -14,6 +14,7 @@ import cyclopts
 from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from anonymizer.config.base import FrozenConfig, HiddenInputModel
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.config.entity_labels import (
     in_label_scope,
     label_keys,
@@ -183,6 +184,9 @@ def _decode_json(text: str, field: str) -> Any:
         raise ValueError(f"{field} given as text must be JSON: {exc}") from exc
 
 
+_REMOVED_DETECT_FIELDS = frozenset({"validation_max_entities_per_call", "validation_excerpt_window_chars"})
+
+
 class Detect(FrozenConfig):
     """Configuration for the entity detection stage."""
 
@@ -217,22 +221,12 @@ class Detect(FrozenConfig):
     gliner_threshold: float = Field(
         default=0.3, ge=0.0, le=1.0, description="GLiNER detection confidence threshold (0.0-1.0)."
     )
-    validation_max_entities_per_call: int = Field(
-        default=100,
-        gt=0,
+    decision: DecisionProfile | None = Field(
+        default=None,
         description=(
-            "Target maximum number of candidate entities per validator LLM call. "
-            "Overlapping alternatives stay in one chunk; a group larger than this target "
-            "is sent alone with a warning. Chunks are dispatched round-robin across the validator pool."
-        ),
-    )
-    validation_excerpt_window_chars: int = Field(
-        default=500,
-        gt=0,
-        description=(
-            "Number of characters to include before and after a chunk's entity span when "
-            "building the text excerpt sent to the validator. Bounds the prompt context the "
-            "validator sees per chunk; it is NOT the LLM's context window limit."
+            "How the decision model's answers become keep / drop / relabel decisions. None uses the calibrated "
+            "profile for the configured decision model (see anonymizer.config.decision); a model without one "
+            "needs an explicit DecisionProfile."
         ),
     )
     builtin_regexes: bool = Field(
@@ -278,12 +272,23 @@ class Detect(FrozenConfig):
             validator_examples=MappingProxyType(validator_examples),
             augmenter_examples=MappingProxyType(augmenter_examples),
             gliner_threshold=detect.gliner_threshold,
-            validation_max_entities_per_call=detect.validation_max_entities_per_call,
-            validation_excerpt_window_chars=detect.validation_excerpt_window_chars,
+            decision=detect.decision,
             builtin_regexes=detect.builtin_regexes,
             regex_rules=tuple(detect.regex_rules),
             regex_limits=detect.regex_limits,
         )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_validation_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            removed = sorted(_REMOVED_DETECT_FIELDS.intersection(data))
+            if removed:
+                raise ValueError(
+                    f"{', '.join(removed)} no longer exist: a decision model now judges each candidate on its own. "
+                    "Use Detect(decision=DecisionProfile(context_chars=...)) to change the context it sees."
+                )
+        return data
 
     @field_validator("entity_labels")
     @classmethod

@@ -7,8 +7,10 @@ import re
 
 SOURCE_KIND_AUGMENTER = "augmenter"
 REGEX_SOURCE_KINDS = frozenset({"regex_user", "regex_builtin"})
+SOURCE_KIND_REPEAT = "repeat"
 SEED_DETECTION_RESULT_ID = "r1"
 AUGMENTATION_DETECTION_RESULT_ID = "r2"
+REPEAT_DETECTION_RESULT_ID = "r3"
 
 # ---------------------------------------------------------------------------
 # Column names for the anonymizer pipeline
@@ -35,13 +37,11 @@ COL_INITIAL_TAGGED_TEXT = "_initial_tagged_text"
 COL_SEED_ENTITIES_JSON = "_seed_entities_json"
 COL_TAG_NOTATION = "_tag_notation"
 
-# Step 3: LLM augmentation
+# Step 3: LLM augmentation (runs alongside detection; its candidates go to the decision model)
 COL_AUGMENTED_ENTITIES = "_augmented_entities"
 """Grounded augmenter suggestions only; excludes suggestions dropped during grounding."""
 COL_AUGMENTATION_DETECTION_RESULT = "_augmentation_detection_result"
-COL_AUGMENTATION_ADMISSION_RESULTS = "_augmentation_admission_results"
 COL_AUGMENTATION_ATTEMPTS = "_augmentation_attempts"
-COL_AUGMENTED_CANDIDATES = "_augmented_candidates"
 COL_AUGMENTATION_RESPONSE_FORMAT = "_augmentation_response_format"
 """Per row: sent, fallback, ignored or unconstrained; None when augmentation is disabled."""
 
@@ -53,7 +53,9 @@ COL_MERGED_ENTITIES = "_merged_entities"
 COL_RECONCILED_CANDIDATES = "_reconciled_candidates"
 COL_VALIDATION_CANDIDATES = "_validation_candidates"
 
-# Step 5: LLM validation
+# Step 5: decision-model validation of every candidate (detector, regex, augmenter and repeats)
+COL_REPEAT_DETECTION_RESULT = "_repeat_detection_result"
+"""Other exact-spelling occurrences of candidate values, judged like any other candidate."""
 COL_VALIDATION_SKELETON = "_validation_skeleton"
 COL_VALIDATION_DECISIONS = "_validation_decisions"
 COL_VALIDATION_INVENTORIES = "_validation_request_inventories"
@@ -81,6 +83,7 @@ COL_ENTITIES_FOR_REPLACE_JSON = "_entities_for_replace_json"
 
 # Latent detection (optional second workflow)
 COL_LATENT_ENTITIES = "_latent_entities"
+COL_RELEASED_OCCURRENCES = "_released_occurrences"  # ranges a detector judged and left unspanned
 
 # Final output
 COL_FINAL_ENTITIES = "final_entities"

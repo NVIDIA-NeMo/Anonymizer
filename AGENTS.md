@@ -49,18 +49,18 @@ input_df
   → one graph invocation: run_replace_pipeline()   # engine/replace/route.py
       detect (phase-scoped step)              → mentions per row
         EntityDetectionWorkflow.run()              # engine/detection/detection_workflow.py
-            GLiNER detection
-            → parse + tag
-            → LLM validation    (keep / drop candidates)
-            → LLM augmentation  (add entities GLiNER missed)
-            → merge + finalize  → COL_DETECTED_ENTITIES, COL_FINAL_ENTITIES
+            GLiNER detection + regex   ┐ run side by side (DataDesigner schedules by column dependencies)
+            LLM augmentation            ┘
+            → repeat candidates  (other exact-spelling occurrences of every candidate value)
+            → decision model     (keep / drop / relabel every candidate in its own context)
+            → admit + merge + finalize  → COL_DETECTED_ENTITIES, COL_FINAL_ENTITIES
       substitute-map (Substitute only)             → LlmReplaceWorkflow → NddAdapter
       replace → verify-patches (per row)           # Redact / Annotate / Hash apply locally, no LLM
         → verify-no-original (not Annotate)        # advisory check, not required
   → output: {text_col}_replaced, {text_col}_with_spans, final_entities
 ```
 
-Validation runs before augmentation, not after: GLiNER is high-recall/low-precision, so its candidates need an LLM validation pass; the augmenter is itself an LLM finding what GLiNER missed, so its output is already high-precision and is not re-validated. Augmented candidates are merged with the validated ones in `merge_and_build_candidates` (`engine/detection/custom_columns.py`); `reconcile_candidates()` in `engine/detection/candidates.py` resolves conflicting spans between the two (longer spans first, then earlier starts; a later overlapping candidate is discarded).
+Every candidate is judged the same way, whatever proposed it: GLiNER spans, regex rules routed to validation, augmenter finds, and repeat occurrences. A decision model (System One API, `engine/detection/decision/`) answers per span; `DecisionProfile` (`config/decision.py`) turns its probabilities into keep / drop / relabel, and each calibrated model has its own profile. The decisions use the same request-inventory shape admission has always consumed, so admission (`engine/detection/admission.py`) and reconciliation (`reconcile_candidates()` in `engine/detection/candidates.py`: longer spans first, then earlier starts) are unchanged. A repeat is protected only if the decision model kept it; nothing adds spans after detection.
 
 ### Rewrite mode — `AnonymizerConfig(rewrite=...)`
 
@@ -115,6 +115,8 @@ One pipeline-specific fact worth knowing: `COL_TEXT` is the internal name for th
 - **Don't use string literals for column names** — use `COL_*` constants from `engine/constants.py`
 - **Don't add a domain to only one supplement map** — see `engine/rewrite/domain_classification.py` for the sync invariant
 - **Don't hardcode `gliner_threshold`** — it belongs in `Detect` config (default 0.3)
+- **Don't admit a candidate without a decision** — every source (detector, regex routed to validation, augmenter, repeats) goes through the decision model; only regex rules marked for direct acceptance skip it
+- **Don't change decision thresholds without recalibrating** — a `DecisionProfile` belongs to one model; add a calibrated entry in `config/decision.py` rather than reusing another model's
 
 ## Development
 

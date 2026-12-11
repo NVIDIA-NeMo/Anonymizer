@@ -22,6 +22,7 @@ from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
+    COL_RELEASED_OCCURRENCES,
     COL_TAG_NOTATION,
     COL_TAGGED_TEXT,
     COL_TEXT,
@@ -98,12 +99,17 @@ class DetectorRow:
 
     ``extra_values`` are ``(value, label)`` pairs reported without a span; ``latent`` feeds Rewrite's latent stage.
     In Rewrite, a row with latent entries and no spans is rewritten; ``latent=()`` means none were found.
+    ``released`` are ``(start, end)`` ranges the detector judged and chose not to span (a repeat of a reported value
+    that is not sensitive in its own context, such as "May" the month beside "May" the name). In Replace, an
+    occurrence of a reported value outside every span fails the row with ``unspanned_value`` unless it lies inside a
+    released range.
     """
 
     record_id: str
     spans: tuple[DetectedSpan, ...] = ()
     extra_values: tuple[tuple[str, str], ...] = ()
     latent: tuple[LatentEntitySchema, ...] = ()
+    released: tuple[tuple[int, int], ...] = ()
 
     def _problem(self, ids: set[str], position: int = 0) -> str:
         """The first rule the row breaks, or "", naming the row by its ``position`` in ``DetectorResult.rows``.
@@ -115,8 +121,8 @@ class DetectorRow:
         row = f"DetectorResult.rows[{position}]"
         if problem := _id_problem(self.record_id, ids, "row"):
             return problem
-        if not all(_sequence(part) for part in (self.spans, self.extra_values, self.latent)):
-            return f"{row}: spans, extra_values and latent must each be a tuple or a list"
+        if not all(_sequence(part) for part in (self.spans, self.extra_values, self.latent, self.released)):
+            return f"{row}: spans, extra_values, latent and released must each be a tuple or a list"
         for index, span in enumerate(self.spans):  # name the field and its type, never the span's text
             if not isinstance(span, DetectedSpan):
                 return f"{row} has a malformed span {index}: {type(span).__name__}, not DetectedSpan"
@@ -127,6 +133,8 @@ class DetectorRow:
             return f"{row} has a latent entry that is not a LatentEntity"
         if any(not _value_label_pair(pair) for pair in self.extra_values):
             return f"{row} has an extra value that is not a non-empty (value, label) pair"
+        if any(not _range(pair) for pair in self.released):
+            return f"{row} has a released range that is not a (start, end) pair with 0 <= start < end"
         return ""
 
 
@@ -191,7 +199,8 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Dete
 
     Each row keeps its input columns and gains ``final_entities`` (its spans), ``_entities_by_value`` (its spans'
     values plus its extra values), ``_tag_notation``, ``tagged_text`` (rendered from its spans) and
-    ``_latent_entities``. A record neither answered nor failed fails with ``dropped_output``.
+    ``_latent_entities`` and ``_released_occurrences`` (its released ranges). A record neither answered nor failed
+    fails with ``dropped_output``.
     """
     ids = _input_ids(source)
     position = {record_id: p for p, record_id in enumerate(ids)}
@@ -211,6 +220,7 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Dete
     ]
     frame[COL_FINAL_ENTITIES] = [{"entities": [s._to_entity() for s in row.spans]} for row in rows]
     frame[COL_ENTITIES_BY_VALUE] = [_by_value(row) for row in rows]
+    frame[COL_RELEASED_OCCURRENCES] = [{"released": [list(pair) for pair in row.released]} for row in rows]
     named = {row.record_id for row in rows} | {failure.record_id for failure in result.failed}
     dropped = [
         FailedRecord(record_id, FailureStep.DETECT, FailureReason.DROPPED_OUTPUT)
@@ -230,12 +240,26 @@ def _with_diagnostics(rendered: pd.DataFrame, builtin: pd.DataFrame) -> pd.DataF
     gains none."""
     by_id = builtin.set_index(builtin[RECORD_ID_COLUMN].astype(str), drop=False)
     joined = by_id.loc[[str(i) for i in rendered[RECORD_ID_COLUMN]]].reset_index(drop=True)
-    for column in (COL_TAGGED_TEXT, COL_LATENT_ENTITIES, COL_FINAL_ENTITIES, COL_ENTITIES_BY_VALUE):
+    for column in (
+        COL_TAGGED_TEXT,
+        COL_LATENT_ENTITIES,
+        COL_FINAL_ENTITIES,
+        COL_ENTITIES_BY_VALUE,
+        COL_RELEASED_OCCURRENCES,
+    ):
         if column in joined.columns or column != COL_LATENT_ENTITIES:
             joined[column] = rendered[column].to_list()
     if COL_TAG_NOTATION not in joined.columns:
         joined[COL_TAG_NOTATION] = rendered[COL_TAG_NOTATION].to_list()
     return joined
+
+
+def _range(pair: object) -> bool:
+    """A ``(start, end)`` pair of ints (not bools) with ``0 <= start < end``."""
+    if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+        return False
+    start, end = pair
+    return _integer(start) and _integer(end) and 0 <= start < end
 
 
 def _sequence(value: object) -> bool:

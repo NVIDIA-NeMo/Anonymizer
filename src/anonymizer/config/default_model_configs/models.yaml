@@ -10,6 +10,16 @@ model_configs:
       max_parallel_requests: 8
       timeout: 120
 
+  # Decision model for keep / drop / relabel of detected spans, served on OpenRouter's System One route
+  # (POST {endpoint}/systemone). Never called as a chat model, so no health check.
+  - alias: pplx-decider
+    model: perplexity/pplx-decider-v1.2
+    provider: openrouter
+    skip_health_check: true
+    inference_parameters:
+      max_parallel_requests: 64
+      timeout: 120
+
   - alias: gpt-oss-120b
     model: openai/gpt-oss-120b
     provider: openrouter

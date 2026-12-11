@@ -100,8 +100,6 @@ def _augment(facade: _ScriptedFacade, switch: Any, *, text: str = _TEXT) -> dict
         "prompt_template": "Source: {{ " + COL_TEXT + " }}",
         "model_alias": _ALIAS,
         "facade": facade,
-        "allowed_entity_labels": ["first_name"],
-        "excluded_entity_labels": [],
         "system_prompt": "Augmentation rules",
         "response_format": switch,
     }
@@ -312,7 +310,6 @@ def _run_column(
                         name=COL_AUGMENTED_ENTITIES,
                         model_alias=_ALIAS,
                         prompt_template="Source: {{ " + COL_TEXT + " }}",
-                        allowed_entity_labels=["first_name"],
                     ),
                 )
             ],

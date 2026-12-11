@@ -355,7 +355,7 @@ def test_actual_workflow_handoff_from_batch_loaded_detection(
                 configs,
                 DetectionModelSelection(
                     entity_detector="synthetic",
-                    entity_validator=["synthetic"],
+                    entity_decider="synthetic",
                     entity_augmenter="synthetic",
                     latent_detector="synthetic",
                 ),

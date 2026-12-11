@@ -259,10 +259,11 @@ def _first_occurrence(frame: pd.DataFrame, **_: Any) -> DetectionFrame:
 
 
 @pytest.mark.parametrize("override", [False, True], ids=["built-in-runner", "forwarding-run"])
-def test_the_built_in_detectors_missed_repeat_is_replaced_on_every_runner_path(override: bool) -> None:
-    """The built-in detector spans a missed repeat itself, so a Replace runner whose ``run()`` forwards to
-    ``super().run()`` replaces it too: before, only the built-in runner's detect step added the span, and the
-    override released the repeat."""
+def test_the_built_in_detectors_unjudged_repeat_on_each_runner_path(override: bool) -> None:
+    """The built-in detector adds no span after detection and releases only what its decision model judged
+    (``DetectorRow.released``). On the built-in runner a repeat that was never a candidate fails its row with
+    ``unspanned_value``. A ``run()`` override takes the older path, which has no detect-step check, so the repeat is
+    released as written there, as a custom detector's is."""
 
     class Forwarding(ReplacementWorkflow):
         def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
@@ -273,8 +274,14 @@ def test_the_built_in_detectors_missed_repeat_is_replaced_on_every_runner_path(o
         config=AnonymizerConfig(replace=Redact()), data=_REPEAT_DATA
     )
 
-    assert result.failed_records == []
-    assert list(result.dataframe["text_replaced"]) == [
-        "[REDACTED_FIRST_NAME]บอกให้[REDACTED_FIRST_NAME]มา",
-        "[REDACTED_FIRST_NAME] met [REDACTED_FIRST_NAME]‍👩.",
-    ]
+    if override:
+        assert result.failed_records == []
+        assert list(result.dataframe["text_replaced"]) == [
+            "[REDACTED_FIRST_NAME]บอกให้สมชายมา",
+            "[REDACTED_FIRST_NAME] met Alice\u200d👩.",
+        ]
+    else:
+        assert sorted((f.record_id, f.step, f.reason) for f in result.failed_records) == [
+            ("f", "detect", "unspanned_value"),
+            ("j", "detect", "unspanned_value"),
+        ]

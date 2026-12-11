@@ -33,8 +33,7 @@ def _detect_config_metadata(detect: Any | None) -> dict[str, Any]:
         "excluded_entity_labels": list(excluded_entity_labels) if excluded_entity_labels is not None else None,
         "effective_entity_labels": active_entity_labels,
         "effective_entity_label_count": len(active_entity_labels),
-        "validation_max_entities_per_call": getattr(detect, "validation_max_entities_per_call", None),
-        "validation_excerpt_window_chars": getattr(detect, "validation_excerpt_window_chars", None),
+        "decision_profile": decision.model_dump() if (decision := getattr(detect, "decision", None)) else None,
     }
 
 

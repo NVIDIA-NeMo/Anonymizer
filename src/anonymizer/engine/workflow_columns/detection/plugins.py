@@ -11,9 +11,9 @@ detection_transform_plugin = Plugin(
     plugin_type=PluginType.COLUMN_GENERATOR,
 )
 
-chunked_validation_plugin = Plugin(
-    config_qualified_name="anonymizer.engine.workflow_columns.detection.config.ChunkedValidationConfig",
-    impl_qualified_name="anonymizer.engine.workflow_columns.detection.impl.ChunkedValidationGenerator",
+decision_validation_plugin = Plugin(
+    config_qualified_name="anonymizer.engine.workflow_columns.detection.config.DecisionValidationConfig",
+    impl_qualified_name="anonymizer.engine.workflow_columns.detection.impl.DecisionValidationGenerator",
     plugin_type=PluginType.COLUMN_GENERATOR,
 )
 

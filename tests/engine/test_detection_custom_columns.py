@@ -4,7 +4,7 @@
 """Tests for the custom column generator pipeline steps.
 
 These test the *composed* behavior: raw inputs flowing through
-detect → admit → augment → reconcile → finalize, with the same kinds of
+detect + augment → decide → admit → reconcile → finalize, with the same kinds of
 tricky strings and edge cases that real detector output produces.
 """
 
@@ -15,17 +15,19 @@ import json
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTED_CANDIDATES,
     COL_DETECTED_ENTITIES,
     COL_INITIAL_TAGGED_TEXT,
     COL_MERGED_ENTITIES,
     COL_RAW_DETECTED,
     COL_RECONCILED_CANDIDATES,
+    COL_REGEX_DETECTION_RESULTS,
     COL_SEED_DETECTION_RESULT,
     COL_SEED_ENTITIES,
     COL_SEED_ENTITIES_JSON,
@@ -39,7 +41,6 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.augmentation import augment_row_async
-from anonymizer.engine.detection.chunked_validation import VALIDATION_EXCERPT_VAR
 from anonymizer.engine.detection.custom_columns import (
     _parse_entity_spans,
     admit_validation_decisions,
@@ -49,25 +50,21 @@ from anonymizer.engine.detection.custom_columns import (
     parse_detected_entities,
     prepare_validation_inputs,
 )
+from anonymizer.engine.detection.decision.validation import DecisionValidationParams, decision_validate_row_async
 from anonymizer.engine.schemas import (
     AdmissionResults,
     AdmissionRoute,
     AdmissionStatus,
     AugmentedEntitiesSchema,
     DetectionResult,
-    EffectiveLabelPolicy,
     Observation,
-    RawValidationDecisionSchema,
     SourceTextRef,
     SourceView,
-    ValidationChoice,
-    ValidationInventoryEntry,
-    ValidationRequestDecisionSet,
-    ValidationRequestDecisionSets,
-    ValidationRequestInventory,
 )
 from anonymizer.engine.workflow_columns.detection.config import DetectionTransformConfig, DetectionTransformOperation
 from anonymizer.engine.workflow_columns.detection.impl import DetectionTransformGenerator
+
+_MENU = ["first_name", "last_name", "full_name", "city", "country"]
 
 
 def test_parse_entity_spans_handles_malformed_payload() -> None:
@@ -87,25 +84,34 @@ def _raw(entities: list[dict[str, Any]]) -> str:
     return json.dumps({"entities": entities})
 
 
-def _validation_row(
-    *,
-    text: str,
-    value: str | None = None,
-    label: str = "first_name",
-    decision: ValidationChoice = ValidationChoice.keep,
-    proposed_label: str = "",
-    label_policy: EffectiveLabelPolicy | None = None,
-) -> dict[str, Any]:
+class _FakeDecider:
+    """Answers by marked span: P(keep) per value, and a label distribution per value (default: the proposed label)."""
+
+    def __init__(self, keep: dict[str, float], labels: dict[str, dict[str, float]] | None = None) -> None:
+        self.keep = keep
+        self.labels = labels or {}
+
+    async def decide(self, http: httpx.AsyncClient, *, state: dict[str, Any], questions: dict[str, Any]) -> dict:
+        value = state["marked_span"]
+        answers: dict[str, Any] = {"keep": {"type": "noul", "noul": self.keep.get(value, 0.9)}}
+        if "label" in questions:
+            answers["label"] = {"probabilities": self.labels.get(value, {state["detector_label"]: 1.0})}
+        return answers
+
+
+def _seed_row(text: str, value: str | None = None, label: str = "first_name") -> dict[str, Any]:
+    """A row whose detector found ``value`` (default: the whole text) once, routed to the decision model."""
     value = text if value is None else value
     source_ref = SourceTextRef(record_id="record-1", field_id=COL_TEXT)
+    start = text.index(value)
     observation = Observation(
         detection_result_id="r1",
         observation_id="o1",
         source_text_ref=source_ref,
         value=value,
         label=label,
-        start_position=0,
-        end_position=len(value),
+        start_position=start,
+        end_position=start + len(value),
         source_kind="initial_detector",
         source_instance="gliner-pii-detector",
         admission_route=AdmissionRoute.llm_validation,
@@ -118,36 +124,59 @@ def _validation_row(
         source_instance=observation.source_instance,
         observations=(observation,),
     )
-    inventory = ValidationRequestInventory(
-        request_id="validation-request-1",
-        source_text_ref=source_ref,
-        context_view=detection_result.source_view,
-        source_context=text,
-        effective_label_policy=label_policy or EffectiveLabelPolicy(),
-        entries=(
-            ValidationInventoryEntry(
-                alias="c1",
-                observation_ref=observation.ref,
-                value=value,
-                label=label,
-                start_position=0,
-                end_position=len(value),
-            ),
-        ),
-    )
     return {
+        RECORD_ID_COLUMN: "record-1",
         COL_TEXT: text,
         COL_SEED_DETECTION_RESULT: detection_result.model_dump(mode="json"),
-        COL_VALIDATION_INVENTORIES: [inventory.model_dump(mode="json")],
-        COL_VALIDATION_DECISIONS: ValidationRequestDecisionSets(
-            responses=(
-                ValidationRequestDecisionSet(
-                    request_id=inventory.request_id,
-                    decisions=(RawValidationDecisionSchema(id="c1", decision=decision, proposed_label=proposed_label),),
-                ),
-            )
-        ).model_dump(mode="json"),
+        COL_REGEX_DETECTION_RESULTS: [],
     }
+
+
+def _augment(row: dict[str, Any], entities: list[dict[str, str]]) -> None:
+    facade = Mock()
+    facade.agenerate = AsyncMock(return_value=(AugmentedEntitiesSchema.model_validate({"entities": entities}), []))
+    asyncio.run(
+        augment_row_async(
+            row=row,
+            prompt_template="Source: {{ __nemo_anonymizer_text_input__ }}",
+            model_alias="augmenter-model",
+            facade=facade,
+        )
+    )
+
+
+def _decide(
+    row: dict[str, Any],
+    decider: _FakeDecider | None = None,
+    *,
+    allowed: list[str] | None = None,
+    excluded: list[str] | None = None,
+) -> None:
+    params = DecisionValidationParams(
+        profile=DecisionProfile(),
+        labels=_MENU,
+        allowed_entity_labels=allowed,
+        excluded_entity_labels=excluded or [],
+    )
+    asyncio.run(decision_validate_row_async(row, params, decider or _FakeDecider(keep={})))  # ty: ignore[invalid-argument-type]
+
+
+def _admitted_row(
+    text: str,
+    value: str | None = None,
+    label: str = "first_name",
+    *,
+    augmented: list[dict[str, str]] | None = None,
+    decider: _FakeDecider | None = None,
+    allowed: list[str] | None = None,
+    excluded: list[str] | None = None,
+) -> dict[str, Any]:
+    row = _seed_row(text, value, label)
+    _augment(row, augmented or [])
+    _decide(row, decider, allowed=allowed, excluded=excluded)
+    admit_validation_decisions(row, allowed_entity_labels=allowed, excluded_entity_labels=excluded)
+    apply_validation_to_seed_entities(row)
+    return row
 
 
 def test_parse_produces_seed_entities_and_notation() -> None:
@@ -191,7 +220,6 @@ def test_prepare_validation_inputs_keeps_overlapping_candidates_without_renderin
     input_columns = set(row)
     result = prepare_validation_inputs(row)
     assert set(result) - input_columns == {COL_SEED_VALIDATION_CANDIDATES}
-    assert VALIDATION_EXCERPT_VAR not in result
     assert [(item["value"], item["label"]) for item in result[COL_SEED_VALIDATION_CANDIDATES]["candidates"]] == [
         ("John Doe", "full_name"),
         ("John", "first_name"),
@@ -204,33 +232,8 @@ def test_prepare_validation_inputs_keeps_overlapping_candidates_without_renderin
     assert getattr(prepare_validation_inputs, "custom_column_metadata").get("side_effect_columns", []) == []
 
 
-def _augment(
-    row: dict[str, Any],
-    entities: list[dict[str, str]],
-    *,
-    allowed_labels: list[str] | None = None,
-    excluded_labels: list[str] | None = None,
-) -> None:
-    facade = Mock()
-    facade.agenerate = AsyncMock(return_value=(AugmentedEntitiesSchema.model_validate({"entities": entities}), []))
-    row[RECORD_ID_COLUMN] = "record-1"
-    asyncio.run(
-        augment_row_async(
-            row=row,
-            prompt_template="Source: {{ __nemo_anonymizer_text_input__ }}",
-            model_alias="augmenter-model",
-            facade=facade,
-            allowed_entity_labels=allowed_labels,
-            excluded_entity_labels=excluded_labels or [],
-        )
-    )
-
-
 def test_merge_and_build_candidates_writes_schema_shaped_payloads() -> None:
-    row = _validation_row(text="Alice works at Acme in Seattle.", value="Alice")
-    admit_validation_decisions(row)
-    apply_validation_to_seed_entities(row)
-    _augment(row, [])
+    row = _admitted_row("Alice works at Acme in Seattle.", "Alice")
 
     input_columns = set(row)
     result = merge_and_build_candidates(row)
@@ -242,42 +245,33 @@ def test_merge_and_build_candidates_writes_schema_shaped_payloads() -> None:
 
 
 def test_merge_preserves_admission_exclusion_before_overlap_resolution() -> None:
-    row = _validation_row(
-        text="Alice Johnson", value="Alice", label_policy=EffectiveLabelPolicy(excluded_labels=("full_name",))
+    row = _admitted_row(
+        "Alice Johnson",
+        "Alice",
+        augmented=[{"value": "Alice Johnson", "context_after": "", "label": " Full_Name "}],
+        excluded=["full_name"],
     )
-    admit_validation_decisions(row, excluded_entity_labels=["full_name"])
-    apply_validation_to_seed_entities(row)
-    _augment(row, [{"value": "Alice Johnson", "label": " Full_Name "}], excluded_labels=["full_name"])
     result = merge_and_build_candidates(row)
 
     merged = result[COL_MERGED_ENTITIES]["entities"]
     assert [(entity["value"], entity["label"]) for entity in merged] == [("Alice", "first_name")]
 
 
-def test_validation_reclassification_to_excluded_label_is_filtered_before_augmentation() -> None:
-    row = _validation_row(
-        text="San Diego",
+def test_reclassification_to_excluded_label_is_filtered_at_admission() -> None:
+    row = _admitted_row(
+        "San Diego",
         label="country",
-        decision=ValidationChoice.reclass,
-        proposed_label="city",
-        label_policy=EffectiveLabelPolicy(excluded_labels=(" CITY ",)),
+        decider=_FakeDecider(keep={}, labels={"San Diego": {"country": 0.1, "city": 0.9}}),
+        excluded=[" CITY "],
     )
-    admit_validation_decisions(row, excluded_entity_labels=[" CITY "])
 
-    result = apply_validation_to_seed_entities(row)
-
-    assert result[COL_ADMITTED_CANDIDATES] == {"candidates": []}
-    assert json.loads(result[COL_SEED_ENTITIES_JSON]) == []
-    assert result[COL_INITIAL_TAGGED_TEXT] == "San Diego"
+    assert row[COL_ADMITTED_CANDIDATES] == {"candidates": []}
+    assert json.loads(row[COL_SEED_ENTITIES_JSON]) == []
+    assert row[COL_INITIAL_TAGGED_TEXT] == "San Diego"
 
 
 def test_merge_does_not_restore_excluded_seed_entities() -> None:
-    row = _validation_row(
-        text="San Diego", label=" City ", label_policy=EffectiveLabelPolicy(excluded_labels=("city",))
-    )
-    admit_validation_decisions(row, excluded_entity_labels=["city"])
-    apply_validation_to_seed_entities(row)
-    _augment(row, [], excluded_labels=["city"])
+    row = _admitted_row("San Diego", label=" City ", excluded=["city"])
     result = merge_and_build_candidates(row)
 
     assert result[COL_MERGED_ENTITIES]["entities"] == []
@@ -285,16 +279,12 @@ def test_merge_does_not_restore_excluded_seed_entities() -> None:
 
 
 def test_finalize_preserves_admission_exclusion_after_reclassification() -> None:
-    row = _validation_row(
-        text="San Diego",
+    row = _admitted_row(
+        "San Diego",
         label="country",
-        decision=ValidationChoice.reclass,
-        proposed_label="city",
-        label_policy=EffectiveLabelPolicy(excluded_labels=("city",)),
+        decider=_FakeDecider(keep={}, labels={"San Diego": {"country": 0.1, "city": 0.9}}),
+        excluded=["city"],
     )
-    admit_validation_decisions(row, excluded_entity_labels=["city"])
-    apply_validation_to_seed_entities(row)
-    _augment(row, [], excluded_labels=["city"])
     merge_and_build_candidates(row)
 
     result = finalize_entities(row)
@@ -304,16 +294,12 @@ def test_finalize_preserves_admission_exclusion_after_reclassification() -> None
 
 
 def test_finalize_preserves_admission_label_scope_after_reclassification() -> None:
-    row = _validation_row(
-        text="San Diego",
+    row = _admitted_row(
+        "San Diego",
         label="country",
-        decision=ValidationChoice.reclass,
-        proposed_label="city",
-        label_policy=EffectiveLabelPolicy(allowed_labels=("country",)),
+        decider=_FakeDecider(keep={}, labels={"San Diego": {"country": 0.1, "city": 0.9}}),
+        allowed=["country"],
     )
-    admit_validation_decisions(row, allowed_entity_labels=["country"])
-    apply_validation_to_seed_entities(row)
-    _augment(row, [], allowed_labels=["country"])
     merge_and_build_candidates(row)
 
     result = finalize_entities(row)
@@ -322,25 +308,37 @@ def test_finalize_preserves_admission_label_scope_after_reclassification() -> No
     assert result[COL_TAGGED_TEXT] == "San Diego"
 
 
-def test_validation_rejection_is_not_replayed_against_augmenter_observation() -> None:
-    row = _validation_row(text="Alice", decision=ValidationChoice.drop)
+def test_decision_model_drop_also_covers_the_augmenters_copy_of_the_span() -> None:
+    row = _admitted_row(
+        "Alice",
+        augmented=[{"value": "Alice", "context_after": "", "label": "first_name"}],
+        decider=_FakeDecider(keep={"Alice": 0.1}),
+    )
+    merge_and_build_candidates(row)
+    finalize_entities(row)
 
-    admit_validation_decisions(row)
-    apply_validation_to_seed_entities(row)
     assert row[COL_ADMITTED_CANDIDATES] == {"candidates": []}
+    assert row[COL_DETECTED_ENTITIES]["entities"] == []
 
-    _augment(row, [{"value": "Alice", "label": "first_name"}])
+
+def test_kept_augmenter_observation_reaches_final_entities() -> None:
+    row = _admitted_row(
+        "Alice met Bob",
+        "Alice",
+        augmented=[{"value": "Bob", "context_before": "met ", "context_after": "", "label": "first_name"}],
+    )
     merge_and_build_candidates(row)
     finalize_entities(row)
 
     assert [(item["value"], item["source"]) for item in row[COL_DETECTED_ENTITIES]["entities"]] == [
-        ("Alice", "augmenter")
+        ("Alice", "detector"),
+        ("Bob", "augmenter"),
     ]
-    assert COL_ADMISSION_RESULTS in row
 
 
 def test_admit_validation_decisions_only_publishes_admission_results() -> None:
-    row = _validation_row(text="Alice")
+    row = _seed_row("Alice")
+    _decide(row)
     input_columns = set(row)
 
     result = admit_validation_decisions(row)
@@ -356,13 +354,12 @@ def test_admit_validation_decisions_only_publishes_admission_results() -> None:
 
 
 def test_admission_transform_forwards_configured_label_policy() -> None:
-    policy = EffectiveLabelPolicy.from_labels(allowed_labels=["country", "city"], excluded_labels=["city"])
-    row = _validation_row(
-        text="San Diego",
-        label="country",
-        decision=ValidationChoice.reclass,
-        proposed_label="city",
-        label_policy=policy,
+    row = _seed_row("San Diego", label="country")
+    _decide(
+        row,
+        _FakeDecider(keep={}, labels={"San Diego": {"country": 0.1, "city": 0.9}}),
+        allowed=["country", "city"],
+        excluded=["city"],
     )
     config = DetectionTransformConfig(
         name=COL_ADMISSION_RESULTS,
@@ -380,7 +377,8 @@ def test_admission_transform_forwards_configured_label_policy() -> None:
 
 @pytest.mark.parametrize("column", [COL_SEED_DETECTION_RESULT, COL_VALIDATION_INVENTORIES, COL_VALIDATION_DECISIONS])
 def test_admit_validation_decisions_requires_lifecycle_columns(column: str) -> None:
-    row = _validation_row(text="Alice")
+    row = _seed_row("Alice")
+    _decide(row)
     del row[column]
 
     with pytest.raises(KeyError, match=column):
@@ -388,7 +386,8 @@ def test_admit_validation_decisions_requires_lifecycle_columns(column: str) -> N
 
 
 def test_admission_projection_uses_source_value_not_model_echo() -> None:
-    row = _validation_row(text="Alice")
+    row = _seed_row("Alice")
+    _decide(row)
     row[COL_VALIDATION_DECISIONS]["responses"][0]["decisions"][0]["value"] = 42
 
     admit_validation_decisions(row)
@@ -411,16 +410,9 @@ def test_finalize_entities_does_not_require_merged_entities() -> None:
     assert result[COL_DETECTED_ENTITIES] == {"entities": []}
 
 
-@pytest.mark.parametrize("column", [COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES])
-def test_merge_requires_admitted_candidates(column: str) -> None:
-    row: dict[str, Any] = {
-        COL_TEXT: "Alice",
-        COL_ADMITTED_CANDIDATES: {"candidates": []},
-        COL_AUGMENTED_CANDIDATES: {"candidates": []},
-    }
-    del row[column]
-    with pytest.raises(KeyError, match=column):
-        merge_and_build_candidates(row)
+def test_merge_requires_admitted_candidates() -> None:
+    with pytest.raises(KeyError, match=COL_ADMITTED_CANDIDATES):
+        merge_and_build_candidates({COL_TEXT: "Alice"})
 
 
 def test_finalize_requires_reconciled_candidates() -> None:

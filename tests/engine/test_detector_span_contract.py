@@ -1102,17 +1102,13 @@ def test_a_value_inside_a_longer_word_is_not_an_unspanned_occurrence(
 
 @pytest.mark.parametrize("custom", [True, False], ids=["custom", "builtin"])
 def test_the_replace_check_scope(custom: bool, tmp_path: Path) -> None:
-    """A custom detector's missed repeat fails the row; the built-in detector's gets a span and is replaced."""
+    """A missed repeat that no detector judged fails the row, built-in or custom: the built-in detector releases only
+    the occurrences its decision model judged and dropped (``DetectorRow.released``), and this scripted frame has no
+    candidates."""
     text = "Bob met Bob's sister."
     result, _ = _one_row_run(tmp_path, text, [_at(text, "Bob", "first_name")], None, "redact", custom=custom)
 
-    if custom:
-        assert result.failed_records == [FailedRecord(_rid(tmp_path / "in.csv", 0), "detect", "unspanned_value")]
-    else:
-        assert result.failed_records == []
-        assert list(result.dataframe["text_replaced"]) == ["[REDACTED_FIRST_NAME] met [REDACTED_FIRST_NAME]'s sister."]
-        spans = result.dataframe["final_entities"].iloc[0]["entities"]
-        assert [(e["start_position"], e["source"]) for e in spans] == [(0, "detector"), (8, "repeat")]
+    assert result.failed_records == [FailedRecord(_rid(tmp_path / "in.csv", 0), "detect", "unspanned_value")]
 
 
 # Tokens that collide: a value inside a longer word, repeats, a case and an accent variant, adjacent values.

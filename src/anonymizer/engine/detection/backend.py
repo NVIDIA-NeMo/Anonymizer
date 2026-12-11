@@ -10,7 +10,12 @@ from dataclasses import dataclass
 from typing import Any, SupportsFloat, SupportsIndex, SupportsInt
 
 from anonymizer.config.entity_labels import normalize_entity_label
-from anonymizer.engine.constants import COL_REGEX_DETECTION_RESULTS, COL_SEED_DETECTION_RESULT
+from anonymizer.engine.constants import (
+    COL_AUGMENTATION_DETECTION_RESULT,
+    COL_REGEX_DETECTION_RESULTS,
+    COL_REPEAT_DETECTION_RESULT,
+    COL_SEED_DETECTION_RESULT,
+)
 from anonymizer.engine.schemas import (
     AdmissionRoute,
     DetectionResult,
@@ -31,6 +36,16 @@ def load_seed_detection_results(row: dict[str, Any]) -> DetectionResultBatch:
             *(DetectionResult.model_validate(result) for result in row.get(COL_REGEX_DETECTION_RESULTS, [])),
         )
     )
+
+
+def load_candidate_detection_results(row: dict[str, Any], *, include_repeats: bool = True) -> DetectionResultBatch:
+    """Load every candidate source: the detector, regex rules, the augmenter and (when built) repeat occurrences."""
+    results = [*load_seed_detection_results(row).results]
+    if row.get(COL_AUGMENTATION_DETECTION_RESULT) is not None:
+        results.append(DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]))
+    if include_repeats and row.get(COL_REPEAT_DETECTION_RESULT) is not None:
+        results.append(DetectionResult.model_validate(row[COL_REPEAT_DETECTION_RESULT]))
+    return DetectionResultBatch(results=tuple(results))
 
 
 @dataclass(frozen=True)

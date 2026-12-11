@@ -22,13 +22,14 @@ from data_designer.interface.data_designer import DataDesigner
 from data_designer.plugins import Plugin
 
 from anonymizer.config.anonymizer_config import Detect
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.regex import BuiltinRegex, RegexCandidate, RegexLimits, RegexRule
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTED_CANDIDATES,
+    COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_FINAL_ENTITIES,
@@ -51,7 +52,7 @@ from anonymizer.engine.ndd.model_loader import parse_model_configs
 from anonymizer.engine.replace.strategies import apply_local_replace_strategy
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
-    ChunkedValidationConfig,
+    DecisionValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
     RegexDetectionConfig,
@@ -59,7 +60,7 @@ from anonymizer.engine.workflow_columns.detection.config import (
 from anonymizer.engine.workflow_columns.detection.impl import AugmentationGenerator, RegexDetectionGenerator
 from anonymizer.engine.workflow_columns.detection.plugins import (
     augmentation_plugin,
-    chunked_validation_plugin,
+    decision_validation_plugin,
     detection_transform_plugin,
     regex_detection_plugin,
 )
@@ -67,37 +68,37 @@ from tests.conftest import detection_context
 
 
 @pytest.mark.parametrize(
-    "plugin", [detection_transform_plugin, chunked_validation_plugin, augmentation_plugin, regex_detection_plugin]
+    "plugin", [detection_transform_plugin, decision_validation_plugin, augmentation_plugin, regex_detection_plugin]
 )
 def test_detection_plugin_satisfies_data_designer_contract(plugin: Plugin) -> None:
     assert_valid_plugin(plugin)
 
 
-def test_regex_constrained_augmentation_retains_async_only_entrypoint() -> None:
+def test_augmentation_reads_only_text_and_retains_async_only_entrypoint() -> None:
     config = AugmentationConfig(
         name=COL_AUGMENTED_ENTITIES,
         model_alias="stub",
         prompt_template="Synthetic fixture",
         enabled=False,
-        regex_constrained_entity_labels=["url"],
     )
-    assert config.required_columns == [RECORD_ID_COLUMN, COL_TEXT, COL_ADMITTED_CANDIDATES]
+    # Only the record text: DataDesigner can run the augmenter alongside the detector and regex columns.
+    assert config.required_columns == [RECORD_ID_COLUMN, COL_TEXT]
     generator = AugmentationGenerator(config, resource_provider=Mock())
     with pytest.raises(NotImplementedError, match="async-only; use agenerate"):
         generator.generate({COL_TEXT: "url:https://example.org/private"})
 
 
-def test_regex_validation_plugin_dependencies_do_not_require_downstream_results() -> None:
-    config = ChunkedValidationConfig(
+def test_decision_validation_dependencies_do_not_require_downstream_results() -> None:
+    config = DecisionValidationConfig(
         name=COL_VALIDATION_DECISIONS,
-        pool=["stub"],
-        max_entities_per_call=5,
-        excerpt_window_chars=100,
-        prompt_template="Synthetic fixture",
+        model_alias="stub",
+        profile=DecisionProfile(),
+        labels=["first_name"],
     )
     assert COL_REGEX_DETECTION_RESULTS in config.required_columns
+    assert COL_AUGMENTATION_DETECTION_RESULT in config.required_columns
     assert COL_RECONCILED_CANDIDATES not in config.required_columns
-    assert COL_AUGMENTED_CANDIDATES not in config.required_columns
+    assert COL_ADMITTED_CANDIDATES not in config.required_columns
 
 
 def test_detection_builder_round_trips_through_native_data_designer_config(tmp_path: Path) -> None:
@@ -116,8 +117,7 @@ def test_detection_builder_round_trips_through_native_data_designer_config(tmp_p
                 "first_name": ["Alicia"],
                 "email": ["configured@example.test"],
             },
-            validation_max_entities_per_call=7,
-            validation_excerpt_window_chars=321,
+            decision=DecisionProfile(context_chars=321),
         ).resolve(),
         context=detection_context(
             parsed_models.model_configs,
@@ -175,23 +175,21 @@ def test_detection_builder_round_trips_through_native_data_designer_config(tmp_p
     )
     assert seed_validation_transform.excluded_entity_labels == []
     assert merge_transform.excluded_entity_labels == []
-    assert merge_transform.required_columns == [COL_TEXT, COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES]
+    assert merge_transform.required_columns == [COL_TEXT, COL_ADMITTED_CANDIDATES]
     assert finalize_transform.excluded_entity_labels == []
     assert finalize_transform.allowed_entity_labels is None
     assert finalize_transform.required_columns == [COL_TEXT, COL_RECONCILED_CANDIDATES]
 
     validation = next(column for column in columns if column.name == COL_VALIDATION_DECISIONS)
-    assert isinstance(validation, ChunkedValidationConfig)
-    assert validation.max_entities_per_call == 7
-    assert validation.excerpt_window_chars == 321
+    assert isinstance(validation, DecisionValidationConfig)
+    assert validation.profile == DecisionProfile(context_chars=321)
     admission = next(column for column in columns if column.name == COL_ADMISSION_RESULTS)
     assert isinstance(admission, DetectionTransformConfig)
     assert admission.allowed_entity_labels == validation.allowed_entity_labels == ["first_name"]
     assert admission.excluded_entity_labels == validation.excluded_entity_labels == ["email"]
-    assert validation.pool == parsed_models.selected_models.detection.entity_validator
-    assert "Customer support messages" in validation.prompt_template
-    assert "Alicia" in validation.prompt_template
-    assert "configured@example.test" not in validation.prompt_template
+    assert validation.model_alias == parsed_models.selected_models.detection.entity_decider
+    assert validation.label_examples["first_name"] == ["Alicia"]
+    assert "configured@example.test" not in json.dumps(validation.label_examples)
 
     augmenter = next(column for column in columns if column.name == COL_AUGMENTED_ENTITIES)
     assert isinstance(augmenter, AugmentationConfig)
@@ -202,7 +200,7 @@ def test_detection_builder_round_trips_through_native_data_designer_config(tmp_p
     serialized = json.loads(payload)
     serialized_text = json.dumps(serialized)
     assert "anonymizer-detection-transform" in serialized_text
-    assert "anonymizer-chunked-validation" in serialized_text
+    assert "anonymizer-decision-validation" in serialized_text
     assert "anonymizer-augmentation" in serialized_text
     assert "generator_function" not in serialized_text
     assert "generator_params" not in serialized_text
@@ -281,7 +279,7 @@ def test_exported_builder_includes_explicit_non_default_example_label(tmp_path: 
     columns = builder.get_column_configs()
     validation = next(column for column in columns if column.name == COL_VALIDATION_DECISIONS)
     augmenter = next(column for column in columns if column.name == COL_AUGMENTED_ENTITIES)
-    assert isinstance(validation, ChunkedValidationConfig)
+    assert isinstance(validation, DecisionValidationConfig)
     assert isinstance(augmenter, AugmentationConfig)
     finalize = next(
         column
@@ -289,7 +287,8 @@ def test_exported_builder_includes_explicit_non_default_example_label(tmp_path: 
         if isinstance(column, DetectionTransformConfig)
         and column.operation == DetectionTransformOperation.FINALIZE_ENTITIES
     )
-    assert "- vendor_api_key: acme_live_abc123" in validation.prompt_template
+    assert validation.label_examples["vendor_api_key"] == ["acme_live_abc123"]
+    assert "vendor_api_key" in validation.labels
     assert "vendor_api_key: acme_live_abc123" in augmenter.prompt_template
     assert "Use ONLY labels from this list" in augmenter.prompt_template
     assert finalize.allowed_entity_labels is None
@@ -340,7 +339,7 @@ Path(sys.argv[2]).write_text(json.dumps(columns))
     restored_columns = json.loads(output_path.read_text())
     restored_types = {(column["column_type"], column["class_name"]) for column in restored_columns}
     assert ("anonymizer-detection-transform", "DetectionTransformConfig") in restored_types
-    assert ("anonymizer-chunked-validation", "ChunkedValidationConfig") in restored_types
+    assert ("anonymizer-decision-validation", "DecisionValidationConfig") in restored_types
     assert ("anonymizer-augmentation", "AugmentationConfig") in restored_types
     assert ("anonymizer-regex-detection", "RegexDetectionConfig") in restored_types
 
@@ -420,11 +419,8 @@ def test_regex_rule_controls_round_trip_independently(
     assert regex.rules[0].detect_additional_matches is additional_matches
     assert _get_gliner_labels_from_builder(restored) == (["ticket"] if additional_matches else [])
     assert augmenter.enabled is additional_matches
-    assert (
-        augmenter.regex_constrained_entity_labels
-        == admission.regex_constrained_entity_labels
-        == ([] if additional_matches else ["ticket"])
-    )
+    # Regex-only labels are enforced once, at admission, for every candidate source including the augmenter.
+    assert admission.regex_constrained_entity_labels == ([] if additional_matches else ["ticket"])
 
 
 def test_regex_constrained_detection_config_round_trips_with_model_columns_skipped(tmp_path: Path) -> None:
@@ -567,11 +563,17 @@ def test_regex_constrained_matches_survive_skipped_model_columns_in_data_designe
             model="stub-model",
             provider="stub",
             skip_health_check=True,
-        )
+        ),
+        ModelConfig(
+            alias="decider",
+            model="perplexity/pplx-decider-v1.2",
+            provider="stub",
+            skip_health_check=True,
+        ),
     ]
     selected_models = DetectionModelSelection(
         entity_detector="known",
-        entity_validator="known",
+        entity_decider="decider",
         entity_augmenter="known",
         latent_detector="known",
     )

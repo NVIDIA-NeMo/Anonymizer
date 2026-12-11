@@ -93,7 +93,7 @@ def test_load_workflow_config_raises_on_unknown_alias_in_validator_pool(tmp_path
 
 
 def test_get_model_alias_reads_workflow_mapping() -> None:
-    alias = get_model_alias(workflow_name=WorkflowName.detection, role="entity_validator")
+    alias = get_model_alias(workflow_name=WorkflowName.detection, role="entity_decider")
     assert isinstance(alias, str) and alias
 
 
@@ -157,9 +157,7 @@ def test_load_default_model_selection_populates_all_workflows() -> None:
     selection = load_default_model_selection()
     # Detection
     assert selection.detection.entity_detector
-    assert selection.detection.entity_validator  # list[str]
-    assert isinstance(selection.detection.entity_validator, list)
-    assert all(isinstance(alias, str) and alias for alias in selection.detection.entity_validator)
+    assert selection.detection.entity_decider
     assert selection.detection.entity_augmenter
     assert selection.detection.latent_detector
     # Replace
@@ -332,65 +330,18 @@ def test_unrelated_model_overrides_preserve_default_classifier(
     assert selection.rewrite.disposition_analyzer == "default-disposition"
 
 
-def test_parse_model_configs_rejects_empty_entity_validator_override() -> None:
+def test_parse_model_configs_rejects_removed_entity_validator_override() -> None:
     yaml_str = """
 selected_models:
   detection:
-    entity_validator: []
+    entity_validator: [v1, v2]
 model_configs:
   - alias: gliner-pii-detector
     model: test/gliner
     provider: stub
 """
-    with pytest.raises(ValueError, match="at least one model alias"):
+    with pytest.raises(ValueError, match="entity_validator no longer exists"):
         parse_model_configs(yaml_str)
-
-
-def test_parse_model_configs_dedupes_duplicate_override_aliases_with_warning(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    yaml_str = """
-selected_models:
-  detection:
-    entity_validator: [v1, v2, v1, v3, v2]
-model_configs:
-  - alias: gliner-pii-detector
-    model: test/gliner
-    provider: stub
-  - alias: v1
-    model: test/v1
-    provider: stub
-  - alias: v2
-    model: test/v2
-    provider: stub
-  - alias: v3
-    model: test/v3
-    provider: stub
-"""
-    with caplog.at_level("WARNING", logger="anonymizer.config.models"):
-        result = parse_model_configs(yaml_str)
-    assert result.selected_models.detection.entity_validator == ["v1", "v2", "v3"]
-    assert any("duplicate aliases" in r.getMessage() for r in caplog.records)
-
-
-def test_parse_model_configs_strips_whitespace_only_override_entries() -> None:
-    yaml_str = """
-selected_models:
-  detection:
-    entity_validator: ["  v1  ", "  ", "v2"]
-model_configs:
-  - alias: gliner-pii-detector
-    model: test/gliner
-    provider: stub
-  - alias: v1
-    model: test/v1
-    provider: stub
-  - alias: v2
-    model: test/v2
-    provider: stub
-"""
-    result = parse_model_configs(yaml_str)
-    assert result.selected_models.detection.entity_validator == ["v1", "v2"]
 
 
 def test_validate_model_alias_references_accepts_valid_detection_aliases(
@@ -411,7 +362,7 @@ def test_validate_model_alias_references_raises_on_unknown_detection_alias(
         update={
             "detection": DetectionModelSelection(
                 entity_detector="bad-detection-alias",
-                entity_validator="known",
+                entity_decider="known",
                 entity_augmenter="known",
                 latent_detector="known",
             )
@@ -607,152 +558,6 @@ def test_validate_model_alias_references_skips_detection_validity_judge_when_not
         selected_models,
         check_evaluate=True,
     )
-
-
-class TestEntityValidatorNormalization:
-    """``DetectionModelSelection.entity_validator`` accepts scalar or list input.
-
-    Scalars normalize to single-item lists so every downstream consumer
-    sees ``list[str]``.
-    """
-
-    def test_scalar_normalizes_to_single_item_list(self) -> None:
-        selection = DetectionModelSelection(
-            entity_detector="d",
-            entity_validator="v",
-            entity_augmenter="a",
-            latent_detector="l",
-        )
-        assert selection.entity_validator == ["v"]
-
-    def test_list_preserved(self) -> None:
-        selection = DetectionModelSelection(
-            entity_detector="d",
-            entity_validator=["v1", "v2", "v3"],
-            entity_augmenter="a",
-            latent_detector="l",
-        )
-        assert selection.entity_validator == ["v1", "v2", "v3"]
-
-    def test_tuple_coerced_to_list(self) -> None:
-        # Tuples are accepted for parity with Pydantic v2's default coercion
-        # for ``list[str]`` fields; programmatic callers should not need to
-        # care about the concrete sequence type. The normalizer must return
-        # a real ``list`` so downstream ``isinstance(value, list)`` branches
-        # (e.g. in ``resolve_model_alias``) behave consistently.
-        selection = DetectionModelSelection(
-            entity_detector="d",
-            entity_validator=("v1", "v2"),  # type: ignore[arg-type]
-            entity_augmenter="a",
-            latent_detector="l",
-        )
-        assert selection.entity_validator == ["v1", "v2"]
-        assert isinstance(selection.entity_validator, list)
-
-    def test_empty_list_rejected(self) -> None:
-        with pytest.raises(ValueError, match="at least one model alias"):
-            DetectionModelSelection(
-                entity_detector="d",
-                entity_validator=[],
-                entity_augmenter="a",
-                latent_detector="l",
-            )
-
-    def test_whitespace_only_rejected(self) -> None:
-        with pytest.raises(ValueError, match="at least one model alias"):
-            DetectionModelSelection(
-                entity_detector="d",
-                entity_validator=["  ", ""],
-                entity_augmenter="a",
-                latent_detector="l",
-            )
-
-    def test_non_string_non_list_rejected(self) -> None:
-        with pytest.raises((ValueError, TypeError)):
-            DetectionModelSelection(
-                entity_detector="d",
-                entity_validator=42,
-                entity_augmenter="a",
-                latent_detector="l",
-            )
-
-    def test_duplicate_aliases_are_deduped_with_warning(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        # A duplicate alias in the pool would burn a failover attempt on an
-        # already-exhausted endpoint. The normalizer collapses duplicates to
-        # the first occurrence (preserving order) and logs a warning so the
-        # user can see their config wasn't applied exactly as written.
-        with caplog.at_level("WARNING", logger="anonymizer.config.models"):
-            selection = DetectionModelSelection(
-                entity_detector="d",
-                entity_validator=["v1", "v2", "v1", "v3", "v2"],
-                entity_augmenter="a",
-                latent_detector="l",
-            )
-        assert selection.entity_validator == ["v1", "v2", "v3"]
-        # caplog may double-capture when pytest-caplog and the root logger
-        # both propagate the record; dedupe on message content instead of
-        # asserting a raw count.
-        dedupe_messages = {
-            r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "duplicate aliases" in r.getMessage()
-        }
-        assert len(dedupe_messages) == 1
-
-    def test_no_warning_when_all_aliases_unique(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        with caplog.at_level("WARNING", logger="anonymizer.config.models"):
-            selection = DetectionModelSelection(
-                entity_detector="d",
-                entity_validator=["v1", "v2", "v3"],
-                entity_augmenter="a",
-                latent_detector="l",
-            )
-        assert selection.entity_validator == ["v1", "v2", "v3"]
-        dedupe_warnings = [
-            r for r in caplog.records if r.levelname == "WARNING" and "duplicate aliases" in r.getMessage()
-        ]
-        assert dedupe_warnings == []
-
-
-class TestValidateAliasReferencesHandlesValidatorPool:
-    """``validate_model_alias_references`` must expand list-valued roles to one check per alias."""
-
-    def test_accepts_all_pool_aliases_present(
-        self,
-        stub_slim_model_selection: ModelSelection,
-    ) -> None:
-        """Pool of aliases all present in the model pool — passes."""
-        configs = [
-            ModelConfig(alias="v1", model="test/v1", provider="stub"),
-            ModelConfig(alias="v2", model="test/v2", provider="stub"),
-            ModelConfig(alias="known", model="some/model", provider="stub"),
-        ]
-        selected_models = stub_slim_model_selection.model_copy(
-            update={
-                "detection": stub_slim_model_selection.detection.model_copy(update={"entity_validator": ["v1", "v2"]})
-            }
-        )
-        validate_model_alias_references(configs, selected_models)
-
-    def test_raises_on_any_pool_alias_missing(
-        self,
-        stub_known_model_configs: list[ModelConfig],
-        stub_slim_model_selection: ModelSelection,
-    ) -> None:
-        """If any alias in the validator pool is unknown, error names that alias by index."""
-        selected_models = stub_slim_model_selection.model_copy(
-            update={
-                "detection": stub_slim_model_selection.detection.model_copy(
-                    update={"entity_validator": ["known", "missing-one"]}
-                )
-            }
-        )
-        with pytest.raises(ValueError, match=r"entity_validator\[1\].*missing-one"):
-            validate_model_alias_references(stub_known_model_configs, selected_models)
 
 
 # --- validator messages in model-config errors ---------------------------------------------------------------------

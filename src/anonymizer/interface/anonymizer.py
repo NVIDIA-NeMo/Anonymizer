@@ -137,7 +137,6 @@ from anonymizer.telemetry import (
     avg_tokens_per_record,
     classify_model_host,
     collect_model_hosts,
-    sort_join_aliases,
 )
 
 if TYPE_CHECKING:
@@ -493,7 +492,7 @@ class Anonymizer:
         logger.info("🔧 Anonymizer initialized with %d model configs", len(self._model_configs))
         det = self._selected_models.detection
         logger.info(LOG_INDENT + "🔎 detector configured")
-        logger.info(LOG_INDENT + "✅ validator pool size: %d", len(det.entity_validator))
+        logger.info(LOG_INDENT + "✅ decision model: %s", det.entity_decider)
         logger.info(LOG_INDENT + "🧩 augmenter configured")
 
         if data_designer is not None:
@@ -1263,7 +1262,6 @@ class Anonymizer:
             mode="replace" if config.replace is not None else "rewrite",
             strategy=type(config.replace).__name__ if config.replace is not None else "Rewrite",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=detection.validation_max_entities_per_call,
         )
         return AnonymizerResult(
             dataframe=_build_user_dataframe(
@@ -1423,7 +1421,8 @@ class Anonymizer:
                 "strict_entity_protection": rewrite.strict_entity_protection if rewrite is not None else False,
                 "repair_iterations_triggered": _repair_iterations_triggered(failed, rewrite is not None),
                 "entity_detector_model": models["entity_detector"],
-                "entity_validator_model": models["entity_validator"],
+                # Telemetry schema field kept; it now reports the decision model.
+                "entity_validator_model": models["entity_decider"],
                 "entity_augmenter_model": models["entity_augmenter"],
                 "latent_detector_model": models["latent_detector"],
                 "replacement_generator_model": models["replacement_generator"],
@@ -1654,7 +1653,7 @@ def _collect_step_models(
     replace = selected.replace
     return {
         "entity_detector": det.entity_detector or NOT_APPLICABLE,
-        "entity_validator": sort_join_aliases(det.entity_validator or []),
+        "entity_decider": det.entity_decider or NOT_APPLICABLE,
         "entity_augmenter": det.entity_augmenter or NOT_APPLICABLE,
         # latent_detector only runs in rewrite mode
         "latent_detector": (det.latent_detector or NOT_APPLICABLE) if has_rewrite else NOT_APPLICABLE,

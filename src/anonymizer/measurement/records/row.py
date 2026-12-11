@@ -31,7 +31,7 @@ from anonymizer.measurement.metrics.entities import (
     _entities_from_raw,
     _entity_ground_truth_metrics,
 )
-from anonymizer.measurement.metrics.llm_calls import _validation_chunk_count, estimate_llm_calls_by_stage
+from anonymizer.measurement.metrics.llm_calls import estimate_llm_calls_by_stage
 from anonymizer.measurement.metrics.replacements import (
     _replacement_application_metrics,
     _replacement_collision_metrics,
@@ -116,7 +116,6 @@ def record_record_metrics(
     mode: str,
     strategy: str,
     text_column: str,
-    validation_max_entities_per_call: int,
 ) -> None:
     """Record per-row count, length, and nominal-call metrics from a trace DataFrame."""
     collector = current_collector()
@@ -147,7 +146,6 @@ def record_record_metrics(
                 mode=mode,
                 strategy=strategy,
                 final_entity_count=len(final_entities),
-                validation_max_entities_per_call=validation_max_entities_per_call,
             ),
         )
 
@@ -271,15 +269,10 @@ def _llm_record_fields(
     mode: str,
     strategy: str,
     final_entity_count: int,
-    validation_max_entities_per_call: int,
 ) -> dict[str, Any]:
     from anonymizer.engine.constants import COL_REPAIR_ITERATIONS
 
     detected_candidate_count = _detected_candidate_count(row, columns=columns)
-    validation_chunk_count = _validation_chunk_count(
-        detected_candidate_count,
-        validation_max_entities_per_call=validation_max_entities_per_call,
-    )
     grouped_entity_count = _grouped_entity_count(row, columns=columns, final_entity_count=final_entity_count)
     repair_iterations = _coerce_int(row.get(COL_REPAIR_ITERATIONS, 0), default=0)
     replace_map_generation_uses_llm = _replace_map_generation_uses_llm(row, columns=columns)
@@ -287,7 +280,7 @@ def _llm_record_fields(
         mode=mode,
         strategy=strategy,
         has_grouped_entities=grouped_entity_count > 0,
-        validation_chunk_count=validation_chunk_count,
+        decision_request_count=detected_candidate_count,
         repair_iterations=repair_iterations,
         replace_map_generation_uses_llm=replace_map_generation_uses_llm,
     )
@@ -298,7 +291,6 @@ def _llm_record_fields(
     )
     return {
         "detected_candidate_count": detected_candidate_count,
-        "validation_chunk_count": validation_chunk_count,
         "repair_iterations": repair_iterations if mode == "rewrite" else 0,
         "llm_calls_estimated_by_stage": calls_by_stage,
         "llm_calls_estimated_total": total_estimated,

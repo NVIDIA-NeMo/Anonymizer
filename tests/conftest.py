@@ -27,6 +27,7 @@ from anonymizer.config.models import (
 from anonymizer.config.options import RunContext
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_TEXT
+from anonymizer.engine.detection.decision.client import SystemOneClient
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.ndd.adapter import WorkflowRunResult
 from anonymizer.engine.ndd.model_loader import load_default_model_selection
@@ -39,6 +40,24 @@ def positional_run_result(dataframe: pd.DataFrame, failed_records: list) -> Work
     return WorkflowRunResult(
         dataframe=dataframe, failed_records=failed_records, source_positions=tuple(range(len(dataframe)))
     )
+
+
+async def _keep_every_candidate(self: SystemOneClient, http: object, *, state: dict, questions: dict) -> dict:
+    """Keep every candidate with its proposed label (what an empty LLM validator reply used to mean)."""
+    answers: dict = {}
+    for name, question in questions.items():
+        if question.get("type") == "noul":
+            answers[name] = {"type": "noul", "noul": 1.0}
+        else:
+            answers[name] = {"type": "choice", "probabilities": {state["detector_label"]: 1.0}}
+    return answers
+
+
+@pytest.fixture(autouse=True)
+def _fake_decision_model(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reaches a real decision-model endpoint; tests that script one pass their own client or opt out."""
+    if request.node.get_closest_marker("real_decision_client") is None:
+        monkeypatch.setattr(SystemOneClient, "decide", _keep_every_candidate)
 
 
 def stub_run_with_detection(runner: Mock) -> None:
@@ -106,8 +125,11 @@ def _isolate_telemetry_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def stub_detector_model_configs() -> list[ModelConfig]:
-    """Model configs with the GLiNER PII detector alias."""
-    return [ModelConfig(alias="gliner-pii-detector", model="nvidia/nemotron-pii", provider="stub")]
+    """Model configs with the GLiNER PII detector alias and the default decision-model alias."""
+    return [
+        ModelConfig(alias="gliner-pii-detector", model="nvidia/nemotron-pii", provider="stub"),
+        ModelConfig(alias="pplx-decider", model="perplexity/pplx-decider-v1.2", provider="stub"),
+    ]
 
 
 @pytest.fixture
@@ -148,7 +170,7 @@ def stub_slim_model_selection() -> ModelSelection:
     return ModelSelection(
         detection=DetectionModelSelection(
             entity_detector="known",
-            entity_validator="known",
+            entity_decider="known",
             entity_augmenter="known",
             latent_detector="known",
         ),

@@ -106,7 +106,7 @@ def test_external_endpoint_injects_detector_and_preserves_other_configuration() 
             "selected_models": {
                 "detection": {
                     "entity_detector": "old-detector",
-                    "entity_validator": "custom-llm",
+                    "entity_decider": "custom-llm",
                     "entity_augmenter": "custom-llm",
                 },
                 "replace": {"replacement_generator": "custom-llm"},
@@ -127,7 +127,7 @@ def test_external_endpoint_injects_detector_and_preserves_other_configuration() 
     assert injected.skip_health_check is True
     assert next(config for config in result._model_configs if config.alias == "custom-llm").model == "test/llm"
     assert result._selected_models.detection.entity_detector == "anonymizer-gliner-detector"
-    assert result._selected_models.detection.entity_validator == ["custom-llm"]
+    assert result._selected_models.detection.entity_decider == "custom-llm"
     assert result._selected_models.detection.entity_augmenter == "custom-llm"
     assert result._selected_models.replace.replacement_generator == "custom-llm"
     assert result._resolved_providers[0] is provider

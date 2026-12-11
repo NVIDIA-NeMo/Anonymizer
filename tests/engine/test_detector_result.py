@@ -23,8 +23,10 @@ from anonymizer.engine.constants import (
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
     COL_LEAKAGE_MASS,
+    COL_RELEASED_OCCURRENCES,
     COL_REPLACEMENT_MAP,
     COL_REWRITTEN_TEXT,
+    COL_SEED_DETECTION_RESULT,
     COL_TAG_NOTATION,
     COL_TAGGED_TEXT,
     COL_TEXT,
@@ -32,7 +34,7 @@ from anonymizer.engine.constants import (
     COL_WEIGHTED_LEAKAGE_RATE,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow, _builtin_row
 from anonymizer.engine.detection.result import (
     DetectionFrame,
     _build_entities_by_value,
@@ -44,7 +46,14 @@ from anonymizer.engine.ndd.model_loader import load_default_model_selection
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteWorkflow
-from anonymizer.engine.schemas import LatentEntitySchema
+from anonymizer.engine.schemas import (
+    AdmissionRoute,
+    DetectionResult,
+    LatentEntitySchema,
+    Observation,
+    SourceTextRef,
+    SourceView,
+)
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from tests.detector_results import builtin_stub
@@ -244,6 +253,7 @@ def test_the_rendered_frame_writes_entities_and_by_value_as_the_built_in_does() 
         COL_LATENT_ENTITIES,
         COL_FINAL_ENTITIES,
         COL_ENTITIES_BY_VALUE,
+        COL_RELEASED_OCCURRENCES,
     ]
 
 
@@ -402,36 +412,103 @@ def _builtin_first_only(frame: pd.DataFrame, **_: object) -> DetectionFrame:
 REPEATS = TextRecordsInput(records=[TextRecord(id="r", text="Bob met Alice, then Bob and Alice left.")])
 
 
-def test_a_built_in_substitute_run_replaces_every_repeat_with_one_map_entry() -> None:
-    """Added repeat spans take the first span's label, so the map keeps one entry per value and every occurrence
-    gets the same substitute."""
-
-    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
-        out = df.copy().reset_index(drop=True)
-        out[COL_REPLACEMENT_MAP] = [
-            {
-                "replacements": [
-                    {"original": v, "label": "first_name", "synthetic": s}
-                    for v, s in (("Bob", "Dan"), ("Alice", "Carol"))
-                ]
-            }
-            for _ in range(len(out))
-        ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
-
+def test_a_built_in_run_adds_no_span_after_detection() -> None:
+    """Built-in detection adds no span after detection: a repeat the stub never offered as a candidate was not judged,
+    so the Replace row fails with ``unspanned_value`` rather than being spanned or released."""
     anonymizer = Anonymizer(detection_workflow=builtin_stub(_builtin_first_only))
-    with patch.object(NddAdapter, "run_workflow", run_workflow):
-        result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=REPEATS)
+    result = anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=REPEATS)
+    assert result.failed_records == [FailedRecord("r", "detect", "unspanned_value")]
+
+
+@pytest.mark.parametrize("custom", [True, False], ids=["custom", "builtin"])
+def test_a_released_occurrence_is_not_a_missed_repeat(custom: bool) -> None:
+    """An occurrence the detector judged and released (``DetectorRow.released``) stays as written, and the row
+    passes; the same row without the released ranges fails. Any detector may release, built-in or custom."""
+    text = REPEATS.records[0].text
+    second_bob, second_alice = text.index("Bob", 1), text.index("Alice", 9)
+    released = ((second_bob, second_bob + 3), (second_alice, second_alice + 5))
+
+    class Releasing:
+        def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
+            rows = [
+                DetectorRow(
+                    record_id,
+                    spans=(_span(t, "Bob", "first_name"), _span(t, "Alice", "first_name")),
+                    released=released,
+                )
+                for record_id, t in zip(dataframe[RECORD_ID_COLUMN], dataframe[COL_TEXT])
+            ]
+            return DetectorResult(rows=tuple(rows))
+
+    detector: Any = Releasing() if custom else builtin_stub(_builtin_first_only)
+    if not custom:
+        inner = detector.detect_frame.side_effect
+
+        def with_released(frame: pd.DataFrame, **kwargs: object) -> DetectionFrame:
+            out = inner(frame, **kwargs)
+            out.dataframe[COL_SEED_DETECTION_RESULT] = [_seed_result(t, released) for t in out.dataframe[COL_TEXT]]
+            return out
+
+        detector.detect_frame.side_effect = with_released
+    result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=REPEATS)
     assert result.failed_records == []
-    released = result.dataframe["text_replaced"].iloc[0]
-    assert released == "Dan met Carol, then Dan and Carol left."
-    spans = result.dataframe["final_entities"].iloc[0]["entities"]
-    assert sorted(e["source"] for e in spans) == ["detector", "detector", "repeat", "repeat"]
-    assert {e["label"] for e in spans} == {"first_name"}
+    assert result.dataframe["text_replaced"].iloc[0] == (
+        "[REDACTED_FIRST_NAME] met [REDACTED_FIRST_NAME], then Bob and Alice left."
+    )
+
+
+def _seed_result(text: str, ranges: tuple[tuple[int, int], ...]) -> dict[str, object]:
+    """A seed detection result cell holding one candidate observation per range."""
+    ref = SourceTextRef(record_id="r", field_id=COL_TEXT)
+    view = SourceView(source_text_ref=ref, start_position=0, end_position=len(text))
+    observations = tuple(
+        Observation(
+            detection_result_id="d1",
+            observation_id=f"o{i}",
+            source_text_ref=ref,
+            value=text[start:end],
+            label="first_name",
+            start_position=start,
+            end_position=end,
+            source_kind="initial_detector",
+            source_instance="stub",
+            admission_route=AdmissionRoute.llm_validation,
+        )
+        for i, (start, end) in enumerate(ranges, start=1)
+    )
+    result = DetectionResult(
+        detection_result_id="d1",
+        source_view=view,
+        source_kind="initial_detector",
+        source_instance="stub",
+        observations=observations,
+    )
+    return result.model_dump(mode="json")
+
+
+def test_the_built_in_row_releases_the_candidates_no_kept_span_covers() -> None:
+    """``_builtin_row`` releases each candidate range outside every kept span, and none that a kept span contains."""
+    text = "May met May in May."
+    cells = pd.Series(
+        {
+            COL_FINAL_ENTITIES: {
+                "entities": [{"value": "May", "label": "first_name", "start_position": 0, "end_position": 3}]
+            },
+            COL_SEED_DETECTION_RESULT: _seed_result(text, ((0, 3), (8, 11), (15, 18))),
+        }
+    )
+    assert _builtin_row("r", cells).released == ((8, 11), (15, 18))
+    assert _builtin_row("r", cells.drop(COL_SEED_DETECTION_RESULT)).released == ()
+
+
+@pytest.mark.parametrize("released", [((3, 3),), ((-1, 2),), ((1,),), ((True, 2),)])
+def test_a_malformed_released_range_is_rejected(released: Any) -> None:
+    with pytest.raises(InvalidDetectorResultError, match="released range"):
+        validate_detector_result(_source(), DetectorResult(rows=(DetectorRow("a", released=released),)))
 
 
 def test_the_built_in_rewrite_view_is_the_view_of_its_final_entities() -> None:
-    """The built-in detector spans a missed repeat in Rewrite too, and the view the rewriter reads is exactly the
+    """In Rewrite the built-in detector adds no repeat span either, and the view the rewriter reads is exactly the
     view derived from the row's final entities."""
     seen: list[pd.DataFrame] = []
 
@@ -447,7 +524,7 @@ def test_the_built_in_rewrite_view_is_the_view_of_its_final_entities() -> None:
     anonymizer.run(config=AnonymizerConfig(rewrite=Rewrite()), data=REPEATS)
     row = seen[0].iloc[0]
     assert row[COL_ENTITIES_BY_VALUE] == _build_entities_by_value(row[COL_FINAL_ENTITIES])
-    assert any(e.get("source") == "repeat" for e in row[COL_FINAL_ENTITIES]["entities"])
+    assert not any(e.get("source") == "repeat" for e in row[COL_FINAL_ENTITIES]["entities"])
 
 
 def test_a_malformed_span_raises_before_any_model_call() -> None:
@@ -489,16 +566,25 @@ def _builtin_spans(*spans: tuple[str, str, int]) -> Any:
     return builtin_stub(run)
 
 
-def test_a_built_in_repeat_that_crosses_a_kept_span_fails_the_row() -> None:
-    """The first "New York" straddles the kept span "York University": no span is added there, and Replace fails the
-    row with ``unspanned_value`` rather than release it."""
+def test_a_built_in_repeat_that_crosses_a_kept_span_fails_when_unjudged() -> None:
+    """The first "New York" crosses the kept span "York University". No span is added after detection, and an
+    occurrence that was never a candidate is not released, so the Replace row fails."""
     data = TextRecordsInput(records=[TextRecord(id="r", text="New York University is in New York.")])
     detector = _builtin_spans(("York University", "organization", 0), ("New York", "city", 0))
     detector.detect_frame.side_effect = _shift_new_york(detector.detect_frame.side_effect)
     result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
     assert result.failed_records == [FailedRecord("r", "detect", "unspanned_value")]
-    assert type(result.failed_records[0].reason) is str  # a plain string, not an enum member
-    assert result.dataframe.empty
+
+
+def test_a_built_in_case_variant_is_released_not_spanned() -> None:
+    """A different spelling ("alice") was never a repeat candidate, so it is released as written."""
+    data = TextRecordsInput(records=[TextRecord(id="r", text="Alice met alice.")])
+    result = Anonymizer(detection_workflow=_builtin_spans(("Alice", "first_name", 0))).run(
+        config=AnonymizerConfig(replace=Redact()), data=data
+    )
+    assert result.failed_records == []
+    spans = result.dataframe["final_entities"].iloc[0]["entities"]
+    assert [(e["value"], e["start_position"]) for e in spans] == [("Alice", 0)]
 
 
 def _shift_new_york(run: Any) -> Any:
@@ -516,42 +602,6 @@ def _shift_new_york(run: Any) -> Any:
         return result
 
     return shifted
-
-
-def test_a_built_in_repeat_takes_the_first_returned_label_when_labels_conflict() -> None:
-    data = TextRecordsInput(records=[TextRecord(id="r", text="Paris met Paris in Paris.")])
-    detector = _builtin_spans(("Paris", "first_name", 0), ("Paris", "city", 2))
-    result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
-    assert result.failed_records == []
-    added = [e for e in result.dataframe["final_entities"].iloc[0]["entities"] if e["source"] == "repeat"]
-    assert [(e["start_position"], e["label"]) for e in added] == [(10, "first_name")]
-
-
-def test_a_built_in_case_variant_gains_no_repeat_span() -> None:
-    """A repeat span needs the detected spelling: "alice" after a detected "Alice" keeps its text, though the map
-    offers it a substitute."""
-    pairs: list[object] = []
-
-    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
-        out = df.copy().reset_index(drop=True)
-        pairs.extend(out[COL_ENTITIES_BY_VALUE])
-        out[COL_REPLACEMENT_MAP] = [
-            {
-                "replacements": [
-                    {"original": "Alice", "label": "first_name", "synthetic": "Carol"},
-                    {"original": "alice", "label": "first_name", "synthetic": "dana"},
-                ]
-            }
-        ] * len(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
-
-    data = TextRecordsInput(records=[TextRecord(id="r", text="Alice met alice.")])
-    with patch.object(NddAdapter, "run_workflow", run_workflow):
-        result = Anonymizer(detection_workflow=_builtin_spans(("Alice", "first_name", 0))).run(
-            config=AnonymizerConfig(replace=Substitute()), data=data
-        )
-    assert result.failed_records == []
-    assert result.dataframe["text_replaced"].iloc[0] == "Carol met alice."
 
 
 @pytest.mark.parametrize(

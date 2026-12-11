@@ -738,7 +738,7 @@ model_configs: |
   selected_models:
     detection:
       entity_detector: detector
-      entity_validator: [validator]
+      entity_decider: validator
       entity_augmenter: augmenter
     replace:
       replacement_generator: missing-replacer
@@ -783,7 +783,7 @@ model_configs: |
   selected_models:
     detection:
       entity_detector: detector
-      entity_validator: [validator]
+      entity_decider: validator
       entity_augmenter: augmenter
     evaluate:
       entity_coverage_judge: missing-evaluator

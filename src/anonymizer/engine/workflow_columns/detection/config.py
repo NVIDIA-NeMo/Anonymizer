@@ -9,21 +9,21 @@ from typing import ClassVar, Literal
 from data_designer.config.base import SingleColumnConfig
 from pydantic import Field
 
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.config.regex import DEFAULT_REGEX_TIMEOUT_SECONDS_PER_MILLION_CHARACTERS
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTATION_ADMISSION_RESULTS,
     COL_AUGMENTATION_ATTEMPTS,
     COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTATION_RESPONSE_FORMAT,
-    COL_AUGMENTED_CANDIDATES,
     COL_INITIAL_TAGGED_TEXT,
     COL_RAW_DETECTED,
     COL_RECONCILED_CANDIDATES,
     COL_REGEX_ACCEPTED_ENTITIES,
     COL_REGEX_DETECTION_RESULTS,
     COL_REGEX_VALIDATION_TRACE,
+    COL_REPEAT_DETECTION_RESULT,
     COL_SEED_DETECTION_RESULT,
     COL_SEED_ENTITIES,
     COL_SEED_ENTITIES_JSON,
@@ -40,16 +40,17 @@ from anonymizer.engine.detection.regex_detection import ResolvedRegexRule
 
 
 class AugmentationConfig(SingleColumnConfig):
-    """Model-backed occurrence-specific augmentation column."""
+    """Model-backed augmentation column.
+
+    It reads only the record text, so DataDesigner runs it alongside the detector and regex columns. Its grounded
+    occurrences are candidates for the decision model, not admitted directly.
+    """
 
     column_type: Literal["anonymizer-augmentation"] = "anonymizer-augmentation"  # ty: ignore[invalid-mutable-override]
     model_alias: str = Field(min_length=1)
     prompt_template: str = Field(repr=False)
     system_prompt: str | None = Field(default=None, repr=False)
-    allowed_entity_labels: list[str] | None = None
-    excluded_entity_labels: list[str] = Field(default_factory=list)
     enabled: bool = True
-    regex_constrained_entity_labels: list[str] = Field(default_factory=list)
 
     @staticmethod
     def get_column_emoji() -> str:
@@ -57,19 +58,13 @@ class AugmentationConfig(SingleColumnConfig):
 
     @property
     def required_columns(self) -> list[str]:
-        return [
-            RECORD_ID_COLUMN,
-            COL_TEXT,
-            COL_ADMITTED_CANDIDATES,
-        ]
+        return [RECORD_ID_COLUMN, COL_TEXT]
 
     @property
     def side_effect_columns(self) -> list[str]:
         return [
             COL_AUGMENTATION_DETECTION_RESULT,
-            COL_AUGMENTATION_ADMISSION_RESULTS,
             COL_AUGMENTATION_ATTEMPTS,
-            COL_AUGMENTED_CANDIDATES,
             COL_AUGMENTATION_RESPONSE_FORMAT,
         ]
 
@@ -107,20 +102,23 @@ class DetectionTransformConfig(SingleColumnConfig):
         DetectionTransformOperation.PREPARE_VALIDATION_INPUTS: [COL_TEXT, COL_SEED_ENTITIES],
         DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS: [
             COL_SEED_DETECTION_RESULT,
+            COL_REGEX_DETECTION_RESULTS,
+            COL_AUGMENTATION_DETECTION_RESULT,
+            COL_REPEAT_DETECTION_RESULT,
             COL_VALIDATION_DECISIONS,
             COL_VALIDATION_INVENTORIES,
-            COL_REGEX_DETECTION_RESULTS,
         ],
         DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES: [
             COL_TEXT,
             COL_SEED_DETECTION_RESULT,
-            COL_ADMISSION_RESULTS,
             COL_REGEX_DETECTION_RESULTS,
+            COL_AUGMENTATION_DETECTION_RESULT,
+            COL_REPEAT_DETECTION_RESULT,
+            COL_ADMISSION_RESULTS,
         ],
         DetectionTransformOperation.MERGE_AND_BUILD_CANDIDATES: [
             COL_TEXT,
             COL_ADMITTED_CANDIDATES,
-            COL_AUGMENTED_CANDIDATES,
         ],
         DetectionTransformOperation.FINALIZE_ENTITIES: [
             COL_TEXT,
@@ -160,15 +158,17 @@ class DetectionTransformConfig(SingleColumnConfig):
         return self._SIDE_EFFECT_COLUMNS[DetectionTransformOperation(self.operation)]
 
 
-class ChunkedValidationConfig(SingleColumnConfig):
-    column_type: Literal["anonymizer-chunked-validation"] = "anonymizer-chunked-validation"  # ty: ignore[invalid-mutable-override]
-    pool: list[str] = Field(min_length=1)
-    max_entities_per_call: int = Field(gt=0)
-    excerpt_window_chars: int = Field(gt=0)
-    max_parallel_chunks: int | None = Field(default=None, gt=0)
-    single_chunk_full_text: bool = True
-    prompt_template: str = Field(repr=False)
-    system_prompt: str | None = Field(default=None, repr=False)
+class DecisionValidationConfig(SingleColumnConfig):
+    """Decision-model keep / drop / relabel for every candidate, including the repeat occurrences it builds.
+
+    ``model_alias`` names a model config whose provider serves the System One API; it is never called as a chat model.
+    """
+
+    column_type: Literal["anonymizer-decision-validation"] = "anonymizer-decision-validation"  # ty: ignore[invalid-mutable-override]
+    model_alias: str = Field(min_length=1)
+    profile: DecisionProfile
+    labels: list[str] = Field(min_length=1)
+    label_examples: dict[str, list[str]] = Field(default_factory=dict)
     allowed_entity_labels: list[str] | None = None
     excluded_entity_labels: list[str] = Field(default_factory=list)
 
@@ -179,18 +179,22 @@ class ChunkedValidationConfig(SingleColumnConfig):
     @property
     def required_columns(self) -> list[str]:
         return [
+            RECORD_ID_COLUMN,
             COL_TEXT,
             COL_SEED_DETECTION_RESULT,
-            COL_TAG_NOTATION,
             COL_REGEX_DETECTION_RESULTS,
+            COL_AUGMENTATION_DETECTION_RESULT,
         ]
 
     @property
     def side_effect_columns(self) -> list[str]:
-        return [COL_VALIDATION_INVENTORIES]
+        return [COL_VALIDATION_INVENTORIES, COL_REPEAT_DETECTION_RESULT]
 
     def get_model_aliases(self) -> list[str]:
-        return list(self.pool)
+        # The decision model is called over System One, not as a DataDesigner chat model, so it declares no chat
+        # alias: DataDesigner would otherwise run a chat-completion health check against it. Its config and
+        # provider are still read from the model registry by alias.
+        return []
 
 
 class RegexDetectionConfig(SingleColumnConfig):

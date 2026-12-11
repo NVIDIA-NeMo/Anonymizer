@@ -17,11 +17,13 @@ from data_designer.plugins.registry import PluginRegistry
 from jinja2 import Environment, StrictUndefined
 
 from anonymizer.config.anonymizer_config import Detect, DetectionScope
+from anonymizer.config.decision import DecisionProfile
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.options import DetectionOptions
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
+    COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_DETECTOR_SOURCE,
@@ -32,6 +34,7 @@ from anonymizer.engine.constants import (
     COL_MERGED_ENTITIES,
     COL_RAW_DETECTED,
     COL_REGEX_DETECTION_RESULTS,
+    COL_REPEAT_DETECTION_RESULT,
     COL_SEED_DETECTION_RESULT,
     COL_SEED_ENTITIES,
     COL_SEED_ENTITIES_JSON,
@@ -40,18 +43,14 @@ from anonymizer.engine.constants import (
     COL_TAGGED_TEXT,
     COL_TEXT,
     COL_VALIDATION_DECISIONS,
-    COL_VALIDATION_SKELETON,
     DEFAULT_ENTITY_LABELS,
     ENTITY_LABEL_EXAMPLES,
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.augmentation import _ground_augmentation_items
-from anonymizer.engine.detection.chunked_validation import VALIDATION_EXCERPT_VAR
 from anonymizer.engine.detection.detection_prompts import (
-    _format_label_examples,
     _get_augment_prompt,
     _get_latent_prompt,
-    _get_validation_prompt,
 )
 from anonymizer.engine.detection.detection_workflow import (
     EntityDetectionWorkflow,
@@ -75,10 +74,10 @@ from anonymizer.engine.schemas import (
     EntitiesSchema,
     SourceTextRef,
     SourceView,
-    ValidationInventoryEntry,
 )
 from anonymizer.engine.workflow_columns.detection.config import (
-    ChunkedValidationConfig,
+    AugmentationConfig,
+    DecisionValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
 )
@@ -490,13 +489,7 @@ def test_resolve_model_alias_reads_from_selection_model() -> None:
     defaults = load_default_model_selection().detection
     selection = defaults.model_copy(update={"entity_detector": "custom-model"})
     assert resolve_model_alias("entity_detector", selection) == "custom-model"
-    assert resolve_model_aliases("entity_validator", selection) == defaults.entity_validator
-
-
-def test_resolve_model_alias_raises_for_list_valued_role() -> None:
-    selection = load_default_model_selection().detection
-    with pytest.raises(TypeError, match="list-valued"):
-        resolve_model_alias("entity_validator", selection)
+    assert resolve_model_alias("entity_decider", selection) == defaults.entity_decider
 
 
 def test_resolve_model_aliases_wraps_scalar_roles() -> None:
@@ -510,38 +503,6 @@ def test_latent_prompt_uses_not_provided_defaults() -> None:
     assert "The text will be rewritten according to this privacy goal: Not provided" in prompt
 
 
-def test_format_label_examples_includes_known_labels() -> None:
-    result = _format_label_examples(["first_name", "city", "ssn", "race_ethnicity"])
-    assert "- first_name: Michael, Isabella, Carlos, Wei" in result
-    assert "- city: Houston, San Diego, Doha, Lahore" in result
-    assert "- ssn: 007-52-4910, 252-96-0016, 523-25-1554, 228-94-9430" in result
-    assert "- race_ethnicity: white, African-American, Korean, Hispanic" in result
-
-
-def test_format_label_examples_handles_non_default_labels_without_examples() -> None:
-    result = _format_label_examples(["first_name", "non_default_label"])
-    assert "- first_name: Michael, Isabella, Carlos, Wei" in result
-    assert "- non_default_label" in result
-    assert "- non_default_label:" not in result
-
-
-def test_validation_prompt_includes_label_examples() -> None:
-    prompt = _get_validation_prompt(data_summary=None, labels=["email", "city", "sexuality", "age", "first_name"])
-    assert "Here are all the valid entity classes with examples" in prompt
-    assert "- email: derez_lester94@icloud.com" in prompt
-    assert "- city: Houston, San Diego, Doha, Lahore" in prompt
-    assert "Copy ids exactly as given; never modify entries" in prompt
-    assert "You MUST fill in a decision for EVERY entry in the template" in prompt
-    assert "Return ONLY the entries from the template" in prompt
-    assert 'The word "straight" rarely has the label "sexuality"' in prompt
-    assert "PARTIAL-TOKEN RULE (HARD DROP):" in prompt
-    assert '"((SENSITIVE:political_view|dem))eanor" → drop, because "dem" is inside "demeanor"' in prompt
-    assert 'The entity label "occupation" refers only to a specific paid job title or profession' in prompt
-    assert "AGE RULE:" in prompt
-    assert "indicate duration, not age" in prompt
-    assert "tagged as a first_name but is not followed by a last_name, drop it" not in prompt
-
-
 @pytest.mark.parametrize("notation", list(TagNotation))
 @pytest.mark.parametrize("strict_labels", [False, True])
 def test_name_guidance_prompts_render_without_lone_initial_drop_rule(
@@ -550,12 +511,13 @@ def test_name_guidance_prompts_render_without_lone_initial_drop_rule(
     """Both prompts render in every tag notation and label mode; the lone-initial drop rule stays removed."""
     labels = ["first_name", "last_name"]
     context = {COL_TAG_NOTATION: notation.value}
-    validation = Environment().from_string(_get_validation_prompt(data_summary=None, labels=labels)).render(**context)
-    Environment().from_string(
-        _get_augment_prompt(data_summary=None, labels=labels, strict_labels=strict_labels)
-    ).render(**context)
+    augment = (
+        Environment()
+        .from_string(_get_augment_prompt(data_summary=None, labels=labels, strict_labels=strict_labels))
+        .render(**context)
+    )
 
-    assert "is not followed by a last_name, drop it" not in validation
+    assert "is not followed by a last_name, drop it" not in augment
 
 
 def test_contextual_personal_name_guidance_preserves_default_label_scope() -> None:
@@ -571,93 +533,16 @@ def test_detection_prompt_builders_substitute_placeholders_and_summary(
     data_summary: str | None, strict_labels: bool
 ) -> None:
     labels = ["first_name", "organization"]
-    validation = _get_validation_prompt(data_summary=data_summary, labels=labels)
     augment = _get_augment_prompt(data_summary=data_summary, labels=labels, strict_labels=strict_labels)
 
-    for prompt in (validation, augment):
+    for prompt in (augment,):
         assert re.search(r"<<[A-Z_]+>>", prompt) is None
         if data_summary:
             assert prompt.count(data_summary) == 1
 
     if not data_summary:
-        assert "data summary" not in validation.lower()
         assert "data summary" not in augment.lower()
         assert "Focus on:" in augment
-
-
-@pytest.mark.parametrize("notation", list(TagNotation))
-def test_validation_prompt_example_matches_conflict_skeleton_and_excerpt_offsets(notation: TagNotation) -> None:
-    prompt = _get_validation_prompt(data_summary=None, labels=["first_name", "age", "country", "city", "state"])
-    rendered = (
-        Environment(undefined=StrictUndefined)
-        .from_string(prompt)
-        .render(
-            {
-                COL_TAG_NOTATION: notation.value,
-                VALIDATION_EXCERPT_VAR: "",
-                COL_VALIDATION_SKELETON: "",
-            }
-        )
-    )
-    example = rendered.split("Example:")[-1].split("---")[0]
-    entries = json.loads(example.split("Template: ")[1].split("\nOutput:")[0])["decisions"]
-    output = json.loads(example.split("Output: ")[1].strip())["decisions"]
-    source = "My name is Amy, 35 in San Diego, California."
-
-    for entry in entries:
-        assert source[entry["start_position"] : entry["end_position"]] == entry["value"]
-        if entry["id"] in {"ex4", "ex5"}:
-            assert entry["conflict_group_id"] == "g1"
-        else:
-            assert entry["conflict_group_id"] is None
-        assert entry["decision"] is None
-    assert [entry["id"] for entry in entries] == [entry["id"] for entry in output]
-    alternatives = [entry for entry in entries if entry["conflict_group_id"] == "g1"]
-    assert [(entry["value"], entry["label"]) for entry in alternatives] == [
-        ("San Diego", "country"),
-        ("Diego", "first_name"),
-    ]
-    assert notation.tag("San Diego", "NAGROUP_g1") in example
-    assert output[3]["decision"] == "reclass"
-    assert output[3]["proposed_label"] == "city"
-    assert output[4]["decision"] == "drop"
-
-
-@pytest.mark.parametrize("notation", list(TagNotation))
-def test_validation_prompt_example_ids_can_never_be_request_aliases(notation: TagNotation) -> None:
-    """A response copying the worked example cannot name a real candidate: every example id is outside any request."""
-    prompt = _get_validation_prompt(data_summary=None, labels=["first_name", "age", "country", "city", "state"])
-    rendered = (
-        Environment(undefined=StrictUndefined)
-        .from_string(prompt)
-        .render({COL_TAG_NOTATION: notation.value, VALIDATION_EXCERPT_VAR: "", COL_VALIDATION_SKELETON: ""})
-    )
-    example = rendered.split("Example:")[-1].split("---")[0]
-    entries = json.loads(example.split("Template: ")[1].split("\nOutput:")[0])["decisions"]
-    output = json.loads(example.split("Output: ")[1].strip())["decisions"]
-    alias_pattern = re.compile(ValidationInventoryEntry.model_fields["alias"].metadata[0].pattern)
-
-    example_ids = {entry["id"] for entry in entries} | {item["id"] for item in output}
-    assert example_ids == {f"ex{index}" for index in range(1, 7)}
-    assert not any(alias_pattern.fullmatch(example_id) for example_id in example_ids)
-
-
-def test_validation_prompt_keeps_contextual_partial_dates() -> None:
-    prompt = _get_validation_prompt(data_summary=None, labels=["date"])
-
-    assert "DATE RULE:" in prompt
-    assert "a day, month, and year are NOT all required" in prompt
-    assert '"The appointment is in March"' in prompt
-    assert '"She joined in 2024"' in prompt
-    assert '"We met in March 2024"' in prompt
-    assert '"The appointment is on the 15th"' in prompt
-    assert "Standalone numbers without date context are not dates" in prompt
-    assert '"March forward"' in prompt
-    assert '"2024 items"' in prompt
-    assert 'Vague time references (e.g., "today", "now", "soon")' in prompt
-    assert "Generic time references that are not specific dates" not in prompt
-    assert set(ENTITY_LABEL_EXAMPLES["date"]) >= {"March", "2024", "March 2024", "the 15th"}
-    assert f"- date: {', '.join(ENTITY_LABEL_EXAMPLES['date'])}" in prompt
 
 
 @pytest.mark.parametrize("strict_labels", [False, True])
@@ -672,27 +557,6 @@ def test_augment_prompt_uses_same_partial_date_policy(strict_labels: bool) -> No
     assert '"March forward"' in prompt
     assert '"2024 items"' in prompt
     assert 'vague time words such as "today", "now", and "soon" are not dates' in prompt
-
-
-def test_validation_prompt_adds_configured_examples_to_full_label_config() -> None:
-    options = Detect(
-        entity_labels=[*DEFAULT_ENTITY_LABELS, "vendor_api_key"],
-        entity_label_examples={
-            "api_key": ["sk-ant-api03-abc123"],
-            "vendor_api_key": ["acme_live_abc123"],
-        },
-    ).resolve()
-
-    prompt = _get_validation_prompt(
-        data_summary=None,
-        labels=list(options.ordered_labels),
-        examples_by_label=options.validator_examples,
-        configured_examples=options.augmenter_examples,
-    )
-
-    assert "sk-abc123def456" in prompt
-    assert "sk-ant-api03-abc123" in prompt
-    assert "- vendor_api_key: acme_live_abc123" in prompt
 
 
 def test_augment_prompt_permissive_when_using_defaults() -> None:
@@ -809,7 +673,7 @@ def test_augment_prompt_receives_only_configured_examples() -> None:
     assert "derez_lester94@icloud.com" not in prompt
 
 
-def test_configured_examples_are_encoded_as_validator_and_augmenter_prompt_data() -> None:
+def test_configured_examples_are_encoded_as_augmenter_prompt_data() -> None:
     configured_value = '{{ dangerous }}\n{% include "secret" %}'
     configured_label = "custom_{{ label_template }}"
     configured_examples = {configured_label: [configured_value]}
@@ -819,29 +683,14 @@ def test_configured_examples_are_encoded_as_validator_and_augmenter_prompt_data(
         strict_labels=False,
         configured_examples=configured_examples,
     )
-    validator_prompt = _get_validation_prompt(
-        data_summary=None,
-        labels=[configured_label],
-        examples_by_label=configured_examples,
-        configured_examples=configured_examples,
-    )
-
-    for prompt in (validator_prompt, augmenter_prompt):
-        assert "{{ dangerous }}" not in prompt
-        assert "{{ label_template }}" not in prompt
-        assert '{% include "secret" %}' not in prompt
-        assert r"\u007b\u007b dangerous \u007d\u007d" in prompt
-        assert r"\n" in prompt
+    assert "{{ dangerous }}" not in augmenter_prompt
+    assert "{{ label_template }}" not in augmenter_prompt
+    assert '{% include "secret" %}' not in augmenter_prompt
+    assert r"\u007b\u007b dangerous \u007d\u007d" in augmenter_prompt
+    assert r"\n" in augmenter_prompt
 
 
 def test_no_configured_examples_preserves_existing_prompt_text() -> None:
-    original_validation = _get_validation_prompt(data_summary=None, labels=["email", "city"])
-    resolved_validation = _get_validation_prompt(
-        data_summary=None,
-        labels=["email", "city"],
-        examples_by_label={label: list(ENTITY_LABEL_EXAMPLES[label]) for label in ["email", "city"]},
-        configured_examples={},
-    )
     original_augmenter = _get_augment_prompt(
         data_summary=None,
         labels=["email", "city"],
@@ -854,7 +703,6 @@ def test_no_configured_examples_preserves_existing_prompt_text() -> None:
         configured_examples={},
     )
 
-    assert resolved_validation == original_validation
     assert resolved_augmenter == original_augmenter
 
 
@@ -872,7 +720,9 @@ def test_augmenter_prompt_growth_uses_configured_examples_not_full_defaults() ->
     )
 
     configured_growth = len(configured) - len(base)
-    full_default_example_size = len(_format_label_examples(DEFAULT_ENTITY_LABELS))
+    full_default_example_size = len(
+        "\n".join(f"- {label}: {', '.join(ENTITY_LABEL_EXAMPLES[label])}" for label in DEFAULT_ENTITY_LABELS)
+    )
     assert 0 < configured_growth < full_default_example_size
 
 
@@ -1161,6 +1011,113 @@ def _find_column(columns: list, name: str):
     raise AssertionError(f"Column {name!r} not found in workflow columns: {[getattr(c, 'name', c) for c in columns]}")
 
 
+def _run_columns(
+    model_configs: list[ModelConfig],
+    selection: DetectionModelSelection,
+    *,
+    decision: DecisionProfile | None = None,
+) -> list:
+    adapter = Mock()
+    adapter.run_workflow.return_value = positional_run_result(
+        dataframe=pd.DataFrame(
+            {
+                COL_TEXT: ["Alice"],
+                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
+            }
+        ),
+        failed_records=[],
+    )
+    EntityDetectionWorkflow(adapter=adapter).detect_frame(
+        pd.DataFrame({COL_TEXT: ["Alice"]}),
+        options=Detect(gliner_threshold=0.5, decision=decision).resolve(),
+        context=detection_context(model_configs, selection),
+    )
+    return adapter.run_workflow.call_args.kwargs["columns"]
+
+
+def test_validation_column_is_decision_validation_plugin(
+    stub_detector_model_configs: list[ModelConfig],
+    stub_detection_model_selection: DetectionModelSelection,
+) -> None:
+    columns = _run_columns(stub_detector_model_configs, stub_detection_model_selection)
+    validation_col = _find_column(columns, COL_VALIDATION_DECISIONS)
+    assert isinstance(validation_col, DecisionValidationConfig)
+    assert not isinstance(validation_col, LLMStructuredColumnConfig)
+    assert validation_col.drop is True
+    assert validation_col.model_alias == stub_detection_model_selection.entity_decider
+    assert validation_col.get_model_aliases() == []  # System One, not a chat model: no chat health check
+    assert validation_col.profile == DecisionProfile(question_set="typed", keep_threshold=0.5, relabel_margin=0.2)
+    assert set(validation_col.required_columns) == {
+        RECORD_ID_COLUMN,
+        COL_TEXT,
+        COL_SEED_DETECTION_RESULT,
+        COL_REGEX_DETECTION_RESULTS,
+        COL_AUGMENTATION_DETECTION_RESULT,
+    }
+    assert COL_REPEAT_DETECTION_RESULT in validation_col.side_effect_columns
+
+
+def test_augmenter_runs_alongside_detection_before_validation(
+    stub_detector_model_configs: list[ModelConfig],
+    stub_detection_model_selection: DetectionModelSelection,
+) -> None:
+    columns = _run_columns(stub_detector_model_configs, stub_detection_model_selection)
+    names = [column.name for column in columns]
+    augmenter = _find_column(columns, COL_AUGMENTED_ENTITIES)
+    assert isinstance(augmenter, AugmentationConfig)
+    # Depends only on the record text, so DataDesigner can schedule it in parallel with GLiNER and regex.
+    assert augmenter.required_columns == [RECORD_ID_COLUMN, COL_TEXT]
+    assert names.index(COL_AUGMENTED_ENTITIES) < names.index(COL_VALIDATION_DECISIONS)
+    assert names.index(COL_VALIDATION_DECISIONS) < names.index(COL_ADMISSION_RESULTS)
+
+
+def test_decision_profile_override_threads_to_validation_column(
+    stub_detector_model_configs: list[ModelConfig],
+    stub_detection_model_selection: DetectionModelSelection,
+) -> None:
+    profile = DecisionProfile(question_set="typed_all", keep_threshold=0.3, relabel_margin=0.1, context_chars=42)
+    columns = _run_columns(stub_detector_model_configs, stub_detection_model_selection, decision=profile)
+    assert _find_column(columns, COL_VALIDATION_DECISIONS).profile == profile
+
+
+@pytest.mark.parametrize("export", ["config", "builder_for_seed"])
+def test_decision_profile_override_threads_to_exports(
+    tmp_path,
+    stub_detector_model_configs: list[ModelConfig],
+    stub_detection_model_selection: DetectionModelSelection,
+    export: str,
+) -> None:
+    profile = DecisionProfile(keep_threshold=0.4)
+    adapter = Mock()
+    workflow = EntityDetectionWorkflow(adapter=adapter)
+    options = Detect(gliner_threshold=0.5, decision=profile).resolve()
+    context = detection_context(stub_detector_model_configs, stub_detection_model_selection)
+    if export == "config":
+        workflow.build_detection_config(
+            pd.DataFrame({COL_TEXT: ["Alice"]}), seed_path=tmp_path / "seed.parquet", options=options, context=context
+        )
+        columns = adapter.build_config.call_args.kwargs["columns"]
+    else:
+        workflow.build_detection_builder_for_seed(
+            seed_path=tmp_path / "seed.parquet", options=options, context=context, job_index=0, num_jobs=1
+        )
+        columns = adapter.build_config_for_seed.call_args.kwargs["columns"]
+    assert _find_column(columns, COL_VALIDATION_DECISIONS).profile == profile
+
+
+def test_uncalibrated_decision_model_without_profile_is_rejected(
+    stub_detection_model_selection: DetectionModelSelection,
+) -> None:
+    model_configs = [
+        ModelConfig(alias="gliner-pii-detector", model="nvidia/nemotron-pii", provider="stub"),
+        ModelConfig(alias="pplx-decider", model="someone/uncalibrated-decider", provider="stub"),
+    ]
+    with pytest.raises(ValueError, match="no calibrated profile"):
+        _run_columns(model_configs, stub_detection_model_selection)
+    columns = _run_columns(model_configs, stub_detection_model_selection, decision=DecisionProfile(keep_threshold=0.6))
+    assert _find_column(columns, COL_VALIDATION_DECISIONS).profile.keep_threshold == 0.6
+
+
 def test_detection_workflow_plugins_are_discoverable() -> None:
     PluginRegistry.reset()
     try:
@@ -1169,7 +1126,7 @@ def test_detection_workflow_plugins_are_discoverable() -> None:
             for plugin in PluginRegistry().get_plugins(PluginType.COLUMN_GENERATOR)
             if plugin.name.startswith("anonymizer-")
         }
-        assert {"anonymizer-detection-transform", "anonymizer-chunked-validation", "anonymizer-augmentation"} <= names
+        assert {"anonymizer-detection-transform", "anonymizer-decision-validation", "anonymizer-augmentation"} <= names
     finally:
         PluginRegistry.reset()
 
@@ -1254,164 +1211,6 @@ def test_detection_workflow_columns_are_json_serializable(
     assert "generator_params" not in payload
 
 
-def test_validation_column_is_chunked_validation_plugin(
-    stub_detector_model_configs: list[ModelConfig],
-    stub_detection_model_selection: DetectionModelSelection,
-) -> None:
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
-    )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.detect_frame(
-        pd.DataFrame({COL_TEXT: ["Alice"]}),
-        options=Detect(gliner_threshold=0.5).resolve(),
-        context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
-    )
-    columns = adapter.run_workflow.call_args.kwargs["columns"]
-    validation_col = _find_column(columns, COL_VALIDATION_DECISIONS)
-    assert isinstance(validation_col, ChunkedValidationConfig)
-    assert not isinstance(validation_col, LLMStructuredColumnConfig)
-    assert validation_col.drop is True
-    assert validation_col.pool == stub_detection_model_selection.entity_validator
-    assert validation_col.max_entities_per_call > 0
-    assert validation_col.excerpt_window_chars > 0
-    assert validation_col.get_model_aliases() == list(stub_detection_model_selection.entity_validator)
-    assert set(validation_col.required_columns) == {
-        COL_TEXT,
-        COL_SEED_DETECTION_RESULT,
-        COL_TAG_NOTATION,
-        COL_REGEX_DETECTION_RESULTS,
-    }
-
-
-def test_validator_pool_kwargs_thread_through_to_plugin_config(
-    stub_detector_model_configs: list[ModelConfig],
-    stub_detection_model_selection: DetectionModelSelection,
-) -> None:
-    """Explicit ``validation_max_entities_per_call`` and ``validation_excerpt_window_chars``
-    propagate from ``run()`` to ``ChunkedValidationConfig``."""
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
-    )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.detect_frame(
-        pd.DataFrame({COL_TEXT: ["Alice"]}),
-        options=Detect(
-            gliner_threshold=0.5, validation_max_entities_per_call=17, validation_excerpt_window_chars=42
-        ).resolve(),
-        context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
-    )
-    columns = adapter.run_workflow.call_args.kwargs["columns"]
-    config = _find_column(columns, COL_VALIDATION_DECISIONS)
-    assert config.max_entities_per_call == 17
-    assert config.excerpt_window_chars == 42
-
-
-def test_build_detection_config_uses_default_validation_single_chunk_full_text(
-    tmp_path,
-    stub_detector_model_configs: list[ModelConfig],
-    stub_detection_model_selection: DetectionModelSelection,
-) -> None:
-    adapter = Mock()
-    workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.build_detection_config(
-        pd.DataFrame({COL_TEXT: ["Alice"]}),
-        seed_path=tmp_path / "seed.parquet",
-        options=Detect(gliner_threshold=0.5).resolve(),
-        context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
-    )
-    columns = adapter.build_config.call_args.kwargs["columns"]
-    config = _find_column(columns, COL_VALIDATION_DECISIONS)
-    assert config.single_chunk_full_text is True
-
-
-def test_pool_size_greater_than_one_emits_warning(
-    stub_detector_model_configs: list[ModelConfig],
-    stub_detection_model_selection: DetectionModelSelection,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Operators with multiple validator aliases must be alerted that
-    ``max_parallel_requests`` is enforced per alias (pool multiplies in-flight)."""
-    selection = stub_detection_model_selection.model_copy(
-        update={"entity_validator": [*stub_detection_model_selection.entity_validator, "extra-validator"]}
-    )
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
-    )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
-    with caplog.at_level("WARNING"):
-        workflow.detect_frame(
-            pd.DataFrame({COL_TEXT: ["Alice"]}),
-            options=Detect(gliner_threshold=0.5).resolve(),
-            context=detection_context(stub_detector_model_configs, selection),
-        )
-    # caplog can attach handlers at both the target logger and root, so the
-    # same record may appear twice in ``records``; dedupe by identity.
-    pool_warnings = {
-        id(r): r
-        for r in caplog.records
-        if r.name == "anonymizer.detection" and "pool of" in r.getMessage() and "aliases" in r.getMessage()
-    }
-    assert len(pool_warnings) == 1
-    (only,) = pool_warnings.values()
-    assert "multiplies total in-flight" in only.getMessage()
-
-
-def test_pool_size_one_does_not_emit_warning(
-    stub_detector_model_configs: list[ModelConfig],
-    stub_detection_model_selection: DetectionModelSelection,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Default single-alias configurations must not spam the warning: it's a pool caveat, not advice for everyone."""
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
-    )
-    assert len(stub_detection_model_selection.entity_validator) == 1, (
-        "baseline default must be a single validator for this test to be meaningful"
-    )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
-    with caplog.at_level("WARNING"):
-        workflow.detect_frame(
-            pd.DataFrame({COL_TEXT: ["Alice"]}),
-            options=Detect(gliner_threshold=0.5).resolve(),
-            context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
-        )
-    pool_warnings = [
-        r
-        for r in caplog.records
-        if r.name == "anonymizer.detection" and "pool of" in r.getMessage() and "aliases" in r.getMessage()
-    ]
-    assert pool_warnings == []
-
-
 def test_run_without_latent_goal_runs_no_latent_workflow(
     stub_detector_model_configs: list[ModelConfig],
     stub_detection_model_selection: DetectionModelSelection,
@@ -1463,6 +1262,4 @@ def test_detection_keeps_resolution_label_order(
 
     kwargs = adapter.run_workflow.call_args.kwargs
     assert kwargs["model_configs"][0].inference_parameters.extra_body["labels"] == expected
-    prompt = _find_column(kwargs["columns"], COL_VALIDATION_DECISIONS).prompt_template
-    label_lines = [line[2:].split(":")[0] for line in prompt.splitlines() if line.startswith("- ")]
-    assert [label for label in label_lines if label in expected][: len(expected)] == expected
+    assert _find_column(kwargs["columns"], COL_VALIDATION_DECISIONS).labels == expected
