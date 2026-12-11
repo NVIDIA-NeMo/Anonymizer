@@ -42,7 +42,13 @@ _VIEW = SourceView(source_text_ref=_REF, start_position=0, end_position=len(_TEX
 _CONFIGURED = ["first_name", "last_name", "date"]
 
 
-def _observation(result_id: str, kind: str, label: str = "first_name", tier: LocateTier | None = None) -> Observation:
+def _observation(
+    result_id: str,
+    kind: str,
+    label: str = "first_name",
+    tier: LocateTier | None = None,
+    verified: bool | None = None,
+) -> Observation:
     return Observation(
         detection_result_id=result_id,
         observation_id="o1",
@@ -55,6 +61,7 @@ def _observation(result_id: str, kind: str, label: str = "first_name", tier: Loc
         source_instance=kind,
         admission_route=AdmissionRoute.llm_validation,
         locate_tier=tier,
+        context_verified=verified,
     )
 
 
@@ -69,8 +76,11 @@ def _result(*observations: Observation) -> DetectionResult:
     )
 
 
-def _augmenter(label: str = "first_name", tier: LocateTier = LocateTier.exact) -> Observation:
-    return _observation("augmentation", SOURCE_KIND_AUGMENTER, label, tier)
+def _augmenter(label: str = "first_name", tier: LocateTier = LocateTier.exact, verified: bool = True) -> Observation:
+    """An augmenter observation; at tier ``exact`` its context is verified unless ``verified`` is False."""
+    return _observation(
+        "augmentation", SOURCE_KIND_AUGMENTER, label, tier, verified if tier is LocateTier.exact else None
+    )
 
 
 def _seed(label: str = "first_name") -> Observation:
@@ -375,3 +385,41 @@ def test_seed_twin_table(seed_name: str, tier: LocateTier, protect: bool, decisi
         )
     )
     assert [(c.value, c.label) for c in candidates] == _expected_final(direct, tier, protect, decision)
+
+
+@pytest.mark.parametrize("twin", [False, True], ids=["sent", "seed-twin"])
+def test_an_unverified_exact_value_is_judged_like_any_other(twin: bool) -> None:
+    """An exact value whose reply context matched none of its occurrences is not protected: a drop rejects it, and a
+    keep (of it or of its seed twin) still keeps it."""
+    observation = _augmenter(verified=False)
+    results = (_result(_seed()), _result(observation)) if twin else (_result(observation),)
+    sent = _seed() if twin else observation
+    batch = DetectionResultBatch(results=results)
+    dropped = _admit(batch, sent, _decision(ValidationChoice.drop))
+    assert (dropped["augmentation"].status, dropped["augmentation"].reason) == (
+        AdmissionStatus.rejected,
+        AdmissionReason.validator_drop,
+    )
+    kept = _admit(batch, sent, _decision(ValidationChoice.keep))
+    assert (kept["augmentation"].status, kept["augmentation"].reason) == (
+        AdmissionStatus.accepted,
+        AdmissionReason.validator_keep,
+    )
+
+
+def test_a_verified_id_with_a_configured_label_survives_a_drop_and_an_invented_label_does_not() -> None:
+    """The order-id shape: a verified exact value under the configured ``unique_id`` is kept when the validator drops
+    it; the same value under a label the augmenter made up is decided by the validator."""
+    configured = _augmenter(label="unique_id")
+    invented = _augmenter(label="order_id")
+    for observation, expected in (
+        (configured, (AdmissionStatus.accepted, AdmissionReason.augmenter_protected)),
+        (invented, (AdmissionStatus.rejected, AdmissionReason.validator_drop)),
+    ):
+        admitted = _admit(
+            DetectionResultBatch(results=(_result(observation),)),
+            observation,
+            _decision(ValidationChoice.drop),
+            protected=["first_name", "unique_id"],
+        )
+        assert (admitted["augmentation"].status, admitted["augmentation"].reason) == expected

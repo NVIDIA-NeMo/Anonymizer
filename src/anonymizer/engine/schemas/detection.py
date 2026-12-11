@@ -94,12 +94,16 @@ class Observation(Positioned, FrozenStrictModel):
     native_score: float | None = Field(default=None, allow_inf_nan=False)
     locate_tier: LocateTier | None = None
     """The tier that located an augmenter observation; None for every other detector (and left out of the dump)."""
+    context_verified: bool | None = None
+    """For an augmenter observation at tier ``exact``: whether the reply's context for its value matched one of the
+    value's exact occurrences (``augmentation.context_matches``); None otherwise (and left out of the dump)."""
 
     @model_serializer(mode="wrap")
     def _omit_unset_tier(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = handler(self)
-        if data.get("locate_tier") is None:
-            data.pop("locate_tier", None)
+        for key in ("locate_tier", "context_verified"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
     @property
@@ -512,18 +516,21 @@ class ValidationDecisionsSchema(BaseModel):
 
 
 class AugmenterItem(BaseModel):
-    """One pair as the augmenter writes it. Lenient: an item with a blank or missing value is dropped when the reply is
-    parsed, and any other key is ignored; an item with a blank or missing label makes the whole reply malformed."""
+    """One pair as the augmenter writes it, with the text right before and after one occurrence of the value. Lenient:
+    an item with a blank or missing value is dropped when the reply is parsed, missing context is empty, and any other
+    key is ignored; an item with a blank or missing label makes the whole reply malformed."""
 
     model_config = ConfigDict(extra="ignore")
 
     value: str = ""
+    context_before: str = ""
+    context_after: str = ""
     label: str = ""
 
 
 class AugmenterResponse(BaseModel):
-    """The augmenter reply: ``{"entities": [{"value": ..., "label": ...}]}``; its JSON schema is what a constrained
-    request sends."""
+    """The augmenter reply: ``{"entities": [{"value": ..., "context_before": ..., "context_after": ..., "label":
+    ...}]}``; its JSON schema, with both context keys required, is what a constrained request sends."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -549,6 +556,9 @@ class PlacedProposal(BaseModel):
     placement: Placement
     tier: LocateTier | None = None
     occurrences: int = 0
+    context_verified: bool | None = None
+    """For a value located at ``exact``: whether the context of one of its items matched one of its exact occurrences;
+    None at every other placement and tier."""
 
 
 class PlacedProposals(BaseModel):

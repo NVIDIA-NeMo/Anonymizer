@@ -81,10 +81,16 @@ _MAX_CUT_OFF_CONVERSATIONS = 2
 ResponseFormatMode = Literal["sent", "fallback", "ignored", "unconstrained"]
 
 
-_RESPONSE_FORMAT = {
-    "type": "json_schema",
-    "json_schema": {"name": "AugmenterResponse", "schema": AugmenterResponse.model_json_schema()},
-}
+def _sent_schema() -> dict[str, Any]:
+    """The reply schema as sent: both context keys required (empty allowed), so a constrained model always writes
+    them; parsing still accepts an item without them."""
+    schema = AugmenterResponse.model_json_schema()
+    item = schema["$defs"]["AugmenterItem"]
+    item["required"] = [*item.get("required", []), "context_before", "context_after"]
+    return schema
+
+
+_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmenterResponse", "schema": _sent_schema()}}
 _REJECTION_ERRORS = (ModelBadRequestError, ModelUnsupportedParamsError, ModelUnprocessableEntityError)
 _REJECTION_MARKERS = ("response_format", "json_schema", "guided", "grammar")
 # Constrained requests keep DataDesigner's fence instruction. A grammar cannot emit the fence, and without the
@@ -286,6 +292,7 @@ class _GroundedOccurrence:
     label: str
     item_index: int
     tier: LocateTier = LocateTier.exact
+    context_verified: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -312,10 +319,12 @@ _LABEL_SHAPE = regex.compile(r"[\p{L}\p{N}_]+")
 
 @dataclass(frozen=True)
 class Proposal:
-    """One distinct augmenter pair after parsing: a stripped, non-empty value and an eligible label key."""
+    """One distinct augmenter pair after parsing: a stripped, non-empty value, an eligible label key, and the
+    ``(context_before, context_after)`` of every item of the reply that wrote this pair, as written."""
 
     value: str
     label: str
+    contexts: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -344,7 +353,7 @@ def parse_response(
     configured = label_keys(configured_labels)
     excluded = label_keys(policy.excluded_labels) | label_keys(regex_constrained_labels)
     allowed = None if policy.allowed_labels is None else label_keys(policy.allowed_labels)
-    proposals: dict[tuple[str, str], Proposal] = {}
+    contexts: dict[tuple[str, str], list[tuple[str, str]]] = {}
     ineligible = 0
     for item in output.entities:
         value, label = item.value.strip(), normalize_entity_label(item.label)
@@ -357,8 +366,18 @@ def parse_response(
         ):
             ineligible += 1
         else:
-            proposals.setdefault((value, label), Proposal(value, label))
-    return ParsedResponse(tuple(proposals.values()), len(output.entities), ineligible)
+            contexts.setdefault((value, label), []).append((item.context_before, item.context_after))
+    proposals = tuple(Proposal(value, label, tuple(pair)) for (value, label), pair in contexts.items())
+    return ParsedResponse(proposals, len(output.entities), ineligible)
+
+
+def context_matches(text: str, value: str, start: int, context_before: str, context_after: str) -> bool:
+    """Whether the occurrence of ``value`` at ``start`` in ``text`` has ``context_before`` right before it and
+    ``context_after`` right after it, both exactly as written. Both empty match only when ``value`` is the whole
+    ``text``."""
+    if not context_before and not context_after and value != text:
+        return False
+    return text.endswith(context_before, 0, start) and text.startswith(context_after, start + len(value))
 
 
 def place_proposals(
@@ -366,7 +385,11 @@ def place_proposals(
 ) -> _Placed:
     """Locate each proposal in the source view (``locate``): located, else ``known`` when its value is a seed
     observation's text, else ``unlocated``. A value located at ``exact`` also gets each occurrence with a particle
-    attached (``attached_spans``), spanned over the value at tier ``attached``; the validator judges those."""
+    attached (``attached_spans``), spanned over the value at tier ``attached``; the validator judges those.
+
+    A value located at ``exact`` is context-verified when the context of any of its items matches any of its exact
+    occurrences (``context_matches``); every exact occurrence then carries the mark, which ``augmenter_values=
+    "protect"`` requires. Nothing is asked again when no context matches."""
     if source_view.end_position > len(canonical_text):
         raise ValueError("augmentation source view exceeds canonical text")
     view_text = canonical_text[source_view.span.slice]
@@ -378,8 +401,14 @@ def place_proposals(
             placement = Placement.known if proposal.value in seed_values else Placement.unlocated
             placed.append(PlacedProposal(value=proposal.value, label=proposal.label, placement=placement))
             continue
+        verified: bool | None = None
         spans = [(span, location.tier) for span in location.spans]
         if location.tier is LocateTier.exact:
+            verified = any(
+                context_matches(view_text, proposal.value, span.start, before, after)
+                for span in location.spans
+                for before, after in proposal.contexts
+            )
             spans += [
                 (span, LocateTier.attached)
                 for span in attached_spans(view_text, proposal.value)
@@ -392,6 +421,7 @@ def place_proposals(
                 placement=Placement.located,
                 tier=location.tier,
                 occurrences=len(spans),
+                context_verified=verified,
             )
         )
         occurrences.extend(
@@ -400,6 +430,7 @@ def place_proposals(
                 label=proposal.label,
                 item_index=index,
                 tier=tier,
+                context_verified=verified if tier is LocateTier.exact else None,
             )
             for span, tier in spans
         )
@@ -440,6 +471,7 @@ def _to_detection_result(
             source_instance=source_instance,
             admission_route=AdmissionRoute.llm_validation,
             locate_tier=occurrence.tier,
+            context_verified=occurrence.context_verified,
         )
         for observation_index, occurrence in enumerate(ordered_occurrences, start=1)
     )

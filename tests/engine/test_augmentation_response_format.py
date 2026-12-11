@@ -61,6 +61,7 @@ _GOOD = json.dumps({"entities": [_ALICE]})
 _UNGROUNDED = json.dumps({"entities": [{**_ALICE, "value": "ALICE"}]})
 _FENCED = f"```json\n{_GOOD}\n```"
 _SCHEMA = AugmenterResponse.model_json_schema()
+_SCHEMA["$defs"]["AugmenterItem"]["required"] = ["context_before", "context_after"]
 _RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "AugmenterResponse", "schema": _SCHEMA}}
 _FENCE_LINE = "* Your JSON response must be returned within a Markdown, ```json code fence.\n"
 _REJECTION = "response_format json_schema is not supported"
@@ -499,8 +500,9 @@ def test_anonymizer_run_with_five_cut_off_augmenter_replies_trips_the_early_shut
         _run_with_cut_off_augmenter(tmp_path, 5)
 
 
-def test_the_sent_schema_asks_for_values_and_labels_only() -> None:
-    """The constrained request asks for each entity's value and label, nothing else; the fence line stays."""
+def test_the_sent_schema_asks_for_values_labels_and_context() -> None:
+    """The constrained request asks for each entity's value, label and context, with both context keys required;
+    the fence line stays."""
     facade = _ScriptedFacade([_GOOD])
 
     _augment(facade, _openai())
@@ -508,6 +510,7 @@ def test_the_sent_schema_asks_for_values_and_labels_only() -> None:
     call = facade.calls[0]
     schema = call["response_format"]["json_schema"]["schema"]
     assert set(schema["properties"]) == {"entities"}
-    assert set(schema["$defs"]["AugmenterItem"]["properties"]) == {"value", "label"}
+    item = schema["$defs"]["AugmenterItem"]
+    assert set(item["properties"]) == {"value", "context_before", "context_after", "label"}
+    assert item["required"] == ["context_before", "context_after"]
     assert _FENCE_LINE in call["prompt"]
-    assert "context" not in json.dumps(schema)

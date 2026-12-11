@@ -76,12 +76,15 @@ def test_parse_drops_blank_and_ineligible_items_and_collapses_repeats() -> None:
                 {"value": "Bob", "label": "first name!"},
                 {"value": "x@y.z", "label": "email"},
                 {"value": "4111", "label": "token"},
-                {"value": "Carol", "label": "nickname", "context_before": "ignored"},
+                {"value": "Carol", "label": "nickname", "context_before": "kept"},
             ]
         }
     )
     parsed = parse_response(reply, policy=_policy(excluded=["email"]), regex_constrained_labels=["token"])
-    assert parsed.proposals == (Proposal("Alice", "first_name"), Proposal("Carol", "nickname"))
+    assert parsed.proposals == (
+        Proposal("Alice", "first_name", (("", ""), ("", ""))),
+        Proposal("Carol", "nickname", (("kept", ""),)),
+    )
     assert (parsed.items, parsed.ineligible) == (9, 4)
 
 
@@ -90,7 +93,7 @@ def test_strict_parse_drops_labels_outside_the_allowed_set() -> None:
         {"entities": [{"value": "Alice", "label": "first_name"}, {"value": "Carol", "label": "nickname"}]}
     )
     parsed = parse_response(reply, policy=_policy(allowed=["first_name"]))
-    assert parsed.proposals == (Proposal("Alice", "first_name"),)
+    assert parsed.proposals == (Proposal("Alice", "first_name", (("", ""),)),)
     assert parsed.ineligible == 1
 
 
@@ -103,7 +106,7 @@ def test_a_configured_label_of_any_shape_is_eligible(label: str) -> None:
     reply = AugmenterResponse.model_validate({"entities": [{"value": "MRN-1", "label": label}]})
     key = label.strip().casefold()
     parsed = parse_response(reply, policy=_policy(allowed=[label]), configured_labels=[label])
-    assert parsed.proposals == (Proposal("MRN-1", key),)
+    assert parsed.proposals == (Proposal("MRN-1", key, (("", ""),)),)
     assert parsed.ineligible == 0
 
 
@@ -112,7 +115,7 @@ def test_permissive_configured_label_is_eligible_and_an_invented_odd_label_is_no
         {"entities": [{"value": "ZX-77", "label": "Ticket-ID"}, {"value": "Q-1", "label": "foo-bar"}]}
     )
     parsed = parse_response(reply, policy=_policy(), configured_labels=["first_name", "ticket-id"])
-    assert parsed.proposals == (Proposal("ZX-77", "ticket-id"),)
+    assert parsed.proposals == (Proposal("ZX-77", "ticket-id", (("", ""),)),)
     assert parsed.ineligible == 1
 
 

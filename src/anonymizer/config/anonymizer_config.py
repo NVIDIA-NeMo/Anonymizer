@@ -247,10 +247,11 @@ class Detect(FrozenConfig):
         default=AugmenterValues.PROTECT,
         description=(
             "What a validator drop does to a value the augmenter proposed. 'protect' keeps a value found exactly as "
-            "written with a configured label, under the augmenter's label; 'validate' lets the validator decide "
-            "every augmenter value, trading coverage for precision: a correct value the validator drops is released "
-            "with no advisory. Under both, values found by word snapping or normalization, occurrences with a "
-            "particle attached, and labels the augmenter made up, are decided by the validator."
+            "written, whose context in the reply matches one of its occurrences, with a configured label, under the "
+            "augmenter's label; 'validate' lets the validator decide every augmenter value, trading coverage for "
+            "precision: a correct value the validator drops is released with no advisory. Under both, values found "
+            "by word snapping or normalization, occurrences with a particle attached, values whose context matches "
+            "none of their occurrences, and labels the augmenter made up, are decided by the validator."
         ),
     )
     regex_rules: Annotated[list[BuiltinRegex | RegexRule], cyclopts.Parameter(accepts_keys=False, n_tokens=-1)] = Field(

@@ -179,11 +179,13 @@ def seed_twins(observations: Iterable[Observation]) -> dict[ObservationRef, Obse
 
 def _protected(observation: Observation, protected_keys: set[str] | None) -> bool:
     """Whether a validator drop keeps ``observation``: an augmenter observation located at tier 1 (``exact``) whose
-    label is one of ``protected_keys`` (the configured labels, so an invented label is always judged)."""
+    context the reply verified (``context_verified``) and whose label is one of ``protected_keys`` (the configured
+    labels, so an invented label is always judged)."""
     return (
         protected_keys is not None
         and observation.source_kind == SOURCE_KIND_AUGMENTER
         and observation.locate_tier is LocateTier.exact
+        and observation.context_verified is True
         and normalize_entity_label(observation.label) in protected_keys
     )
 

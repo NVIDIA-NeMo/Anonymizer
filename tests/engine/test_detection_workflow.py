@@ -717,8 +717,7 @@ def test_augment_prompt_permissive_when_using_defaults() -> None:
     assert "phone_number, age" in prompt
     assert "If no known label fits, create a concise snake_case label" in prompt
     assert "employment_status" in prompt
-    assert "context_before" not in prompt
-    assert "context_after" not in prompt
+    assert 'Return "context_before" and "context_after" as exact, immediately adjacent' in prompt
     assert '"reason"' not in prompt
     assert "Return each distinct value and label pair once" in prompt
     assert "Never copy those tags" not in prompt
@@ -798,10 +797,13 @@ def test_plain_augment_prompt_examples_ground_exact_source(notation: TagNotation
     assert "already-tagged" not in rendered
     assert "engine-inserted" not in rendered
     assert "Input text: Literal <city>source</city> stays unchanged." in rendered
-    assert "context" not in output_line
-    assert all(set(item) == {"value", "label"} for item in json.loads(output_line.removeprefix("Output: "))["entities"])
+    assert all(
+        list(item) == ["value", "context_before", "context_after", "label"]
+        for item in json.loads(output_line.removeprefix("Output: "))["entities"]
+    )
     expected_values = ["Jane", "Doe", "Santa Clara"] if strict_labels else ["Jane", "Doe", "Santa Clara", "full-time"]
     assert [item.value for item in result.grounded_entities.entities] == expected_values
+    assert all(item.context_verified for item in result.grounded_entities.entities)
     assert [(source[item.span.slice], item.span.start, item.span.end) for item in result.occurrences] == [
         (value, source.index(value), source.index(value) + len(value)) for value in expected_values
     ]
@@ -1541,3 +1543,49 @@ def test_an_attached_repeat_of_an_augmenter_value_gets_a_span(tmp_path: Path, mo
     row = result.dataframe.set_index(RECORD_ID_COLUMN).loc["r1"]
     detected = [(e["value"], e["start_position"]) for e in row[COL_DETECTED_ENTITIES]["entities"]]
     assert detected == [("Ayse", 0), ("Ayse", 11)]
+
+
+@pytest.mark.parametrize(
+    ("context_before", "context_after", "spanned"),
+    [
+        pytest.param("if ", " agrees", False, id="unverified-is-judged"),
+        pytest.param("Will ", " sign", True, id="verified-is-protected"),
+    ],
+)
+def test_a_miscopied_augmenter_value_is_protected_only_when_its_context_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_before: str, context_after: str, spanned: bool
+) -> None:
+    """The augmenter writes a lowercase "will" meant as the name "Will". Its exact occurrence is the modal verb, so the
+    reply's context for the third "Will" matches none of them and the validator's drop stands; with the modal's own
+    context it verifies and the default ``protect`` keeps it."""
+    detector, validator, augmenter = "scripted-detector", "scripted-validator", "scripted-augmenter"
+    item = {"value": "will", "context_before": context_before, "context_after": context_after, "label": "first_name"}
+    script = {
+        detector: ['{"entities": []}'],
+        augmenter: [json.dumps({"entities": [item]})],
+        validator: ['{"decisions": [{"id": "c1", "decision": "drop", "proposed_label": "", "reason": "a verb"}]}'],
+    }
+    calls: dict[str, int] = defaultdict(int)
+
+    def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> ScriptedClient:
+        return ScriptedClient(model_config.alias, script, calls)
+
+    monkeypatch.setattr(client_factory, "create_model_client", create_model_client)
+    selection = DetectionModelSelection(
+        entity_detector=detector, entity_validator=[validator], entity_augmenter=augmenter, latent_detector=augmenter
+    )
+    adapter = NddAdapter(data_designer=DataDesigner(artifact_path=tmp_path, model_providers=[PROVIDER]))
+    frame = pd.DataFrame(
+        {COL_TEXT: ["Will will sign the lease if Will agrees.", "Nothing to see."], RECORD_ID_COLUMN: ["r1", "clean"]}
+    )
+    result = EntityDetectionWorkflow(adapter=adapter).detect_and_validate_entities(
+        frame,
+        options=Detect().resolve(),
+        context=detection_context([model(detector), model(validator), model(augmenter)], selection),
+    )
+
+    assert result.failed_records == []
+    assert calls[validator] == 1
+    row = result.dataframe.set_index(RECORD_ID_COLUMN).loc["r1"]
+    detected = [(e["value"], e["start_position"]) for e in row[COL_DETECTED_ENTITIES]["entities"]]
+    assert detected == ([("will", 5)] if spanned else [])

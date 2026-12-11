@@ -95,7 +95,7 @@ def test_augmentation_parser_ignores_unknown_fields_before_grounding(extras: dic
     output = recipe.parse(json.dumps({"entities": [{**entity, **extras}], "decisions": []}))
 
     assert isinstance(output, AugmenterResponse)
-    assert output.model_dump() == {"entities": [entity]}
+    assert output.model_dump() == {"entities": [{**entity, "context_before": "", "context_after": ""}]}
     text = "Ask Alice now"
     grounded = _ground_augmentation_items(canonical_text=text, source_view=_view(text), output=output)
     assert len(grounded.occurrences) == 1

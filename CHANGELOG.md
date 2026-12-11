@@ -904,9 +904,10 @@ position, not an index label.
   which `dataframe` keeps (in-memory records keep their `id` column).
 
 **The augmenter proposes values; Anonymizer finds them, and the validator judges them.** The augmenter now returns
-only a value and a label per entity (`{"entities": [{"value": ..., "label": ...}]}`), each distinct pair once; the
-context fields, the reason field and the correction request for an ungrounded suggestion are gone. Anonymizer finds
-every occurrence of a value: as written, as a whole word; else as the start of a slightly longer word, taken whole
+a value and a label per entity, with the text right before and after one occurrence of the value
+(`{"entities": [{"value": ..., "context_before": ..., "context_after": ..., "label": ...}]}`), each distinct pair once;
+the reason field and the correction request for an ungrounded suggestion are gone, and the context no longer chooses
+occurrences. Anonymizer finds every occurrence of a value: as written, as a whole word; else as the start of a slightly longer word, taken whole
 ("Ann" in "Anna"); else up to Unicode normalization form and kind of space. Case and accents are never folded. A value
 found as a whole word is also found where a particle of one to three characters, shorter than the value, is attached
 ("Aysenin", "ודני"), with the span over the value only. A value none of these finds is not located and costs no
@@ -924,9 +925,12 @@ conversations in a row are cut off at `max_tokens`), and then the record fails a
 
 **`Detect.augmenter_values` chooses what a validator drop does to an augmenter value.** `"protect"` (the default)
 keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
-validator drops it; a relabel still applies, and a relabel to an out-of-scope label keeps the augmenter's label.
-`"validate"` lets the validator decide every augmenter value. Values found only as part of a longer word or by
-normalization, occurrences with a particle attached, and labels the augmenter made up, are validated under both. The
+validator drops it, provided the context of one of its items is exactly the text right before and after one of its
+occurrences (both contexts empty verify only a value that is the whole text); a relabel still applies, and a relabel
+to an out-of-scope label keeps the augmenter's label. `"validate"` lets the validator decide every augmenter value.
+Values found only as part of a longer word or by normalization, occurrences with a particle attached, values whose
+context matches none of their occurrences (a lowercase "will" written with the context of a name "Will"), and labels
+the augmenter made up, are validated under both; a context that does not match is not asked for again. The
 setting is reported in `result.detection_scope` and is `--augmenter-values` on the CLI. Any other value is rejected
 when `Detect` is built.
 - What to do: nothing to keep the default; pass `Detect(augmenter_values="validate")` for fewer redacted common words.
@@ -943,7 +947,8 @@ label the model made up as "other" without naming it, and never the values. A cu
 
 **Augmenter trace columns removed.** `_augmentation_attempts`, `_augmentation_admission_results` and
 `_augmented_candidates` are gone from `result.trace_dataframe`. `_augmented_entities` now lists each proposed pair
-with its placement (`located`, `known`, `unlocated`), locating rule and occurrence count, and counts dropped items.
+with its placement (`located`, `known`, `unlocated`), locating rule and occurrence count, whether the context of a
+value found as written matched (`context_verified`), and counts dropped items.
 - What to do: read `_augmented_entities` and `_admission_results` instead.
 - Changed in: #486.
 
