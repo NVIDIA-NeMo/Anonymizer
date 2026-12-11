@@ -91,6 +91,8 @@ CASES: dict[str, Callable[[], tuple[tuple[Any, ...], tuple[str, ...], tuple[str,
         ("admitted", "met"),
     ),  # fmt: skip
     "s2": lambda: ((verifier("v", T, ("text",)),), ("c",), ("admitted", "not_met")),
+    # Mentions are about the source text: with no text operation, a verifier of them covers the final candidate.
+    "s3": lambda: ((verifier("v", {"mentions": "mentions"}, ("mentions",)),), ("c",), ("admitted", "met")),
     "g1": lambda: ((draft, verifier("v", T, ("text",)), odd_text), ("c",), ("final_text_not_text", "odd")),
     # Known hole: the graph checks the declaration, not what the callback reads. This verifier decides on the
     # draft's notes while declaring the final text as its subject, and the revised text with the name is released.
