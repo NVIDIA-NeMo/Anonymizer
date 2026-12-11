@@ -443,8 +443,9 @@ outside the built-in list that has a space-separated part of four or more charac
 `jdoe42`), or a value of two or more words under a label outside the built-in list whose name ends in `name`
 (`pet_name`, not `diagnosis`). A single-word first or last name from another record can still be used. v0.6.0
 released such a substitute with every check passing. A substitute the Session holds is kept, except in a call whose
-records hold the value it matches. Known limit: a later call without that value still uses it, even after an earlier
-call found it as a real value.
+records hold the value it matches. Known limits: a substitute is checked on its own, so two substitutes side by side
+can spell another record's full name; and a later call without that value still uses a held substitute, even after an
+earlier call found it as a real value.
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
 - Changed in: #503.
 
