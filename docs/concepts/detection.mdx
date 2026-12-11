@@ -49,6 +49,14 @@ Label eligibility is checked before overlap selection. Eligible detections with 
 
 The final selection is deterministic and greedy: longer spans are considered first, with earlier starts breaking equal-length ties, and any later candidate overlapping a selected span is discarded. This is not an optimizer for maximum total covered characters. For identical bounds, explicit acceptance outranks fallback protection, then source priority applies; native confidence scores break ties only within a shared source/model calibration domain. Touching spans do not overlap.
 
+### Known limits
+
+- A name with a particle or case suffix attached, such as Korean "민수가" or Tamil "வேலாயுதத்தின்", is not matched as a repeat of the detected name or by the checks that count kept values (the Replace advisory `undetected_value_kept`, Rewrite's `replacements_applied` and `result.leftovers(row)`), so in Replace an occurrence that detection missed keeps its text, and in Rewrite no deterministic check confirms that it was rewritten. Only a value the augmenter proposes is also located with a particle of one to three characters attached, shorter than the value ("민수가" for "민수"), and the validator decides that occurrence; a case form that changes the end of the name, such as "வேலாயுதத்தின்" for "வேலாயுதம்", is not located.
+- With built-in detection, a name that detection finds only inside a longer detected name, such as "Viktor" inside "Viktor Sandoval", gets no span at its other occurrences, so a later "Viktor" on its own keeps its text unless detection finds it there too.
+- A number written with other separators, such as "555.123.4567" for a detected "555-123-4567", is not matched as a repeat or by the checks that count kept values (the Replace advisory `undetected_value_kept`, Rewrite's `replacements_applied` and `result.leftovers(row)`), so in Replace an occurrence that detection missed keeps its text, and in Rewrite no deterministic check confirms that it was rewritten.
+- In Thai, Lao, Khmer, Myanmar, Chinese and Japanese text, which is written without spaces, both rules can find a value of two or more characters inside a longer word, and the repeat step can find a one-character value inside one. So with "ชาย" detected, the "ชาย" inside "ผู้ชาย" gets a repeat span and Replace replaces it inside that word, and a different word that contains a detected value counts as that value in the Replace advisories `no_detected_value_added` and `undetected_value_kept`, Rewrite's `replacements_applied` check and `result.leftovers(row)`.
+- A zero-width joiner or non-joiner inside a name hides it from the folded checks.
+
 ### Custom detection workflows
 
 A custom `detection_workflow` returns a `DetectorResult` (exported from `anonymizer`). It holds one `DetectorRow` per
@@ -102,7 +110,8 @@ occurs in "José". What edits the text or fails a row matches the reported spell
 normalization: "Mary Jane" does not occur in "Mary Jane" split across two lines, "Alice" does not occur in fullwidth
 "Ａlice", and "Le" does not occur in a decomposed "Lê". Neither rule starts a match on, or ends one before, a combining
 mark or a spacing mark (such as a Devanagari vowel sign), so "राम" does not occur in "रामायण", and a folded value does
-not occur inside another word ("स" does not occur in "सीता"). A zero-width joiner or variation selector after a value
+not occur inside another word ("स" does not occur in "सीता"), except in a script written without spaces (see
+[Known limits](#known-limits)). A zero-width joiner or variation selector after a value
 blocks it only when it joins an emoji or a mark, so "Alice" directly before a joiner still occurs; a zero-width
 non-joiner never blocks. The folded rule also ignores invisible format characters (soft hyphen, zero-width space, word
 joiner, bidi marks, byte-order mark), so a name with one inside still occurs; a zero-width space or word joiner between

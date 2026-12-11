@@ -106,6 +106,11 @@ On the command line, pass `--consistency session`, or set `replace.consistency: 
         replacement_generator: your-model-alias
     ```
 
+### Known limits
+
+- Substitute refuses a replacement that holds another record's full name or a direct identifier of four or more characters (see `consistency` above), but not another record's single-word first or last name, or a value under a label such as `city`, `place_name`, `organization_name` or `date`. In every `consistency` mode, a replacement can still be such a value detected elsewhere in the call, and the row is still released as `met`. If that matters for your data, compare each row's `result.replacement_map(row)` with the originals of the whole dataset.
+- Substitute gives a partial name, a name with a title, and the same value detected under two labels each a substitute of its own, so "Dr. Moreno" and "Moreno" in one record can become two different people.
+
 ---
 
 ## Redact
