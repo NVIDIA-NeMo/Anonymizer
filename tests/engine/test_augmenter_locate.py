@@ -82,7 +82,7 @@ def test_parse_drops_blank_and_ineligible_items_and_collapses_repeats() -> None:
     )
     parsed = parse_response(reply, policy=_policy(excluded=["email"]), regex_constrained_labels=["token"])
     assert parsed.proposals == (
-        Proposal("Alice", "first_name", (("", ""), ("", ""))),
+        Proposal("Alice", "first_name", ((" ", " "), ("", ""))),
         Proposal("Carol", "nickname", (("kept", ""),)),
     )
     assert (parsed.items, parsed.ineligible) == (9, 4)

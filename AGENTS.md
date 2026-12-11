@@ -60,7 +60,7 @@ input_df
   → output: {text_col}_replaced, {text_col}_with_spans, final_entities
 ```
 
-Augmentation runs before validation: the augmenter reads the plain source text and proposes values with labels, Anonymizer locates each value in the text, and the located occurrences join GLiNER's candidates in one validation pass. Under `Detect(augmenter_values="protect")` (the default), an exactly located augmenter value with an in-scope label stays protected even when the validator drops it. `reconcile_candidates()` in `engine/detection/candidates.py` resolves conflicting spans (values kept only by protect after all others, then longer spans first, then earlier starts; a later overlapping candidate is discarded).
+Augmentation runs before validation: the augmenter reads the plain source text and proposes values with labels, Anonymizer locates each value in the text, and the located occurrences join GLiNER's candidates in one validation pass. Under `Detect(augmenter_values="protect")` (the default), an exactly located augmenter value with an in-scope label whose context matches one of its occurrences stays protected even when the validator drops it. `reconcile_candidates()` in `engine/detection/candidates.py` resolves conflicting spans (values kept only by protect after all others, then longer spans first, then earlier starts; a later overlapping candidate is discarded).
 
 ### Rewrite mode — `AnonymizerConfig(rewrite=...)`
 

@@ -346,7 +346,8 @@ def parse_response(
     regex_constrained_labels: Iterable[str] = (),
     configured_labels: Iterable[str] = (),
 ) -> ParsedResponse:
-    """The reply's pairs, each once (``(value.strip(), label key)``); items with a blank value are dropped and
+    """The reply's pairs, each once (``(value.strip(), label key)``), with each item's context (whitespace stripped
+    from the value is added to the context on its side); items with a blank value are dropped and
     ineligible ones dropped and counted, never located and never a reason to correct the reply (a blank label already
     failed the reply in ``_bounded_parser``). The label-shape check applies only to labels outside
     ``configured_labels`` (compared by label key), so a configured ``patient-id`` stays eligible."""
@@ -366,7 +367,12 @@ def parse_response(
         ):
             ineligible += 1
         else:
-            contexts.setdefault((value, label), []).append((item.context_before, item.context_after))
+            # Whitespace stripped from the value belongs to its context, so "Dr." before " Jane" still matches.
+            leading = item.value[: len(item.value) - len(item.value.lstrip())]
+            trailing = item.value[len(item.value.rstrip()) :]
+            contexts.setdefault((value, label), []).append(
+                (item.context_before + leading, trailing + item.context_after)
+            )
     proposals = tuple(Proposal(value, label, tuple(pair)) for (value, label), pair in contexts.items())
     return ParsedResponse(proposals, len(output.entities), ineligible)
 

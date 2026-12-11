@@ -92,7 +92,7 @@ class DetectionTransformConfig(SingleColumnConfig):
     detection_result_id: str = SEED_DETECTION_RESULT_ID
     source_instance: str = "gliner"
     augmenter_protected_labels: list[str] | None = None
-    """For ADMIT_VALIDATION_DECISIONS: labels whose tier-1 augmenter observations a validator drop keeps. None keeps
+    """For ADMIT_VALIDATION_DECISIONS: labels whose context-verified tier-1 augmenter observations a validator drop keeps. None keeps
     none, which is `AugmenterValues.VALIDATE`; the workflow passes the configured labels for the user default,
     `PROTECT`."""
 

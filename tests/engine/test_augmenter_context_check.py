@@ -77,6 +77,11 @@ def test_both_contexts_empty_verify_only_a_value_that_is_the_whole_text() -> Non
     assert not context_matches("Ann came", "Ann", 0, "", "")
 
 
+def test_whitespace_stripped_from_the_value_counts_as_context() -> None:
+    item = {"value": " Jane", "context_before": "Dr.", "context_after": " came", "label": "first_name"}
+    assert _place("Dr. Jane came.", [item]) == [("Jane", 4, LocateTier.exact, True)]
+
+
 def test_any_item_matching_any_exact_occurrence_verifies_every_exact_occurrence() -> None:
     """Repeated items for one pair: one matching context is enough, and it marks each exact occurrence of the value,
     not only the one it describes."""
