@@ -444,8 +444,9 @@ outside the built-in list that has a space-separated part of four or more charac
 (`pet_name`, not `diagnosis`). A single-word first or last name from another record can still be used. v0.6.0
 released such a substitute with every check passing. A substitute the Session holds is kept, except in a call whose
 records hold the value it matches. Known limits: a substitute is checked on its own, so two substitutes side by side
-can spell another record's full name; and a later call without that value still uses a held substitute, even after an
-earlier call found it as a real value.
+can spell another record's full name; a later call without that value still uses a held substitute, even after an
+earlier call found it as a real value; and under a stable Session, a name an earlier call detected as a separate first
+and last name is not matched as a full name, so a later call can still use that full name as a substitute.
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
 - Changed in: #503.
 

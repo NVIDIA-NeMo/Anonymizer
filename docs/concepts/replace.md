@@ -217,7 +217,8 @@ session = Session.restore(SessionSnapshot.from_bytes(saved))
   another label of the same value, in the call holds it; `placeholders_session`: only the Session rules it out). It is
   `None` without a stable Session.
 - Two different values never share a substitute across those calls, and a new substitute never equals a value an
-  earlier call replaced.
+  earlier call replaced. Known limit: a name an earlier call detected as a separate first and last name is not matched
+  as a full name, so a later call can still use that full name as a substitute.
 - A substitute the Session holds is kept, but a call whose records hold the value it matches gives that mention another
   substitute or a placeholder. Known limit: a later call that does not hold that value still uses the held substitute,
   even after an earlier call found it as a real value.
