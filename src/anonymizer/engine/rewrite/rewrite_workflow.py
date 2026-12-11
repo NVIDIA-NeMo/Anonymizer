@@ -94,6 +94,7 @@ from anonymizer.engine.row_partitioning import (
     merge_and_reorder,
     resolve_source_positions,
     restore_diagnostic_columns,
+    source_positions,
     split_rows,
 )
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema
@@ -276,9 +277,34 @@ def _apply_passthrough_defaults(
     for col, default in (defaults or _PASSTHROUGH_DEFAULTS).items():
         df[col] = default
     if COL_NEEDS_HUMAN_REVIEW in df.columns and COL_AUGMENTED_ENTITIES in df.columns:
-        unlocated = df[COL_AUGMENTED_ENTITIES].map(lambda cell: UnlocatedCount.of(cell) is not None).astype(bool)
+        unlocated = df[COL_AUGMENTED_ENTITIES].map(_has_unlocated).astype(bool)
         df[COL_NEEDS_HUMAN_REVIEW] = df[COL_NEEDS_HUMAN_REVIEW].astype(bool) | unlocated
     return df
+
+
+def _has_unlocated(cell: object) -> bool:
+    """Whether an ``_augmented_entities`` cell holds an augmenter value that could not be found in the text."""
+    return UnlocatedCount.of(cell) is not None
+
+
+def flag_unlocated(frame: pd.DataFrame, detected: pd.DataFrame) -> pd.DataFrame:
+    """``frame`` with ``needs_human_review`` set on each row whose record has an ``UnlocatedCount`` in ``detected``.
+
+    Rows are matched by record id (``source_positions``), so a runner may drop or reorder rows. Only flagged rows
+    change; the column is added (``False`` elsewhere) only when some row is flagged. The built-in runner already sets
+    the flag, so applying this to its output changes nothing; it covers a custom runner that does not forward to it."""
+    if COL_AUGMENTED_ENTITIES not in detected.columns:
+        return frame
+    cells = detected[COL_AUGMENTED_ENTITIES].tolist()
+    flagged = pd.Series(
+        [p is not None and _has_unlocated(cells[p]) for p in source_positions(detected, frame)],
+        index=frame.index,
+        dtype=bool,
+    )
+    if not flagged.any():
+        return frame
+    current = frame[COL_NEEDS_HUMAN_REVIEW] if COL_NEEDS_HUMAN_REVIEW in frame.columns else False
+    return frame.assign(**{COL_NEEDS_HUMAN_REVIEW: pd.Series(current, index=frame.index).mask(flagged, True)})
 
 
 # ---------------------------------------------------------------------------
@@ -366,7 +392,7 @@ def _rewrite_entry(row: dict[str, object]) -> dict[str, object] | RewriteUnavail
         "placeholder_in_text": placeholder_in_text(text, row.get(COL_REPLACEMENT_MAP)),
         # The final evaluation left a privacy question unanswered; False when it was not asked (passthrough rows).
         "privacy_items_omitted": _set(row.get(COL_PRIVACY_ITEMS_OMITTED)),
-        ReviewFlag.AUGMENTER_UNLOCATED.value: UnlocatedCount.of(row.get(COL_AUGMENTED_ENTITIES)) is not None,
+        ReviewFlag.AUGMENTER_UNLOCATED.value: _has_unlocated(row.get(COL_AUGMENTED_ENTITIES)),
     }
     return {"text": text, "metrics": metrics}
 

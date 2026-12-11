@@ -116,7 +116,12 @@ from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.resolved_input import ResolvedInput
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
-from anonymizer.engine.rewrite.rewrite_workflow import REWRITE_METRICS, RewriteWorkflow, routes_to_rewrite
+from anonymizer.engine.rewrite.rewrite_workflow import (
+    REWRITE_METRICS,
+    RewriteWorkflow,
+    flag_unlocated,
+    routes_to_rewrite,
+)
 from anonymizer.engine.row_partitioning import placed_output, record_ids, source_positions, with_record_ids
 from anonymizer.interface.errors import InvalidConfigError
 from anonymizer.interface.results import AnonymizerResult, PreviewResult, SessionCallChanges
@@ -1205,7 +1210,9 @@ class Anonymizer:
                     list(rewrite_result.failed_records),
                     "rewrite",
                 )
-                final_df = placed_df
+                # The review flag for an augmenter value that could not be located is a row fact the docs promise
+                # whatever the runner returns; the built-in runner sets it, an override that does not forward does not.
+                final_df = flag_unlocated(placed_df, detected_df)
                 replacement_elapsed = time.perf_counter() - t0
                 outcomes = None
             else:
@@ -1221,7 +1228,8 @@ class Anonymizer:
                 replacement_elapsed = time.perf_counter() - t0 - detection_elapsed
                 post_detection_failures = rewrite_result.failed_records[len(detection_failures) :]
                 outcomes = rewrite_result.outcomes
-                final_df = rewrite_result.dataframe
+                # As above, for a runner that overrides ``run_with_detection()`` without forwarding.
+                final_df = flag_unlocated(rewrite_result.dataframe, detected_df)
         entity_count = _count_entities(detected_df)
         # Rows the graph rejects at its ``detect`` step come back with the later steps' failures; count them here.
         rejected_at_detect = sum(f.step == "detect" for f in post_detection_failures)
