@@ -7,8 +7,9 @@ Each row lowers to one target datum whose exact, non-overlapping entity spans ar
 (``replace``: the 0.4.0 per-row replacement) followed by a verifier (``verify-patches``: one patch per accepted
 mention, checked by source-plus-patches reconstruction). Except under Annotate, a second verifier
 (``verify-no-original``) reports the non-required check ``no_detected_value_added`` as an advisory, and a third
-(``verify-undetected-kept``) the advisory ``undetected_value_kept``. The legacy DataFrame projection derives from the
-canonical result without rerunning work; Annotate output is an annotation result and is never Protected.
+(``verify-undetected-kept``) the advisory ``undetected_value_kept``. A row whose detection has an ``UnlocatedCount``
+also gets the advisory ``augmenter_unlocated`` (``with_unlocated_advisory``). The legacy DataFrame projection derives from the canonical result without rerunning work; Annotate output is an annotation
+result and is never Protected.
 
 Substitute runs as one invocation. Its phase-scoped ``substitute-map`` step makes one ``LlmReplaceWorkflow`` call
 over the whole frame (DataDesigner batches it) and returns each row's replacement map; a row DataDesigner dropped gets
@@ -39,7 +40,13 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
+from anonymizer.engine.detection.detect_step import (
+    DetectState,
+    accepted_mentions,
+    detect_step,
+    missing,
+    with_unlocated_advisory,
+)
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.authoring import (
@@ -337,7 +344,7 @@ def run_replace_pipeline(
         output_row_count=len(output_df),
         failed_record_count=len(failures) - len(detection.frame.failed_records),
     )
-    outcomes = tuple(result.outcome(d) for d in targets)
+    outcomes = tuple(with_unlocated_advisory(result.outcome(d), detection.row(d)) for d in targets)
     return ReplacementResult(
         dataframe=output_df,
         failed_records=failures,

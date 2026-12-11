@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from anonymizer.config.anonymizer_config import (
     AnonymizerConfig,
     AnonymizerInput,
+    AugmenterValues,
     Detect,
     DetectionScope,
     EvaluateConfig,
@@ -1309,3 +1310,15 @@ def test_a_mis_cased_hash_key_field_is_kept_out_of_the_error(spelling: str) -> N
         for shown in (str(error), repr(error), repr(error.errors()), error.json(), repr(pickle.dumps(error))):
             assert secret not in shown
         assert "spelled `key`" in str(error)
+
+
+def test_augmenter_values_reach_the_options_and_the_reported_scope() -> None:
+    options = Detect(augmenter_values="validate").resolve()
+    assert options.augmenter_values is AugmenterValues.VALIDATE
+    assert DetectionScope.of(options).augmenter_values is AugmenterValues.VALIDATE
+    assert DetectionScope.of(Detect().resolve()).augmenter_values is AugmenterValues.PROTECT
+
+
+def test_an_unknown_augmenter_values_setting_is_rejected_at_config_time() -> None:
+    with pytest.raises(ValidationError):
+        Detect(augmenter_values="keep")

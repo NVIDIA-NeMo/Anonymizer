@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import TypeVar
 
 from anonymizer.config.entity_labels import in_label_scope, is_reserved_entity_label, label_keys, normalize_entity_label
@@ -19,6 +19,7 @@ from anonymizer.engine.schemas import (
     DetectionResult,
     DetectionResultBatch,
     EffectiveLabelPolicy,
+    LocateTier,
     Observation,
     ObservationRef,
     RawValidationDecisionSchema,
@@ -42,8 +43,13 @@ def apply_validation_admission(
     effective_label_policy: EffectiveLabelPolicy,
     regex_constrained_entity_labels: Sequence[str] = (),
     regex_evidence_candidates: Sequence[AdmittedCandidate] = (),
+    protected_labels: Collection[str] | None = None,
 ) -> tuple[AdmissionResult, ...]:
-    """Consume request-scoped validation decisions into terminal outcomes once."""
+    """Consume request-scoped validation decisions into terminal outcomes once.
+
+    An augmenter observation that is the seed twin of a detector observation (``seed_twins``) is not sent; the
+    seed's decision rules it. ``protected_labels`` (label keys; None protects nothing) are the labels whose tier-1
+    augmenter observations a validator drop does not release (``_protected``)."""
     if any(inventory.effective_label_policy != effective_label_policy for inventory in inventories):
         raise ValueError("validation request inventories do not match the effective label policy")
     observations_by_ref = {observation.ref: observation for observation in detection_result.observations}
@@ -61,6 +67,13 @@ def apply_validation_admission(
         raise ValueError("validation responses must match dispatched request inventories exactly")
 
     admissions_by_observation: dict[ObservationRef, AdmissionResult] = {}
+    decisions_by_observation: dict[ObservationRef, RawValidationDecisionSchema | None] = {}
+    twins = seed_twins(detection_result.observations)
+    protected_keys = None if protected_labels is None else label_keys(protected_labels)
+
+    def protected(observation: Observation) -> bool:
+        return _protected(observation, protected_keys)
+
     for request_id, inventory in inventories_by_id.items():
         response = responses_by_id[request_id]
         assigned_aliases = {entry.alias for entry in inventory.entries}
@@ -90,10 +103,28 @@ def apply_validation_admission(
                 raise ValueError("an observation was assigned to more than one validation request")
             _validate_inventory_entry(observation, entry)
             decision = decisions_by_alias.get(entry.alias)
+            decisions_by_observation[entry.observation_ref] = decision
             admissions_by_observation[entry.observation_ref] = _admit_llm_observation(
                 observation=observation,
                 decision=decision,
+                protected=protected(observation),
             )
+    for twin_ref, seed_ref in twins.items():
+        twin = observations_by_ref[twin_ref]
+        if observations_by_ref[seed_ref].admission_route is AdmissionRoute.direct_acceptance:
+            admissions_by_observation[twin_ref] = AdmissionResult(
+                observation_ref=twin_ref,
+                route=twin.admission_route,
+                status=AdmissionStatus.accepted,
+                effective_label=twin.label,
+                reason=AdmissionReason.seed_direct_acceptance,
+            )
+            continue
+        if seed_ref not in decisions_by_observation:
+            raise ValueError("a seed twin's seed observation was not assigned to a validation request")
+        admissions_by_observation[twin_ref] = _admit_llm_observation(
+            observation=twin, decision=decisions_by_observation[seed_ref], protected=protected(twin)
+        )
 
     def admitted(observation: Observation) -> AdmissionResult:
         if observation.admission_route is AdmissionRoute.direct_acceptance:
@@ -102,11 +133,7 @@ def apply_validation_admission(
                 route=observation.admission_route,
                 status=AdmissionStatus.accepted,
                 effective_label=observation.label,
-                reason=(
-                    AdmissionReason.augmenter_output
-                    if observation.source_kind == SOURCE_KIND_AUGMENTER
-                    else AdmissionReason.direct_acceptance
-                ),
+                reason=AdmissionReason.direct_acceptance,
             )
         admission = admissions_by_observation.get(observation.ref)
         if admission is None:
@@ -117,12 +144,72 @@ def apply_validation_admission(
         _apply_label_eligibility(admitted(observation), effective_label_policy)
         for observation in detection_result.observations
     )
-    return _apply_regex_label_eligibility(
+    results = _apply_regex_label_eligibility(
         results=eligible,
         observations_by_ref=observations_by_ref,
         constrained_labels=regex_constrained_entity_labels,
         evidence_candidates=regex_evidence_candidates,
         source_text_ref=detection_result.source_view.source_text_ref,
+    )
+    constrained = label_keys(regex_constrained_entity_labels)
+    return tuple(
+        _keep_proposed_label(result, observations_by_ref[result.observation_ref], effective_label_policy, constrained)
+        if protected(observations_by_ref[result.observation_ref])
+        else result
+        for result in results
+    )
+
+
+def seed_twins(observations: Iterable[Observation]) -> dict[ObservationRef, ObservationRef]:
+    """Each augmenter observation whose span and label key equal a detector or regex observation's (either route),
+    mapped to the first such observation: the twin is not sent to the validator, and the seed's decision rules it (a
+    directly accepted seed accepts its twin)."""
+    observations = tuple(observations)
+    seeds: dict[tuple[Span, str], ObservationRef] = {}
+    for observation in observations:
+        if observation.source_kind != SOURCE_KIND_AUGMENTER:
+            seeds.setdefault((observation.span, normalize_entity_label(observation.label)), observation.ref)
+    return {
+        observation.ref: seeds[key]
+        for observation in observations
+        if observation.source_kind == SOURCE_KIND_AUGMENTER
+        and (key := (observation.span, normalize_entity_label(observation.label))) in seeds
+    }
+
+
+def _protected(observation: Observation, protected_keys: set[str] | None) -> bool:
+    """Whether a validator drop keeps ``observation``: an augmenter observation located at tier 1 (``exact``) whose
+    context the reply verified (``context_verified``) and whose label is one of ``protected_keys`` (the configured
+    labels, so an invented label is always judged)."""
+    return (
+        protected_keys is not None
+        and observation.source_kind == SOURCE_KIND_AUGMENTER
+        and observation.locate_tier is LocateTier.exact
+        and observation.context_verified is True
+        and normalize_entity_label(observation.label) in protected_keys
+    )
+
+
+def _label_eligible(label: str, policy: EffectiveLabelPolicy, constrained: set[str]) -> bool:
+    key = normalize_entity_label(label)
+    allowed = None if policy.allowed_labels is None else label_keys(policy.allowed_labels)
+    excluded = label_keys(policy.excluded_labels) | constrained
+    return bool(key) and not is_reserved_entity_label(key) and in_label_scope(key, excluded=excluded, allowed=allowed)
+
+
+def _keep_proposed_label(
+    result: AdmissionResult, observation: Observation, policy: EffectiveLabelPolicy, constrained: set[str]
+) -> AdmissionResult:
+    """A protected observation that a reclass to an ineligible label rejected keeps its value with its own (proposed)
+    label, as long as that label is eligible itself."""
+    if result.status is not AdmissionStatus.rejected or not _label_eligible(observation.label, policy, constrained):
+        return result
+    return AdmissionResult(
+        observation_ref=result.observation_ref,
+        route=result.route,
+        status=AdmissionStatus.fallback_protected,
+        effective_label=normalize_entity_label(observation.label),
+        reason=AdmissionReason.ineligible_reclass_fallback,
     )
 
 
@@ -224,6 +311,7 @@ def _admit_llm_observation(
     *,
     observation: Observation,
     decision: RawValidationDecisionSchema | None,
+    protected: bool = False,
 ) -> AdmissionResult:
     observation_ref = observation.ref
     if decision is None or decision.decision is None:
@@ -235,6 +323,14 @@ def _admit_llm_observation(
             reason=AdmissionReason.missing_decision_fallback,
         )
     choice = decision.decision
+    if choice is ValidationChoice.drop and protected:
+        return AdmissionResult(
+            observation_ref=observation_ref,
+            route=observation.admission_route,
+            status=AdmissionStatus.accepted,
+            effective_label=observation.label,
+            reason=AdmissionReason.augmenter_protected,
+        )
     if choice is ValidationChoice.drop:
         return AdmissionResult(
             observation_ref=observation_ref,

@@ -135,6 +135,7 @@ def build_config() -> tuple[AnonymizerInput, AnonymizerConfig]:
     )
 
     detect = Detect(
+        # augmenter_values="validate",  # default "protect" keeps exact, context-verified augmenter names the validator drops
         # Every non-default label referenced by entity_label_examples must also be in this explicit label set.
         # entity_labels=["clinical_facility", "diagnosis_code"],
         # entity_label_examples={

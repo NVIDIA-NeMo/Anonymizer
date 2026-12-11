@@ -91,15 +91,11 @@ _VALIDATOR = "scripted-validator"
 _AUGMENTER = "scripted-augmenter"
 _TEXT = "Card ending in 7312 will be charged."
 
-# The 11-14 reply shape: malformed JSON at context_after, which the parser's repair turns into an item without label.
-_MALFORMED_AUGMENTER = (
-    '```json\n{"entities": [{"value": "7312", "context_before": "ending in ", '
-    '"context_after". will be charged", "label": "card_last_four"}]}\n```'
-)
-_GOOD_AUGMENTER = (
-    '```json\n{"entities": [{"value": "7312", "context_before": "ending in ", '
-    '"context_after": " will be charged", "label": "card_last_four"}]}\n```'
-)
+# A reply with no entities list at all. (The 11-14 shape, an item the parser's repair leaves without a label, now
+# parses: the blank item is dropped and the reply kept.)
+_MALFORMED_AUGMENTER = '```json\n{"entities": "7312 will be charged"}\n```'
+_GOOD_AUGMENTER = '```json\n{"entities": [{"value": "7312", "label": "card_last_four"}]}\n```'
+_KEEP_C1 = '```json\n{"decisions": [{"id": "c1", "decision": "keep", "proposed_label": "", "reason": ""}]}\n```'
 _MALFORMED_QA = (
     '```json\n{"items": [{"id": 1, "aspect": "Charge", "importance": "important", "question": "What?"}]}\n```'
 )
@@ -150,6 +146,7 @@ def test_augmenter_retries_a_malformed_reply_instead_of_dropping_the_record(
     script, calls = scripted
     script[_DETECTOR] = [json.dumps({"entities": []})]
     script[_AUGMENTER] = [_MALFORMED_AUGMENTER, _GOOD_AUGMENTER]
+    script[_VALIDATOR] = [_KEEP_C1]  # the augmenter's value is validated with the detector's
 
     result = _detect(tmp_path)
 

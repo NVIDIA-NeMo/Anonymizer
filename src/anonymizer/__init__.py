@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from anonymizer.config.anonymizer_config import (
         AnonymizerConfig,
         AnonymizerInput,
+        AugmenterValues,
         Detect,
         EvaluateConfig,
         Rewrite,
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "AnonymizerConfig": "anonymizer.config.anonymizer_config",
     "AnonymizerInput": "anonymizer.config.anonymizer_config",
+    "AugmenterValues": "anonymizer.config.anonymizer_config",
     "Detect": "anonymizer.config.anonymizer_config",
     "EvaluateConfig": "anonymizer.config.anonymizer_config",
     "Rewrite": "anonymizer.config.anonymizer_config",
@@ -126,6 +128,7 @@ __all__ = [
     "AnonymizerInput",
     "AnonymizerIOError",
     "Annotate",
+    "AugmenterValues",
     "BUILTIN_REGEX_LABELS",
     "BuiltinRegex",
     "DEFAULT_ENTITY_LABELS",

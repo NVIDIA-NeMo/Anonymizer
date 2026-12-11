@@ -20,7 +20,7 @@ from data_designer.config.models import ModelConfig
 
 from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import DetectionModelSelection
-from anonymizer.config.options import DetectionOptions, RunContext
+from anonymizer.config.options import AugmenterValues, DetectionOptions, RunContext
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
@@ -447,7 +447,8 @@ def _detection_columns(
     scope: _DetectionLabelScope,
     aliases: _DetectionAliases,
 ) -> list[ColumnConfigT]:
-    """The core detection workflow's columns: regex, detector, validation, augmentation and finalization."""
+    """The core detection workflow's columns: regex, detector, augmentation, one validation pass over the detector's
+    and the augmenter's observations, and finalization."""
     return cast(
         list[ColumnConfigT],
         [
@@ -479,6 +480,22 @@ def _detection_columns(
                 regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
                 propagate_skip=False,
             ),
+            AugmentationConfig(
+                name=COL_AUGMENTED_ENTITIES,
+                prompt_template=_get_augment_prompt(
+                    data_summary=context.data_summary,
+                    labels=scope.model_labels,
+                    strict_labels=options.strict_labels,
+                    configured_examples=options.augmenter_examples,
+                    excluded_entity_labels=scope.excluded,
+                ),
+                model_alias=aliases.augmenter,
+                allowed_entity_labels=scope.allowed,
+                excluded_entity_labels=scope.excluded,
+                enabled=bool(scope.model_labels),
+                regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+                configured_entity_labels=scope.labels,
+            ),
             DetectionTransformConfig(
                 name=COL_SEED_VALIDATION_CANDIDATES,
                 operation=DetectionTransformOperation.PREPARE_VALIDATION_INPUTS,
@@ -505,25 +522,13 @@ def _detection_columns(
                 allowed_entity_labels=scope.allowed,
                 excluded_entity_labels=scope.excluded,
                 regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+                augmenter_protected_labels=(
+                    scope.labels if options.augmenter_values is AugmenterValues.PROTECT else None
+                ),
             ),
             DetectionTransformConfig(
                 name=COL_SEED_ENTITIES_JSON,
                 operation=DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES,
-            ),
-            AugmentationConfig(
-                name=COL_AUGMENTED_ENTITIES,
-                prompt_template=_get_augment_prompt(
-                    data_summary=context.data_summary,
-                    labels=scope.model_labels,
-                    strict_labels=options.strict_labels,
-                    configured_examples=options.augmenter_examples,
-                    excluded_entity_labels=scope.excluded,
-                ),
-                model_alias=aliases.augmenter,
-                allowed_entity_labels=scope.allowed,
-                excluded_entity_labels=scope.excluded,
-                enabled=bool(scope.model_labels),
-                regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
             ),
             DetectionTransformConfig(
                 name=COL_MERGED_ENTITIES,

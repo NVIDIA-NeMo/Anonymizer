@@ -601,15 +601,19 @@ def test_each_step_agrees_with_its_aligned_form() -> None:
     """A step's plain form (used for keys) equals its aligned form (used for texts), and NFKD matches ``unicodedata``
     on the whole string."""
     rng = random.Random(911)
-    pipeline = value_matching._PIPELINES[MatchMode.FOLDED]
+    steps = {type(s): s for m in MatchMode for s in value_matching._PIPELINES[m].normalizers}
     for _ in range(5_000):
         text = _fuzz_string(rng, 0, 12)
-        chars = list(zip(text, range(len(text))))
-        plain = text
-        for step in pipeline.normalizers:
-            chars, plain = step.aligned(chars), step.text(plain)
-            assert "".join(c for c, _ in chars) == plain, step
+        for mode in MatchMode:
+            chars = [(c, i, i) for i, c in enumerate(text)]
+            plain = text
+            for step in value_matching._PIPELINES[mode].normalizers:
+                chars, plain = step.aligned(chars), step.text(plain)
+                assert "".join(c for c, _, _ in chars) == plain, (mode, step)
+                assert all(0 <= i <= j < len(text) for _, i, j in chars), (mode, step)
         assert value_matching._Nfkd.text(text) == unicodedata.normalize("NFKD", text)
+        assert value_matching._Nfc.text(text) == unicodedata.normalize("NFC", text)
+    assert value_matching._Nfc in steps
 
 
 @pytest.mark.parametrize(
@@ -769,18 +773,23 @@ def test_ascii_views_agree_with_the_aligned_steps() -> None:
     """The ASCII fast path in ``_Pipeline.views`` gives the text and source indexes the aligned steps give, over every
     ASCII character, so a step that changes ASCII text fails here until the fast path accounts for it."""
     rng = random.Random(1203)
-    pipeline = value_matching._PIPELINES[MatchMode.FOLDED]
     alphabet = [chr(i) for i in range(128)]
     for _ in range(10_000):
         text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 14)))
-        chars = list(zip(text, range(len(text))))
-        for step in pipeline.normalizers:
-            chars = step.aligned(chars)
-        folded = value_matching._casefold(chars)
-        assert _mapped(text) == (
-            ("".join(c for c, _ in chars), [i for _, i in chars]),
-            ("".join(c for c, _ in folded), [i for _, i in folded]),
-        ), repr(text)
+        for mode in MatchMode:
+            pipeline = value_matching._PIPELINES[mode]
+            chars = [(c, i, i) for i, c in enumerate(text)]
+            for step in pipeline.normalizers:
+                chars = step.aligned(chars)
+            folded = value_matching._casefold(chars) if pipeline.fold_case else chars
+            cased_view, folded_view = pipeline.views(text)
+            assert (
+                (cased_view.text, list(cased_view.origin)),
+                (folded_view.text, list(folded_view.origin)),
+            ) == (
+                ("".join(c for c, _, _ in chars), [i for _, i, _ in chars]),
+                ("".join(c for c, _, _ in folded), [i for _, i, _ in folded]),
+            ), (mode, repr(text))
 
 
 def test_word_edges_agree_with_the_word_pattern() -> None:
@@ -825,3 +834,69 @@ def test_leftover_key_type_has_a_public_name_and_is_documented() -> None:
         text = (docs / page).read_text(encoding="utf-8")
         listing = text[text.index("`result.leftovers(row)` returns") :][:1200]
         assert all(f"`{name}`" in listing for name in fields), page
+
+
+# --- NARROW: NFC and collapsed whitespace, case kept ------------------------------------------------------------------
+
+_NFD_NAME = unicodedata.normalize("NFD", "Nguyễn Văn Lê")
+_NFC_NAME = unicodedata.normalize("NFC", "Nguyễn Văn Lê")
+
+
+def _narrow_spans(value: str, text: str) -> list[tuple[int, int]]:
+    found = value_matching.matcher(MatchMode.NARROW).match([value], text, "")
+    return [(s.start, s.end) for f in found.values() for s in f.source]
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        pytest.param(_NFC_NAME, f"Gặp {_NFD_NAME}.", id="nfc-value-in-nfd-text"),
+        pytest.param(_NFD_NAME, f"Gặp {_NFC_NAME}.", id="nfd-value-in-nfc-text"),
+    ],
+)
+def test_narrow_matches_across_normalization_forms_with_the_marks_inside_the_span(value: str, text: str) -> None:
+    """A value and a text in different normalization forms match, and the span ends after the last trailing mark, on a
+    cluster edge."""
+    assert count_values(text, [], "", [value], mode=MatchMode.EXACT)[0].in_source == 0
+    [(start, end)] = _narrow_spans(value, text)
+    assert unicodedata.normalize("NFC", text[start:end]) == _NFC_NAME
+    assert value_matching._cluster_edge(text, start) and value_matching._cluster_edge(text, end)
+
+
+def test_narrow_keeps_the_start_of_a_value_that_begins_with_a_composed_character() -> None:
+    value = unicodedata.normalize("NFC", "Ếch Bảo")
+    text = "Hỏi " + unicodedata.normalize("NFD", value) + " nhé"
+    [(start, end)] = _narrow_spans(value, text)
+    assert (start, end) == (4, len(text) - 4)
+
+
+@pytest.mark.parametrize("space", ["\u00a0", "\u202f", "  ", "\n"])
+def test_narrow_collapses_any_whitespace_run(space: str) -> None:
+    text = f"Ask Mary{space}Jane now."
+    assert count_values(text, [], "", ["Mary Jane"], mode=MatchMode.EXACT)[0].in_source == 0
+    assert _narrow_spans("Mary Jane", text) == [(4, 9 + len(space) - 1 + 4)]
+    assert _narrow_spans(f"Mary{space}Jane", "Ask Mary Jane now.") == [(4, 13)]
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        pytest.param("alice", "Ask Alice.", id="case-kept"),
+        pytest.param("राम", "रामू आया।", id="vowel-sign-continues-the-word"),
+        pytest.param("मरा", "मेरा घर", id="different-letters"),
+        pytest.param("Alice", "Ask \uff21lice.", id="fullwidth"),
+        pytest.param("office", "the \ufb03ce", id="ligature"),
+        pytest.param("AnaLee", "Ana\u200bLee", id="zero-width-space-stays"),
+        pytest.param("Jose", "Jose\u0301", id="no-mark-stripping"),
+    ],
+)
+def test_narrow_does_not_match(value: str, text: str) -> None:
+    assert _narrow_spans(value, text) == []
+
+
+def test_a_zero_width_space_still_separates_words_for_exact() -> None:
+    """ "Ana" is found at tier 1 (``EXACT``) in "Ana\u200bLee"; the joined value is unlocated in every case-keeping mode."""
+    text = "Ana\u200bLee"
+    assert count_values(text, [], "", ["Ana"], mode=MatchMode.EXACT)[0].in_source == 1
+    assert count_values(text, [], "", ["AnaLee"], mode=MatchMode.EXACT)[0].in_source == 0
+    assert _narrow_spans("AnaLee", text) == []

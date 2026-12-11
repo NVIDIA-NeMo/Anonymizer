@@ -16,8 +16,8 @@ from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTATION_ADMISSION_RESULTS,
-    COL_AUGMENTED_CANDIDATES,
+    COL_AUGMENTATION_DETECTION_RESULT,
+    COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_FINAL_ENTITIES,
     COL_RAW_DETECTED,
@@ -55,7 +55,7 @@ from anonymizer.engine.schemas import (
     AdmissionResults,
     AdmissionStatus,
     AdmittedCandidates,
-    AugmentedEntitiesSchema,
+    AugmenterResponse,
     DetectionResult,
     DetectionResultBatch,
     EffectiveLabelPolicy,
@@ -131,7 +131,6 @@ def _admit(
 
 
 def _finalize(row: dict[str, Any], *, constrained: list[str] | None = None) -> list[dict[str, Any]]:
-    row.setdefault(COL_AUGMENTED_CANDIDATES, AdmittedCandidates().model_dump(mode="json"))
     merge_and_build_candidates(row)
     finalize_entities(row)
     return row[COL_DETECTED_ENTITIES]["entities"]
@@ -418,16 +417,16 @@ class _Augmenter:
         self.entities = entities
         self.calls = 0
 
-    def generate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+    def generate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
         self.calls += 1
-        return AugmentedEntitiesSchema.model_validate({"entities": self.entities}), []
+        return AugmenterResponse.model_validate({"entities": self.entities}), []
 
-    async def agenerate(self, **kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+    async def agenerate(self, **kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
         return self.generate(**kwargs)
 
 
 @pytest.mark.parametrize("validate_matches", [False, True])
-def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(validate_matches: bool) -> None:
+def test_augmentation_cannot_bypass_regex_only_scope(validate_matches: bool) -> None:
     row = _row(
         "allow:ABC deny:ABC",
         [
@@ -443,14 +442,7 @@ def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(valid
     _admit(row, [{"id": "c1", "decision": "keep"}] if validate_matches else [], constrained=["token"])
     model = _Augmenter(
         [
-            {
-                "value": "ABC",
-                "label": "token",
-                "context_before": "allow:",
-                "context_after": " deny:ABC",
-                "reason": "identifier",
-            },
-            {"value": "ABC", "label": "token", "context_before": "deny:", "context_after": "", "reason": "identifier"},
+            {"value": "ABC", "label": "token"},
         ]
     )
     kwargs: dict[str, Any] = {
@@ -463,9 +455,9 @@ def test_augmentation_cannot_bypass_regex_only_scope_and_records_rejection(valid
         "regex_constrained_entity_labels": ["token"],
     }
     asyncio.run(augment_row_async(**kwargs))
-    admissions = AdmissionResults.model_validate(row[COL_AUGMENTATION_ADMISSION_RESULTS]).results
-    assert [result.status for result in admissions] == [AdmissionStatus.accepted, AdmissionStatus.rejected]
-    assert admissions[1].reason is AdmissionReason.missing_regex_evidence
+    # A regex-only label is dropped when the reply is parsed: no augmenter observation reaches admission.
+    assert DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
+    assert row[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
     assert [(entity["start_position"], entity["end_position"]) for entity in _finalize(row)] == [(6, 9)]
     assert model.calls == 1
 
@@ -485,5 +477,5 @@ def test_disabled_augmentation_still_publishes_empty_lifecycle() -> None:
     }
     asyncio.run(augment_row_async(**kwargs))
     assert model.calls == 0
-    assert row[COL_AUGMENTED_CANDIDATES] == {"candidates": []}
+    assert DetectionResult.model_validate(row[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
     assert [entity["value"] for entity in _finalize(row)] == ["ABC"]

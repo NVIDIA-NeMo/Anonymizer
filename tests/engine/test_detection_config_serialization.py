@@ -28,7 +28,6 @@ from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTED_CANDIDATES,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_FINAL_ENTITIES,
@@ -38,6 +37,7 @@ from anonymizer.engine.constants import (
     COL_REGEX_DETECTION_RESULTS,
     COL_REGEX_VALIDATION_TRACE,
     COL_REPLACED_TEXT,
+    COL_SEED_DETECTION_RESULT,
     COL_SEED_ENTITIES,
     COL_TEXT,
     COL_VALIDATION_DECISIONS,
@@ -81,7 +81,7 @@ def test_regex_constrained_augmentation_retains_async_only_entrypoint() -> None:
         enabled=False,
         regex_constrained_entity_labels=["url"],
     )
-    assert config.required_columns == [RECORD_ID_COLUMN, COL_TEXT, COL_ADMITTED_CANDIDATES]
+    assert config.required_columns == [RECORD_ID_COLUMN, COL_TEXT, COL_SEED_DETECTION_RESULT]
     generator = AugmentationGenerator(config, resource_provider=Mock())
     with pytest.raises(NotImplementedError, match="async-only; use agenerate"):
         generator.generate({COL_TEXT: "url:https://example.org/private"})
@@ -97,7 +97,6 @@ def test_regex_validation_plugin_dependencies_do_not_require_downstream_results(
     )
     assert COL_REGEX_DETECTION_RESULTS in config.required_columns
     assert COL_RECONCILED_CANDIDATES not in config.required_columns
-    assert COL_AUGMENTED_CANDIDATES not in config.required_columns
 
 
 def test_detection_builder_round_trips_through_native_data_designer_config(tmp_path: Path) -> None:
@@ -175,7 +174,7 @@ def test_detection_builder_round_trips_through_native_data_designer_config(tmp_p
     )
     assert seed_validation_transform.excluded_entity_labels == []
     assert merge_transform.excluded_entity_labels == []
-    assert merge_transform.required_columns == [COL_TEXT, COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES]
+    assert merge_transform.required_columns == [COL_TEXT, COL_ADMITTED_CANDIDATES]
     assert finalize_transform.excluded_entity_labels == []
     assert finalize_transform.allowed_entity_labels is None
     assert finalize_transform.required_columns == [COL_TEXT, COL_RECONCILED_CANDIDATES]

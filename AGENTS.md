@@ -51,8 +51,8 @@ input_df
         EntityDetectionWorkflow.run()              # engine/detection/detection_workflow.py
             GLiNER detection
             → parse + tag
-            → LLM validation    (keep / drop candidates)
-            → LLM augmentation  (add entities GLiNER missed)
+            → LLM augmentation  (values GLiNER missed, located in the text)
+            → LLM validation    (keep / reclass / drop detector and augmenter candidates together)
             → merge + finalize  → COL_DETECTED_ENTITIES, COL_FINAL_ENTITIES
       substitute-map (Substitute only)             → LlmReplaceWorkflow → NddAdapter
       replace → verify-patches (per row)           # Redact / Annotate / Hash apply locally, no LLM
@@ -60,7 +60,7 @@ input_df
   → output: {text_col}_replaced, {text_col}_with_spans, final_entities
 ```
 
-Validation runs before augmentation, not after: GLiNER is high-recall/low-precision, so its candidates need an LLM validation pass; the augmenter is itself an LLM finding what GLiNER missed, so its output is already high-precision and is not re-validated. Augmented candidates are merged with the validated ones in `merge_and_build_candidates` (`engine/detection/custom_columns.py`); `reconcile_candidates()` in `engine/detection/candidates.py` resolves conflicting spans between the two (longer spans first, then earlier starts; a later overlapping candidate is discarded).
+Augmentation runs before validation: the augmenter reads the plain source text and proposes values with labels, Anonymizer locates each value in the text, and the located occurrences join GLiNER's candidates in one validation pass. Under `Detect(augmenter_values="protect")` (the default), an exactly located augmenter value with an in-scope label whose context matches one of its occurrences stays protected even when the validator drops it. `reconcile_candidates()` in `engine/detection/candidates.py` resolves conflicting spans (values kept only by protect after all others, then longer spans first, then earlier starts; a later overlapping candidate is discarded).
 
 ### Rewrite mode — `AnonymizerConfig(rewrite=...)`
 

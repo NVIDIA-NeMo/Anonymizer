@@ -875,6 +875,7 @@ These are additions and break nothing.
   separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and
   is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
   keyword, so the field's position (third, after `value`) breaks no caller (#478).
+- `AugmenterValues` (`protect`, `validate`) and `Detect.augmenter_values` (#486).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
@@ -901,6 +902,55 @@ position, not an index label.
 - What to do: drop any `reset_index` or `set_axis` you added to realign results with the input. Join on the index
   only when its labels are unique; with repeated labels, set `AnonymizerInput.id_column` and join on that column,
   which `dataframe` keeps (in-memory records keep their `id` column).
+
+**The augmenter proposes values; Anonymizer finds them, and the validator judges them.** The augmenter now returns
+a value and a label per entity, with the text right before and after one occurrence of the value
+(`{"entities": [{"value": ..., "context_before": ..., "context_after": ..., "label": ...}]}`), each distinct pair once;
+the reason field and the correction request for an ungrounded suggestion are gone, and the context no longer chooses
+occurrences. Anonymizer finds every occurrence of a value: as written, as a whole word; else as the start of a slightly longer word, taken whole
+("Ann" in "Anna"); else up to Unicode normalization form and kind of space. Case and accents are never folded. A value
+found as a whole word is also found where a particle of one to three characters, shorter than the value, is attached
+("Aysenin", "ודני"), with the span over the value only. A value none of these finds is not located and costs no
+request. The augmenter now runs before validation, and its
+occurrences are validated in the same pass as the detector's; an occurrence at the same span and label as a detector
+or regex candidate takes that candidate's decision. Items with an empty value, or a label that is reserved, excluded,
+regex-only, (with `entity_labels` set) unlisted, or not configured and not made of letters, digits and underscores, are
+dropped instead of failing the response. An item with an empty, whitespace-only or missing label makes the whole
+response malformed: it is retried under the run's restart and correction limits (restarts stop early after two
+conversations in a row are cut off at `max_tokens`), and then the record fails at entity detection.
+- What to do: nothing. Under the default `Detect.augmenter_values="protect"` (below), names the validator would drop
+  stay protected, and an ordinary word the augmenter proposes is redacted wherever it occurs; set `"validate"` to let
+  the validator decide every augmenter value.
+- Changed in: #486.
+
+**`Detect.augmenter_values` chooses what a validator drop does to an augmenter value.** `"protect"` (the default)
+keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
+validator drops it, provided the context of one of its items is exactly the text right before and after one of its
+occurrences (both contexts empty verify only a value that is the whole text); a relabel still applies, and a relabel
+to an out-of-scope label keeps the augmenter's label. `"validate"` lets the validator decide every augmenter value.
+Values found only as part of a longer word or by normalization, occurrences with a particle attached, values whose
+context matches none of their occurrences (a lowercase "will" written with the context of a name "Will"), and labels
+the augmenter made up, are validated under both; a context that does not match is not asked for again. The
+setting is reported in `result.detection_scope` and is `--augmenter-values` on the CLI. Any other value is rejected
+when `Detect` is built.
+- What to do: nothing to keep the default; pass `Detect(augmenter_values="validate")` for fewer redacted common words.
+- Changed in: #486.
+
+**An augmenter value that cannot be found in the text is reported, not dropped silently.** A row from the built-in
+detector whose augmenter proposed a value that no locating rule found (and that is not a detector value) keeps its
+outcome and gains the advisory `augmenter_unlocated` (Replace, every strategy) or `needs_human_review=True` with the
+same advisory (Rewrite, passthrough rows included). The cause gives the count and the configured labels, counting a
+label the model made up as "other" without naming it, and never the values. A custom `rewrite_runner` that overrides
+`run()` gets only the review flag, no advisory.
+- What to do: review flagged rows; the value may remain in the output.
+- Changed in: #486.
+
+**Augmenter trace columns removed.** `_augmentation_attempts`, `_augmentation_admission_results` and
+`_augmented_candidates` are gone from `result.trace_dataframe`. `_augmented_entities` now lists each proposed pair
+with its placement (`located`, `known`, `unlocated`), locating rule and occurrence count, whether the context of a
+value found as written matched (`context_verified`), and counts dropped items.
+- What to do: read `_augmented_entities` and `_admission_results` instead.
+- Changed in: #486.
 
 **Rewrite no longer releases a replaced value followed by an accent and a joiner.** A value marked for replacement
 that the response kept with a combining accent and then a zero-width joiner after it (for example `Jose`, U+0301,
@@ -1046,12 +1096,6 @@ response longer than that smaller limit failed as unparseable. Both now use the 
 failed (for example with an invalid API key), the row's other queued requests were still sent before the row was
 dropped. Requests already in flight finish; queued ones are no longer sent.
 - What to do: nothing; a failing provider now receives fewer requests.
-
-**Fewer augmenter requests when a value repeats.** The JSON schema sent to the augmentation model now requires
-`context_before` and `context_after` (empty strings allowed). A model held to the schema left them out, and a value
-that occurs more than once in the text cannot be placed without them, so each such response was sent back for
-correction. Output unchanged on the models measured.
-- What to do: nothing.
 
 **An unanswered Rewrite privacy question is asked again.** When the privacy evaluation omits a question or answers it
 with null, one more request asks only those questions before the row is scored. Only a question still unanswered is

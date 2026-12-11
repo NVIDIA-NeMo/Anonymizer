@@ -36,7 +36,7 @@ from anonymizer.engine.graph_core.authoring import (
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
 from anonymizer.engine.replace.route import run_replace_pipeline
-from anonymizer.engine.schemas import AugmentedEntitiesSchema, DetectionResult
+from anonymizer.engine.schemas import AugmenterResponse, DetectionResult
 
 TEXTS = ("Alice met Bob.", "Carol left.")
 
@@ -142,7 +142,7 @@ def test_detector_nested_spans_resolve_and_straddling_spans_fail() -> None:
 
 def test_augmenter_value_not_in_source_is_rejected() -> None:
     text = "Alice met Bob."
-    reply = AugmentedEntitiesSchema.model_validate(
+    reply = AugmenterResponse.model_validate(
         {
             "entities": [
                 {"value": "Alice", "label": "first_name", "context_before": "", "context_after": " met"},
@@ -152,9 +152,9 @@ def test_augmenter_value_not_in_source_is_rejected() -> None:
     )
 
     class _Augmenter:
-        replies = [reply, AugmentedEntitiesSchema(entities=[])]  # the repair request gets no correction
+        replies = [reply, AugmenterResponse(entities=[])]  # the repair request gets no correction
 
-        async def agenerate(self, **_kwargs: Any) -> tuple[AugmentedEntitiesSchema, list[Any]]:
+        async def agenerate(self, **_kwargs: Any) -> tuple[AugmenterResponse, list[Any]]:
             return self.replies.pop(0), []
 
     row = asyncio.run(

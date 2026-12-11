@@ -20,7 +20,7 @@ from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTED_CANDIDATES,
+    COL_AUGMENTATION_DETECTION_RESULT,
     COL_DETECTED_ENTITIES,
     COL_DETECTOR_SOURCE,
     COL_INITIAL_TAGGED_TEXT,
@@ -135,22 +135,21 @@ def parse_detected_entities(
     required_columns=[
         COL_TEXT,
         COL_ADMITTED_CANDIDATES,
-        COL_AUGMENTED_CANDIDATES,
     ],
     side_effect_columns=[COL_RECONCILED_CANDIDATES, COL_VALIDATION_CANDIDATES],
 )
 def merge_and_build_candidates(row: dict[str, Any]) -> dict[str, Any]:
-    """Reconcile admitted seed and augmentation candidates, then build legacy projections.
+    """Reconcile the admitted candidates (detector, regex and augmenter, admitted in one pass), then build legacy
+    projections.
 
     Contract:
-    - Both input candidate columns store ``AdmittedCandidates`` payloads.
+    - The input candidate column stores an ``AdmittedCandidates`` payload.
     - ``COL_MERGED_ENTITIES`` stores an ``EntitiesSchema`` payload.
     - ``COL_VALIDATION_CANDIDATES`` stores ``ValidationCandidatesSchema`` payloads.
     """
     text = str(row.get(COL_TEXT, ""))
-    seed_candidates = AdmittedCandidates.model_validate(row[COL_ADMITTED_CANDIDATES]).candidates
-    augmented_candidates = AdmittedCandidates.model_validate(row[COL_AUGMENTED_CANDIDATES]).candidates
-    reconciled = reconcile_candidates(coalesce_exact_candidates((*seed_candidates, *augmented_candidates)))
+    admitted = AdmittedCandidates.model_validate(row[COL_ADMITTED_CANDIDATES]).candidates
+    reconciled = reconcile_candidates(coalesce_exact_candidates(admitted))
     row[COL_RECONCILED_CANDIDATES] = AdmittedCandidates(candidates=reconciled).model_dump(mode="json")
     merged = _project_admitted_candidates(reconciled)
     merged_entities = [entity.as_dict() for entity in merged]
@@ -162,7 +161,13 @@ def merge_and_build_candidates(row: dict[str, Any]) -> dict[str, Any]:
 
 
 @custom_column_generator(
-    required_columns=[COL_TEXT, COL_SEED_DETECTION_RESULT, COL_ADMISSION_RESULTS, COL_REGEX_DETECTION_RESULTS],
+    required_columns=[
+        COL_TEXT,
+        COL_SEED_DETECTION_RESULT,
+        COL_AUGMENTATION_DETECTION_RESULT,
+        COL_ADMISSION_RESULTS,
+        COL_REGEX_DETECTION_RESULTS,
+    ],
     side_effect_columns=[
         COL_ADMITTED_CANDIDATES,
         COL_INITIAL_TAGGED_TEXT,
@@ -203,6 +208,7 @@ def prepare_validation_inputs(row: dict[str, Any]) -> dict[str, Any]:
 @custom_column_generator(
     required_columns=[
         COL_SEED_DETECTION_RESULT,
+        COL_AUGMENTATION_DETECTION_RESULT,
         COL_VALIDATION_DECISIONS,
         COL_VALIDATION_INVENTORIES,
         COL_REGEX_DETECTION_RESULTS,
@@ -214,6 +220,7 @@ def admit_validation_decisions(
     allowed_entity_labels: list[str] | None = None,
     excluded_entity_labels: list[str] | None = None,
     regex_constrained_entity_labels: list[str] | None = None,
+    augmenter_protected_labels: list[str] | None = None,
 ) -> dict[str, Any]:
     """Admit observations under the configured label policy, checking inventory agreement."""
     detection_result = load_seed_detection_results(row)
@@ -227,6 +234,7 @@ def admit_validation_decisions(
             excluded_labels=excluded_entity_labels,
         ),
         regex_constrained_entity_labels=regex_constrained_entity_labels or (),
+        protected_labels=augmenter_protected_labels,
     )
     row[COL_ADMISSION_RESULTS] = AdmissionResults(results=admission_results).model_dump(mode="json")
     return row

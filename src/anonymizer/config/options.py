@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum, auto
 from typing import TYPE_CHECKING
 
 from anonymizer.config.models import ModelSelection
@@ -14,6 +15,25 @@ from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 
 if TYPE_CHECKING:
     from data_designer.config.models import ModelConfig
+
+
+class AugmenterValues(StrEnum):
+    """What a validator drop does to a value the augmenter proposed (`Detect.augmenter_values`).
+
+    `protect` (the default): a value found exactly as written, whose reply context (the text right before and after
+    it) matches one of its occurrences, with one of the configured labels, stays protected under the label the
+    augmenter gave it; a relabel still applies. Names stay protected, at the cost that an ordinary
+    word the augmenter proposes ("May", "will") is redacted everywhere it occurs.
+    `validate`: the validator decides every augmenter value, as it decides the detector's. This trades coverage for
+    precision: the validator can drop a correct augmenter value, and that value is then released with no advisory.
+
+    Under both, a value found only by snapping to a longer word or by normalization, an occurrence with a particle
+    attached, a value whose context matches none of its occurrences, and a label the augmenter made up, are decided by
+    the validator.
+    """
+
+    PROTECT = auto()
+    VALIDATE = auto()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -35,6 +55,7 @@ class DetectionOptions:
     builtin_regexes: bool
     regex_rules: tuple[BuiltinRegex | RegexRule, ...]
     regex_limits: RegexLimits
+    augmenter_values: AugmenterValues = AugmenterValues.PROTECT
 
     @property
     def strict_labels(self) -> bool:

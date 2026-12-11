@@ -9,17 +9,15 @@ Text-matching rules in the package, one place each:
   Rewrite leftover checks, ``unspanned_value``, repeat spans) and for finding a substitute where Replace inserted it
   (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
   measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
-  ``normalized``).
+  ``normalized``). ``MatchMode.NARROW`` for locating an augmenter value that ``EXACT`` misses by normalization form or
+  kind of space. ``is_attached_occurrence`` for an occurrence of a value with a short particle attached
+  (``attached_spans``: the augmenter's further occurrences of a value found exactly).
 - Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
   ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
   ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
 - Label identity (``anonymizer.folds.label_key``, stripped and casefolded): label scope, label examples and spans.
 - Short codes (``is_short_code``): a value of at most three uppercase characters keeps its case in ``FOLDED``.
-
-Remaining value-occurrence rules outside this module, not yet routed through it:
-
-- ``engine/detection/augmentation.py:_find_exact_occurrences``: a copy of ``occurrences``.
 """
 
 from __future__ import annotations
@@ -32,7 +30,7 @@ from typing import NamedTuple, NewType, Protocol, assert_never, cast
 
 import regex
 
-from anonymizer.engine.schemas import EntitySchema
+from anonymizer.engine.schemas import EntitySchema, LocateTier
 from anonymizer.engine.spans import Span, Spans
 
 
@@ -47,7 +45,7 @@ class MatchMode(StrEnum):
     does not match fullwidth "Ａlice"), and never matches a word that continues with a combining mark ("Le" in NFD
     "Lê"). The folded audit still counts mixed normalization forms.
 
-    Both modes are configurations of one pipeline (``_PIPELINES``). In both, a match never starts on, or ends
+    Every mode is a configuration of one pipeline (``_PIPELINES``). In each, a match never starts on, or ends
     before, a mark that survives the mode's normalization or a spacing mark (``_GLUE_CLASS``). A zero-width joiner or a
     variation selector right after a value blocks it only when it joins an emoji or a mark in the source
     (``_end_edge``): "Alice" matches before a joiner, an emoji value inside a joined sequence does not. A zero-width
@@ -60,6 +58,11 @@ class MatchMode(StrEnum):
     Its normalization is ``anonymizer.folds.value_key`` up to case (``test_folds`` checks it); it is the literal test
     for the coverage judge's candidates.
 
+    ``NARROW``: the value with its case, NFC and whitespace runs collapsed on both sides, whole words; nothing else
+    folds (no marks stripped, no compatibility forms, no invisible characters dropped). For locating an augmenter value
+    that ``EXACT`` misses only by normalization form or by the kind of space ("Lê" in NFD text, U+202F against a
+    space). A zero-width space inside a value's spelling is not dropped, so "AnaLee" does not match "Ana\u200bLee".
+
     ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, the measured leak count
     (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
     step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
@@ -68,6 +71,7 @@ class MatchMode(StrEnum):
     EXACT = "exact"
     FOLDED = "folded"
     CASELESS = "caseless"
+    NARROW = "narrow"
 
 
 MatchKey = NewType("MatchKey", str)
@@ -214,6 +218,132 @@ def matcher(mode: MatchMode) -> Matcher:
     return _PIPELINES[mode]
 
 
+@dataclass(frozen=True)
+class Location:
+    """Where ``locate`` found a value: the tier that hit and every span it found there, never empty."""
+
+    tier: LocateTier
+    spans: Spans
+
+
+def locate(text: str, value: str) -> Location | None:
+    """Every occurrence of an augmenter ``value`` (stripped, non-empty) in ``text``, by the first tier that finds one;
+    ``None`` when none does.
+
+    1. ``exact``: ``MatchMode.EXACT``, overlaps included; a one-character value in an unspaced script by plain search,
+       kept where both ends are cluster edges.
+    2. ``word``: a value of two or more clusters, not in an unspaced script, that starts a word and ends on a cluster
+       edge inside it, the rest of the word being one to three clusters and fewer than the value's; the span is the
+       whole word ("Ann" in "Anna", not "Jon" in "Jonathan").
+    3. ``narrow``: ``MatchMode.NARROW`` (case kept; NFC and whitespace runs folded).
+
+    Every span starts and ends on a cluster edge.
+    """
+    exact = _exact_spans(text, value)
+    if exact:
+        return Location(LocateTier.exact, exact)
+    word = _word_snap_spans(text, value)
+    if word:
+        return Location(LocateTier.word, word)
+    narrow = Spans(s for f in matcher(MatchMode.NARROW).match([value], text, "").values() for s in f.source)
+    return Location(LocateTier.narrow, narrow) if narrow else None
+
+
+def _exact_spans(text: str, value: str) -> Spans:
+    if len(value) == 1 and _unspaced(value):
+        return Spans(
+            Span(s, s + 1) for s in occurrences(text, value) if _cluster_edge(text, s) and _cluster_edge(text, s + 1)
+        )
+    return Spans(s for f in matcher(MatchMode.EXACT).match([value], text, "").values() for s in f.source)
+
+
+def _clusters(text: str, start: int, end: int) -> int:
+    """The cluster edges in ``(start, end]``: the number of clusters ``text[start:end]`` holds when ``start`` is an
+    edge."""
+    return sum(1 for k in range(start + 1, end + 1) if _cluster_edge(text, k))
+
+
+def _word_snap_spans(text: str, value: str) -> Spans:
+    if _unspaced(value[0]) and _unspaced(value[-1]):
+        return Spans()
+    size = _clusters(value, 0, len(value))
+    if size < 2:
+        return Spans()
+    spans: list[Span] = []
+    for start in occurrences(text, value):
+        end = start + len(value)
+        if start > 0 and _is_word_char(text, start - 1):
+            continue
+        if not (_cluster_edge(text, start) and _cluster_edge(text, end)):
+            continue
+        word_end = end
+        while word_end < len(text) and not _word_edges(text, start, word_end):
+            word_end += 1
+        if not (_word_edges(text, start, word_end) and _cluster_edge(text, word_end)):
+            continue
+        rest = _clusters(text, end, word_end)
+        if 1 <= rest <= 3 and rest < size:
+            spans.append(Span(start, word_end))
+    return Spans(spans)
+
+
+_MAX_ATTACHED = 3  # the longest attached run, in clusters
+
+
+def is_attached_occurrence(text: str, start: int, end: int) -> bool:
+    """Whether ``text[start:end]``, an occurrence of a value, has a particle attached: a short run of word characters
+    directly before it, after it (past any joiners), or both, as the prefix in "ודני" or the suffix in "Aysenin".
+
+    All of these hold:
+
+    - ``start`` and ``end`` are cluster edges, and the occurrence is not a whole word (that is ``MatchMode.EXACT``);
+    - each attached run is one to three clusters, fewer clusters than the occurrence, and starts on a cluster edge,
+      so "Jon" in "Jonathan" has none;
+    - the occurrence holds two or more clusters and does not both start and end in a script written without spaces,
+      where a value inside a word is not a separate word.
+
+    The one rule for a value with an attached particle: the augmenter places such occurrences (``attached_spans``),
+    and an advisory that flags them reads the same condition."""
+    if start >= end or (_unspaced(text[start]) and _unspaced(text[end - 1])):
+        return False
+    if not (_cluster_edge(text, start) and _cluster_edge(text, end)) or _word_edges(text, start, end):
+        return False
+    size = _clusters(text, start, end)
+    if size < 2:
+        return False
+    # Each side reads at most ``_MAX_ATTACHED + 1`` clusters: a longer run already fails, so the work per occurrence
+    # stays bounded however long the word is.
+    left, before = start, 0
+    while left > 0 and _is_word_char(text, left - 1):
+        if before > _MAX_ATTACHED:
+            return False
+        left -= 1
+        before += _cluster_edge(text, left)
+    if left < start and not _cluster_edge(text, left):
+        return False
+    after = end
+    while after < len(text) and text[after] in _JOINERS:
+        after += 1
+    right, behind = after, _clusters(text, end, after)
+    while right < len(text) and _is_word_char(text, right):
+        if behind > _MAX_ATTACHED:
+            return False
+        right += 1
+        behind += _cluster_edge(text, right)
+    runs = [n for n in (before, behind if right > after else 0) if n]
+    return bool(runs) and all(n <= _MAX_ATTACHED and n < size for n in runs)
+
+
+def attached_spans(text: str, value: str) -> Spans:
+    """Every occurrence of ``value`` in ``text`` that has a particle attached (``is_attached_occurrence``), each span
+    over the value only, the particle left outside; whole-word occurrences are not included."""
+    return Spans(
+        Span(start, start + len(value))
+        for start in occurrences(text, value)
+        if is_attached_occurrence(text, start, start + len(value))
+    )
+
+
 def plain_outside(value: str, text: str, detected: Spans) -> Spans:
     """Every plain occurrence of ``value`` in ``text`` that no span of ``detected`` contains: the fail-closed search
     for a value the matcher does not judge."""
@@ -252,7 +382,9 @@ def format_cause(leftovers: Iterable[Leftover]) -> str:
 # ``test_ascii_views_agree_with_the_aligned_steps`` checks over every ASCII character, so a step that changes
 # ASCII text fails that test until the shortcut accounts for it.
 
-_Chars = list[tuple[str, int]]  # each character with the index of its source character
+# Each character with the first and last index of the source characters it came from (the same index unless a step
+# composes several source characters into one, as ``_Nfc`` does).
+_Chars = list[tuple[str, int, int]]
 
 # Three kinds of value that are all ``int`` or ``str`` at runtime and must not be mixed up. ``ty`` rejects one where
 # another is expected; arithmetic gives a plain ``int`` back, so a computed index is wrapped where it is meant.
@@ -280,7 +412,7 @@ class _Nfkd:
 
     @staticmethod
     def aligned(chars: _Chars) -> _Chars:
-        out = [(d, i) for c, i in chars for d in (unicodedata.normalize("NFKD", c) if not c.isascii() else c)]
+        out = [(d, i, j) for c, i, j in chars for d in (unicodedata.normalize("NFKD", c) if not c.isascii() else c)]
         start = 0
         while start < len(out):
             if not unicodedata.combining(out[start][0]):
@@ -294,6 +426,48 @@ class _Nfkd:
         return out
 
 
+class _Nfc:
+    """NFC (the identity on ASCII), for ``NARROW``. Aligned: per run of a starter and the characters that can compose
+    with it (``_COMPOSES_BACK``), composed on its own, which is what NFC does to the whole
+    string. A run that NFC leaves unchanged keeps its indexes; otherwise every character it composes
+    to spans the whole run, so a span starts on the run's first source character and ends after its last
+    mark."""
+
+    @staticmethod
+    def text(text: str) -> str:
+        return text if text.isascii() else unicodedata.normalize("NFC", text)
+
+    @staticmethod
+    def aligned(chars: _Chars) -> _Chars:
+        out: _Chars = []
+        run: _Chars = []
+
+        def flush() -> None:
+            if not run:
+                return
+            spelled = "".join(c for c, _, _ in run)
+            composed = unicodedata.normalize("NFC", spelled)
+            if composed == spelled:
+                out.extend((c, i, j) for c, (_, i, j) in zip(composed, run, strict=True))
+            else:
+                first, last = run[0][1], max(j for _, _, j in run)
+                out.extend((c, first, last) for c in composed)
+            run.clear()
+
+        for char in chars:
+            c = char[0]
+            if not run or not (unicodedata.combining(c) or _COMPOSES_BACK.match(c)):
+                flush()
+            run.append(char)
+        flush()
+        return out
+
+
+# Characters that can compose with the one before them (NFC_Quick_Check=Maybe): combining marks, Hangul vowel and
+# trailing jamo, and the starters that close some Indic two-part vowels.
+_COMPOSES_BACK = regex.compile(r"\p{NFC_Quick_Check=Maybe}")
+
+
 class _DropIgnorables:
     """Drop invisible format characters (Unicode default-ignorable code points, as NFKC_Casefold does: soft hyphen,
     zero-width space, word joiner, bidi marks and isolates, BOM), so "An\u00ada" folds to "Ana". The zero-width joiner
@@ -305,7 +479,7 @@ class _DropIgnorables:
 
     @staticmethod
     def aligned(chars: _Chars) -> _Chars:
-        return [(c, i) for c, i in chars if c.isascii() or _IGNORABLE.match(c) is None]
+        return [(c, i, j) for c, i, j in chars if c.isascii() or _IGNORABLE.match(c) is None]
 
 
 _IGNORABLE = regex.compile(r"[\p{Default_Ignorable_Code_Point}--[\u200c\u200d]]", regex.V1)
@@ -320,7 +494,7 @@ class _StripMarks:
 
     @staticmethod
     def aligned(chars: _Chars) -> _Chars:
-        return [(c, i) for c, i in chars if c.isascii() or unicodedata.category(c) != "Mn"]
+        return [(c, i, j) for c, i, j in chars if c.isascii() or unicodedata.category(c) != "Mn"]
 
 
 class _CollapseWhitespace:
@@ -334,20 +508,20 @@ class _CollapseWhitespace:
     def aligned(chars: _Chars) -> _Chars:
         out: _Chars = []
         pending = False
-        for c, i in chars:
+        for c, i, j in chars:
             if c.isspace():
                 pending = bool(out)
             else:
                 if pending:
-                    out.append((" ", i))
+                    out.append((" ", i, i))
                     pending = False
-                out.append((c, i))
+                out.append((c, i, j))
         return out
 
 
 def _casefold(chars: _Chars) -> _Chars:
     """``str.casefold`` per character; an expansion ("ß" to "ss") keeps the one source index."""
-    return [(f, i) for c, i in chars for f in (c.casefold() if not c.isascii() else c.lower())]
+    return [(f, i, j) for c, i, j in chars for f in (c.casefold() if not c.isascii() else c.lower())]
 
 
 # Characters that continue the cluster before them, so a match never starts on one or ends before one: combining
@@ -429,6 +603,8 @@ class _View:
     origin: Sequence[_SourceIndex]
     source: str
     breaks: bool = False  # a ``_BREAKS`` character was dropped, so ``_word_edges_at_breaks`` can apply
+    # The last source index of each character, where a step composed several into one (``_Nfc``); else ``origin``.
+    origin_end: Sequence[_SourceIndex] | None = None
 
     @classmethod
     def identity(cls, text: str) -> _View:
@@ -438,7 +614,10 @@ class _View:
     @classmethod
     def aligned(cls, chars: _Chars, source: str, breaks: bool) -> _View:
         """The view an aligned step list spells, each character carrying its source index."""
-        return cls("".join(c for c, _ in chars), cast("list[_SourceIndex]", [i for _, i in chars]), source, breaks)
+        text = "".join(c for c, _, _ in chars)
+        origin = cast("list[_SourceIndex]", [i for _, i, _ in chars])
+        ends = cast("list[_SourceIndex]", [j for _, _, j in chars])
+        return cls(text, origin, source, breaks, None if ends == origin else ends)
 
     def candidates(self, needle: str) -> Iterator[_ViewIndex]:
         """Every start of ``needle`` in the view (``occurrences``), before any edge check."""
@@ -455,7 +634,8 @@ class _View:
     def source_span(self, start: _ViewIndex, end: _ViewIndex) -> Span:
         """The source span ``self.text[start:end]`` came from."""
         covered = self.origin[start:end]  # canonical reordering can move marks across sources
-        return Span(min(covered), max(covered) + 1)
+        ends = covered if self.origin_end is None else self.origin_end[start:end]
+        return Span(min(covered), max(ends) + 1)
 
 
 class _Views(NamedTuple):
@@ -517,7 +697,7 @@ class _Pipeline:
             if not self.fold_case:
                 return _Views(cased, cased)
             return _Views(cased, _View(cased.text.lower(), cased.origin, text))
-        chars: _Chars = list(zip(text, range(len(text))))
+        chars: _Chars = [(c, i, i) for i, c in enumerate(text)]
         for step in self.normalizers:
             chars = step.aligned(chars)
         breaks = any(c in _BREAKS for c in text) and any(isinstance(s, _DropIgnorables) for s in self.normalizers)
@@ -553,6 +733,8 @@ def _pipeline(mode: MatchMode) -> _Pipeline:
             return _Pipeline(normalizers=steps, fold_case=True)
         case MatchMode.CASELESS:
             return _Pipeline(normalizers=(_CollapseWhitespace(),), fold_case=True)
+        case MatchMode.NARROW:
+            return _Pipeline(normalizers=(_Nfc(), _CollapseWhitespace()), fold_case=False)
         case _:
             assert_never(mode)
 

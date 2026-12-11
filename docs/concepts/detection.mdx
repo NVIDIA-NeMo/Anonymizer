@@ -14,18 +14,19 @@ Entity detection is the first stage of every Anonymizer pipeline. Both replace a
 
 ## How it works
 
-Detection combines local regex recognizers, a lightweight GLiNER2 PII model, and LLM-based refinement. Regex and GLiNER2 findings retain independent source identities and admission routes. An LLM keeps, reclassifies, or drops candidates requiring contextual validation; locally accepted regex matches bypass that call but still obey label exclusions. An augmenter then independently finds sensitive entities in the canonical plain source text. It receives no detector tags or seed-entity list. Grounded findings, including rediscoveries of existing detections, use the shared admission and final reconciliation policy and are not independently revalidated.
+Detection combines local regex recognizers, a lightweight GLiNER2 PII model, and LLM-based refinement. Regex and GLiNER2 findings retain independent source identities and admission routes. An augmenter reads the canonical plain source text, with no detector tags or seed-entity list, and proposes sensitive values with labels. Anonymizer finds each proposed value in the text itself, and the located occurrences join the detector's candidates in one validation pass: an LLM keeps, reclassifies, or drops them together, and locally accepted regex matches bypass that call but still obey label exclusions. The shared admission and final reconciliation policy then applies to all of them.
 
 After admission, identical label/span candidates are combined with their accepted
-provenance intact. Overlaps are resolved once: longer spans win first; source
+provenance intact. Overlaps are resolved once: values kept only by `"protect"` are considered
+after all other candidates; then longer spans win first; source
 priority breaks equal-span ties (custom regex, built-in regex, GLiNER, augmenter).
 A rejected claim never removes an independently accepted match at the same span.
 Detections are occurrence-specific: accepting one occurrence does not copy its
 label to every occurrence of the same text.
 
-Augmenter suggestions must match the source text and their supplied context exactly. If some do not, Anonymizer keeps the matching suggestions and asks the augmenter to correct only the others once. Suggestions that still do not match are dropped; the record and its other detections are retained. Transport errors or responses that do not match the required schema still fail the record.
+The augmenter returns values and labels, each with the text right before and after one occurrence of the value (`{"entities": [{"value": ..., "context_before": ..., "context_after": ..., "label": ...}]}`), each distinct pair once. The context does not choose which occurrences are found; it is a check on the value. Anonymizer finds every occurrence of a value by the first of three rules that finds one: the value exactly as written, as a whole word; the start of a slightly longer word, which is then taken whole ("Ann" in "Anna", never "Jon" in "Jonathan"); or the value up to Unicode normalization form and the kind of space (NFC against NFD text, a narrow no-break space against a space). Case, accents and other spellings are never folded. When a value is found as a whole word, its other occurrences with a particle attached (a prefix or suffix of one to three characters, shorter than the value, as in "Aysenin" or "ודני") are found too, and the span covers the value only, not the particle. A value none of these finds is not located and not corrected; it causes no extra request. A row with such a value is not failed: it is reported as the advisory `augmenter_unlocated` (Replace) or flagged for review (Rewrite), with the count and labels and never the value. A value found exactly as written is context-verified when the context of one of its items is exactly the text right before and right after one of its occurrences; both contexts empty verify only a value that is the whole text. A value whose context matches none of its occurrences, such as a lowercase "will" given the context of a capitalized "Will", is still placed and goes to the validator; it is not asked for again. Transport errors or responses that do not match the required schema still fail the record.
 
-Unknown fields in augmentation responses are ignored, but required fields and their types are still checked. Passing those checks does not guarantee that a suggestion is grounded in the source or correctly classified.
+Unknown fields in augmentation responses are ignored, and an item with an empty value, or with a label that is reserved, excluded, regex-only, outside `entity_labels` in strict mode, or (when you did not configure it) not made of letters, digits and underscores, is dropped rather than failing the response. An item with an empty label makes the whole response malformed: it is retried like a response that cannot be parsed, and if the retries fail too, the record fails at entity detection (`failed_records`) rather than being released with fewer augmenter values. Passing those checks does not guarantee that a suggestion is correctly classified.
 
 On OpenAI-compatible providers, the augmenter requests schema-constrained output: each request carries a `response_format` with the response JSON schema, and the prompt still asks for a fenced code block, which a backend that applies the schema cannot write. It is not sent to Anthropic providers. Setting `response_format` in an alias's or provider's `extra_body`, even to `null`, turns this off and your setting is sent instead. Setting it to `{type: text}` in one alias's `extra_body` turns the schema off for that model alone; see [Models](/concepts/models#custom-models). If the provider rejects the field (an HTTP 400 or 422 that names `response_format`, `json_schema`, `guided`, or `grammar`), Anonymizer retries that request once without it; when the retry succeeds, later augmenter requests in the same run omit it. Any other error is raised as before, and a failed retry raises the original error.
 
@@ -39,15 +40,15 @@ When rewrite is configured, an additional step identifies **latent entities** --
 
 Each detection refers to a specific source span. Accepting one occurrence does not automatically accept every occurrence of the same text: in `May visited in May`, the two occurrences can have different meanings. After detection, the built-in detector separately adds a span at each exact repeat of a detected value that has none, labeled like the first detected span of that value (see [Custom detection workflows](#custom-detection-workflows)); this protects repeats downstream and is not a detection of them. Accepting `John Smith` also does not synthesize separate `first_name` and `last_name` detections.
 
-An augmenter suggestion can identify multiple occurrences when its exact value and surrounding context match at multiple positions. This is contextual matching, not propagation of an accepted value throughout the document. Other occurrences need their own detector observation or grounded augmentation suggestion; the augmenter is not guaranteed to recover them.
+An augmenter value marks every occurrence the location rules find, not only one. Each occurrence is validated with the detector's candidates; an occurrence at the same span and label as a detector or regex candidate is not sent again, and that candidate's decision rules it.
 
-Published values are sliced from the original source at their character offsets. Augmenter values and context must be verbatim; leading or trailing whitespace in a suggested value is moved into its context rather than included in the entity span. Exact grounding prevents invented text or mismatched offsets, but does not establish the right semantic boundary. Ambiguous boundaries still require review against the user's intended policy; Anonymizer does not trim emails to a list of familiar domain endings.
+Published values are sliced from the original source at their character offsets. Leading or trailing whitespace in a suggested value is never part of the entity span, and a span always starts and ends on a whole character, so an NFD accent stays with its letter. Locating a value prevents invented text or mismatched offsets, but does not establish the right semantic boundary. Ambiguous boundaries still require review against the user's intended policy; Anonymizer does not trim emails to a list of familiar domain endings.
 
 ### Overlapping detections
 
 Label eligibility is checked before overlap selection. Eligible detections with the same normalized label and source bounds are combined while retaining their independently accepted origins. Labels are normalized by trimming surrounding whitespace and case-folding.
 
-The final selection is deterministic and greedy: longer spans are considered first, with earlier starts breaking equal-length ties, and any later candidate overlapping a selected span is discarded. This is not an optimizer for maximum total covered characters. For identical bounds, explicit acceptance outranks fallback protection, then source priority applies; native confidence scores break ties only within a shared source/model calibration domain. Touching spans do not overlap.
+The final selection is deterministic and greedy: values kept only by `"protect"` are considered after all other candidates; within each group, longer spans are considered first, with earlier starts breaking equal-length ties, and any later candidate overlapping a selected span is discarded. This is not an optimizer for maximum total covered characters. For identical bounds, a value kept only by `"protect"` comes last; among the rest, explicit acceptance outranks fallback protection, then source priority applies; native confidence scores break ties only within a shared source/model calibration domain. Touching spans do not overlap.
 
 ### Custom detection workflows
 
@@ -394,7 +395,7 @@ Each validator call includes the full resolved label/example pairs. Lowering `va
 
 Pools also act as **failover**. If a chunk's assigned alias can't complete the call (an unrecoverable rate limit, a 5xx that didn't clear on retry, a malformed response), the same chunk is automatically retried against the other aliases in your pool before the row is given up on. A chunk only fails once every alias in the pool has failed for it. This is a cheap way to harden validation against any one endpoint having a bad day, on top of the load-spreading role.
 
-Validation aliases identify observations only within one request. Decisions are consumed once and cannot veto independently admitted augmenter findings. Unknown response aliases are ignored. Returning an assigned alias more than once invalidates the response, even if the decisions agree: a single-alias pool gets one bounded retry, while a multi-alias pool moves to the next member. Unresolved duplicate aliases fail the record rather than becoming fallback protection.
+Validation aliases identify observations only within one request. Decisions are consumed once. Unknown response aliases are ignored. Returning an assigned alias more than once invalidates the response, even if the decisions agree: a single-alias pool gets one bounded retry, while a multi-alias pool moves to the next member. Unresolved duplicate aliases fail the record rather than becoming fallback protection.
 
 In an otherwise successful response, a missing/unusable decision or an empty reclassification label can retain an eligible candidate's original exact span and label as `fallback_protected`. This is a conservative protection measure, not explicit model acceptance, and grants no accepted provenance. It does not override an explicit drop or configured label exclusions.
 
@@ -412,7 +413,7 @@ See [Validator pools](/concepts/models#validator-pools) for the YAML syntax and 
 
 Use `result.dataframe["final_entities"]` for the public entity output. Its representative `source` can be `detector`, `augmenter`, or `fallback`; it is not a full provenance ledger. `score` is the available native score, or `0.0` when none is available, not a universal probability of correctness. Augmenter-only findings are no longer assigned synthetic confidence `1.0`.
 
-For internal debugging, `result.trace_dataframe` can include `_seed_detection_result`, `_validation_request_inventories`, `_validation_decisions`, `_admission_results`, `_admitted_candidates`, `_augmentation_detection_result`, `_augmentation_admission_results`, `_augmentation_attempts`, `_augmented_candidates`, `_augmentation_response_format`, and `_reconciled_candidates`. These underscore-prefixed structures are internal and may change between releases. `_augmentation_attempts` records attempt outcomes and grounding-failure categories without embedding suggested values or context; `_augmentation_response_format` is `sent` (the schema was sent and the reply was not fenced), `fallback`, `ignored` (a fenced reply although the schema was sent), `unconstrained` (not sent), or empty when augmentation did not run; other trace columns and explicitly enabled raw message traces can contain sensitive source text.
+For internal debugging, `result.trace_dataframe` can include `_seed_detection_result`, `_validation_request_inventories`, `_validation_decisions`, `_admission_results`, `_admitted_candidates`, `_augmented_entities`, `_augmentation_detection_result`, `_augmentation_response_format`, and `_reconciled_candidates`. These underscore-prefixed structures are internal and may change between releases. `_augmented_entities` lists each proposed pair with how it was placed (`located` with its tier, its occurrence count and, for a value found exactly as written, whether its context matched (`context_verified`), `known` when it equals a detector value no rule located, or `unlocated`) and counts the dropped items; it holds record text. `_augmentation_response_format` is `sent` (the schema was sent and the reply was not fenced), `fallback`, `ignored` (a fenced reply although the schema was sent), `unconstrained` (not sent), or empty when augmentation did not run; other trace columns and explicitly enabled raw message traces can contain sensitive source text.
 
 
 ## Entity labels
@@ -447,6 +448,19 @@ The following terms distinguish label scope from example origin:
 - An **explicit label set** is any set supplied through `entity_labels` and may contain default labels, non-default labels, or both.
 - **Built-in examples** ship with Anonymizer in `ENTITY_LABEL_EXAMPLES`.
 - **Configured examples** are values you supply through `entity_label_examples`.
+
+### Augmenter values: protect or validate
+
+`Detect(augmenter_values=...)` decides what a validator drop does to a value the augmenter proposed.
+
+- `"protect"` (the default): a value found exactly as written and context-verified, with one of the effective labels, stays protected under the augmenter's label even when the validator drops it; a relabel still applies, and a relabel to a label outside the scope keeps the augmenter's label. Names stay protected. The cost: an ordinary word the augmenter proposes ("May", "will") is redacted everywhere it occurs, so the default redacts more than when every value is validated. With a validator that often drops correct values, configuring `date_of_birth` without `date` can also redact other dates, such as meeting dates or deadlines, as `date_of_birth`.
+- `"validate"`: the validator decides every augmenter value, as it decides the detector's. This trades coverage for precision: the validator can drop a correct augmenter value, and that value is then released with no advisory.
+
+Under both, a value found only by the longer-word or normalization rule, an occurrence with a particle attached, a value whose context matched none of its occurrences, and a label the augmenter made up in permissive mode, are decided by the validator, and a value whose own label is out of scope is never kept.
+
+```python
+Detect(augmenter_values="validate")
+```
 
 ### Label scope
 

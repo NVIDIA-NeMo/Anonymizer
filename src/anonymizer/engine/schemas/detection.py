@@ -5,8 +5,17 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import StrEnum, auto
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from anonymizer.config.base import HiddenInputModel
 from anonymizer.engine.schemas.shared import _parse_raw_wrapper
@@ -42,6 +51,19 @@ class SourceView(Positioned, FrozenStrictModel):
         return self
 
 
+class LocateTier(StrEnum):
+    """The tier that located an augmenter value (``value_matching.locate``): the value as spelled, whole words
+    (``exact``); the start of a longer word, snapped to the word (``word``); or the value up to normalization form and
+    kind of space (``narrow``). ``attached`` is not a ``locate`` tier: it marks a further occurrence of a value found
+    at ``exact``, spelled the same with a short particle attached, spanned over the value only
+    (``value_matching.attached_spans``)."""
+
+    exact = auto()
+    word = auto()
+    narrow = auto()
+    attached = auto()
+
+
 class AdmissionRoute(StrEnum):
     llm_validation = auto()
     direct_acceptance = auto()
@@ -70,6 +92,19 @@ class Observation(Positioned, FrozenStrictModel):
     source_instance: str = Field(min_length=1)
     admission_route: AdmissionRoute
     native_score: float | None = Field(default=None, allow_inf_nan=False)
+    locate_tier: LocateTier | None = None
+    """The tier that located an augmenter observation; None for every other detector (and left out of the dump)."""
+    context_verified: bool | None = None
+    """For an augmenter observation at tier ``exact``: whether the reply's context for its value matched one of the
+    value's exact occurrences (``augmentation.context_matches``); None otherwise (and left out of the dump)."""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_tier(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        for key in ("locate_tier", "context_verified"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
     @property
     def ref(self) -> ObservationRef:
@@ -225,7 +260,9 @@ class AdmissionReason(StrEnum):
     missing_decision_fallback = auto()
     unusable_reclass_fallback = auto()
     direct_acceptance = auto()
-    augmenter_output = auto()
+    augmenter_protected = auto()  # a validator drop of a protected augmenter value, kept with its proposed label
+    seed_direct_acceptance = auto()  # an augmenter seed twin of a directly accepted observation, accepted with it
+    ineligible_reclass_fallback = auto()  # a protected value reclassed to an ineligible label keeps its proposed label
     ineligible_label = auto()
     missing_regex_evidence = auto()
 
@@ -245,7 +282,8 @@ class AdmissionResult(FrozenStrictModel):
             AdmissionReason.validator_keep,
             AdmissionReason.validator_reclass,
             AdmissionReason.direct_acceptance,
-            AdmissionReason.augmenter_output,
+            AdmissionReason.augmenter_protected,
+            AdmissionReason.seed_direct_acceptance,
         }
         rejected_reasons = {
             AdmissionReason.validator_drop,
@@ -255,17 +293,17 @@ class AdmissionResult(FrozenStrictModel):
         fallback_reasons = {
             AdmissionReason.missing_decision_fallback,
             AdmissionReason.unusable_reclass_fallback,
+            AdmissionReason.ineligible_reclass_fallback,
         }
         llm_reasons = {
             AdmissionReason.validator_keep,
             AdmissionReason.validator_reclass,
             AdmissionReason.validator_drop,
+            AdmissionReason.augmenter_protected,
+            AdmissionReason.seed_direct_acceptance,
             *fallback_reasons,
         }
-        direct_reasons = {
-            AdmissionReason.direct_acceptance,
-            AdmissionReason.augmenter_output,
-        }
+        direct_reasons = {AdmissionReason.direct_acceptance}
         if self.status is AdmissionStatus.rejected:
             if self.effective_label is not None:
                 raise ValueError("a rejected result has no effective label")
@@ -330,6 +368,8 @@ class AdmittedCandidate(Positioned, FrozenStrictModel):
     accepted_origins: tuple[AcceptedOrigin, ...] = ()
     native_scores: tuple[NativeScore, ...] = ()
     has_fallback_protection: bool
+    protect_only: bool = False
+    """Admitted only because ``augmenter_values="protect"`` kept a value the validator would not have kept."""
 
     @property
     def has_explicit_acceptance(self) -> bool:
@@ -475,58 +515,58 @@ class ValidationDecisionsSchema(BaseModel):
     decisions: list[ValidationDecisionSchema] = Field(default_factory=list)
 
 
-class AugmentedEntitySchema(BaseModel):
+class AugmenterItem(BaseModel):
+    """One pair as the augmenter writes it, with the text right before and after one occurrence of the value. Lenient:
+    an item with a blank or missing value is dropped when the reply is parsed, missing context is empty, and any other
+    key is ignored; an item with a blank or missing label makes the whole reply malformed."""
+
     model_config = ConfigDict(extra="ignore")
 
-    value: str = Field(min_length=1)
+    value: str = ""
     context_before: str = ""
     context_after: str = ""
-    label: str = Field(min_length=1)
-    reason: str | None = None
+    label: str = ""
 
 
-class AugmentedEntitiesSchema(BaseModel):
+class AugmenterResponse(BaseModel):
+    """The augmenter reply: ``{"entities": [{"value": ..., "context_before": ..., "context_after": ..., "label":
+    ...}]}``; its JSON schema, with both context keys required, is what a constrained request sends."""
+
     model_config = ConfigDict(extra="ignore")
 
-    entities: list[AugmentedEntitySchema] = Field(default_factory=list)
+    entities: list[AugmenterItem] = Field(default_factory=list)
 
 
-class AugmentationAttemptOutcome(StrEnum):
-    success = auto()
-    partial_grounding = auto()
-    grounding_failure = auto()
+class Placement(StrEnum):
+    """Where an augmenter pair landed: found in the text (``located``), not found but equal to a seed observation's
+    text (``known``), or neither (``unlocated``)."""
+
+    located = auto()
+    known = auto()
+    unlocated = auto()
 
 
-class AugmentationGroundingFailureCategory(StrEnum):
-    non_verbatim_value = auto()
-    missing_context = auto()
-    non_verbatim_context = auto()
-    zero_contextual_matches = auto()
+class PlacedProposal(BaseModel):
+    """One distinct augmenter pair as the engine placed it: the tier that located it and how many occurrences. For a
+    value located at ``exact``, ``occurrences`` also counts its occurrences with a particle attached (tier
+    ``attached``)."""
+
+    value: str
+    label: str
+    placement: Placement
+    tier: LocateTier | None = None
+    occurrences: int = 0
+    context_verified: bool | None = None
+    """For a value located at ``exact``: whether the context of one of its items matched one of its exact occurrences;
+    None at every other placement and tier."""
 
 
-class AugmentationGroundingFailure(FrozenStrictModel):
-    """Value-free grounding diagnostic with a one-based, attempt-local item index."""
+class PlacedProposals(BaseModel):
+    """The augmenter trace for one row: each distinct pair placed, and the items dropped at parse."""
 
-    item_index: int = Field(ge=1)
-    category: AugmentationGroundingFailureCategory
-
-
-class AugmentationAttemptTrace(FrozenStrictModel):
-    """Value-free semantic outcome for one augmenter model response.
-
-    Failed items are retried once; failures on the final attempt are dropped.
-    Item indexes refer only to their own response, not to correction identities.
-    """
-
-    attempt_index: int = Field(ge=0)
-    outcome: AugmentationAttemptOutcome
-    failures: tuple[AugmentationGroundingFailure, ...] = ()
-
-
-class AugmentationAttempts(FrozenStrictModel):
-    """Ordered semantic attempt diagnostics for one augmentation request."""
-
-    attempts: tuple[AugmentationAttemptTrace, ...] = ()
+    entities: list[PlacedProposal] = Field(default_factory=list)
+    items: int = 0
+    ineligible: int = 0
 
 
 class LatentCategory(StrEnum):
