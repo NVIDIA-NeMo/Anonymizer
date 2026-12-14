@@ -43,6 +43,7 @@ class _DisplayMixin:
     model_metadata: list[dict[str, str]]
     execution_settings: dict[str, int | None]
     privacy_inference_enabled: bool | None
+    show_leave_as_is: bool
     entity_labels: list[str] | None
     excluded_entity_labels: list[str] | None
     data_summary: str | None
@@ -107,7 +108,13 @@ class _DisplayMixin:
         """Display a summary above reported leaks and unavailable assessments."""
         _display_html(
             render_privacy_report_html(
-                self.privacy_summary, self.privacy_findings, left_as_is=build_leave_as_is_findings(self.trace_dataframe)
+                self.privacy_summary,
+                self.privacy_findings,
+                left_as_is=(
+                    build_leave_as_is_findings(self.trace_dataframe)
+                    if getattr(self, "show_leave_as_is", False)
+                    else None
+                ),
             )
         )
 
@@ -120,7 +127,11 @@ class _DisplayMixin:
         view or print to PDF. Original entity values are included.
         """
         report = render_privacy_report_html(
-            self.privacy_summary, self.privacy_findings, left_as_is=build_leave_as_is_findings(self.trace_dataframe)
+            self.privacy_summary,
+            self.privacy_findings,
+            left_as_is=(
+                build_leave_as_is_findings(self.trace_dataframe) if getattr(self, "show_leave_as_is", False) else None
+            ),
         )
         return write_report_html(path, report, title="Privacy evaluation report")
 
@@ -138,6 +149,7 @@ class _DisplayMixin:
         return render_evaluation_report_html(
             include_inference=include_inference,
             strategy=strategy,
+            show_leave_as_is=getattr(self, "show_leave_as_is", False),
             left_as_is=build_leave_as_is_findings(self.trace_dataframe) if strategy == "Rewrite" else None,
             failed_records=self.failed_records,
             warning_metadata=getattr(self, "warning_metadata", {}),
@@ -223,6 +235,7 @@ class AnonymizerResult(_DisplayMixin):
             report's risk tolerance and repair threshold. None when unavailable.
         privacy_inference_enabled: Saved report choice from evaluate(). None
             uses the mode default (Rewrite enabled, Replace disabled).
+        show_leave_as_is: Show detailed saved Rewrite exemptions; False by default.
         execution_timings: Saved wall-clock durations grouped by run/evaluate phase.
         warning_metadata: Structured warnings grouped by run/evaluate phase.
             Missing phases indicate unavailable historical warning information.
@@ -261,6 +274,7 @@ class AnonymizerResult(_DisplayMixin):
     model_metadata: list[dict[str, str]] = field(default_factory=list)
     execution_settings: dict[str, int | None] = field(default_factory=dict)
     privacy_inference_enabled: bool | None = None
+    show_leave_as_is: bool = False
     rewrite_evaluation: EvaluationCriteria | None = None
     _display_cycle_index: int = field(default=0, init=False, repr=False)
 
@@ -301,6 +315,7 @@ class PreviewResult(_DisplayMixin):
             report's risk tolerance and repair threshold. None when unavailable.
         privacy_inference_enabled: Saved report choice from evaluate(). None
             uses the mode default (Rewrite enabled, Replace disabled).
+        show_leave_as_is: Show detailed saved Rewrite exemptions; False by default.
         execution_timings: Saved wall-clock durations grouped by run/evaluate phase.
         warning_metadata: Structured warnings grouped by run/evaluate phase.
             Missing phases indicate unavailable historical warning information.
@@ -340,6 +355,7 @@ class PreviewResult(_DisplayMixin):
     model_metadata: list[dict[str, str]] = field(default_factory=list)
     execution_settings: dict[str, int | None] = field(default_factory=dict)
     privacy_inference_enabled: bool | None = None
+    show_leave_as_is: bool = False
     rewrite_evaluation: EvaluationCriteria | None = None
     _display_cycle_index: int = field(default=0, init=False, repr=False)
 

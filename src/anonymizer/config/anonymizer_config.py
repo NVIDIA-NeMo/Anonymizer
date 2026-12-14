@@ -363,6 +363,13 @@ class EvaluateConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    show_leave_as_is: bool = False
+    """Show the detailed Rewrite leave_as_is section in displayed/exported reports.
+
+    Off by default. The summary count remains visible. Uses saved dispositions
+    without additional model calls and has no effect on Replace reports.
+    """
+
     compute_detection_validity: bool = False
     """Run the tag-precision judge (detection_valid / detection_invalid_entities).
 

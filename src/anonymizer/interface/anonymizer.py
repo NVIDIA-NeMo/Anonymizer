@@ -542,6 +542,7 @@ class Anonymizer:
                 rewrite_evaluation=result.rewrite_evaluation,
                 model_metadata=[dict(entry) for entry in result.model_metadata],
                 execution_settings=dict(result.execution_settings),
+                show_leave_as_is=getattr(result, "show_leave_as_is", False),
                 execution_timings={phase: dict(tasks) for phase, tasks in result.execution_timings.items()},
                 warning_metadata={
                     phase: [dict(event) for event in events] for phase, events in result.warning_metadata.items()
@@ -810,6 +811,7 @@ class Anonymizer:
         }
         result.warning_metadata["evaluate"] = collect_evaluation_warnings(result.trace_dataframe)
         result.privacy_inference_enabled = inference_enabled
+        result.show_leave_as_is = evaluate_config.show_leave_as_is
         result.execution_settings = dict(output.execution_settings)
         if rewrite_config is None and inference_enabled:
             result.execution_settings["privacy_qa_batch_size"] = evaluate_config.privacy_qa_batch_size

@@ -1949,3 +1949,27 @@ def test_execution_timings_survive_evaluation_and_are_refreshed(stub_input: Anon
     repeated = anonymizer.evaluate(evaluated)
     assert "Stale task" not in repeated.execution_timings["evaluate"]
     assert "evaluate" not in original.execution_timings
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_leave_as_is_display_choice_defaults_off_and_refreshes_on_evaluation(
+    stub_input: AnonymizerInput, preview: bool
+) -> None:
+    anonymizer, _, _, runner = _make_anonymizer()
+    config = AnonymizerConfig(rewrite=Rewrite())
+    original = (
+        anonymizer.preview(config=config, data=stub_input)
+        if preview
+        else anonymizer.run(config=config, data=stub_input)
+    )
+    runner.evaluate.return_value = RewriteResult(dataframe=runner.run.return_value.dataframe, failed_records=[])
+    assert original.show_leave_as_is is False
+    default = anonymizer.evaluate(original)
+    assert default.show_leave_as_is is False
+    enabled = anonymizer.evaluate(original, config=EvaluateConfig(show_leave_as_is=True))
+    assert enabled.show_leave_as_is is True
+    assert original.show_leave_as_is is False
+    assert "show_leave_as_is" not in runner.evaluate.call_args.kwargs
+    disabled = anonymizer.evaluate(enabled)
+    assert disabled.show_leave_as_is is False
+    assert enabled.show_leave_as_is is True

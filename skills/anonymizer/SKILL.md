@@ -338,7 +338,11 @@ results without timing metadata show Unavailable; report display/export does not
 rerun model calls.
 
 Rewrite evaluation reports include the number of saved `leave_as_is`
-assignments and, when nonzero, a final **Entities Assigned leave_as_is** table
-with entity values, labels, sources, types, sensitivities, and saved reasons.
+assignments. The final **Entities Assigned leave_as_is** detail table is off by
+default; enable it with `EvaluateConfig(show_leave_as_is=True)`. When enabled and
+nonzero, it shows entity values, labels, sources, types, sensitivities, and saved
+reasons in notebook and HTML reports. The summary count remains visible either way.
+This is a report option; it adds no model calls and does not change dispositions.
+It has no effect on Replace reports.
 Counts are distinct value/label pairs per record, including latent entities;
 repeated spans count once. These are assignments, not final-text retention checks.

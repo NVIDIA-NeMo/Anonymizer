@@ -147,12 +147,23 @@ original entity values and can be opened in a browser to print to PDF.
 The existing `display_privacy_report()` and `export_privacy_report()` remain
 available for inference-only reports.
 
-Rewrite reports end with **Entities Assigned leave_as_is** when saved assignments
-exist. The table shows record, entity value, label, source, type, sensitivity, and
+The detailed **Entities Assigned leave_as_is** section is hidden by default.
+Enable it when evaluating Rewrite results:
+
+```python
+from anonymizer import EvaluateConfig
+
+evaluated = anonymizer.evaluate(preview, config=EvaluateConfig(show_leave_as_is=True))
+evaluated.export_evaluation_report("report.html")
+```
+
+When enabled and saved assignments exist, this section appears at the end of the
+report. The table shows record, entity value, label, source, type, sensitivity, and
 the saved reason for leaving the target unprotected. Counts include explicit and
 latent entities, counting each value/label pair once per record rather than
 repeated spans. These describe assigned dispositions, not a guarantee that the
-final text retained the values. Zero assignments omit the detail section; missing
+final text retained the values. The summary count remains visible regardless of `show_leave_as_is`.
+Zero assignments omit the detail section even when enabled; missing
 saved dispositions show **Unavailable** in the summary. When inference reporting
 is disabled, the count appears under Rewrite Settings instead. Both notebook
 reports and HTML exports use the saved data without new model calls.

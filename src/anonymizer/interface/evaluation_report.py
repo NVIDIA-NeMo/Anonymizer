@@ -243,6 +243,7 @@ def render_evaluation_report_html(
     judge_issues: pd.DataFrame,
     execution_timings: dict[str, dict[str, float | None]] | None = None,
     left_as_is: pd.DataFrame | None = None,
+    show_leave_as_is: bool = False,
 ) -> str:
     """Render summaries side by side and problem details below, with escaped data."""
     failed_count, failure_summary = _render_failed_records(failed_records)
@@ -358,7 +359,7 @@ def render_evaluation_report_html(
         + issues
         + "</div>"
         + ("<h2>Privacy Inference Issues</h2>" + inference_issues if include_inference else "")
-        + (render_leave_as_is_section(left_as_is) if strategy == "Rewrite" else "")
+        + (render_leave_as_is_section(left_as_is) if strategy == "Rewrite" and show_leave_as_is else "")
         + "</div>"
     )
 
