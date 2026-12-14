@@ -435,7 +435,7 @@ missed-repeat spans) is unchanged.
 - What to do: nothing.
 - Changed in: #457.
 
-**Substitute does not give a record another record's full name or identifier.** A substitute that contains, as a whole
+**Substitute refuses a substitute that holds another record's full name or identifier.** A substitute that contains, as a whole
 word and ignoring case and accents, a value detected in another record of the same call is replaced by
 `[SUBSTITUTE_<LABEL>_<n>]` when that value is a name of two or more words (including a first and last name detected side
 by side), an email address, phone number, ID, address or other direct identifier, a value under a name label or a label
