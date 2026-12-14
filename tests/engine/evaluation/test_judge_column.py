@@ -109,6 +109,7 @@ def _make_generator(
             max_conversation_correction_steps=correction_steps,
             max_conversation_restarts=restarts,
         ),
+        template_coercion_warnings=set(),
     )
     config = JudgeColumnConfig(
         name="_judgment",
