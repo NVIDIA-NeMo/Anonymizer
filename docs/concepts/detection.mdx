@@ -194,6 +194,7 @@ records use the same caller-provided IDs in `result.failed_records`. Use
 | `gliner_threshold` | `0.3` | GLiNER confidence threshold (0.0--1.0). Lower values detect more entities but may increase false positives. |
 | `builtin_regexes` | `True` | Enable built-in recognizers for supported labels in the effective detection scope. |
 | `regex_rules` | `[]` | Custom `RegexRule` patterns and per-label `BuiltinRegex` settings. |
+| `label_groups` | `None` | Experimental split detection: one detector call per label group, `"default"` for the built-in grouping. See [Split detection](#split-detection). |
 | `validation_max_entities_per_call` | `100` | Number of detected entities to validate per LLM call. This limit may be exceeded to keep detections covering the same text together. See [Chunked validation](#chunked-validation). |
 | `validation_excerpt_window_chars` | `500` | Characters of context included before and after a chunk's entity spans in the validator prompt. Bounds per-chunk prompt size; not the model's context-window limit. |
 
@@ -372,6 +373,48 @@ custom patterns or validators before increasing limits. One shared search budget
 is consumed across bounded matching batches; Python validation callbacks and time
 between batches do not consume it. This is not a sandbox or execution timeout for
 validator code.
+
+## Split detection
+
+GLiNER scores every label it is given against the text, and recall drops as the label list grows. Split detection
+(experimental, off by default) sends each record to the detector once per **label group**, each call carrying only
+that group's labels, then validates and merges the result as usual:
+
+```python
+from anonymizer import Detect, DetectionLabelGroup
+
+# The built-in grouping (DEFAULT_LABEL_GROUPS): person, geo_address, org_work_education,
+# sensitive_attributes, dates_amounts, contact_digital, identifiers_financial.
+detect = Detect(label_groups="default")
+
+# Custom groups. Effective labels no group names go to a group named "other".
+detect = Detect(
+    entity_labels=["first_name", "last_name", "city", "country", "ticket_id"],
+    label_groups=[
+        DetectionLabelGroup(name="person", labels=["first_name", "last_name"]),
+        DetectionLabelGroup(name="geo", labels=["city", "country"]),
+    ],
+)  # three detector calls per record: person, geo, and other (ticket_id)
+```
+
+How it works:
+
+- Each group keeps only its labels in the effective detection scope (after `entity_labels`, exclusions, and labels a
+  regex rule fully constrains); a group left with no labels is not called. A label may belong to one group only.
+- Each group calls a copy of the `entity_detector` alias named `<alias>__<group>`, with the group's labels and the
+  same `gliner_threshold`. `max_parallel_requests` applies per alias, so the detector endpoint can receive up to one
+  alias's limit per group at once.
+- The groups' candidates are combined before validation. A span that two groups report with the same label is kept
+  once; spans that overlap or share offsets with different labels are all kept. The validator then runs **once** per
+  record on the union, and overlaps are resolved by the same rules as for one detector call
+  (see [Overlapping detections](#overlapping-detections)). Augmentation and finalization are unchanged.
+- Each group's raw detector output stays in `result.trace_dataframe` as `_raw_detected_entities__<group>`.
+
+Cost: one detector call per group per record instead of one, and typically more candidates for the validator, since
+each call competes over fewer labels. Measure on your data before enabling it; the default grouping has not been
+benchmarked yet.
+
+On the CLI, pass `--label-groups default` or a JSON list of groups.
 
 ## Chunked validation
 

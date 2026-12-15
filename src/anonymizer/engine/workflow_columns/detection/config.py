@@ -79,6 +79,7 @@ class AugmentationConfig(SingleColumnConfig):
 
 class DetectionTransformOperation(StrEnum):
     PREPARE_DETECTOR_SOURCE = auto()
+    COMBINE_GROUP_DETECTIONS = auto()
     PARSE_DETECTED_ENTITIES = auto()
     PREPARE_VALIDATION_INPUTS = auto()
     ADMIT_VALIDATION_DECISIONS = auto()
@@ -95,9 +96,12 @@ class DetectionTransformConfig(SingleColumnConfig):
     regex_constrained_entity_labels: list[str] = Field(default_factory=list)
     detection_result_id: str = SEED_DETECTION_RESULT_ID
     source_instance: str = "gliner"
+    group_raw_columns: list[str] = Field(default_factory=list)
+    """COMBINE_GROUP_DETECTIONS only: the per-group raw detector columns to combine."""
 
     _REQUIRED_COLUMNS: ClassVar[dict[DetectionTransformOperation, list[str]]] = {
         DetectionTransformOperation.PREPARE_DETECTOR_SOURCE: [COL_TEXT],
+        DetectionTransformOperation.COMBINE_GROUP_DETECTIONS: [],
         DetectionTransformOperation.PARSE_DETECTED_ENTITIES: [
             RECORD_ID_COLUMN,
             COL_TEXT,
@@ -129,6 +133,7 @@ class DetectionTransformConfig(SingleColumnConfig):
     }
     _SIDE_EFFECT_COLUMNS: ClassVar[dict[DetectionTransformOperation, list[str]]] = {
         DetectionTransformOperation.PREPARE_DETECTOR_SOURCE: [],
+        DetectionTransformOperation.COMBINE_GROUP_DETECTIONS: [],
         DetectionTransformOperation.PARSE_DETECTED_ENTITIES: [
             COL_SEED_DETECTION_RESULT,
             COL_TAG_NOTATION,
@@ -153,7 +158,10 @@ class DetectionTransformConfig(SingleColumnConfig):
 
     @property
     def required_columns(self) -> list[str]:
-        return self._REQUIRED_COLUMNS[DetectionTransformOperation(self.operation)]
+        operation = DetectionTransformOperation(self.operation)
+        if operation == DetectionTransformOperation.COMBINE_GROUP_DETECTIONS:
+            return list(self.group_raw_columns)
+        return self._REQUIRED_COLUMNS[operation]
 
     @property
     def side_effect_columns(self) -> list[str]:

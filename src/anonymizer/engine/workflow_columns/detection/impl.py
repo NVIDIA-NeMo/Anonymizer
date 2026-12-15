@@ -34,6 +34,7 @@ from anonymizer.engine.detection.chunked_validation import (
 from anonymizer.engine.detection.custom_columns import (
     admit_validation_decisions,
     apply_validation_to_seed_entities,
+    combine_group_detections,
     finalize_entities,
     merge_and_build_candidates,
     parse_detected_entities,
@@ -67,6 +68,8 @@ _TRANSFORMS: dict[DetectionTransformOperation, Callable[[dict[str, Any]], dict[s
 class DetectionTransformGenerator(ColumnGeneratorCellByCell[DetectionTransformConfig]):
     def generate(self, data: dict[str, Any]) -> dict[str, Any]:
         operation = DetectionTransformOperation(self.config.operation)
+        if operation == DetectionTransformOperation.COMBINE_GROUP_DETECTIONS:
+            return combine_group_detections(data, group_raw_columns=self.config.group_raw_columns)
         if operation == DetectionTransformOperation.PARSE_DETECTED_ENTITIES:
             return parse_detected_entities(
                 data,

@@ -53,6 +53,7 @@ regulatory and business context.
 - **An entity for a label whose enabled rules set `detect_additional_matches=False` must match regex evidence at the exact label and character span.** Model reclassification and derived spans cannot create entities for that label without matching regex evidence.
 - **Discover supported built-in regex labels with `from anonymizer import BUILTIN_REGEX_LABELS`.** This immutable tuple describes supported recognizers, not which labels are active in a config; detection scope and exclusions still apply.
 - **`Detect.regex_limits`** accepts `RegexLimits` (importable from `anonymizer`) for built-in and custom rules. Defaults are `max_matches_per_rule=10_000` locally validated matches and a per-rule, per-record timeout of `max(0.05, len(text) / 1_000_000)` seconds, measured in Unicode code points. Configure `min_timeout_seconds` and `timeout_seconds_per_million_characters` to change that budget. Exhaustion fails the record rather than returning partial protection; review custom pattern/validator efficiency before raising limits. Settings are preserved in exported workflows.
+- **`Detect.label_groups` (experimental, off by default) splits detection** into one GLiNER call per label group instead of one call with every label, which can help recall when the label list is long. `label_groups="default"` uses `DEFAULT_LABEL_GROUPS`; a list of `DetectionLabelGroup(name=..., labels=[...])` sets custom groups, and labels no group names go to a group named `other`. Candidates from all groups are validated once together, so detector calls grow with the number of groups while validator calls stay per record. Leave it unset unless the user asks for it or is benchmarking recall.
 - **`Rewrite.instructions` steers the rewrite and repair models only** (style, format, domain hints such as "keep clinical terminology"). The evaluator and judges never see it, and the privacy goal wins on conflict, so put what to protect or keep in `privacy_goal.protect` / `privacy_goal.preserve`, not in `instructions`.
 - **`risk_tolerance` only applies to Rewrite mode**, not Replace.
 - **`PrivacyGoal.protect` and `.preserve` must each be 10–1000 chars and at least 3 words.** Be specific (categories, named identifiers, structural facets); avoid generic phrasing like "preserve meaning".
@@ -144,6 +145,8 @@ def build_config() -> tuple[AnonymizerInput, AnonymizerConfig]:
         gliner_threshold=0.3,  # default; lower (0.2) for recall, raise (0.5) for cost savings
         # Built-in regexes are enabled by default for supported labels in scope.
         # regex_rules=[RegexRule(label="ticket_id", pattern=r"TKT-\d+")],
+        # Experimental: one detector call per label group (more detector calls per record).
+        # label_groups="default",
     )
 
     # ---- Pick ONE of the two strategies below ----

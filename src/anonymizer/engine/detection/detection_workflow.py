@@ -32,6 +32,7 @@ from anonymizer.engine.constants import (
     COL_LATENT_ENTITIES,
     COL_MERGED_ENTITIES,
     COL_RAW_DETECTED,
+    COL_RAW_DETECTED_GROUP_PREFIX,
     COL_REGEX_ENTITIES,
     COL_SEED_ENTITIES,
     COL_SEED_ENTITIES_JSON,
@@ -148,6 +149,7 @@ class EntityDetectionWorkflow:
             selected_models=context.models.detection,
             labels=scope.model_labels,
             gliner_detection_threshold=options.gliner_threshold,
+            label_groups=scope.model_label_groups,
         )
         aliases = _DetectionAliases.of(context.models.detection)
         return workflow_model_configs, _detection_columns(
@@ -355,18 +357,43 @@ class EntityDetectionWorkflow:
         selected_models: DetectionModelSelection,
         labels: list[str],
         gliner_detection_threshold: float,
+        label_groups: Sequence[tuple[str, Sequence[str]]] = (),
     ) -> list[ModelConfig]:
+        """Copy ``model_configs`` with the detector's labels and threshold set.
+
+        With ``label_groups`` (split detection), each group also gets a copy of the detector config under
+        ``group_detector_alias(detector, group)`` carrying only that group's labels: GLiNER reads its labels from
+        the alias's ``extra_body``, so one alias can serve only one label list.
+        """
         resolved = deepcopy(list(model_configs))
         for config in resolved:
             if config.alias != selected_models.entity_detector:
                 continue
-            if config.inference_parameters.extra_body is None:
-                config.inference_parameters.extra_body = {}
-            config.inference_parameters.extra_body["labels"] = labels
-            config.inference_parameters.extra_body["threshold"] = gliner_detection_threshold
-            config.inference_parameters.extra_body["flat_ner"] = False
+            _set_detector_params(config, labels=labels, threshold=gliner_detection_threshold)
+            for group, group_labels in label_groups:
+                clone = config.model_copy(deep=True, update={"alias": group_detector_alias(config.alias, group)})
+                _set_detector_params(clone, labels=list(group_labels), threshold=gliner_detection_threshold)
+                resolved.append(clone)
             break
         return resolved
+
+
+def _set_detector_params(config: ModelConfig, *, labels: list[str], threshold: float) -> None:
+    if config.inference_parameters.extra_body is None:
+        config.inference_parameters.extra_body = {}
+    config.inference_parameters.extra_body["labels"] = labels
+    config.inference_parameters.extra_body["threshold"] = threshold
+    config.inference_parameters.extra_body["flat_ner"] = False
+
+
+def group_detector_alias(detector_alias: str, group: str) -> str:
+    """The model alias of one label group's detector calls under split detection."""
+    return f"{detector_alias}__{group}"
+
+
+def group_raw_detected_column(group: str) -> str:
+    """The column holding one label group's raw detector output under split detection."""
+    return f"{COL_RAW_DETECTED_GROUP_PREFIX}{group}"
 
 
 @dataclass(frozen=True)
@@ -380,6 +407,9 @@ class _DetectionLabelScope:
     """The labels the detector and augmenter look for: those no regex rule constrains."""
     regex_constrained_labels: set[str]
     regex_rules: list[ResolvedRegexRule]
+    model_label_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    """Split detection's groups, each holding only its model labels; groups left empty are dropped. Empty when
+    split detection is off."""
 
     @classmethod
     def of(cls, options: DetectionOptions) -> _DetectionLabelScope:
@@ -391,6 +421,17 @@ class _DetectionLabelScope:
             rules=custom_rules,
         )
         normalized_regex_constrained_labels = label_keys(regex_constrained_labels)
+        model_label_groups = tuple(
+            (name, kept)
+            for name, group_labels in options.label_groups or ()
+            if (
+                kept := tuple(
+                    label
+                    for label in group_labels
+                    if in_label_scope(label, excluded=normalized_regex_constrained_labels)
+                )
+            )
+        )
         return cls(
             labels=labels,
             allowed=labels if options.strict_labels else None,
@@ -404,6 +445,7 @@ class _DetectionLabelScope:
                 builtin_regexes=options.builtin_regexes,
                 rules=custom_rules,
             ),
+            model_label_groups=model_label_groups,
         )
 
 
@@ -463,14 +505,7 @@ def _detection_columns(
                 operation=DetectionTransformOperation.PREPARE_DETECTOR_SOURCE,
                 drop=True,
             ),
-            LLMTextColumnConfig(
-                name=COL_RAW_DETECTED,
-                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
-                model_alias=aliases.detector,
-                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value="")
-                if not scope.model_labels
-                else None,
-            ),
+            *_detector_columns(scope=scope, detector_alias=aliases.detector),
             DetectionTransformConfig(
                 name=COL_SEED_ENTITIES,
                 operation=DetectionTransformOperation.PARSE_DETECTED_ENTITIES,
@@ -532,6 +567,44 @@ def _detection_columns(
             DetectionTransformConfig(
                 name=COL_DETECTED_ENTITIES,
                 operation=DetectionTransformOperation.FINALIZE_ENTITIES,
+            ),
+        ],
+    )
+
+
+def _detector_columns(*, scope: _DetectionLabelScope, detector_alias: str) -> list[ColumnConfigT]:
+    """The columns that fill ``COL_RAW_DETECTED``: one detector call, or one per label group and their fan-in.
+
+    Under split detection every group's candidates are combined before validation, so the validator runs once per
+    record on the union, exactly as for one detector call.
+    """
+    if not scope.model_label_groups:
+        return [
+            LLMTextColumnConfig(
+                name=COL_RAW_DETECTED,
+                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
+                model_alias=detector_alias,
+                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value="")
+                if not scope.model_labels
+                else None,
+            )
+        ]
+    group_columns = [group_raw_detected_column(name) for name, _ in scope.model_label_groups]
+    return cast(
+        list[ColumnConfigT],
+        [
+            *(
+                LLMTextColumnConfig(
+                    name=column,
+                    prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
+                    model_alias=group_detector_alias(detector_alias, name),
+                )
+                for column, (name, _) in zip(group_columns, scope.model_label_groups)
+            ),
+            DetectionTransformConfig(
+                name=COL_RAW_DETECTED,
+                operation=DetectionTransformOperation.COMBINE_GROUP_DETECTIONS,
+                group_raw_columns=group_columns,
             ),
         ],
     )

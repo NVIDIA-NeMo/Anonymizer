@@ -20,6 +20,7 @@ from anonymizer.config.anonymizer_config import (
     AnonymizerConfig,
     AnonymizerInput,
     Detect,
+    DetectionLabelGroup,
     DetectionScope,
     EvaluateConfig,
     Rewrite,
@@ -40,6 +41,7 @@ S = "zqxSENT"
 BASES: dict[type[BaseModel], dict[str, Any]] = {
     AnonymizerConfig: {"replace": {"kind": "redact"}},
     Detect: {},
+    DetectionLabelGroup: {"name": "person", "labels": ["first_name"]},
     _DetectFlags: {},
     DetectionScope: {"effective_labels": [], "allowed_labels": None, "excluded_labels": [], "gliner_threshold": 0.3},
     Rewrite: {},

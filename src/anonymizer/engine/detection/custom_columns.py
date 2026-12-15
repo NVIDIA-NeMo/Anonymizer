@@ -16,7 +16,7 @@ from typing import Any
 
 from data_designer.config import custom_column_generator
 
-from anonymizer.config.entity_labels import in_label_scope, label_keys
+from anonymizer.config.entity_labels import in_label_scope, label_keys, normalize_entity_label
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
@@ -41,7 +41,11 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.admission import apply_validation_admission
-from anonymizer.engine.detection.backend import _GlinerDetectionBackend, load_seed_detection_results
+from anonymizer.engine.detection.backend import (
+    _extract_raw_entities,
+    _GlinerDetectionBackend,
+    load_seed_detection_results,
+)
 from anonymizer.engine.detection.candidates import (
     coalesce_exact_candidates,
     materialize_admitted_candidates,
@@ -80,6 +84,36 @@ def prepare_detector_source(row: dict[str, Any]) -> dict[str, Any]:
     """
     row[COL_DETECTOR_SOURCE] = json.dumps({"text": row[COL_TEXT]}, ensure_ascii=False)
     return row
+
+
+def combine_group_detections(row: dict[str, Any], *, group_raw_columns: list[str]) -> dict[str, Any]:
+    """Split detection's fan-in: combine each label group's raw detector output into ``COL_RAW_DETECTED``.
+
+    The groups' entity lists are concatenated in group order. An entity that two groups both report at the same
+    offsets with the same label is kept once, with its highest score. Overlapping or same-span entities with
+    different labels are all kept: the validator and ``reconcile_candidates`` decide between them, as they do for
+    one detector call's overlapping alternatives. The required columns are the configured group columns, so this
+    is not a ``custom_column_generator``; ``DetectionTransformConfig`` declares them.
+    """
+    combined: dict[tuple[object, object, str], dict[str, object]] = {}
+    for column in group_raw_columns:
+        for entity in _extract_raw_entities(row.get(column, "")):
+            label = entity.get("label")
+            key = (
+                entity.get("start"),
+                entity.get("end"),
+                normalize_entity_label(label) if isinstance(label, str) else "",
+            )
+            kept = combined.get(key)
+            if kept is None or _raw_score(entity) > _raw_score(kept):
+                combined[key] = entity
+    row[COL_RAW_DETECTED] = json.dumps({"entities": list(combined.values())}, ensure_ascii=False)
+    return row
+
+
+def _raw_score(entity: dict[str, object]) -> float:
+    score = entity.get("score")
+    return float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else float("-inf")
 
 
 @custom_column_generator(

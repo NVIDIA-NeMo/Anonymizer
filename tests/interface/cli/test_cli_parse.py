@@ -251,3 +251,19 @@ def test_model_descriptions_do_not_mention_the_cli() -> None:
             description = info.description or ""
             assert "On the CLI" not in description and " --" not in description, (model.__name__, name)
             assert "command line" not in description, (model.__name__, name)
+
+
+def test_label_groups_flag_takes_default(csv_file: Path) -> None:
+    from anonymizer import DEFAULT_LABEL_GROUPS
+
+    code, config, _ = _validate(["redact", "--source", str(csv_file), "--label-groups", "default"])
+    assert code == 0 and config is not None
+    assert config.detect.label_groups == list(DEFAULT_LABEL_GROUPS)
+
+
+def test_label_groups_flag_takes_a_json_list(csv_file: Path) -> None:
+    code, config, _ = _validate(
+        ["redact", "--source", str(csv_file), "--label-groups", '[{"name": "person", "labels": ["first_name"]}]']
+    )
+    assert code == 0 and config is not None
+    assert [(g.name, g.labels) for g in config.detect.label_groups or []] == [("person", ["first_name"])]

@@ -892,6 +892,14 @@ These are additions and break nothing.
 
 ## Pending changes
 
+**Split detection (experimental, opt-in).** `Detect(label_groups=...)` runs the GLiNER detector once per label group,
+each call carrying only that group's labels, instead of once with every label; the groups' candidates are combined
+and validated once, then augmented and finalized as before. `label_groups="default"` uses the new
+`DEFAULT_LABEL_GROUPS`; a list of the new `DetectionLabelGroup` sets custom groups, and labels no group names go to a
+group named `other`. On the CLI, `--label-groups default` or a JSON list. Each group calls a copy of the
+`entity_detector` alias named `<alias>__<group>`. The default (`label_groups=None`) is unchanged: one detector call.
+- What to do: nothing. To try it, expect one detector call per group per record and more validator candidates.
+
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
 name. `dataframe` and `trace_dataframe` now keep the input's index labels and name,

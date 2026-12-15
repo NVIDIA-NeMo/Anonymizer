@@ -23,6 +23,8 @@ RECORD_ID_COLUMN = "_anonymizer_record_id"
 # Step 1: GLiNER detection
 COL_DETECTOR_SOURCE = "_detector_source"
 COL_RAW_DETECTED = "_raw_detected_entities"
+# Split detection: each label group's raw detector output, before the groups are combined into COL_RAW_DETECTED.
+COL_RAW_DETECTED_GROUP_PREFIX = "_raw_detected_entities__"
 
 # Step 2: parse_detected_entities
 COL_SEED_ENTITIES = "_seed_entities"

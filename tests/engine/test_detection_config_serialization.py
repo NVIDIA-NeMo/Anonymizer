@@ -100,6 +100,35 @@ def test_regex_validation_plugin_dependencies_do_not_require_downstream_results(
     assert COL_AUGMENTED_CANDIDATES not in config.required_columns
 
 
+def test_split_detection_builder_round_trips_through_native_data_designer_config(tmp_path: Path) -> None:
+    seed_path = tmp_path / "seed.parquet"
+    pd.DataFrame({COL_TEXT: ["Alice", "Bob"]}).to_parquet(seed_path, index=False)
+    parsed_models = parse_model_configs(None)
+    detector = parsed_models.selected_models.detection.entity_detector
+    workflow = EntityDetectionWorkflow(adapter=NddAdapter(data_designer=cast(DataDesigner, Mock())))
+
+    builder = workflow.build_detection_builder_for_seed(
+        seed_path=seed_path,
+        options=Detect(entity_labels=["first_name", "city"], label_groups="default").resolve(),
+        context=detection_context(parsed_models.model_configs, parsed_models.selected_models.detection),
+    )
+    payload = builder.get_builder_config().to_json()
+    assert payload is not None
+    restored = DataDesignerConfigBuilder.from_config(payload)
+
+    assert restored.get_builder_config().to_dict() == builder.get_builder_config().to_dict()
+    combine = next(column for column in restored.get_column_configs() if column.name == COL_RAW_DETECTED)
+    assert isinstance(combine, DetectionTransformConfig)
+    assert combine.operation == DetectionTransformOperation.COMBINE_GROUP_DETECTIONS
+    assert combine.required_columns == ["_raw_detected_entities__person", "_raw_detected_entities__geo_address"]
+    labels = {
+        config.alias: (config.inference_parameters.extra_body or {}).get("labels")
+        for config in restored.model_configs
+        if config.alias.startswith(f"{detector}__")
+    }
+    assert labels == {f"{detector}__person": ["first_name"], f"{detector}__geo_address": ["city"]}
+
+
 def test_detection_builder_round_trips_through_native_data_designer_config(tmp_path: Path) -> None:
     seed_path = tmp_path / "seed.parquet"
     pd.DataFrame({COL_TEXT: ["Alice", "Bob", "Carol"]}).to_parquet(seed_path, index=False)
@@ -156,7 +185,10 @@ def test_detection_builder_round_trips_through_native_data_designer_config(tmp_p
     assert all(column.column_type != "custom" for column in columns)
 
     transforms = [column for column in columns if isinstance(column, DetectionTransformConfig)]
-    assert {DetectionTransformOperation(column.operation) for column in transforms} == set(DetectionTransformOperation)
+    # Every operation except split detection's fan-in, which only label_groups adds.
+    assert {DetectionTransformOperation(column.operation) for column in transforms} == set(
+        DetectionTransformOperation
+    ) - {DetectionTransformOperation.COMBINE_GROUP_DETECTIONS}
     merge_transform = next(
         column
         for column in transforms

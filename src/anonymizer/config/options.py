@@ -35,6 +35,9 @@ class DetectionOptions:
     builtin_regexes: bool
     regex_rules: tuple[BuiltinRegex | RegexRule, ...]
     regex_limits: RegexLimits
+    label_groups: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+    """Split detection: ``(group name, labels)`` pairs, one detector call per group per record, covering every
+    effective label exactly once, in effective-label order. None runs one detector call with every label."""
 
     @property
     def strict_labels(self) -> bool:
