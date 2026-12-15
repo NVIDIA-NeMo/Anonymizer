@@ -114,8 +114,9 @@ contains two spans (`Paris/Rome` over spans on `Paris` and `Rome`). A case or ac
 fail the row. Built-in detection instead adds a span at each such occurrence (a missed repeat) before it returns, in
 Replace and Rewrite alike and whichever runner runs, by three rules. First, a span is added only at an exact occurrence
 of a value the detector reported, and it takes that value's label, the label of the first detected span of the same
-value; a word inside a reported value is not itself a reported value. Second, an occurrence nested inside a span, or
-containing one, leaves the outer span in place, as with any nested spans, and nothing is merged. Third, only an
+value; a word inside a reported value is not itself a reported value. Second, an occurrence nested inside a span adds
+nothing, and an occurrence that contains a span is added and the span inside it is dropped; either way the outer span
+is kept, as with any nested spans, and nothing is merged. Third, only an
 occurrence that partly overlaps a kept or an added span, each with characters outside the other, forms a union: the
 smallest span that covers both, widened until no span straddles it. The union takes the label of its longest part (an
 occurrence or a kept span; between parts of equal length, the label that sorts first), so the same parts give the same
