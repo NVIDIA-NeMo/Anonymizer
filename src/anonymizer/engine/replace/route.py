@@ -344,7 +344,7 @@ def run_replace_pipeline(
         output_row_count=len(output_df),
         failed_record_count=len(failures) - len(detection.frame.failed_records),
     )
-    outcomes = tuple(with_unlocated_advisory(result.outcome(d), detection.row(d)) for d in targets)
+    outcomes = tuple(with_unlocated_advisory(result.outcome(d), detection.rows[row_of[d]]) for d in targets)
     return ReplacementResult(
         dataframe=output_df,
         failed_records=failures,

@@ -36,6 +36,7 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_VALID,
     RECORD_ID_COLUMN,
 )
+from anonymizer.engine.detection.detect_step import NormalizedDetection
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
@@ -90,6 +91,33 @@ def test_local_replace_runner_uses_strategy_directly(
     )
     assert result.failed_records == []
     assert COL_REPLACED_TEXT in result.dataframe.columns
+    assert "[REDACTED_FIRST_NAME]" in result.dataframe[COL_REPLACED_TEXT].iloc[0]
+
+
+def test_replace_route_reads_each_row_without_searching_owners(
+    stub_dataframe_with_entities: pd.DataFrame,
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The route looks up each target's detection row by its index map; ``NormalizedDetection.row`` searches the
+    owner list, which is quadratic over a run."""
+
+    def searched(self: NormalizedDetection, owner: object) -> object:
+        raise AssertionError("replace route searched the owner list")
+
+    monkeypatch.setattr(NormalizedDetection, "row", searched)
+    dataframe = _ids(stub_dataframe_with_entities.drop(columns=[COL_FINAL_ENTITIES]))
+    detected = _ids(stub_dataframe_with_entities)
+    result = ReplacementWorkflow().run_with_detection(
+        dataframe,
+        detect=lambda _frame: DetectionFrame(dataframe=detected, failed_records=[]),
+        replace_method=Redact(),
+        model_configs=stub_model_configs,
+        selected_models=stub_replace_model_selection,
+    )
+    assert result.failed_records == []
+    assert result.outcomes is not None and len(result.outcomes) == len(dataframe)
     assert "[REDACTED_FIRST_NAME]" in result.dataframe[COL_REPLACED_TEXT].iloc[0]
 
 
