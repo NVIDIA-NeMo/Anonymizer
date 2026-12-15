@@ -10,8 +10,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 - Skill: `anonymizer`
 - Validation status: `passed`
-- Evaluation date: 2026-12-09
-- Evaluator version: `1.6.15`
+- Evaluation date: 2026-12-15
+- Evaluator version: `1.6.16`
 - Agents: Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 6 evaluation tasks (4 positive, 2 negative)
 - Dataset digest: `sha256:d87568fd5683786b5793541e3008db7b2925b9e0a908bb33b55a4bc9b6e126bd` (skill-evaluator-dataset-snapshot/1)
@@ -19,8 +19,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261209_235354_283_0fc6418c5332`
-- Source digest: `sha256:53d6b5ba39ca8cbde692718a066a6aef2c7448b1a967ae10fc955fb8091865e1` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261215_211844_308_84abc1c4806c`
+- Source digest: `sha256:b3b7101fc564b2c88d7d5b193d60aa06f5ef34ac2abb4be6b40b319ea4ba9f51` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -53,12 +53,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Codex (Baseline → Skill Uplift) |
 |---|---:|
-| Overall | 79.6% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 91.7% → 83.3% (-8.4 points) |
+| Overall | 80.6% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 91.7% → 91.7% (±0.0 points) |
 | Correctness | 76.7% → 86.7% (+10.0 points) |
-| Discoverability | 93.8% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 53.6% → 62.9% (+9.3 points) |
-| Efficiency | 71.2% — baseline ran, but no comparable score was available; uplift unavailable |
+| Discoverability | 92.5% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 53.6% → 61.7% (+8.1 points) |
+| Efficiency | 70.3% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -73,7 +73,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 88.0% → 88.2% (+0.2 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 86.9% → 88.1% (+1.2 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -81,14 +81,14 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| codex | All cases | 465,551 | 415,800 | +49,751 | +11.97% | skill 6/6; base 6/6 |
-| codex | anonymizer-negative-general-privacy-explainer | 13,713 | 13,601 | +112 | +0.82% | skill 1/1; base 1/1 |
-| codex | anonymizer-negative-repository-source-development | 242,479 | 262,483 | -20,004 | -7.62% | skill 1/1; base 1/1 |
-| codex | anonymizer-positive-failed-records-first | 55,958 | 39,789 | +16,169 | +40.64% | skill 1/1; base 1/1 |
-| codex | anonymizer-positive-hash-cross-record-consistency | 36,795 | 24,767 | +12,028 | +48.56% | skill 1/1; base 1/1 |
-| codex | anonymizer-positive-mode-choice | 51,889 | 22,379 | +29,510 | +131.86% | skill 1/1; base 1/1 |
-| codex | anonymizer-positive-self-hosted-gliner | 64,717 | 52,781 | +11,936 | +22.61% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 465,551 | 415,800 | +49,751 | +11.97% | skill 6/6; base 6/6 |
+| codex | All cases | 412,756 | 430,649 | -17,893 | -4.15% | skill 6/6; base 6/6 |
+| codex | anonymizer-negative-general-privacy-explainer | 13,596 | 13,598 | -2 | -0.01% | skill 1/1; base 1/1 |
+| codex | anonymizer-negative-repository-source-development | 150,602 | 244,320 | -93,718 | -38.36% | skill 1/1; base 1/1 |
+| codex | anonymizer-positive-failed-records-first | 55,636 | 42,327 | +13,309 | +31.44% | skill 1/1; base 1/1 |
+| codex | anonymizer-positive-hash-cross-record-consistency | 54,502 | 24,964 | +29,538 | +118.32% | skill 1/1; base 1/1 |
+| codex | anonymizer-positive-mode-choice | 56,301 | 30,774 | +25,527 | +82.95% | skill 1/1; base 1/1 |
+| codex | anonymizer-positive-self-hosted-gliner | 82,119 | 74,666 | +7,453 | +9.98% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 412,756 | 430,649 | -17,893 | -4.15% | skill 6/6; base 6/6 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -96,7 +96,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 17 finding(s) |
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 19 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
 | Tier 3 | Live agent evaluation | **PASS** | 1 agent(s); 6 task(s) |
 
@@ -106,11 +106,11 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <summary>Show detailed findings and successful checks</summary>
 
 - **MEDIUM** QUALITY/quality_correctness: SKILL_SPEC recommended field missing: 'metadata.tags' (`skills/anonymizer/SKILL.md`)
-- **MEDIUM** QUALITY/quality_efficiency: Large skill (6209 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/anonymizer/SKILL.md`)
+- **MEDIUM** QUALITY/quality_efficiency: Large skill (6240 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/anonymizer/SKILL.md`)
 - **MEDIUM** QUALITY/quality_efficiency: Deeply nested references in interactive.md (`skills/anonymizer/SKILL.md`)
 - **MEDIUM** SCHEMA/body_recommended_section: Missing recommended section: '## Instructions' (`skills/anonymizer/SKILL.md`)
 - **MEDIUM** SCHEMA/body_recommended_section: Missing recommended section: '## Examples' (`skills/anonymizer/SKILL.md`)
-- 12 additional finding(s) are available in the full evaluation artifacts.
+- 14 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
 
