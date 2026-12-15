@@ -79,6 +79,7 @@ def _generator(config: ResponseColumnConfig, responses: list[str]) -> tuple[Resp
     resource_provider = SimpleNamespace(
         model_registry=_Registry(facade),
         run_config=RunConfig(max_conversation_correction_steps=1, max_conversation_restarts=1),
+        template_coercion_warnings=set(),
     )
     return ResponseColumnGenerator(config, cast(ResourceProvider, resource_provider)), client
 
