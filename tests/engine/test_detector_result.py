@@ -519,6 +519,38 @@ def test_a_custom_detectors_straddling_repeat_still_fails_the_row() -> None:
     assert result.failed_records == [FailedRecord("r", "detect", "unspanned_value")]
 
 
+YORK = "field work was done in York, UK by a New York University affiliated researcher"
+
+
+def test_a_built_in_span_adds_no_repeat_span_for_a_word_inside_it() -> None:
+    """Only "New York University" is reported: "York" is not a reported value, so the standalone "York" gets no
+    span and keeps its text, and the organization's label does not spread to it."""
+    data = TextRecordsInput(records=[TextRecord(id="r", text=YORK)])
+    detector = _builtin_spans(("New York University", "organization", 0))
+    result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
+    assert result.failed_records == []
+    spans = result.dataframe["final_entities"].iloc[0]["entities"]
+    assert [(e["value"], e["label"], e["source"]) for e in spans] == [
+        ("New York University", "organization", "detector")
+    ]
+    assert "done in York, UK" in result.dataframe["text_replaced"].iloc[0]
+
+
+def test_a_reported_value_nested_in_a_kept_span_leaves_both_spans_as_reported() -> None:
+    """Both "York" (city) and "New York University" (organization) are reported: the "York" inside the organization
+    is nested, not straddling, so the outer span is kept, no union forms, and each span keeps its own label."""
+    data = TextRecordsInput(records=[TextRecord(id="r", text=YORK)])
+    detector = _builtin_spans(("York", "city", 0), ("New York University", "organization", 0))
+    result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
+    assert result.failed_records == []
+    spans = sorted(result.dataframe["final_entities"].iloc[0]["entities"], key=lambda e: e["start_position"])
+    assert [(e["value"], e["label"], e["source"]) for e in spans] == [
+        ("York", "city", "detector"),
+        ("New York University", "organization", "detector"),
+    ]
+    assert "York" not in result.dataframe["text_replaced"].iloc[0]
+
+
 F075 = (
     "The applicant applied under former Article 25 of the Convention for the Protection of Human Rights and "
     "Fundamental Freedoms. The Government relied on the Convention."

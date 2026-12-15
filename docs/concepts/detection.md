@@ -107,20 +107,27 @@ custom detector a row with a reported value that occurs, as spelled, in its text
 `detect` step with the reason `unspanned_value`. That includes a span's value repeated without a span, and a value that
 contains two spans (`Paris/Rome` over spans on `Paris` and `Rome`). A case or accent variant outside every span does not
 fail the row. Built-in detection instead adds a span at each such occurrence (a missed repeat) before it returns, in
-Replace and Rewrite alike and whichever runner runs, with the label of the first detected span of the same value, so
-`final_entities` can hold spans the model did not find (marked `"source": "repeat"`, with an `id` like any other
-span). A variant spelling gets no span and keeps its text: with `May` detected, "May said
-she may come back in May." keeps "may". The row is not failed and stays met, but the advisory `undetected_value_kept`
-fails for it, counted with case and accents folded, and `result.leftovers(row)` shows the count. An occurrence that
-straddles a kept or an added span is spanned as their union, the smallest span that covers both, widened until no
-span straddles it: in "New York University is in New York." with spans on "York University" and the second "New York",
-the first "New York" straddles "York University", and one span covers "New York University". The union takes the label
-of its longest part (an occurrence or a kept span; between parts of equal length, the label that sorts first), so the
-same parts give the same label wherever they repeat, and the parts' values stay in the row's by-value view. In Substitute
-the union is an ordinary detected value, and the map step generates its replacement. A custom detector gets no repeat
-spans, so its straddling repeat still fails the row with `unspanned_value`. The added span replaces the whole matched word, so text around a detected
-value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span like
-any other span, and a missed repeat that has no span, such as a variant spelling, stays in its replacement view.
+Replace and Rewrite alike and whichever runner runs, by three rules. First, a span is added only at an exact occurrence
+of a value the detector reported, and it takes that value's label, the label of the first detected span of the same
+value; a word inside a reported value is not itself a reported value. Second, an occurrence nested inside a span, or
+containing one, leaves the outer span in place, as with any nested spans, and nothing is merged. Third, only an
+occurrence that partly overlaps a kept or an added span, each with characters outside the other, forms a union: the
+smallest span that covers both, widened until no span straddles it. The union takes the label of its longest part (an
+occurrence or a kept span; between parts of equal length, the label that sorts first), so the same parts give the same
+label wherever they repeat, and the parts' values stay in the row's by-value view. In "field work was done in York, UK
+by a New York University affiliated researcher" nothing is added or merged: with only `New York University`
+(organization) reported, the standalone "York" is not a reported value and gets no span; with `York` (city) reported
+too, the "York" inside the organization is nested, so the standalone "York" stays a city and "New York University" an
+organization. In "New York University is in New York." with spans on "York University" and the second "New York", the
+first "New York" straddles "York University", and one span, labelled organization, covers "New York University".
+`final_entities` can therefore hold spans the model did not find (marked `"source": "repeat"`, with an `id` like any
+other span). In Substitute a union is an ordinary detected value, and the map step generates its replacement. A
+custom detector gets no repeat spans, so its straddling repeat still fails the row with `unspanned_value`. A variant
+spelling gets no span and keeps its text: with `May` detected, "May said she may come back in May." keeps "may". The
+row is not failed and stays met, but the advisory `undetected_value_kept` fails for it, counted with case and accents
+folded, and `result.leftovers(row)` shows the count. The added span replaces the whole matched word, so text around a
+detected value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span
+like any other span, and a missed repeat that has no span, such as a variant spelling, stays in its replacement view.
 
 Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing seam. A runner that overrides `run()`
 must keep `_anonymizer_record_id` on every row it returns. A row with no id, an id that is not an input id, or an id
