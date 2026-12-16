@@ -22,7 +22,7 @@ class ResponseColumnConfig(LLMStructuredColumnConfig):
     that does not parse.
     """
 
-    column_type: Literal["anonymizer-structured-response"] = "anonymizer-structured-response"  # ty: ignore[invalid-attribute-override]
+    column_type: Literal["anonymizer-structured-response"] = "anonymizer-structured-response"  # ty: ignore[incompatible-attribute-override]
     unavailable: dict[str, Any] | None = None
     ask_only_if: list[str] = Field(default_factory=list)
     unavailable_marker: str | None = None

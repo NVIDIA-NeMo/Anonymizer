@@ -50,7 +50,7 @@ try:
         ModelList,
     )
 except ImportError:  # Direct execution inside the isolated server environment.
-    from backend import (  # ty: ignore[unresolved-import] -- direct-script import path
+    from backend import (  # ty: ignore[import-not-found] -- direct-script import path
         MODEL_ID,
         MODEL_REVISION,
         GLiNER2Like,
@@ -59,7 +59,7 @@ except ImportError:  # Direct execution inside the isolated server environment.
         load_model,
         resolve_device,
     )
-    from contract import (  # ty: ignore[unresolved-import] -- direct-script import path
+    from contract import (  # ty: ignore[import-not-found] -- direct-script import path
         ATTENTION_ENV,
         DEVICE_ENV,
         DTYPE_ENV,
