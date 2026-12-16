@@ -184,6 +184,8 @@ def test_the_copy_takes_the_entry_label() -> None:
 # proposes the kept name and its upper-case copy; the validator keeps the name and drops the copy.
 _TEXT = "Dana Lee signed the lease. Witness: DANA LEE."
 _E2E_DETECTED = [("Dana", "first_name", 0), ("Lee", "last_name", 5), ("DANA", "first_name", 36)]
+# Upper-case values the scripted validator keeps; it drops every other upper-case value.
+_E2E_KEPT_UPPER: frozenset[str] = frozenset()
 
 
 def _e2e_reply(alias: str, request: ChatCompletionRequest) -> str:
@@ -201,7 +203,12 @@ def _e2e_reply(alias: str, request: ChatCompletionRequest) -> str:
         template = messages.rsplit("Template:", 1)[-1]
         entries = re.findall(r"'id': '([^']+)'.*?'value': '([^']*)'", template)
         decisions = [
-            {"id": i, "decision": "drop" if value.isupper() else "keep", "proposed_label": "", "reason": ""}
+            {
+                "id": i,
+                "decision": "drop" if value.isupper() and value not in _E2E_KEPT_UPPER else "keep",
+                "proposed_label": "",
+                "reason": "",
+            }
             for i, value in dict(entries).items()
         ]
         return json.dumps({"decisions": decisions})
@@ -213,6 +220,10 @@ def _e2e_reply(alias: str, request: ChatCompletionRequest) -> str:
         # The model's own answer for each copy; the copy shares its entry's key, so it gets the kept value's instead.
         {"original": "DANA", "label": "first_name", "synthetic": "ERIN"},
         {"original": "LEE", "label": "last_name", "synthetic": "HALL"},
+        {"original": "Anna Lee", "label": "first_name", "synthetic": "Rosa Diaz"},
+        {"original": "ANNA LEE", "label": "first_name", "synthetic": "ROSA DIAZ"},
+        {"original": "LEE HOSPITAL", "label": "organization", "synthetic": "OAK CLINIC"},
+        {"original": "ANNA LEE HOSPITAL", "label": "organization", "synthetic": "PINE CLINIC"},
     ]
     return json.dumps({"replacements": replacements})
 
@@ -342,3 +353,105 @@ def test_only_a_validator_drop_at_the_copy_counts(tmp_path: Path) -> None:
 
 def _cell(cell: object) -> object:
     return json.loads(cell) if isinstance(cell, str) else cell
+
+
+# A copy that ends inside a larger span: the dropped copy "ANNA LEE" of the kept "Anna Lee" is spanned first, then the
+# exact repeat of the kept "LEE HOSPITAL" straddles it, and their union "ANNA LEE HOSPITAL" takes the longer part's label.
+_UNION_TEXT = "Anna Lee works at LEE HOSPITAL. Visit ANNA LEE HOSPITAL."
+_UNION_DETECTED = [("Anna Lee", "first_name", 0), ("LEE HOSPITAL", "organization", 18), ("ANNA LEE", "first_name", 38)]
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize(
+    ("strategy", "replaced"),
+    [
+        pytest.param(Substitute(), "Rosa Diaz works at OAK CLINIC. Visit PINE CLINIC.", id="substitute"),
+        pytest.param(
+            Redact(),
+            "[REDACTED_FIRST_NAME] works at [REDACTED_ORGANIZATION]. Visit [REDACTED_ORGANIZATION].",
+            id="redact",
+        ),
+    ],
+)
+def test_a_copy_inside_a_union_is_recorded_with_the_union_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strategy: Substitute | Redact, replaced: str
+) -> None:
+    """The output keeps one span, the union, labelled organization, and replaces it whole; the trace records the copy
+    with the label of the outermost span that covers it, the one the output kept."""
+    module = __import__(__name__, fromlist=["_"])
+    monkeypatch.setattr(module, "_E2E_DETECTED", _UNION_DETECTED)
+    monkeypatch.setattr(module, "_E2E_KEPT_UPPER", frozenset({"LEE HOSPITAL"}))
+    source = tmp_path / "in.csv"
+    pd.DataFrame({"text": [_UNION_TEXT]}).to_csv(source, index=False)
+    result = Anonymizer(artifact_path=tmp_path / "artifacts").run(
+        config=AnonymizerConfig(replace=strategy), data=AnonymizerInput(source=str(source), text_column="text")
+    )
+
+    assert result.failed_records == []
+    assert result.dataframe["text_replaced"].iloc[0] == replaced
+    spans = {
+        (e["value"], e["label"], e["start_position"]) for e in result.dataframe["final_entities"].iloc[0]["entities"]
+    }
+    assert ("ANNA LEE HOSPITAL", "organization", 38) in spans
+    assert not any(value == "ANNA LEE" for value, _, _ in spans)
+    copies = result.trace_dataframe[COL_REPEAT_CASE_COPIES].iloc[0]["case_copies"]
+    assert [(c["value"], c["label"], c["start_position"], c["end_position"]) for c in copies] == [
+        ("ANNA LEE", "organization", 38, 46)
+    ]
+
+
+def _evidence(text: str, kept: list[tuple[str, str]], dropped: list[str]) -> list[tuple[object, ...]]:
+    """The (value, label, start) of each copy the trace records, for kept spans given as (value, label) at their first
+    occurrence and the upper-case values a detector proposed and the validator dropped at every occurrence."""
+    entities = []
+    for value, label in kept:
+        at = text.index(value)
+        entities.append(EntitySchema(value=value, label=label, start_position=at, end_position=at + len(value)))
+    copies_at = frozenset(
+        Span(m.start(), m.end()) for v in dropped for m in re.finditer(rf"(?<!\w){re.escape(v)}(?!\w)", text)
+    )
+    found = spread(text, EntitiesSchema(entities=entities), build_ledger(entities, []), copies_at=copies_at)
+    return [
+        (c["value"], c["label"], c["start_position"]) for c in _case_copy_evidence(text, found.case_copies, found.added)
+    ]
+
+
+# Probes of the class: a copy that ends inside a larger added span is recorded with the label of the outermost span that
+# covers it, the span the collapse keeps.
+_COVERED = [
+    pytest.param(
+        _UNION_TEXT,
+        [("Anna Lee", "first_name"), ("LEE HOSPITAL", "organization")],
+        ["ANNA LEE"],
+        [("ANNA LEE", "organization", 38)],
+        id="union-of-another-label",
+    ),
+    pytest.param(
+        "Dana Smith met. DANA SMITH and DANA.",
+        [("Dana Smith", "first_name"), ("Dana", "first_name")],
+        ["DANA", "DANA SMITH"],
+        [("DANA", "first_name", 16), ("DANA SMITH", "first_name", 16), ("DANA", "first_name", 31)],
+        id="nested-in-a-longer-copy-of-the-same-label",
+    ),
+    pytest.param(
+        "Anna and Lee at ANNA LEE HOSPITAL. Go to ANNA LEE HOSPITAL.",
+        [("Anna", "first_name"), ("Lee", "last_name"), ("ANNA LEE HOSPITAL", "organization")],
+        ["ANNA", "LEE"],
+        [("ANNA", "organization", 41), ("LEE", "organization", 46)],
+        id="two-copies-under-one-span",
+    ),
+    pytest.param(
+        "Anna Lee at LEE HOSPITAL; ST ANNA LEE HOSPITAL WING. ST ANNA LEE HOSPITAL WING",
+        [("Anna Lee", "first_name"), ("LEE HOSPITAL", "organization"), ("ST ANNA LEE HOSPITAL WING", "organization")],
+        ["ANNA LEE"],
+        [("ANNA LEE", "organization", 56)],
+        id="union-inside-a-larger-span",
+    ),
+]
+
+
+@pytest.mark.parametrize(("text", "kept", "dropped", "expected"), _COVERED)
+def test_a_covered_copy_is_recorded_with_the_outermost_label(
+    text: str, kept: list[tuple[str, str]], dropped: list[str], expected: list[tuple[object, ...]]
+) -> None:
+    assert _evidence(text, kept, dropped) == expected

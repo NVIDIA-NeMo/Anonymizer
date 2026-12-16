@@ -661,14 +661,13 @@ def _builtin_row(record_id: str, cells: pd.Series, text: str) -> tuple[DetectorR
 
 def _case_copy_evidence(text: str, copies: tuple[Span, ...], added: list[EntitySchema]) -> list[dict[str, object]]:
     """One entry per upper-case copy the repeat step spanned, each at an extent the validator dropped
-    (``_validator_drops``): its text and the label it was written with. A copy inside a union takes the label of the
-    span that covers it."""
+    (``_validator_drops``): its text and the label it was written with. A copy inside a larger added span takes the
+    label of the outermost span that covers it (the longest; between equal lengths, the earliest), the one the collapse
+    keeps, whichever was added first."""
     evidence: list[dict[str, object]] = []
     for copy in copies:
-        cover = next(
-            (a for a in added if a.start_position <= copy.start and copy.end <= a.end_position),
-            None,
-        )
+        covers = [a for a in added if a.start_position <= copy.start and copy.end <= a.end_position]
+        cover = min(covers, key=lambda a: (a.start_position - a.end_position, a.start_position), default=None)
         evidence.append(
             {
                 "value": text[copy.start : copy.end],
