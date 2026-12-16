@@ -38,6 +38,7 @@ The rules a use must meet, named once here and by these names below:
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -375,13 +376,15 @@ def plan_uses(
             else:
                 assignments[group] = (answers[alias], shown, "proposal")
     uses: dict[Mention, Use] = {}
-    taken: dict[str, list[tuple[Slot, Datum | None]]] = {}  # each substitute's slots, with their owners (``_owner``)
+    taken = _Taken()  # each substitute's slots, with their owners (``_owner``)
     for target in surviving:
         record = by_target.get(target, [])
         originals = {normalize(mention_text(m)) for m in record} | {
             normalize(v) for v in (listed or {}).get(target, ())
         }
-        trial = {value: list(slots) for value, slots in taken.items()}
+        added: list[
+            tuple[str, Slot, Datum | None]
+        ] = []  # this record's entries in ``taken``, withdrawn when the record is not rendered
         for m in record:
             binding = bindings[m]
             slot = slot_of(m, binding, key)
@@ -390,18 +393,20 @@ def plan_uses(
             assigned, shown, basis = assignments[(_owner(m, binding), slot)]
             use: Use = (slot, _render_value(assigned, mention_text(m), shown, view), basis)
             owner = _owner(m, binding)
-            reason = _refusal(binding, use, originals, view, trial, owner, call_identifiers)
+            reason = _refusal(binding, use, originals, view, taken, owner, call_identifiers)
             if reason and basis != "proposal" and slot in own[target]:
                 synthetic, own_shown = own[target][slot]
                 use = (slot, _render_value(synthetic, mention_text(m), own_shown, view), "fallback")
-                reason = _refusal(binding, use, originals, view, trial, owner, call_identifiers)
+                reason = _refusal(binding, use, originals, view, taken, owner, call_identifiers)
             if reason:
                 unresolved[m] = reason
                 continue
-            trial.setdefault(normalize(use[1]), []).append((slot, owner))
+            taken.add(normalize(use[1]), slot, owner)
+            added.append((normalize(use[1]), slot, owner))
             uses[m] = use
-        if not any(m in unresolved for m in record):
-            taken = trial
+        if any(m in unresolved for m in record):
+            for entry in reversed(added):
+                taken.withdraw(*entry)
     return uses, unresolved, later
 
 
@@ -485,11 +490,11 @@ def check(
     ]
     sound = not findings
     originals = {normalize(mention_text(m)) for m in ordered} | {normalize(v) for v in listed}
-    taken: dict[str, list[tuple[Slot, Datum | None]]] = {}
+    taken = _Taken()
     # Each slot's reference use, (value, mention text): the first proposal in ``earlier``, else the first use here.
     refs: dict[tuple[tuple[Datum | None, Slot], Basis], tuple[str, str]] = {}
     for m, (slot, value, basis) in (earlier or {}).items():
-        taken.setdefault(normalize(value), []).append((slot, _owner(m, bindings[m])))
+        taken.add(normalize(value), slot, _owner(m, bindings[m]))
         if basis == "proposal":
             refs.setdefault(((_owner(m, bindings[m]), slot), basis), (value, mention_text(m)))
     for m in ordered:
@@ -520,7 +525,7 @@ def check(
             findings.append(("fallback_unwarranted", m))
         if reason := _refusal(binding, use, originals, view, taken, owner, call_identifiers):
             findings.append((reason, m))
-        taken.setdefault(normalize(value), []).append((slot, owner))
+        taken.add(normalize(value), slot, owner)
     findings.extend(("extra_edit", None) for m in edits_by_mention.keys() - set(ordered))
     if not sound:
         return findings
@@ -575,7 +580,7 @@ def check_answers(
             slots.setdefault(uses[m][0], []).append(m)
     expected: dict[Mention, str] = {}
     refused: set[Slot] = set()
-    trial: dict[str, list[tuple[Slot, Datum | None]]] = {}
+    trial = _Taken()
     for m in ordered:
         if (use := uses.get(m)) is None or (answer := answers.get(use[0])) is None:
             continue
@@ -584,7 +589,7 @@ def check_answers(
         if _refusal(bindings[m], (slot, expected[m], "proposal"), originals, view, trial, owner, call_identifiers):
             refused.add(slot)
         else:
-            trial.setdefault(normalize(expected[m]), []).append((slot, owner))
+            trial.add(normalize(expected[m]), slot, owner)
     values = identifiers if isinstance(identifiers, FoldedValues) else FoldedValues(identifiers)
     if values and ordered:
         rendered = {m: uses[m][1] if uses[m][0] in refused else expected[m] for m in ordered if m in expected}
@@ -626,7 +631,7 @@ def _fallback_warranted(
     slot: Slot,
     originals: set[str],
     view: SessionView | None,
-    taken: Mapping[str, list[tuple[Slot, Datum | None]]],
+    taken: _Taken,
     owner: Datum | None,
     call_identifiers: FoldedValues | None = None,
 ) -> bool:
@@ -695,7 +700,7 @@ def _refusal(
     use: Use,
     originals: set[str],
     view: SessionView | None,
-    taken: Mapping[str, list[tuple[Slot, Datum | None]]],
+    taken: _Taken,
     owner: Datum | None,
     call_identifiers: FoldedValues | None = None,
 ) -> str:
@@ -711,9 +716,66 @@ def _refusal(
         return "foreign_identifier"
     if view is not None and view.assigned_to_other_value(value, slot):
         return "held_elsewhere"
-    if any(not _may_share(slot, other, owner, other_owner) for other, other_owner in taken.get(folded, ())):
+    if taken.blocks(folded, slot, owner):
         return "substitute_taken"
     return ""
+
+
+class _Taken:
+    """The substitutes earlier uses took, indexed for the distinct-substitute rule (``_may_share``): per folded value,
+    the count of uses per subject kind, per (kind, value), per (kind, value) of call-owned uses, and per (kind, owner,
+    value) of record-owned ones. ``blocks`` asks the rule against every earlier use in constant time."""
+
+    def __init__(self) -> None:
+        self._counts: dict[str, Counter[Hashable]] = {}
+
+    def _step(self, folded: str, slot: Slot, owner: Datum | None, by: int) -> None:
+        counts = self._counts.setdefault(folded, Counter())
+        kind, value = slot[0], slot[2]
+        keys: tuple[Hashable, ...] = (("kind", kind), ("value", kind, value))
+        keys += (("call", kind, value),) if owner is None else (("own", kind, owner, value),)
+        for k in keys:
+            counts[k] += by
+            if not counts[k]:
+                del counts[k]
+                self._distinct(counts, k[:-1], -1)
+            elif by > 0 and counts[k] == 1:
+                self._distinct(counts, k[:-1], 1)
+        if not counts:
+            del self._counts[folded]
+
+    @staticmethod
+    def _distinct(counts: Counter[Hashable], group: tuple[Hashable, ...], by: int) -> None:
+        counts[("n", *group)] += by
+        if not counts[("n", *group)]:
+            del counts[("n", *group)]
+
+    def add(self, folded: str, slot: Slot, owner: Datum | None) -> None:
+        self._step(folded, slot, owner, 1)
+
+    def withdraw(self, folded: str, slot: Slot, owner: Datum | None) -> None:
+        """Undo one ``add`` of the same use."""
+        self._step(folded, slot, owner, -1)
+
+    def blocks(self, folded: str, slot: Slot, owner: Datum | None) -> bool:
+        """Whether an earlier use of ``folded`` may not share it with ``slot`` (``_may_share`` false for any)."""
+        counts = self._counts.get(folded)
+        if not counts:
+            return False
+        kind, value = slot[0], slot[2]
+
+        def other(group: tuple[Hashable, ...], member: Hashable = value) -> bool:
+            """Whether ``group`` holds a member other than ``member``."""
+            n = counts.get(("n", *group), 0)
+            return n > 1 or (n == 1 and not counts.get((*group, member)))
+
+        if other(("kind",), kind):
+            return True
+        if owner is None:
+            return other(("value", kind))
+        if other(("call", kind)):
+            return True
+        return not RECORD_VALUES_MAY_SHARE and other(("own", kind, owner))
 
 
 def _may_share(a: Slot, b: Slot, owner_a: Datum | None, owner_b: Datum | None) -> bool:
