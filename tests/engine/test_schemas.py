@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from data_designer.engine.models.recipes.response_recipes import PydanticResponseRecipe
 from pydantic import ValidationError
 
 from anonymizer.engine.schemas import (
@@ -126,6 +127,42 @@ def test_raw_validation_decision_normalizes_explicit_null_proposed_label() -> No
         {"decisions": [{"id": "city_3_10", "decision": "keep", "proposed_label": None}]}
     )
     assert payload.decisions[0].proposed_label == ""
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(0.25, 0.25), (1, 1.0), ("0.5", 0.5), (0, 0.0)])
+def test_raw_validation_decision_reads_a_score(raw: object, expected: float) -> None:
+    payload = RawValidationDecisionsSchema.model_validate(
+        {"decisions": [{"id": "c1", "decision": "keep", "score": raw}]}
+    )
+    assert payload.decisions[0].score == expected
+
+
+@pytest.mark.parametrize("raw", [None, "high", float("nan"), float("inf"), -0.1, 1.5, True, [0.5], {"p": 0.5}])
+def test_raw_validation_decision_turns_an_unusable_score_into_none(raw: object) -> None:
+    payload = RawValidationDecisionsSchema.model_validate(
+        {"decisions": [{"id": "c1", "decision": "keep", "score": raw}]}
+    )
+    assert payload.decisions[0].score is None
+    assert payload.decisions[0].decision is not None
+
+
+# The response schema the validator prompt embeds, as on main before the score: the score must not reach the prompt.
+_VALIDATION_RESPONSE_SCHEMA = (
+    '{"$defs": {"RawValidationDecisionSchema": {"properties": {"id": {"default": "", "title": "Id", "type'
+    '": "string"}, "decision": {"anyOf": [{"$ref": "#/$defs/ValidationChoice"}, {"type": "null"}], "defau'
+    'lt": null}, "proposed_label": {"default": "", "title": "Proposed Label", "type": "string"}, "reason"'
+    ': {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Reason"}}, "title": "'
+    'RawValidationDecisionSchema", "type": "object"}, "ValidationChoice": {"enum": ["keep", "reclass", "d'
+    'rop"], "title": "ValidationChoice", "type": "string"}}, "properties": {"decisions": {"items": {"$ref'
+    '": "#/$defs/RawValidationDecisionSchema"}, "title": "Decisions", "type": "array"}}, "title": "RawVal'
+    'idationDecisionsSchema", "type": "object"}'
+)
+
+
+def test_the_validator_response_schema_is_unchanged_by_the_score() -> None:
+    recipe = PydanticResponseRecipe(data_type=RawValidationDecisionsSchema)
+    assert recipe.schema == _VALIDATION_RESPONSE_SCHEMA
+    assert _VALIDATION_RESPONSE_SCHEMA in recipe.apply_recipe_to_user_prompt("prompt")
 
 
 def test_raw_validation_decisions_payload_from_malformed_list_returns_empty() -> None:

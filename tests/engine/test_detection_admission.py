@@ -156,6 +156,78 @@ def test_validation_decisions_produce_one_terminal_admission_per_observation() -
     ]
 
 
+def test_the_validator_score_is_carried_into_each_admission_result() -> None:
+    text = "Alice 123 Seattle Carol May Bob"
+    observations = (
+        _observation("o1", "Alice", "first_name", 0, 5),
+        _observation("o2", "123", "account_number", 6, 9),
+        _observation("o3", "Seattle", "country", 10, 17),
+        _observation("o4", "Carol", "first_name", 18, 23),
+        _observation("o5", "May", "first_name", 24, 27),
+        _observation("o6", "Bob", "first_name", 28, 31),
+    )
+    inventory = _inventory(text, observations)
+    decisions = ValidationRequestDecisionSets(
+        responses=(
+            ValidationRequestDecisionSet(
+                request_id=inventory.request_id,
+                decisions=(
+                    RawValidationDecisionSchema(id="c1", decision=ValidationChoice.keep, score=0.9),
+                    RawValidationDecisionSchema(id="c2", decision=ValidationChoice.drop, score=0.1),
+                    RawValidationDecisionSchema(
+                        id="c3", decision=ValidationChoice.reclass, proposed_label="city", score=0.7
+                    ),
+                    RawValidationDecisionSchema(
+                        id="c4", decision=ValidationChoice.reclass, proposed_label=" ", score=0.4
+                    ),
+                    RawValidationDecisionSchema(id="c6", decision=ValidationChoice.keep, score="bad"),
+                ),
+            ),
+        )
+    )
+
+    results = apply_validation_admission(
+        effective_label_policy=EffectiveLabelPolicy(),
+        detection_result=_detection_result(text, observations),
+        inventories=(inventory,),
+        decision_sets=decisions,
+    )
+
+    assert [(item.reason, item.score) for item in results] == [
+        (AdmissionReason.validator_keep, 0.9),
+        (AdmissionReason.validator_drop, 0.1),
+        (AdmissionReason.validator_reclass, 0.7),
+        (AdmissionReason.unusable_reclass_fallback, 0.4),
+        (AdmissionReason.missing_decision_fallback, None),
+        (AdmissionReason.validator_keep, None),
+    ]
+
+
+def test_the_score_survives_the_label_eligibility_rebuild() -> None:
+    text = "Seattle"
+    observations = (_observation("o1", "Seattle", "country", 0, 7),)
+    inventory = _inventory(text, observations).model_copy(
+        update={"effective_label_policy": EffectiveLabelPolicy(excluded_labels=("country",))}
+    )
+    decisions = ValidationRequestDecisionSets(
+        responses=(
+            ValidationRequestDecisionSet(
+                request_id=inventory.request_id,
+                decisions=(RawValidationDecisionSchema(id="c1", decision=ValidationChoice.keep, score=0.8),),
+            ),
+        )
+    )
+
+    (result,) = apply_validation_admission(
+        effective_label_policy=inventory.effective_label_policy,
+        detection_result=_detection_result(text, observations),
+        inventories=(inventory,),
+        decision_sets=decisions,
+    )
+
+    assert (result.reason, result.score) == (AdmissionReason.ineligible_label, 0.8)
+
+
 def test_inventory_reference_to_another_detection_result_is_rejected() -> None:
     text = "Alice"
     observations = (_observation("o1", "Alice", "first_name", 0, 5),)
