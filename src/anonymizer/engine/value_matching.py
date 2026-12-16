@@ -33,6 +33,7 @@ from typing import NamedTuple, NewType, Protocol, assert_never, cast
 
 import regex
 
+from anonymizer.engine.aho_corasick import Automaton
 from anonymizer.engine.schemas import EntitySchema
 from anonymizer.engine.spans import Span, Spans
 
@@ -176,6 +177,23 @@ def occurrences(text: str, key: str) -> Iterator[int]:
     while start >= 0:
         yield start
         start = text.find(key, start + 1)
+
+
+def exact_spans(text: str, values: Iterable[str]) -> dict[MatchKey, Spans]:
+    """Each judged ``MatchMode.EXACT`` key of ``values`` and its matches in ``text``: the source spans of
+    ``matcher(MatchMode.EXACT).match(values, text, "")``, found in one automaton pass over ``text`` for all the keys
+    (``Automaton``) instead of one search per key. Keys the matcher does not judge are left out."""
+    pipeline = _PIPELINES[MatchMode.EXACT]
+    matchers = list(_matchers({pipeline.key(value) for value in values}, pipeline).items())
+    if not matchers:
+        return {}
+    view = _View.identity(text)
+    found: dict[MatchKey, list[Span]] = {key: [] for key, _ in matchers}
+    for start, index in Automaton(m.needle for _, m in matchers).starts(text):
+        key, key_matcher = matchers[index]
+        if (span := key_matcher.at(view, _ViewIndex(start))) is not None:
+            found[key].append(span)
+    return {key: Spans(spans) for key, spans in found.items()}
 
 
 @dataclass(frozen=True)
@@ -646,19 +664,24 @@ class _KeyMatcher:
         return views.cased if self.cased else views.folded
 
     def spans(self, view: _View) -> Iterator[Span]:
-        """Every match in ``view``, overlapping ones included, as a span of the original text: a candidate is a match
-        when it meets the boundary and starts and ends on cluster edges."""
-        whole_word = self.whole_word()
-        text = view.text
-        size = len(self.needle)
+        """Every match in ``view``, overlapping ones included, as a span of the original text (``at`` on each
+        candidate)."""
         for start in view.candidates(self.needle):
-            end = _ViewIndex(start + size)
-            if whole_word and not (
-                _word_edges(text, start, end) or (view.breaks and _word_edges_at_breaks(view, start, end))
-            ):
-                continue
-            if _cluster_edge(text, start) and _end_edge(view, end):
-                yield view.source_span(start, end)
+            if (span := self.at(view, start)) is not None:
+                yield span
+
+    def at(self, view: _View, start: _ViewIndex) -> Span | None:
+        """The match of the needle found at ``start`` in ``view``, as a span of the original text, or ``None``: a
+        candidate is a match when it meets the boundary and starts and ends on cluster edges."""
+        text = view.text
+        end = _ViewIndex(start + len(self.needle))
+        if self.whole_word() and not (
+            _word_edges(text, start, end) or (view.breaks and _word_edges_at_breaks(view, start, end))
+        ):
+            return None
+        if _cluster_edge(text, start) and _end_edge(view, end):
+            return view.source_span(start, end)
+        return None
 
     def whole_word(self) -> bool:
         """Whether a match needs word edges on both sides."""
