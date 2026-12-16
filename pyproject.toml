@@ -59,6 +59,7 @@ measurement = [
 docs = [
     "mike>=2.1.3,<3",
     "mkdocs-material",
+    "pymdown-extensions<11", # mkdocstrings Highlighter requires the pre-v11 constructor.
     "mkdocstrings[python]",
     "griffe-pydantic",
     "mkdocs-gen-files",
