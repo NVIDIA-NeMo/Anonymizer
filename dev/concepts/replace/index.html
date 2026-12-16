@@ -3752,7 +3752,7 @@ AnonymizerConfig(replace=Substitute(
 <tr>
 <td><code>consistency</code></td>
 <td><code>"record"</code></td>
-<td><code>"record"</code> gives each value (with its case and whitespace variants) one substitute within its record; two different values of a record can get the same substitute. <code>"session"</code> gives each value, by label and value, one substitute across the whole call, and two different values never share one. Each call starts a fresh Session; in Python, pass the same stable Session to <code>run</code> or <code>preview</code> to share it across calls. A substitute equal to a real value of the record is replaced by <code>[SUBSTITUTE_&lt;LABEL&gt;_&lt;n&gt;]</code>; in <code>"session"</code>, so is a substitute another value already uses. A mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; in <code>"record"</code> this happens only to case or whitespace variants.</td>
+<td><code>"record"</code> gives each value (with its case and whitespace variants) one substitute within its record; two different values of a record can get the same substitute. <code>"session"</code> gives each value, by label and value, one substitute across the whole call, and two different values never share one. Each call starts a fresh Session; in Python, pass the same stable Session to <code>run</code> or <code>preview</code> to share it across calls. A substitute equal to a real value of the record is replaced by <code>[SUBSTITUTE_&lt;LABEL&gt;_&lt;n&gt;]</code>, and so is one that holds, as a whole word, a value detected in another record of the call that is a name of two or more words (including a first and last name detected side by side), an email, phone number, ID, address or other direct identifier, a value under a name label or a label outside the built-in list that has a space-separated part of four or more characters holding a digit, or a value of two or more words under a label outside the built-in list whose name ends in <code>name</code>; a single-word first or last name from another record can still be used. In <code>"session"</code>, so is a substitute another value already uses. A substitute is checked on its own, so two substitutes side by side can spell another record's full name. A mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; in <code>"record"</code> this happens only to case or whitespace variants.</td>
 </tr>
 </tbody>
 </table>
@@ -3900,10 +3900,15 @@ session = Session.restore(SessionSnapshot.from_bytes(saved))</code></pre>
   Session. Each call logs its changes to the Session as counts at INFO, and the result carries them as
   <code>result.session_changes</code>: <code>added</code>, <code>reused</code>, <code>revised</code> and <code>ignored</code> assignments, new record-local <code>fallbacks</code>,
   and the placeholders the call created, by cause (<code>placeholders_protected</code>: the model proposed a value from the
-  record; <code>placeholders_taken</code>: another value, or another label of the same value, in the call holds it;
-  <code>placeholders_session</code>: only the Session rules it out). It is <code>None</code> without a stable Session.</li>
+  record, or a substitute holding another record's full name or identifier; <code>placeholders_taken</code>: another value, or
+  another label of the same value, in the call holds it; <code>placeholders_session</code>: only the Session rules it out). It is
+  <code>None</code> without a stable Session.</li>
 <li>Two different values never share a substitute across those calls, and a new substitute never equals a value an
-  earlier call replaced.</li>
+  earlier call replaced. Known limit: a name an earlier call detected as a separate first and last name is not matched
+  as a full name, so a later call can still use that full name as a substitute.</li>
+<li>A substitute the Session holds is kept, but a call whose records hold the value it matches gives that mention another
+  substitute or a placeholder. Known limit: a later call that does not hold that value still uses the held substitute,
+  even after an earlier call found it as a real value.</li>
 <li>A value the Session already holds needs no new mapping from the model: a returned record that omits it takes the
   held substitute, is not retried for it and does not fail for it. A record the model does not return at all still
   fails, held values or not, and a record can still fail for a value the Session does not hold.
