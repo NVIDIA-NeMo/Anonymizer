@@ -23,6 +23,7 @@ import pandas as pd
 
 from anonymizer.engine.cells import to_python
 from anonymizer.engine.constants import (
+    COL_DETECTED_CLAIMS,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
@@ -278,6 +279,9 @@ def detect_step(
         frame = result.dataframe
         if rebuilt or COL_ENTITIES_BY_VALUE not in frame.columns:
             frame = _with_entities(frame, rebuilt, extras=extras)
+        # Written for every returned row, rebuilt or not: the claims the collapse and the view drop still restrict
+        # Substitute's identifiers.
+        frame = frame.assign(**{COL_DETECTED_CLAIMS: _claims(result.dataframe)})
         # Every returned row carries the input record id at its resolved position: later stages name it by that id.
         if RECORD_ID_COLUMN not in frame.columns:
             frame = frame.assign(**{RECORD_ID_COLUMN: pd.Series(record_ids, index=frame.index, dtype=object)})
@@ -486,6 +490,32 @@ def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[s
         elif leftover is None and plain_outside(value, text, detected):
             outside.add(value)
     return outside
+
+
+def _claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
+    """Each row's claims as the detector returned them, before any span is dropped (``COL_DETECTED_CLAIMS``): its
+    spans' value, label and offsets, and its by-value pairs. A malformed entities cell has no spans."""
+    n = len(frame)
+    cells = zip(frame.get(COL_FINAL_ENTITIES, repeat({}, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
+    return [
+        {
+            "entities": [
+                {"value": e.value, "label": e.label, "start_position": e.start_position, "end_position": e.end_position}
+                for e in _parsed_entities(raw)
+            ],
+            "entities_by_value": [{"value": value, "labels": labels} for value, labels in _listed_pairs(listed)],
+        }
+        for raw, listed in cells
+    ]
+
+
+def _parsed_entities(raw: object) -> list[Any]:
+    if _absent(raw):
+        return []
+    try:
+        return list(EntitiesSchema.from_raw(raw).entities)
+    except ValueError:
+        return []
 
 
 def _listed_pairs(listed: object) -> list[tuple[str, list[str]]]:

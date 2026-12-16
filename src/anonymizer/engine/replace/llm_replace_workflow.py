@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from anonymizer.config.models import ReplaceModelSelection
 from anonymizer.engine.cells import normalize_payload
 from anonymizer.engine.constants import (
+    COL_DETECTED_CLAIMS,
     COL_ENTITIES_BY_VALUE,
     COL_ENTITIES_FOR_REPLACE,
     COL_ENTITIES_FOR_REPLACE_JSON,
@@ -487,19 +488,26 @@ def _identifying(value: str, label: str) -> bool:
 
 def _call_identifiers(frame: pd.DataFrame, entities: Sequence[EntitiesByValueSchema]) -> tuple[str, ...]:
     """The values no substitute of the call may hold (``FoldedValues``), in first-seen order: every record's detected
-    values that are ``_identifying`` (``entities``, one per row of ``frame``), and each composed full name, the source
+    values that are ``_identifying`` (``entities``, one per row of ``frame``, and the claims in ``COL_DETECTED_CLAIMS``,
+    so a value the detector reported only inside a longer kept span counts too), and each composed full name, the source
     text of a ``first_name`` mention followed by a ``last_name`` mention with only whitespace between
-    (``COL_FINAL_ENTITIES`` offsets in ``COL_TEXT``). Plain values, so the same set can go to
+    (``COL_FINAL_ENTITIES`` and the claimed spans' offsets in ``COL_TEXT``). Plain values, so the same set can go to
     ``count_values(..., values=...)``."""
     values: dict[str, None] = {}
-    for parsed in entities:
-        for entity in parsed.entities_by_value:
-            if entity.value and any(_identifying(entity.value, label) for label in entity.labels):
-                values.setdefault(entity.value)
-    if COL_TEXT in frame.columns and COL_FINAL_ENTITIES in frame.columns:
-        for text, raw in zip(frame[COL_TEXT], frame[COL_FINAL_ENTITIES]):
-            for name in _composed_names(str(text), raw):
-                values.setdefault(name)
+    claims = list(frame[COL_DETECTED_CLAIMS]) if COL_DETECTED_CLAIMS in frame.columns else []
+    pairs = [(e.value, e.labels) for parsed in entities for e in parsed.entities_by_value]
+    for cell in claims:
+        pairs.extend((e.value, e.labels) for e in EntitiesByValueSchema.from_raw(cell).entities_by_value)
+        pairs.extend((e.value, [e.label]) for e in EntitiesSchema.from_raw(cell).entities)
+    for value, labels in pairs:
+        if value and any(_identifying(value, label) for label in labels):
+            values.setdefault(value)
+    if COL_TEXT in frame.columns:
+        cells = [frame[c] for c in (COL_FINAL_ENTITIES, COL_DETECTED_CLAIMS) if c in frame.columns]
+        for text, *raws in zip(frame[COL_TEXT], *cells):
+            for raw in raws:
+                for name in _composed_names(str(text), raw):
+                    values.setdefault(name)
     return tuple(values)
 
 

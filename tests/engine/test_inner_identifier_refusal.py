@@ -16,10 +16,24 @@ import pytest
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, TextRecord, TextRecordsInput
 from anonymizer.config.replace_strategies import Substitute
-from anonymizer.engine.constants import COL_ENTITIES_FOR_REPLACE, COL_REPLACEMENT_MAP, COL_TEXT, RECORD_ID_COLUMN
-from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
+from anonymizer.engine.constants import (
+    COL_DETECTED_CLAIMS,
+    COL_ENTITIES_BY_VALUE,
+    COL_ENTITIES_FOR_REPLACE,
+    COL_FINAL_ENTITIES,
+    COL_REPLACEMENT_MAP,
+    COL_TEXT,
+    RECORD_ID_COLUMN,
+)
+from anonymizer.engine.detection.detect_step import DetectState, detect_step
+from anonymizer.engine.detection.result import DetectedSpan, DetectionFrame, DetectorResult, DetectorRow
+from anonymizer.engine.graph_core.authoring import GraphScope, ProtectionGraph, Workflow
+from anonymizer.engine.graph_core.execution import prepare, protect
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd.backend import BackendRun
+from anonymizer.engine.protection_policy import RepeatHandling
+from anonymizer.engine.replace.llm_replace_workflow import _call_identifiers
+from anonymizer.engine.schemas import EntitiesByValueSchema
 from anonymizer.graph import SessionSnapshot
 from anonymizer.interface.anonymizer import Anonymizer
 
@@ -199,3 +213,27 @@ def test_a_record_own_substitute_holding_its_own_inner_value_is_refused() -> Non
     assert "ZX9917" not in out["A"][0]
     assert out["A"][1]
     assert backend.offered == [[["Apt ZX9917"]]]
+
+
+def test_a_span_claim_alone_makes_its_value_a_call_identifier() -> None:
+    """A detector that returns spans and no by-value column: the nested account number is only in the claims' spans,
+    not in the rebuilt view nor the claims' by-value pairs, and still counts as an identifier of the call."""
+    frame = pd.DataFrame({COL_TEXT: [A_TEXT], RECORD_ID_COLUMN: ["r0"]})
+    spans = [
+        {"value": "Apt ZX9917", "label": "street_address", "start_position": 0, "end_position": 10},
+        {"value": "ZX9917", "label": "account_number", "start_position": 4, "end_position": 10},
+    ]
+
+    def detect(df: pd.DataFrame) -> DetectionFrame:
+        return DetectionFrame(df.assign(**{COL_FINAL_ENTITIES: [{"entities": spans}]}), [], (0,))
+
+    scope = GraphScope()
+    targets = tuple(scope.datum(t) for t in frame[COL_TEXT])
+    state = DetectState()
+    step = detect_step(frame, detect, state, repeats=RepeatHandling.FAIL)
+    protect(prepare(ProtectionGraph(scope, targets), Workflow("w", (step,))))
+    detected = state.detection.frame.dataframe
+    view = EntitiesByValueSchema.from_raw(detected[COL_ENTITIES_BY_VALUE][0])
+    assert [e.value for e in view.entities_by_value] == ["Apt ZX9917"]
+    assert detected[COL_DETECTED_CLAIMS][0]["entities_by_value"] == []
+    assert "ZX9917" in _call_identifiers(detected, [view])

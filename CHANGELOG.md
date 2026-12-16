@@ -472,6 +472,18 @@ and last name is not matched as a full name, so a later call can still use that 
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
 - Changed in: #503.
 
+**Substitute also refuses an identifier reported only inside a longer span.** When a detector reports an identifier or
+a name only inside a longer kept span (an account number listed by value with an address, or as its own span nested in
+the address), or as a second label of the same span, the value now counts as detected for the refusal above. Before,
+the detect step dropped it from what the refusal reads, so another record's substitute equal to it was released with
+every check passing. One more effect: a record's own substitute that holds its own inner value (an address replaced by
+text that keeps its account number) is refused. The restriction holds for the call that sees that record and nothing
+is added to the Session, so a substitute an earlier call stored is still reused after a restore. The trace carries the
+detector's spans and by-value pairs before the collapse in a new private column, `_detected_claims`. Known limits: the
+built-in detector drops a nested span while it reconciles candidates, before it reports, so that case is not covered;
+and a replace runner that overrides `ReplacementWorkflow.run()` skips the detect step, so the fix does not apply there.
+- What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
+
 ### Rewrite
 
 **The review flag follows the final checks.** `needs_human_review` is set when a required check on the final text

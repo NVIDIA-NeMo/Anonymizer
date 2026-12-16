@@ -44,7 +44,7 @@ from anonymizer.config.anonymizer_config import (
 )
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.replace_strategies import Redact, Substitute
-from anonymizer.engine.constants import COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.constants import COL_DETECTED_CLAIMS, COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_loader import parse_model_configs, parse_model_providers
@@ -197,6 +197,8 @@ def test_route_logs_carry_no_sentinel(
         anonymizer.evaluate(result, config=case.evaluate)
 
     assert result.failed_records, "the case should exercise a failed record"
+    # The detected claims column holds entity values in the trace; none of them reaches a log line.
+    assert _leaks(str(list(result.trace_dataframe[COL_DETECTED_CLAIMS])), (VALUE,))
     assert any(r.levelno == logging.DEBUG for r in captured.records)
     _assert_logs_clean(captured)
     _assert_warnings_clean(caught)
