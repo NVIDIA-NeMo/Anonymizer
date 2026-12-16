@@ -197,6 +197,16 @@ augmenter stops restarting and fails the record with the max_tokens reason, inst
   limit was degenerate output, such as repeated closing brackets or whitespace.
 - Changed in: #466.
 
+**A built-in repeat that straddles a kept span is protected as their union.** The built-in detector spans each missed
+repeat of a value it reported. An occurrence that straddled a kept span (as "the Convention" straddles "Convention for
+the Protection of Human Rights" in "of the Convention for the Protection of Human Rights") was released unreplaced in
+v0.6.0. Now one span covers the occurrence and every span it straddles, labelled with the label of its longest part,
+so the same parts give the same label wherever they repeat, and the occurrence is replaced. In Substitute the union is an
+ordinary detected value with its own replacement; in Rewrite the rewriter receives it as a span, and the parts' values
+stay in the replacement view.
+- What to do: nothing. A custom detector's straddling repeat still fails the record with `unspanned_value`.
+- Changed in: #493.
+
 **Detector spans are checked against the text.** A custom detector's spans must be half-open, inside the text,
 non-empty, labelled, and equal to the text they cover. v0.6.0 Replace skipped a span that broke these rules, or that
 overlapped an earlier span, and left any of its text that no earlier span covered in the output. Now:
@@ -311,11 +321,11 @@ detector.
   the detected spans, counted with case and accents folded; `result.leftovers(row)` shows the count. The exact match
   keeps whitespace and compatibility forms as spelled, with no Unicode normalization: "Mary Jane" gets no span on "Mary
   Jane" split across two lines, "Alice" none on fullwidth "Ａlice", and "Le" none on a decomposed "Lê". A repeat that
-  crosses a kept span's edge gets no span, and its row fails at `detect` with `unspanned_value`; such a row was released
-  before. `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span like any other span,
-  and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row with one repeat,
-  `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph Rewrite
-  `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
+  crosses a kept span's edge is protected as their union (see "A built-in repeat that straddles a kept span is
+  protected as their union"). `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span
+  like any other span, and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row
+  with one repeat, `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph
+  Rewrite `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
   Known limit: an occurrence spelled exactly like the detected value is still replaced when it is a different word or
   entity, such as the month in "May said she may come back in May." or the country in
   "Jordan flew to Jordan." with the name detected, because each repeat is not yet judged in its context.
@@ -397,7 +407,7 @@ a span or in `extra_values`, occurs in the text outside every kept span. That in
 without a span, and a value that crosses two spans. Replace changes spans only, so v0.6.0 returned such a value
 unreplaced. An occurrence is a whole word spelled exactly as reported: a case or accent variant ("may" for a reported
 `May`, "hạn" for `Hàn`) does not fail the row. Built-in detection protects such a repeat instead: Replace adds a span
-there (see "Detection contract"), and a repeat that crosses a kept span's edge fails the row with `unspanned_value`.
+there (see "Detection contract"), and a repeat that crosses a kept span's edge is protected as their union.
 - What to do: report a span for each occurrence, or read `failed_records`.
 - Changed in: #432, #451.
 
@@ -446,6 +456,21 @@ written with a soft hyphen after "Ana" no longer holds "Ana" in folded matching)
 missed-repeat spans) is unchanged.
 - What to do: nothing.
 - Changed in: #457.
+
+**Substitute refuses a substitute that holds another record's full name or identifier.** A substitute that contains, as a whole
+word and ignoring case and accents, a value detected in another record of the same call is replaced by
+`[SUBSTITUTE_<LABEL>_<n>]` when that value is a name of two or more words (including a first and last name detected side
+by side), an email address, phone number, ID, address or other direct identifier, a value under a name label or a label
+outside the built-in list that has a space-separated part of four or more characters holding a digit (`W3916020`,
+`jdoe42`), or a value of two or more words under a label outside the built-in list whose name ends in `name`
+(`pet_name`, not `diagnosis`). A single-word first or last name from another record can still be used. v0.6.0
+released such a substitute with every check passing. A substitute the Session holds is kept, except in a call whose
+records hold the value it matches. Known limits: a substitute is checked on its own, so two substitutes side by side
+can spell another record's full name; a later call without that value still uses a held substitute, even after an
+earlier call found it as a real value; and under a stable Session, a name an earlier call detected as a separate first
+and last name is not matched as a full name, so a later call can still use that full name as a substitute.
+- What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
+- Changed in: #503.
 
 ### Rewrite
 
