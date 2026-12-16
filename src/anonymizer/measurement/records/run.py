@@ -13,6 +13,8 @@ from anonymizer.measurement.constants import MEASUREMENT_SCHEMA_VERSION
 
 
 def _detect_config_metadata(detect: Any | None) -> dict[str, Any]:
+    from anonymizer.config.anonymizer_config import resolve_augmenter_values
+
     entity_labels = getattr(detect, "entity_labels", None)
     if entity_labels is None:
         from anonymizer.engine.constants import DEFAULT_ENTITY_LABELS
@@ -35,7 +37,7 @@ def _detect_config_metadata(detect: Any | None) -> dict[str, Any]:
         "effective_entity_label_count": len(active_entity_labels),
         "validation_max_entities_per_call": getattr(detect, "validation_max_entities_per_call", None),
         "validation_excerpt_window_chars": getattr(detect, "validation_excerpt_window_chars", None),
-        "augmenter_values": str(getattr(detect, "augmenter_values", "")) or None,
+        "augmenter_values": None if detect is None else str(resolve_augmenter_values(detect)),
     }
 
 

@@ -601,6 +601,24 @@ def test_detect_config_metadata_exclusions_none_when_not_set() -> None:
     assert metadata["excluded_entity_labels"] is None
 
 
+@pytest.mark.parametrize(
+    ("detect", "recorded"),
+    [
+        (Detect(), "protect"),
+        (Detect(augmenter_values="protect"), "protect"),
+        (Detect(augmenter_values="validate"), "validate"),
+        (None, None),
+    ],
+    ids=["unset", "protect", "validate", "no-detect"],
+)
+def test_detect_config_metadata_records_the_resolved_augmenter_values(
+    detect: Detect | None, recorded: str | None
+) -> None:
+    from anonymizer.measurement.records.run import _detect_config_metadata
+
+    assert _detect_config_metadata(detect)["augmenter_values"] == recorded
+
+
 def test_detect_config_metadata_omits_entity_label_example_values() -> None:
     from anonymizer.measurement.records.run import _detect_config_metadata
 

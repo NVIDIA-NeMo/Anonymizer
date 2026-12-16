@@ -84,9 +84,10 @@ def test_all_is_exactly_the_public_names() -> None:
         getattr(anonymizer, name)
 
 
-def test_augmenter_values_is_a_public_reexport_with_protect_by_default() -> None:
+def test_augmenter_values_is_a_public_reexport_unset_by_default() -> None:
     from anonymizer import AugmenterValues, Detect
 
     assert "AugmenterValues" in anonymizer.__all__
     assert [member.value for member in AugmenterValues] == ["protect", "validate"]
-    assert Detect().augmenter_values is AugmenterValues.PROTECT
+    assert Detect().augmenter_values is None
+    assert Detect().resolve().augmenter_values is AugmenterValues.PROTECT

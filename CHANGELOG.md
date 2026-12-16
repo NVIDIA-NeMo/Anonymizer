@@ -887,7 +887,7 @@ These are additions and break nothing.
   separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and
   is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
   keyword, so the field's position (third, after `value`) breaks no caller (#478).
-- `AugmenterValues` (`protect`, `validate`) and `Detect.augmenter_values` (#486).
+- `AugmenterValues` (`protect`, `validate`) and `Detect.augmenter_values`, unset by default (#486).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
@@ -930,13 +930,13 @@ regex-only, (with `entity_labels` set) unlisted, or not configured and not made 
 dropped instead of failing the response. An item with an empty, whitespace-only or missing label makes the whole
 response malformed: it is retried under the run's restart and correction limits (restarts stop early after two
 conversations in a row are cut off at `max_tokens`), and then the record fails at entity detection.
-- What to do: nothing. Under the default `Detect.augmenter_values="protect"` (below), names the validator would drop
+- What to do: nothing. With `Detect.augmenter_values` unset (below), which means `protect`, names the validator would drop
   stay protected, and an ordinary word the augmenter proposes is redacted wherever it occurs; set `"validate"` to let
   the validator decide every augmenter value.
 - Changed in: #486.
 
-**`Detect.augmenter_values` chooses what a validator drop does to an augmenter value.** `"protect"` (the default)
-keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
+**`Detect.augmenter_values` chooses what a validator drop does to an augmenter value.** `augmenter_values` is unset by
+default; with the LLM validator it means `protect`. `"protect"` keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
 validator drops it, provided the context of one of its items is exactly the text right before and after one of its
 occurrences (both contexts empty verify only a value that is the whole text); a relabel still applies, and a relabel
 to an out-of-scope label keeps the augmenter's label. `"validate"` lets the validator decide every augmenter value.
@@ -945,7 +945,7 @@ context matches none of their occurrences (a lowercase "will" written with the c
 the augmenter made up, are validated under both; a context that does not match is not asked for again. The
 setting is reported in `result.detection_scope` and is `--augmenter-values` on the CLI. Any other value is rejected
 when `Detect` is built.
-- What to do: nothing to keep the default; pass `Detect(augmenter_values="validate")` for fewer redacted common words.
+- What to do: nothing to keep `protect`; pass `Detect(augmenter_values="validate")` for fewer redacted common words.
 - Changed in: #486.
 
 **An augmenter value that cannot be found in the text is reported, not dropped silently.** A row from the built-in

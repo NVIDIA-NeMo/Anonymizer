@@ -187,6 +187,14 @@ def _decode_json(text: str, field: str) -> Any:
         raise ValueError(f"{field} given as text must be JSON: {exc}") from exc
 
 
+def resolve_augmenter_values(detect: Detect) -> AugmenterValues:
+    """The `AugmenterValues` a run uses: the configured value, or the default for the validator in use.
+
+    The LLM validator is the only validator kind, so an unset `Detect.augmenter_values` resolves to `protect`.
+    """
+    return AugmenterValues.PROTECT if detect.augmenter_values is None else detect.augmenter_values
+
+
 class Detect(FrozenConfig):
     """Configuration for the entity detection stage."""
 
@@ -243,10 +251,11 @@ class Detect(FrozenConfig):
         default=True,
         description="Run built-in regex recognizers for labels in the effective detection scope.",
     )
-    augmenter_values: AugmenterValues = Field(
-        default=AugmenterValues.PROTECT,
+    augmenter_values: AugmenterValues | None = Field(
+        default=None,
         description=(
-            "What a validator drop does to a value the augmenter proposed. 'protect' keeps a value found exactly as "
+            "What a validator drop does to a value the augmenter proposed. Unset (the default) means 'protect' "
+            "with the LLM validator. 'protect' keeps a value found exactly as "
             "written, whose context in the reply matches one of its occurrences, with a configured label, under the "
             "augmenter's label; 'validate' lets the validator decide every augmenter value, trading coverage for "
             "precision: a correct value the validator drops is released with no advisory. Under both, values found "
@@ -296,7 +305,7 @@ class Detect(FrozenConfig):
             validation_max_entities_per_call=detect.validation_max_entities_per_call,
             validation_excerpt_window_chars=detect.validation_excerpt_window_chars,
             builtin_regexes=detect.builtin_regexes,
-            augmenter_values=detect.augmenter_values,
+            augmenter_values=resolve_augmenter_values(detect),
             regex_rules=tuple(detect.regex_rules),
             regex_limits=detect.regex_limits,
         )
