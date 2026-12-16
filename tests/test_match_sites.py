@@ -16,7 +16,12 @@ It finds:
 - a ``re`` or ``regex`` function (``compile``, ``search``, ``sub``, ...) called with a literal pattern, a string, an
   f-string's literal parts or a ``+`` of strings, that holds ``\\w``, ``\\W`` or ``\\b`` (rule ``WORD_REGEX``), and
   otherwise one whose pattern is ``re.escape(...)`` or a ``+`` or f-string holding one: a plain, case-sensitive
-  substring search (rule ``PLAIN``);
+  substring search (rule ``PLAIN``). A flag is part of the rule: a ``flags`` argument by keyword or by position,
+  whatever its value (``re.I``, ``FLAGS``, ``0``) except ``re.UNICODE``, the default, or an inline flag group
+  (``(?i)``) in the pattern's literal parts makes the rule ``PLAIN+flags(...)`` or ``WORD_REGEX+flags(...)``, which
+  no row lists, so adding a flag to a site fails the listing test. A name or other non-literal part beside the
+  escape (``PREFIX + re.escape(v)``) could hold a flag the scan cannot read: it makes the rule ``PLAIN+unread(...)``.
+  A ``*args`` or ``**kwargs`` splat could pass flags too: it is recorded as a flag (``PLAIN+flags(**opts)``);
 - a method called by attribute whatever its receiver: ``.casefold``, ``.container_of``, ``.uncovered``, ``.overlaps``.
 
 The mode-taking primitives take their rule from the ``mode`` argument: ``MatchMode.X`` is rule ``X``, anything else
@@ -24,6 +29,8 @@ The mode-taking primitives take their rule from the ``mode`` argument: ``MatchMo
 
 What the scan cannot see:
 
+- a flag a ``WORD_REGEX`` pattern takes from a name (``re.escape(v) + INLINE + r"\\b"``: ``unread`` applies to
+  ``PLAIN`` only), and an escape inside a conditional expression (``re.escape(v) if a else re.escape(w)``);
 - a primitive passed or stored as a value and called later (``key=value_key``, ``map(value_key, values)``,
   ``fold = value_key`` then ``fold(x)``), or reached through ``getattr``, ``functools.partial``, ``importlib`` or a
   star import (``import anonymizer.folds as f`` then ``f.value_key(x)`` is seen);
@@ -52,6 +59,7 @@ What the scan cannot see:
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
@@ -109,6 +117,12 @@ METHODS: dict[str, Rule] = {
 REGEX_MODULES = frozenset({"re", "regex"})
 REGEX_FUNCTIONS = frozenset({"compile", "search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split"})
 WORD_CLASSES = ("\\w", "\\W", "\\b")
+# An inline flag group, ``(?i)`` or ``(?i:...)``, not a lookaround, named group or comment.
+INLINE_FLAGS = re.compile(r"\(\?[-a-zA-Z0-9]+[:)]")
+# The position of ``flags`` in each regex function's signature (the same in ``re`` and ``regex``).
+FLAGS_POSITION = {"compile": 1, "split": 3, "sub": 4, "subn": 4} | dict.fromkeys(
+    ("search", "match", "fullmatch", "findall", "finditer"), 2
+)
 
 # Public names of the defining modules that are not primitives (test 4).
 NOT_PRIMITIVES = frozenset(
@@ -249,13 +263,52 @@ def _site(module: _Module, call: ast.Call, qualname: str, local: frozenset[str])
         pattern = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "pattern"), None)
         text = _literal(pattern) if pattern is not None else None
         if text is not None and any(word in text for word in WORD_CLASSES):
-            return Site(module.rel, qualname, target, Rule.WORD_REGEX.name)
+            return Site(module.rel, qualname, target, _flagged(Rule.WORD_REGEX, call, target.rpartition(".")[2], text))
         if pattern is not None and _escapes(module, pattern, local):
-            return Site(module.rel, qualname, target, Rule.PLAIN.name)
+            rule = _flagged(Rule.PLAIN, call, target.rpartition(".")[2], text)
+            opaque = _opaque(module, pattern, local)
+            return Site(module.rel, qualname, target, f"{rule}+unread({', '.join(opaque)})" if opaque else rule)
         return None
     if isinstance(call.func, ast.Attribute) and call.func.attr in METHODS:
         return Site(module.rel, qualname, f".{call.func.attr}", METHODS[call.func.attr].name)
     return None
+
+
+def _default_flag(node: ast.expr) -> bool:
+    """``re.UNICODE`` (or ``re.U``): the default for a ``str`` pattern, so it leaves the rule as it is."""
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr in {"U", "UNICODE"}
+        and isinstance(node.value, ast.Name)
+        and node.value.id in {"re", "regex"}
+    )
+
+
+def _flagged(rule: Rule, call: ast.Call, function: str, text: str | None) -> str:
+    """``rule``'s name, or ``rule+flags(...)`` when the call passes flags or the pattern sets one inline."""
+    position = FLAGS_POSITION[function]
+    flags = next((kw.value for kw in call.keywords if kw.arg == "flags"), None)
+    if flags is None and len(call.args) > position:
+        flags = call.args[position]
+    found = [ast.unparse(flags)] if flags is not None and not _default_flag(flags) else []
+    found += [ast.unparse(arg) for arg in call.args if isinstance(arg, ast.Starred)]
+    found += [f"**{ast.unparse(kw.value)}" for kw in call.keywords if kw.arg is None]
+    if text is not None and INLINE_FLAGS.search(text):
+        found.append(repr(text))
+    return f"{rule.name}+flags({', '.join(found)})" if found else rule.name
+
+
+def _opaque(module: _Module, node: ast.expr, local: frozenset[str]) -> list[str]:
+    """The parts of an escaped pattern that are neither literal nor ``escape(...)``: a name could hold ``(?i)``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return []
+    if isinstance(node, ast.Call) and _escapes(module, node, local):
+        return []
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _opaque(module, node.left, local) + _opaque(module, node.right, local)
+    if isinstance(node, ast.JoinedStr):
+        return [p for v in node.values if isinstance(v, ast.FormattedValue) for p in _opaque(module, v.value, local)]
+    return [ast.unparse(node)]
 
 
 def _escapes(module: _Module, node: ast.expr, local: frozenset[str]) -> bool:
@@ -409,3 +462,42 @@ def _docs_rows(page: Path) -> set[tuple[str, ...]]:
 def test_docs_table_matches_the_checks(page: Path) -> None:
     expected = {tuple(row) for check in CHECKS.values() for row in check.docs}
     assert _docs_rows(page) == expected
+
+
+def _scan_snippet(tmp_path: Path, body: str) -> list[Site]:
+    (tmp_path / "probe.py").write_text("import re\nimport regex\n\n\ndef f(value, text):\n    " + body + "\n")
+    return scan(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("body", "rule"),
+    [
+        ("re.finditer(re.escape(value), text)", "PLAIN"),
+        ("re.finditer(re.escape(value), text, re.IGNORECASE)", "PLAIN+flags(re.IGNORECASE)"),
+        ("re.finditer(re.escape(value), text, flags=re.I)", "PLAIN+flags(re.I)"),
+        ("re.finditer('(?i)' + re.escape(value), text)", "PLAIN+flags('(?i)')"),
+        ("re.compile(re.escape(value), re.I)", "PLAIN+flags(re.I)"),
+        ("re.sub(re.escape(value), '', text, 0, re.I)", "PLAIN+flags(re.I)"),
+        ("re.split(re.escape(value), text, 0, re.I)", "PLAIN+flags(re.I)"),
+        ("re.sub(re.escape(value), '', text, 1)", "PLAIN"),
+        ("re.search(re.escape(value), text, FLAGS)", "PLAIN+flags(FLAGS)"),
+        (
+            "regex.search(re.escape(value), text, regex.IGNORECASE | regex.FULLCASE)",
+            "PLAIN+flags(regex.IGNORECASE | regex.FULLCASE)",
+        ),
+        ("regex.search('(?iV1)' + regex.escape(value), text)", "PLAIN+flags('(?iV1)')"),
+        ("re.findall(r'\\b\\w+\\b', text, re.I)", "WORD_REGEX+flags(re.I)"),
+        ("re.findall(r'(?i)\\bx\\b', text)", "WORD_REGEX+flags('(?i)\\\\bx\\\\b')"),
+        ("re.compile(r'\\bx\\b', re.UNICODE)", "WORD_REGEX"),
+        ("re.compile(r'\\bx\\b', Foo.UNICODE)", "WORD_REGEX+flags(Foo.UNICODE)"),
+        ("re.finditer(re.escape(value), text, **opts)", "PLAIN+flags(**opts)"),
+        ("re.finditer(re.escape(value), *rest)", "PLAIN+flags(*rest)"),
+        ("re.finditer(INLINE + re.escape(value), text)", "PLAIN+unread(INLINE)"),
+        ("re.finditer(f'{INLINE}{re.escape(value)}', text)", "PLAIN+unread(INLINE)"),
+        ("re.finditer(f'(?:{re.escape(value)})|' + re.escape(text), text)", "PLAIN"),
+        ("re.search(r'(?<!\\w)(?P<x>a)(?=b)', text)", "WORD_REGEX"),
+    ],
+)
+def test_a_regex_flag_changes_the_rule(tmp_path: Path, body: str, rule: str) -> None:
+    """A flag, by position, keyword, variable or inline group, is part of the rule, so adding one fails the listing."""
+    assert [site.rule for site in _scan_snippet(tmp_path, body)] == [rule]
