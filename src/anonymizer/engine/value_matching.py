@@ -311,16 +311,48 @@ class _DropIgnorables:
 _IGNORABLE = regex.compile(r"[\p{Default_Ignorable_Code_Point}--[\u200c\u200d]]", regex.V1)
 
 
+# The scripts whose nonspacing marks ``FOLDED`` drops: accents on Latin, Greek and Cyrillic letters and the optional
+# vowel points of Arabic and Hebrew. A mark after a letter of any other script (a Devanagari vowel sign or virama, a
+# Thai vowel or tone mark, a kana voicing mark) is part of the spelling and stays. A mark after a Common or Inherited
+# character, or at the start of the text, is dropped, as before.
+_STRIPS_MARKS = regex.compile(
+    r"[\p{sc=Latin}\p{sc=Greek}\p{sc=Cyrillic}\p{sc=Arabic}\p{sc=Hebrew}\p{sc=Common}\p{sc=Inherited}\p{sc=Unknown}]"
+)
+# The scripts whose nukta (canonical combining class 7) ``FOLDED`` drops as an accent, so "ज़" folds to "ज".
+_DROPS_NUKTA = regex.compile(
+    r"[\p{sc=Devanagari}\p{sc=Bengali}\p{sc=Gurmukhi}\p{sc=Gujarati}\p{sc=Oriya}\p{sc=Tamil}\p{sc=Telugu}"
+    r"\p{sc=Kannada}\p{sc=Malayalam}]"
+)
+
+
+def _kept(chars: Iterable[str]) -> Iterator[bool]:
+    """For each character, whether ``_StripMarks`` keeps it: all but a nonspacing mark (``Mn``) whose base, the last
+    character before it that is not a mark, is in ``_STRIPS_MARKS``, and a nukta after a ``_DROPS_NUKTA`` base."""
+    strips = True
+    base = ""
+    for c in chars:
+        category = unicodedata.category(c)
+        if category == "Mn":
+            yield not (strips or (unicodedata.combining(c) == 7 and _DROPS_NUKTA.match(base) is not None))
+            continue
+        if category[0] != "M" and c not in "\u200c\u200d":  # a joiner leaves the base before it in place
+            strips = c.isascii() or _STRIPS_MARKS.match(c) is not None
+            base = c
+        yield True
+
+
 class _StripMarks:
-    """Drop nonspacing marks (``Mn``): accents fold away."""
+    """Drop the nonspacing marks (``Mn``) of Latin, Greek, Cyrillic, Arabic and Hebrew letters (``_STRIPS_MARKS``) and
+    the Indic nukta (``_DROPS_NUKTA``): accents and vowel points fold away; the vowel signs, viramas and tone marks of
+    other scripts stay."""
 
     @staticmethod
     def text(text: str) -> str:
-        return text if text.isascii() else "".join(c for c in text if unicodedata.category(c) != "Mn")
+        return text if text.isascii() else "".join(c for c, keep in zip(text, _kept(text)) if keep)
 
     @staticmethod
     def aligned(chars: _Chars) -> _Chars:
-        return [(c, i) for c, i in chars if c.isascii() or unicodedata.category(c) != "Mn"]
+        return [char for char, keep in zip(chars, _kept(char[0] for char in chars)) if keep]
 
 
 class _CollapseWhitespace:
@@ -386,7 +418,7 @@ _JOIN_HOST = regex.compile(
 
 def _end_edge(view: _View, k: _ViewIndex) -> bool:
     """Whether a match in ``view`` may end at ``k``: ``_cluster_edge``, except that a ``_JOINERS`` character there blocks
-    only after a ``_JOIN_HOST`` character, decided on the source text (``FOLDED`` has stripped the virama before a
+    only after a ``_JOIN_HOST`` character, decided on the source text (``FOLDED`` may have stripped the mark before a
     half-form joiner)."""
     text = view.text
     after: int = k
@@ -653,7 +685,8 @@ def _matchers(keys: Iterable[MatchKey], pipeline: _Pipeline) -> dict[MatchKey, _
 
 
 def normalized(text: str) -> str:
-    """NFKD with combining marks dropped and whitespace collapsed: the ``FOLDED`` normalizers."""
+    """NFKD with accents, vowel points and the Indic nukta dropped (``_StripMarks``) and whitespace collapsed: the
+    ``FOLDED`` normalizers."""
     return _PIPELINES[MatchMode.FOLDED].normalize(text)
 
 
