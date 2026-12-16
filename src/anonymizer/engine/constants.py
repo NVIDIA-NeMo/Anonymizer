@@ -78,6 +78,11 @@ COL_REPLACEMENT_RETRY_CONTEXT = "_replacement_retry_context"
 COL_ENTITY_EXAMPLES = "_entity_examples"
 COL_ENTITIES_FOR_REPLACE = "_entities_for_replace"
 COL_ENTITIES_FOR_REPLACE_JSON = "_entities_for_replace_json"
+# `LlmReplaceWorkflow.generate_slot_assignments` request columns: the alias lines of one record's request, and the
+# request and attempt each row answers. Dropped before returning.
+COL_SLOTS_FOR_REPLACE = "_slots_for_replace"
+COL_SLOT_REQUEST_ID = "_slot_request_id"
+COL_SLOT_REQUEST_ATTEMPT = "_slot_request_attempt"
 
 # Latent detection (optional second workflow)
 COL_LATENT_ENTITIES = "_latent_entities"

@@ -1,0 +1,837 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Occurrence-addressed Substitute: carry each mention's assignment to its edit, and check that it landed there.
+
+Substitute's record mode runs on this module; ``consistency="session"`` and stable Sessions still use the pair request
+(``LlmReplaceWorkflow.generate_validated_maps``). The pair request groups a record's mentions by spelling before it
+asks for substitutes, so two people with one name share one substitute and no check can tell a swap. Here each
+mention is bound before any grouping (``bind``), keyed to a Session ``Slot`` (``slot_of``), requested once per slot
+per record under an alias (``build_request``), answered (``match_answers``), given a use per mention
+(``plan_uses``), rendered into edits that keep their mention (``render``), and checked (``check``).
+
+A failed or refused use leaves its mention Unresolved, and the record is not rendered: no fallback is picked here. The
+record-mode route then gives a refused slot a placeholder (basis ``placeholder``), so the record renders.
+
+The rules a use must meet, named once here and by these names below:
+
+- the by-value rule: only an unbound mention in session scope reads a by-value slot; a by-value use of any other
+  mention is refused (``by_value_use``);
+- the originals rule: a substitute never folds to a value of its record (its mentions' text, and the values ``listed``
+  for it, such as a value collapsed into a longer span that also occurs elsewhere, which the pair fold reads from the by-value view), nor, for a proposal or fallback, to an
+  original the Session holds (``original_value``);
+- the call-identifier rule: a substitute, other than a placeholder the route minted, never holds as a whole word,
+  case and accents folded, a value of the call's identifier set (``LlmReplaceWorkflow``'s ``_call_identifiers``,
+  searched by ``FoldedValues``), so no record is given another record's full name or identifier
+  (``foreign_identifier``);
+- the reserved-substitute rule: a substitute the Session holds for another subject or value is not taken
+  (``held_elsewhere``);
+- the distinct-substitute rule: two slots of one call do not take one substitute, unless they are one subject and
+  value, or two unbound values in record scope, as ``_may_share`` says (``substitute_taken``);
+- the adjacent-identifier rule: no identifier is spelled across a placed edit in the output, and no rendered
+  first-name/last-name pair is an original the Session holds (``identifier_in_output``). It is a finding of ``check`` on a rendered candidate, not an Unresolved state set by
+  ``plan_uses``; ``adjacent_refusals`` is how the record-mode route meets it: when substitutes side by side, or a
+  substitute beside kept text, spell a call identifier, the last slot under the match takes a placeholder, and the
+  Record is rendered again until no such match is left.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal, TypeVar
+
+from anonymizer.engine.edits import Conflicting, Edit, Edits, problems
+from anonymizer.engine.graph_core.authoring import Datum, Identity, Mention
+from anonymizer.engine.graph_core.session import BY_VALUE, SessionView, Slot, SubjectKey, normalize
+from anonymizer.engine.replace.substitute_text import _UNICODE_SPACE_TRANSLATION, _label_token, _recase
+from anonymizer.engine.spans import Span
+from anonymizer.engine.value_matching import FoldedValues, MatchMode, count_values
+from anonymizer.folds import label_key
+
+Scope = Literal["record", "call", "session"]  # how far an unbound mention's slot reaches
+# How an unbound mention's slot is keyed: "value" ignores its label, so one value under two labels is one slot;
+# "label" keeps the label, as the pair request does.
+Key = Literal["value", "label"]
+# fallback: a record's own proposal for a held slot; placeholder: a token the route minted for a refused slot
+Basis = Literal["proposal", "held", "by_value", "fallback", "placeholder"]
+Use = tuple[Slot, str, Basis]  # (slot, value rendered for the mention, basis)
+Entry = tuple[Slot, tuple[Mention, ...], str]  # (slot, its mentions in the record, the spelling shown)
+Finding = tuple[str, Mention | None]
+K = TypeVar("K", bound=Hashable)
+
+SCOPES: frozenset[str] = frozenset({"record", "call", "session"})
+
+# Whether two unbound values of one Record, in record scope, may take one substitute, as the pair request's record mode
+# allows ("Jordan met Taylor" may become "Casey met Casey"). This constant is the rule's one place; ``_may_share`` reads
+# it. With False, the later value's use is refused (``substitute_taken``) and the record-mode route gives it a
+# placeholder. Record-scope values of different Records never meet, whatever this says.
+RECORD_VALUES_MAY_SHARE = True
+
+
+@dataclass(frozen=True)
+class Binding:
+    """How one mention relates to the caller's identity declarations.
+
+    ``bound``: an identity covers the mention, and ``subject`` is its subject. ``unbound``: no identity touches it,
+    and ``scope`` says how far its by-value slot reaches. ``unresolved``: an identity touches it without covering it,
+    and ``reason`` names why. A plain ``(status, subject)`` pair would allow a bound mention with no subject, and a
+    ``subject or None`` map would merge unbound with unresolved.
+    """
+
+    status: Literal["bound", "unbound", "unresolved"]
+    subject: SubjectKey | None = None
+    scope: Scope | None = None
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        valid = {
+            "bound": isinstance(self.subject, SubjectKey) and self.scope is None and not self.reason,
+            "unbound": self.subject is None and self.scope in SCOPES and not self.reason,
+            "unresolved": self.subject is None and self.scope is None and bool(self.reason),
+        }
+        if not valid.get(self.status, False):
+            raise ValueError(f"Invalid binding: status={self.status!r}, scope={self.scope!r}")
+
+
+@dataclass(frozen=True)
+class ProposalRequest:
+    """One record's request for substitutes: one entry per slot, under an alias (``c1``, ``c2``...).
+
+    ``request_id`` and ``attempt`` cross the model call and come back on the response, so an answer to another
+    request or an earlier attempt binds nothing. Mentions and positions stay host-side; a mention belongs to at most
+    one entry. ``held`` names the entries of slots the Session view already answers: their answer is optional, and
+    is used only as the record's fallback when the held substitute is refused there.
+    """
+
+    request_id: str
+    attempt: int
+    target: Datum
+    entries: Mapping[str, Entry]
+    held: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "entries", MappingProxyType(dict(self.entries)))
+        object.__setattr__(self, "held", frozenset(self.held))
+        if not self.held <= self.entries.keys():
+            raise ValueError(f"Held aliases are not entries: {sorted(self.held - self.entries.keys())!r}")
+        seen: set[Mention] = set()
+        for alias, (_, mentions, _) in self.entries.items():
+            for mention in mentions:
+                if mention in seen or mention.datum != self.target:
+                    raise ValueError(f"Entry {alias!r} holds a mention of another entry or another target")
+                seen.add(mention)
+
+    def lines(self) -> list[dict[str, object]]:
+        """The entries as the model sees them: alias, shown spelling, every label of the slot's mentions, and
+        ``held: True`` on a held entry."""
+        return [
+            {
+                "id": alias,
+                "value": shown,
+                "labels": list(dict.fromkeys(m.label for m in mentions)),
+                **({"held": True} if alias in self.held else {}),
+            }
+            for alias, (_, mentions, shown) in self.entries.items()
+        ]
+
+
+def first_label(mentions: Sequence[Mention]) -> str:
+    """The label a slot reports for its placeholder and fallback: its first mention's label.
+
+    ``mentions`` is one Record's mentions, in any order, or mentions in target order and then by position. The first
+    mention is the earliest by position among the mentions of the first Record given, so a later Record's mention never
+    wins by starting earlier in its own text. ``ValueError`` when ``mentions`` is empty.
+    """
+    if not mentions:
+        raise ValueError("A slot has at least one mention")
+    record = mentions[0].datum
+    return min((m for m in mentions if m.datum == record), key=lambda m: m.start).label
+
+
+def mention_text(mention: Mention) -> str:
+    """The mention's text, sliced from its datum."""
+    return mention.datum.text[mention.start : mention.end]
+
+
+def bind(mentions: Iterable[Mention], identities: Iterable[Identity], scope: Scope) -> dict[Mention, Binding]:
+    """Each mention's ``Binding``, before any grouping by value.
+
+    Overlapping identities of different subjects are rejected by the graph, so every identity covering a mention has
+    one subject.
+    """
+    if scope not in SCOPES:
+        raise ValueError(f"Unsupported scope: {scope!r}")
+    declared = tuple(identities)
+    bindings: dict[Mention, Binding] = {}
+    for m in mentions:
+        touching = [i for i in declared if i.target == m.datum and i.start < m.end and m.start < i.end]
+        covering = next((i for i in touching if i.covers(m)), None)
+        if covering is not None:
+            bindings[m] = Binding("bound", subject=covering.subject)
+        elif touching:
+            bindings[m] = Binding("unresolved", reason="straddles_declaration")
+        else:
+            bindings[m] = Binding("unbound", scope=scope)
+    return bindings
+
+
+def slot_of(mention: Mention, binding: Binding, key: Key = "value") -> Slot | None:
+    """The Session slot a mention's use is keyed by, or None for an unresolved mention.
+
+    Bound: ``(subject, label, folded text)``. Unbound: ``(BY_VALUE, "", folded text)`` keyed by value, or with the
+    label keyed by label. The group and the Session lookup read this one slot, so they cannot differ.
+    """
+    value = normalize(mention_text(mention))
+    if binding.status == "bound" and binding.subject is not None:
+        return (binding.subject, mention.label, value)
+    if binding.status == "unbound":
+        return (BY_VALUE, "" if key == "value" else mention.label, value)
+    return None
+
+
+def build_request(
+    request_id: str,
+    attempt: int,
+    target: Datum,
+    mentions: Iterable[Mention],
+    bindings: Mapping[Mention, Binding],
+    *,
+    key: Key = "value",
+    view: SessionView | None = None,
+) -> ProposalRequest:
+    """``target``'s request: one entry per slot of its mentions, in order of each slot's first mention.
+
+    The entry shows the slot's earliest spelling. A slot the view already answers keeps its entry, marked held.
+    """
+    grouped: dict[Slot, list[Mention]] = {}
+    held: set[Slot] = set()
+    for m in sorted((m for m in mentions if m.datum == target), key=lambda m: m.start):
+        binding = bindings[m]
+        slot = slot_of(m, binding, key)
+        if slot is None:
+            continue
+        grouped.setdefault(slot, []).append(m)
+        if _held(view, binding, slot) is not None:
+            held.add(slot)
+    aliases = {slot: f"c{n}" for n, slot in enumerate(grouped, start=1)}
+    entries = {aliases[slot]: (slot, tuple(ms), mention_text(ms[0])) for slot, ms in grouped.items()}
+    return ProposalRequest(request_id, attempt, target, entries, frozenset(aliases[slot] for slot in held))
+
+
+def match_answers(request: ProposalRequest, response: object) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """The substitute answered for each alias, and the problems found as ``(kind, alias)``.
+
+    A response for another request or attempt is ``stale`` and binds nothing. ``replacements`` missing or null is no
+    answer; any other non-list, an item that is not a mapping, or an item whose ``synthetic`` is not a non-empty
+    string with a non-space character is ``invalid_answer``. An answer whose ``id`` is a non-empty string binds that
+    alias; an unknown alias is counted and ignored. An alias answered twice with the same synthetic binds it; with
+    different synthetics it is a ``duplicate`` and binds nothing. Any other answer (no id,
+    or an empty, null or non-string one) is an echo of ``(original, label)`` when both are strings, and
+    ``invalid_answer`` otherwise. An echo binds only when exactly one entry, bound or
+    unbound, has a mention with that pair, matched as the pair request's filter does: exactly, or else with U+00A0, U+2009 and
+    U+202F read as a space when that gives one pair the response did not also echo exactly. The first echo to reach an
+    entry wins; later ones are ``ignored_echo``. Every entry left without an answer is ``missing``, except a held
+    entry, whose answer is optional.
+    """
+    if (
+        not isinstance(response, Mapping)
+        or response.get("request_id") != request.request_id
+        or response.get("attempt") != request.attempt
+    ):
+        return {}, [("stale", "")]
+    found: list[tuple[str, str]] = []
+    answers: dict[str, str] = {}
+    given: dict[str, set[str]] = {}
+    echoes: list[tuple[str, str, str]] = []
+    items = response.get("replacements")
+    if items is not None and not isinstance(items, list):
+        found.append(("invalid_answer", ""))
+    for item in items if isinstance(items, list) else ():
+        synthetic = item.get("synthetic") if isinstance(item, Mapping) else None
+        if not isinstance(item, Mapping) or not isinstance(synthetic, str) or not synthetic.strip():
+            found.append(("invalid_answer", ""))
+        elif isinstance(alias := item.get("id"), str) and alias:
+            if alias not in request.entries:
+                found.append(("unknown_alias", alias))
+                continue
+            given.setdefault(alias, set()).add(synthetic)
+            answers.setdefault(alias, synthetic)
+        elif isinstance(original := item.get("original"), str) and isinstance(label := item.get("label"), str):
+            echoes.append((original, label, synthetic))
+        else:
+            found.append(("invalid_answer", ""))
+    duplicates = {alias for alias, synthetics in given.items() if len(synthetics) > 1}
+    for alias in duplicates:
+        found.append(("duplicate", alias))
+        del answers[alias]
+    pairs: dict[tuple[str, str], list[str]] = {}
+    for alias, (_, mentions, _) in request.entries.items():
+        for pair in dict.fromkeys((mention_text(m), m.label) for m in mentions):
+            pairs.setdefault(pair, []).append(alias)
+    echoed = {(original, label) for original, label, _ in echoes}
+    for original, label, synthetic in echoes:
+        pair = _echo_pair(original, label, pairs, echoed)
+        aliases = pairs.get(pair, []) if pair is not None else []
+        if len(aliases) != 1:
+            found.append(("unmatched_echo", ""))
+        elif aliases[0] in answers or aliases[0] in duplicates:
+            found.append(("ignored_echo", aliases[0]))
+        else:
+            answers[aliases[0]] = synthetic
+    found.extend(
+        ("missing", alias)
+        for alias in request.entries
+        if alias not in answers and alias not in duplicates and alias not in request.held
+    )
+    return answers, found
+
+
+def plan_uses(
+    targets: Sequence[Datum],
+    mentions: Iterable[Mention],
+    bindings: Mapping[Mention, Binding],
+    answered: Iterable[tuple[ProposalRequest, Mapping[str, str]]],
+    *,
+    key: Key = "value",
+    view: SessionView | None = None,
+    call_identifiers: FoldedValues | None = None,
+    listed: Mapping[Datum, Iterable[str]] | None = None,
+) -> tuple[dict[Mention, Use], dict[Mention, str], list[tuple[str, str]]]:
+    """Each mention's use, each Unresolved mention's reason, and ``later_proposal`` problems.
+
+    First, records that fail are found: a straddling binding, or a slot the view does not hold and the record's own
+    request left unanswered (missing, duplicate or stale; ``bound_answer_missing`` or ``answer_missing``). Their other
+    mentions are ``record_failed``, and their proposals are dropped before settling, so they reach no slot and take
+    no substitute. Every mention's datum must be in ``targets`` (``ValueError``).
+
+    A slot's assignment is the view's, when it holds the slot and the mention may read it (bound, or unbound with
+    Session scope: basis ``held`` or ``by_value``), else the first answer of a surviving record in ``targets`` order
+    (``proposal``). That answer is refused later, per use, so when it is refused for a call-wide reason a later
+    Record's answer is not tried and the slot is Unresolved in every Record. The value is recased per mention against
+    the shown spelling; under a view it stays as assigned when recasing would change its fold.
+
+    Uses are then refused, in this order: only an unbound mention in session scope takes a by-value use (the by-value rule); a value that folds to a
+    mention of its record or, for a proposal or fallback, is an original the view holds (``original_value``); a value
+    that holds one of ``call_identifiers`` (``foreign_identifier``, the call-identifier rule); a value the view assigns to another subject or value (``held_elsewhere``, the reserved-substitute rule); a value an earlier slot of the call
+    took (``substitute_taken``, the distinct-substitute rule). A refused held substitute falls back to the record's own answer for the slot
+    (basis ``fallback``), refused by the same rules; with no answer, the refusal stands.
+
+    ``listed`` holds each target's values beyond its mentions' text (the by-value view's, as the pair fold reads them);
+    the originals rule refuses them too. ``check`` and ``check_answers`` take one Record's ``listed`` the same way.
+
+    Records settle in ``targets`` order, and a record left with an Unresolved mention is not rendered, so its uses
+    take no substitute. Its resolved mentions' uses are still returned (partial uses), so a caller building ``check``'s
+    ``earlier`` must leave out every Record ``render`` declines. A record's outcome depends only on the view and on the records rendered before it, so one
+    pass settles the call: a refusal never makes a record fail, and no settled record is reopened.
+    """
+    by_target: dict[Datum, list[Mention]] = {}
+    for m in mentions:
+        by_target.setdefault(m.datum, []).append(m)
+    if not by_target.keys() <= set(targets):
+        raise ValueError("A mention's datum is not in targets: it would get neither a use nor a reason")
+    for ms in by_target.values():
+        ms.sort(key=lambda m: m.start)
+    requests = {request.target: (request, answers) for request, answers in answered}
+    own: dict[Datum, dict[Slot, tuple[str, str]]] = {}  # each record's own answer per slot: (synthetic, shown)
+    for target in targets:
+        request, answers = requests.get(target, (None, {}))
+        entries = request.entries.items() if request is not None else ()
+        own[target] = {slot: (answers[alias], shown) for alias, (slot, _, shown) in entries if alias in answers}
+    unresolved: dict[Mention, str] = {}
+    failed: set[Datum] = set()
+    for target in targets:
+        for m in by_target.get(target, ()):
+            binding = bindings[m]
+            slot = slot_of(m, binding, key)
+            if slot is None:
+                unresolved[m] = binding.reason
+            elif slot not in own[target] and _held(view, binding, slot) is None:
+                unresolved[m] = "bound_answer_missing" if binding.status == "bound" else "answer_missing"
+        if any(m in unresolved for m in by_target.get(target, ())):
+            failed.add(target)
+            unresolved.update({m: "record_failed" for m in by_target[target] if m not in unresolved})
+    surviving = [t for t in targets if t not in failed]
+    assignments: dict[tuple[Datum | None, Slot], tuple[str, str, Basis]] = {}
+    for target in surviving:
+        for m in by_target.get(target, ()):
+            slot = slot_of(m, bindings[m], key)
+            held = None if slot is None else _held(view, bindings[m], slot)
+            if slot is not None and held is not None:
+                basis: Basis = "by_value" if slot[0] == BY_VALUE else "held"
+                assignments.setdefault((_owner(m, bindings[m]), slot), (held, mention_text(m), basis))
+    held_groups = set(assignments)
+    later: list[tuple[str, str]] = []
+    for target in (t for t in surviving if t in requests):
+        request, answers = requests[target]
+        for alias, (slot, ms, shown) in request.entries.items():
+            group = (_owner(ms[0], bindings[ms[0]]), slot)
+            if alias not in answers or group in held_groups:
+                continue
+            if group in assignments:
+                later.append(("later_proposal", alias))
+            else:
+                assignments[group] = (answers[alias], shown, "proposal")
+    uses: dict[Mention, Use] = {}
+    taken: dict[str, list[tuple[Slot, Datum | None]]] = {}  # each substitute's slots, with their owners (``_owner``)
+    for target in surviving:
+        record = by_target.get(target, [])
+        originals = {normalize(mention_text(m)) for m in record} | {
+            normalize(v) for v in (listed or {}).get(target, ())
+        }
+        trial = {value: list(slots) for value, slots in taken.items()}
+        for m in record:
+            binding = bindings[m]
+            slot = slot_of(m, binding, key)
+            if slot is None:  # unreachable: a record with an unresolved binding failed above
+                continue
+            assigned, shown, basis = assignments[(_owner(m, binding), slot)]
+            use: Use = (slot, _render_value(assigned, mention_text(m), shown, view), basis)
+            owner = _owner(m, binding)
+            reason = _refusal(binding, use, originals, view, trial, owner, call_identifiers)
+            if reason and basis != "proposal" and slot in own[target]:
+                synthetic, own_shown = own[target][slot]
+                use = (slot, _render_value(synthetic, mention_text(m), own_shown, view), "fallback")
+                reason = _refusal(binding, use, originals, view, trial, owner, call_identifiers)
+            if reason:
+                unresolved[m] = reason
+                continue
+            trial.setdefault(normalize(use[1]), []).append((slot, owner))
+            uses[m] = use
+        if not any(m in unresolved for m in record):
+            taken = trial
+    return uses, unresolved, later
+
+
+def render(
+    source: str, mentions: Sequence[Mention], uses: Mapping[Mention, Use]
+) -> tuple[Edits, dict[Mention, Edit]] | None:
+    """The record's edits and each mention's edit, or None when a mention has no use: the record is not rendered."""
+    if any(m not in uses for m in mentions):
+        return None
+    by_mention = {m: Edit(Span(m.start, m.end), uses[m][1], m.label) for m in mentions}
+    return Edits(source, by_mention.values()), by_mention
+
+
+def composed_names(text: str, mentions: Iterable[Mention]) -> list[str]:
+    """``text`` from each ``first_name`` mention's start to the end of a ``last_name`` mention that follows it with
+    only whitespace between. This is the call-identifier compose rule proposed for Substitute, applied to graph
+    mentions."""
+    return [text[first.start : last.end] for first, last in _name_pairs(text, mentions)]
+
+
+def check(
+    source: str,
+    mentions: Sequence[Mention],
+    bindings: Mapping[Mention, Binding],
+    uses: Mapping[Mention, Use],
+    edits_by_mention: Mapping[Mention, Edit],
+    candidate: str,
+    identifiers: Iterable[str],
+    view: SessionView | None = None,
+    *,
+    earlier: Mapping[Mention, Use] | None = None,
+    key: Key = "value",
+    call_identifiers: FoldedValues | None = None,
+    listed: Iterable[str] = (),
+) -> list[Finding]:
+    """The named problems of one record's plan, edits and candidate; empty when the plan holds.
+
+    Coverage: every mention has an edit on its own span, no edit belongs to another mention, and edits do not
+    overlap (``overlapping``, ``out_of_bounds``, ``uncovered``, ``misplaced_edit``, ``extra_edit``).
+
+    Applicability re-verifies, on the plan as given, every rule ``plan_uses`` applies to a use:
+
+    - an Unresolved mention has no edit (``unresolved_edited``), and each edit holds its use's value
+      (``edit_mismatch``);
+    - each use's slot is its binding's (``slot_mismatch``), and one slot has one assignment: each proposal or fallback
+      equals the slot's reference use (the first proposal in ``earlier``, else the first use here) recased to its
+      mention (``slot_split``); view reads of one slot agree through ``held_mismatch``;
+    - a ``held`` or ``by_value`` use is one the mention may read from the view, of the slot's kind, equal to the view's
+      assignment (``held_mismatch``); a slot the mention may read from the view takes no proposal (``held_bypassed``);
+      a ``fallback`` replaces a held substitute that is refused here (``fallback_unwarranted``);
+    - the refusals hold: the by-value rule (``by_value_use``), the originals rule (``original_value``), the
+      call-identifier rule over ``call_identifiers`` (``foreign_identifier``), the reserved-substitute rule (``held_elsewhere``) and the distinct-substitute rule (``substitute_taken``).
+
+    ``earlier`` is the uses of the call's *rendered* Records before this one, an input as ``identifiers`` is, ordered
+    by target order and then by position: a slot's reference use is the first proposal for it in that order, so
+    another order can flag an unforged plan. The distinct-substitute rule and ``slot_split`` read it, so a forged plan fails on the later Record. ``plan_uses``
+    also returns partial uses of unrendered Records; they take no substitute and must be left out of ``earlier``.
+
+    Limits, each because the evidence is not an input: ``check`` does not receive the answers, so it cannot verify
+    that a proposal is the answer the request received (first answer, ``later_proposal``, same-synthetic duplicates),
+    nor that a fallback's value is the Record's own answer (only that the fallback is warranted and that its uses in
+    the Record agree), nor which Records failed and had their proposals dropped; a failed Record is never rendered, and
+    its uses must not appear in ``earlier``. A view read is compared with the view by fold, so its letter case is not
+    verified. Recasing is verified against the slot's reference use, recased to each mention as ``plan_uses`` renders
+    it, which holds when the reference carries the assignment as answered: the first use in the Record that supplied
+    the shown spelling. When that Record is unrendered and so absent from ``earlier``, the reference is a later
+    Record's already-recased use, and a mixed-case substitute ("McDonald" read back from "MCDONALD") can be flagged
+    ``slot_split`` on an unforged plan. Record mode never reaches that state: a record-scope slot's supplier is its own
+    Record, and the route turns a refusal into a placeholder, so the Record renders. ``check_answers`` makes the
+    findings that need the Record's answers.
+
+    Reconstruction: the edits applied equal ``candidate`` (``reconstruction_mismatch``). The adjacent-identifier rule: no value of
+    ``identifiers`` matches the candidate, folded, across a placed edit, and no rendered first-name/last-name pair is
+    an original the view holds (``identifier_in_output``, once per mention under the match).
+    """
+    ordered = sorted(mentions, key=lambda m: m.start)
+    items = sorted(edits_by_mention.items(), key=lambda item: (item[1].span.start, item[1].span.end))
+    findings: list[Finding] = [
+        ("overlapping" if isinstance(p, Conflicting) else "out_of_bounds", None)
+        for p in problems(len(source), (edit.span for _, edit in items))
+    ]
+    sound = not findings
+    originals = {normalize(mention_text(m)) for m in ordered} | {normalize(v) for v in listed}
+    taken: dict[str, list[tuple[Slot, Datum | None]]] = {}
+    # Each slot's reference use, (value, mention text): the first proposal in ``earlier``, else the first use here.
+    refs: dict[tuple[tuple[Datum | None, Slot], Basis], tuple[str, str]] = {}
+    for m, (slot, value, basis) in (earlier or {}).items():
+        taken.setdefault(normalize(value), []).append((slot, _owner(m, bindings[m])))
+        if basis == "proposal":
+            refs.setdefault(((_owner(m, bindings[m]), slot), basis), (value, mention_text(m)))
+    for m in ordered:
+        binding, edit, use = bindings[m], edits_by_mention.get(m), uses.get(m)
+        if edit is None:
+            findings.append(("uncovered", m))
+        elif edit.span != Span(m.start, m.end):
+            findings.append(("misplaced_edit", m))
+        if binding.status == "unresolved" or use is None:
+            if edit is not None:
+                findings.append(("unresolved_edited", m))
+            continue
+        slot, value, basis = use
+        if edit is not None and edit.replacement != value:
+            findings.append(("edit_mismatch", m))
+        if slot != slot_of(m, binding, key):
+            findings.append(("slot_mismatch", m))
+        if _split(refs, (_owner(m, binding), slot), m, use, view):
+            findings.append(("slot_split", m))
+        if basis in ("held", "by_value") and not _still_held(view, binding, use):
+            findings.append(("held_mismatch", m))
+        if basis == "proposal" and _held(view, binding, slot) is not None:
+            findings.append(("held_bypassed", m))
+        owner = _owner(m, binding)
+        if basis == "fallback" and not _fallback_warranted(
+            binding, slot, originals, view, taken, owner, call_identifiers
+        ):
+            findings.append(("fallback_unwarranted", m))
+        if reason := _refusal(binding, use, originals, view, taken, owner, call_identifiers):
+            findings.append((reason, m))
+        taken.setdefault(normalize(value), []).append((slot, owner))
+    findings.extend(("extra_edit", None) for m in edits_by_mention.keys() - set(ordered))
+    if not sound:
+        return findings
+    edits = Edits(source, (edit for _, edit in items))
+    if edits.apply() != candidate:
+        findings.append(("reconstruction_mismatch", None))
+        return findings
+    placed = dict(zip((m for m, _ in items), edits.applied()))
+    findings.extend(
+        ("identifier_in_output", m) for m in identifier_hits(source, ordered, candidate, placed, identifiers, view)
+    )
+    return findings
+
+
+def check_answers(
+    mentions: Sequence[Mention],
+    bindings: Mapping[Mention, Binding],
+    uses: Mapping[Mention, Use],
+    answers: Mapping[Slot, tuple[str, str]],
+    view: SessionView | None = None,
+    call_identifiers: FoldedValues | None = None,
+    listed: Iterable[str] = (),
+    identifiers: FoldedValues | Iterable[str] = (),
+) -> list[Finding]:
+    """The findings of one Record's uses that need its answers, which ``check`` is not given.
+
+    ``answers`` holds each slot the Record's own request answered: the substitute bound to its alias and the spelling
+    the request showed. The Record's answers are first re-planned as ``plan_uses`` plans them: each mention, in
+    position order, gets its slot's answer recased to it, which is refused or kept by the rules ``check`` applies (with ``call_identifiers``),
+    against the kept uses before it. A slot is refused when any of its mentions is, since recasing can change the fold
+    for one spelling only (``kim`` and ``KIM``); the record-mode route then gives every mention of the slot one
+    placeholder.
+
+    - A ``proposal`` use must be its slot's answer recased to the mention (``answer_mismatch``). This is "which answer
+      won" for a record-scope slot, whose only supplier is its Record. Its slot must not be refused
+      (``placeholder_missing``).
+    - A ``placeholder`` use's slot must be refused (``placeholder_unwarranted``), and the use must be a whole
+      placeholder token for the slot's ``first_label`` (``placeholder_label``). The token's number is not checked.
+
+    With ``identifiers``, the Record is then rendered from those answers, each refused slot as its placeholder, and
+    ``adjacent_refusals`` refuses the slots the adjacent-identifier rule takes, as the record-mode route does; those
+    slots, too, must be placeholders.
+
+    Still not verified: same-synthetic duplicates, which ``match_answers`` merges before the answers exist. A held,
+    by-value or fallback use is ``check``'s alone: record mode makes none.
+    """
+    ordered = sorted(mentions, key=lambda m: m.start)
+    originals = {normalize(mention_text(m)) for m in ordered} | {normalize(v) for v in listed}
+    slots: dict[Slot, list[Mention]] = {}
+    for m in ordered:
+        if m in uses:
+            slots.setdefault(uses[m][0], []).append(m)
+    expected: dict[Mention, str] = {}
+    refused: set[Slot] = set()
+    trial: dict[str, list[tuple[Slot, Datum | None]]] = {}
+    for m in ordered:
+        if (use := uses.get(m)) is None or (answer := answers.get(use[0])) is None:
+            continue
+        slot, owner = use[0], _owner(m, bindings[m])
+        expected[m] = _render_value(answer[0], mention_text(m), answer[1], view)
+        if _refusal(bindings[m], (slot, expected[m], "proposal"), originals, view, trial, owner, call_identifiers):
+            refused.add(slot)
+        else:
+            trial.setdefault(normalize(expected[m]), []).append((slot, owner))
+    values = identifiers if isinstance(identifiers, FoldedValues) else FoldedValues(identifiers)
+    if values and ordered:
+        rendered = {m: uses[m][1] if uses[m][0] in refused else expected[m] for m in ordered if m in expected}
+
+        def stand_in(slot: Slot) -> str:
+            return next((uses[m][1] for m in slots[slot] if uses[m][2] == "placeholder"), "[SUBSTITUTE]")
+
+        keys = {m: uses[m][0] for m in rendered}
+        adjacent = adjacent_refusals(ordered[0].datum.text, ordered, rendered, keys, values, stand_in, refused)
+        refused.update(adjacent)
+    findings: list[Finding] = []
+    for m in ordered:
+        if (use := uses.get(m)) is None:
+            continue
+        slot, value, basis = use
+        if basis == "proposal":
+            if value != expected.get(m):
+                findings.append(("answer_mismatch", m))
+            if slot in refused:
+                findings.append(("placeholder_missing", m))
+        if basis == "placeholder":
+            if slot not in refused:
+                findings.append(("placeholder_unwarranted", m))
+            token = re.escape(f"[SUBSTITUTE_{_label_token(first_label(slots[slot]))}_") + r"[1-9]\d*\]"
+            if not re.fullmatch(token, value):
+                findings.append(("placeholder_label", m))
+    return findings
+
+
+def _held(view: SessionView | None, binding: Binding, slot: Slot) -> str | None:
+    """The view's assignment for ``slot`` when the mention may read it: bound, or unbound with Session scope."""
+    if view is None or not (binding.status == "bound" or binding.scope == "session"):
+        return None
+    return view.lookup(slot)
+
+
+def _fallback_warranted(
+    binding: Binding,
+    slot: Slot,
+    originals: set[str],
+    view: SessionView | None,
+    taken: Mapping[str, list[tuple[Slot, Datum | None]]],
+    owner: Datum | None,
+    call_identifiers: FoldedValues | None = None,
+) -> bool:
+    """Whether the mention may read ``slot`` from the view, the view holds it, and its held substitute is refused here,
+    so a fallback may replace it."""
+    held = _held(view, binding, slot)
+    basis: Basis = "by_value" if slot[0] == BY_VALUE else "held"
+    return held is not None and bool(
+        _refusal(binding, (slot, held, basis), originals, view, taken, owner, call_identifiers)
+    )
+
+
+def _split(
+    refs: dict[tuple[tuple[Datum | None, Slot], Basis], tuple[str, str]],
+    group: tuple[Datum | None, Slot],
+    mention: Mention,
+    use: Use,
+    view: SessionView | None,
+) -> bool:
+    """Whether ``use`` departs from its slot's one assignment. A proposal or fallback must equal the slot's reference
+    use recased to this mention, exactly as ``plan_uses`` renders it (recasing may change the fold without a view). A
+    held or by-value use is compared with the view itself (``held_mismatch``), which already keeps a slot's view reads
+    in agreement."""
+    _, value, basis = use
+    if basis in ("held", "by_value"):
+        return False
+    ref_value, ref_text = refs.setdefault((group, basis), (value, mention_text(mention)))
+    return value != _render_value(ref_value, mention_text(mention), ref_text, view)
+
+
+def _still_held(view: SessionView | None, binding: Binding, use: Use) -> bool:
+    """Whether the mention may read ``use``'s slot from the view, the basis is the slot's kind, and the view's
+    assignment folds to the use's value."""
+    slot, value, basis = use
+    held = _held(view, binding, slot)
+    kind = "by_value" if slot[0] == BY_VALUE else "held"
+    return held is not None and basis == kind and normalize(held) == normalize(value)
+
+
+def _owner(mention: Mention, binding: Binding) -> Datum | None:
+    """Who a slot's group belongs to: the record for an unbound mention with record scope, else the call (None)."""
+    return mention.datum if binding.status == "unbound" and binding.scope == "record" else None
+
+
+def _echo_pair(
+    original: str, label: str, pairs: Mapping[tuple[str, str], list[str]], echoed: set[tuple[str, str]]
+) -> tuple[str, str] | None:
+    """The requested pair an echo names: exact, else the one pair equal under the Unicode-space translation, unless
+    the response also echoed that pair exactly (as ``_filter_replacement_map_to_input_entities`` does)."""
+    if (original, label) in pairs:
+        return (original, label)
+    spaced = original.translate(_UNICODE_SPACE_TRANSLATION)
+    candidates = [p for p in pairs if p[1] == label and p[0].translate(_UNICODE_SPACE_TRANSLATION) == spaced]
+    if len(candidates) != 1 or candidates[0] in echoed:
+        return None
+    return candidates[0]
+
+
+def _render_value(assigned: str, like: str, shown: str, view: SessionView | None) -> str:
+    recased = _recase(assigned, like=like, source=shown)
+    return assigned if view is not None and normalize(recased) != normalize(assigned) else recased
+
+
+def _refusal(
+    binding: Binding,
+    use: Use,
+    originals: set[str],
+    view: SessionView | None,
+    taken: Mapping[str, list[tuple[Slot, Datum | None]]],
+    owner: Datum | None,
+    call_identifiers: FoldedValues | None = None,
+) -> str:
+    """The first refusal ``use`` meets, in ``plan_uses`` order, or "". ``owner`` is the mention's ``_owner``. A
+    ``placeholder`` use is exempt from the call-identifier rule, as the pair fold exempts the placeholders it mints."""
+    slot, value, basis = use
+    folded = normalize(value)
+    if basis == "by_value" and not (binding.scope == "session" and slot[0] == BY_VALUE):
+        return "by_value_use"
+    if folded in originals or (view is not None and basis in ("proposal", "fallback") and view.is_original(value)):
+        return "original_value"
+    if call_identifiers is not None and basis != "placeholder" and call_identifiers.holds(value):
+        return "foreign_identifier"
+    if view is not None and view.assigned_to_other_value(value, slot):
+        return "held_elsewhere"
+    if any(not _may_share(slot, other, owner, other_owner) for other, other_owner in taken.get(folded, ())):
+        return "substitute_taken"
+    return ""
+
+
+def _may_share(a: Slot, b: Slot, owner_a: Datum | None, owner_b: Datum | None) -> bool:
+    """The distinct-substitute rule: two slots may hold one substitute when they are one subject and value (any label), or when both are
+    unbound in record scope (owners are their Records): from two Records always, within one Record as
+    ``RECORD_VALUES_MAY_SHARE`` says."""
+    if a[0] != b[0]:
+        return False
+    if a[2] == b[2]:
+        return True
+    if owner_a is None or owner_b is None:
+        return False
+    return owner_a != owner_b or RECORD_VALUES_MAY_SHARE
+
+
+def _name_pairs(text: str, mentions: Iterable[Mention]) -> list[tuple[Mention, Mention]]:
+    ordered = sorted(mentions, key=lambda m: m.start)
+    lasts = {m.start: m for m in ordered if label_key(m.label) == "last_name"}
+    pairs = []
+    for first in ordered:
+        if label_key(first.label) != "first_name":
+            continue
+        start = first.end
+        while start < len(text) and text[start].isspace():
+            start += 1
+        last = lasts.get(start)
+        if start > first.end and last is not None:
+            pairs.append((first, last))
+    return pairs
+
+
+def values_in(identifiers: FoldedValues, text: str) -> list[str]:
+    """The values of ``identifiers`` that occur in ``text`` as a whole word, case and accents folded, in one matching
+    pass over all of them; ``identifiers.holds`` screens the text first."""
+    if not identifiers.holds(text):
+        return []
+    found = count_values("", (), text, values=identifiers.values, mode=MatchMode.FOLDED)
+    return list(dict.fromkeys(leftover.value for leftover in found if leftover.output_spans))
+
+
+def identifier_hits(
+    source: str,
+    ordered: Sequence[Mention],
+    candidate: str,
+    placed: Mapping[Mention, Edit],
+    identifiers: Iterable[str],
+    view: SessionView | None,
+) -> list[Mention]:
+    """The adjacent-identifier rule: the mentions whose placed edit an identifier match in ``candidate`` overlaps, and both mentions of a
+    rendered first-name/last-name pair that is an original the view holds."""
+    hits: dict[Mention, None] = {}
+    values = list(identifiers)
+    if values:
+        entities = [(Span(m.start, m.end), m.label) for m in ordered]
+        for leftover in count_values(source, entities, candidate, values=values, mode=MatchMode.FOLDED):
+            for match in leftover.output_spans:
+                hits.update(dict.fromkeys(m for m, edit in placed.items() if edit.span.overlaps(match)))
+    if view is not None:
+        for first, last in _name_pairs(source, ordered):
+            if first in placed and last in placed:
+                if view.is_original(candidate[placed[first].span.start : placed[last].span.end]):
+                    hits.update(dict.fromkeys((first, last)))
+    return list(hits)
+
+
+def adjacent_refusals(
+    source: str,
+    mentions: Sequence[Mention],
+    values: Mapping[Mention, str],
+    keys: Mapping[Mention, K],
+    identifiers: FoldedValues,
+    placeholder: Callable[[K], str],
+    fixed: Collection[K] = (),
+) -> list[K]:
+    """The keys the adjacent-identifier rule refuses in one Record, in the order refused.
+
+    ``values`` is each mention's rendered value and ``keys`` the slot (or other key) its value belongs to; ``fixed``
+    are keys already given a placeholder, which are never chosen. Each round renders the Record and takes the first
+    match, by position in the output, of an ``identifiers`` value (whole word, case and accents folded) that overlaps
+    a placed edit of a key not yet refused. The last such edit under the match, by position, gives its key; every
+    mention of that key is rendered as ``placeholder(key)`` and the Record is rendered again. A match over kept text
+    only, or over refused or ``fixed`` keys only, chooses nothing.
+
+    Each round refuses one key that was not refused before, so the loop ends after at most one round per distinct key
+    plus one that finds nothing. Position decides the choice, so the order of answers or Records never does.
+    """
+    ordered = sorted((m for m in mentions if m in values), key=lambda m: m.start)
+    current = {m: values[m] for m in ordered}
+    refused: list[K] = []
+    if not identifiers or not ordered:
+        return refused
+    entities = [(Span(m.start, m.end), m.label) for m in ordered]
+    for _ in range(len({keys[m] for m in ordered}) + 1):
+        edits = Edits(source, (Edit(Span(m.start, m.end), current[m], m.label) for m in ordered))
+        candidate = edits.apply()
+        if not identifiers.holds(candidate):
+            break
+        placed = dict(zip(ordered, edits.applied()))
+        matching = values_in(identifiers, candidate)
+        spans = sorted(
+            (
+                span
+                for leftover in count_values(source, entities, candidate, values=matching, mode=MatchMode.FOLDED)
+                for span in leftover.output_spans
+            ),
+            key=lambda span: (span.start, -span.end),
+        )
+        choice: K | None = None
+        for span in spans:
+            under = [
+                m for m in ordered if placed[m].span.overlaps(span) and keys[m] not in fixed and keys[m] not in refused
+            ]
+            if under:
+                choice = keys[max(under, key=lambda m: m.start)]
+                break
+        if choice is None:
+            break
+        refused.append(choice)
+        token = placeholder(choice)
+        current.update({m: token for m in ordered if keys[m] == choice})
+    return refused

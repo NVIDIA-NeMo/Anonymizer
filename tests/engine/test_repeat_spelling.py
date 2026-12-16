@@ -75,6 +75,15 @@ def _reply(alias: str, request: ChatCompletionRequest) -> str:
         return json.dumps({"decisions": decisions})
     if "context_before" in messages:
         return '{"entities": []}'
+    # The per-slot request lists each slot as  - c1 "value" (labels) ; json.dumps escaped its quotes.
+    aliases = re.findall(r'- (c\d+) \\"(.*?)\\" \(', messages)
+    if aliases:
+        by_spelling = {
+            **{v: s for v, (_, s) in _SYNTHETIC.items()},
+            **{v.lower(): s.lower() for v, (_, s) in _SYNTHETIC.items()},
+        }
+        answers = [{"id": alias, "synthetic": by_spelling[value]} for alias, value in aliases]
+        return json.dumps({"replacements": answers}, ensure_ascii=False)
     replacements = []
     for value, (label, synthetic) in _SYNTHETIC.items():
         replacements.append({"original": value, "label": label, "synthetic": synthetic})

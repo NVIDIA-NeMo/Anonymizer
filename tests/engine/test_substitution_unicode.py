@@ -23,6 +23,7 @@ from anonymizer.engine.constants import (
     COL_TAGGED_TEXT,
     COL_TEXT,
 )
+from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import (
     LlmReplaceWorkflow,
@@ -82,7 +83,9 @@ def _run(
     adapter.run_workflow.side_effect = generate
     result = ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter=adapter)).run(
         source,
-        replace_method=Substitute(),
+        # The pair request now serves only consistency="session"; record mode asks once per value, by id.
+        replace_method=Substitute(consistency="session"),
+        session=Session(stable_replacements=True),
         model_configs=model_configs,
         selected_models=selected_models,
     )

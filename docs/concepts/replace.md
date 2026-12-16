@@ -38,6 +38,11 @@ after the retry is excluded from successful output and reported in
 of the same pair need only one mapping, and records without entities need no
 replacement-generator call.
 
+In `"record"`, the request lists each value of a record once, under an id the model answers by, and the same
+retry applies to ids left without an answer. An id answered more than once with different substitutes is asked again
+in that retry; if the retry still answers it more than once, its first answer in the response is used and the record
+is kept.
+
 Retry proposals then follow the same `consistency` rules as the first
 attempt's (see the parameter table below). A substitute that matches a detected
 original, ignoring case and whitespace, becomes a `[SUBSTITUTE_<LABEL>_<n>]`
@@ -90,9 +95,9 @@ AnonymizerConfig(replace=Substitute(
 | Field | Default | Description |
 |-------|---------|-------------|
 | `instructions` | `None` | Additional instructions for the LLM replacement generator, passed as literal text (template syntax such as `{{ }}` is not interpreted). |
-| `consistency` | `"record"` | `"record"` gives each value (with its case and whitespace variants) one substitute within its record; two different values of a record can get the same substitute. `"session"` gives each value, by label and value, one substitute across the whole call, and two different values never share one. Each call starts a fresh Session; in Python, pass the same stable Session to `run` or `preview` to share it across calls. A substitute equal to a real value of the record is replaced by `[SUBSTITUTE_<LABEL>_<n>]`, and so is one that holds, as a whole word, a value detected in another record of the call that is a name of two or more words (including a first and last name detected side by side), an email, phone number, ID, address or other direct identifier, a value under a name label or a label outside the built-in list that has a space-separated part of four or more characters holding a digit, or a value of two or more words under a label outside the built-in list whose name ends in `name`; a single-word first or last name from another record can still be used. In `"session"`, so is a substitute another value already uses. A substitute is checked on its own, so two substitutes side by side can spell another record's full name. A mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; in `"record"` this happens only to case or whitespace variants. |
+| `consistency` | `"record"` | `"record"` gives each value (with its case and whitespace variants, under every label it was detected with) one substitute within its record; two different values of a record can get the same substitute. `"session"` gives each value, by label and value, one substitute across the whole call, and two different values never share one. Each call starts a fresh Session; in Python, pass the same stable Session to `run` or `preview` to share it across calls. A substitute equal to a real value of the record is replaced by `[SUBSTITUTE_<LABEL>_<n>]`, in `"record"` named for the label of the value's first mention, and so is one that holds, as a whole word, a value detected in another record of the call that is a name of two or more words (including a first and last name detected side by side), an email, phone number, ID, address or other direct identifier, a value under a name label or a label outside the built-in list that has a space-separated part of four or more characters holding a digit, or a value of two or more words under a label outside the built-in list whose name ends in `name`; a single-word first or last name from another record can still be used. In `"session"`, so is a substitute another value already uses. Two substitutes side by side, or one beside unchanged text, that together spell such a value are caught too: the later of them by position in the text becomes a placeholder at every mention in that record, and the check repeats until none is left; under a stable Session that placeholder stays in the record, and the Session keeps the value's substitute. Such a placeholder is counted as `placeholders_composed` under a stable Session. A record where such a name is still spelled with no substitute left to replace (for example, unchanged text beside a placeholder) is not released. In `"session"`, a mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; this can happen to case or whitespace variants. |
 
-Values match on label plus text, ignoring case and whitespace differences. The default `"record"` keeps each record's substitutes independent of other records. `"session"` makes records linkable across the output and preserves how often each value occurs. In `"session"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
+In `"record"`, values match on text alone, ignoring case and whitespace differences, so a value detected under two labels gets one substitute; in `"session"`, they match on label plus text. A value found only inside a longer detected span (`May` inside `May Day`) is replaced with that span and has no entry of its own in the row's replacement map. The default `"record"` keeps each record's substitutes independent of other records. `"session"` makes records linkable across the output and preserves how often each value occurs. In `"session"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
 
 On the command line, pass `--consistency session`, or set `replace.consistency: session` in a `--config` file; a flag replaces the file's value in either direction. Each `anonymizer run` or `anonymizer preview` starts a fresh Session.
 
@@ -211,11 +216,12 @@ session = Session.restore(SessionSnapshot.from_bytes(saved))
   keeps one substitute per label across calls; one value under two labels can get two substitutes. The outputs of those
   calls are linkable. Limit linkage by how widely you use one
   Session. Each call logs its changes to the Session as counts at INFO, and the result carries them as
-  `result.session_changes`: `added`, `reused`, `revised` and `ignored` assignments, new record-local `fallbacks`,
-  and the placeholders the call created, by cause (`placeholders_protected`: the model proposed a value from the
-  record, or a substitute holding another record's full name or identifier; `placeholders_taken`: another value, or
-  another label of the same value, in the call holds it; `placeholders_session`: only the Session rules it out). It is
-  `None` without a stable Session.
+  `result.session_changes`: `added`, `reused`, `revised` and `ignored` assignments, new record-local `fallbacks`, and
+  the placeholders the call created, by cause (`placeholders_protected`: the model proposed a value from the record,
+  or a substitute holding another record's full name or identifier; `placeholders_taken`: another value, or another
+  label of the same value, in the call holds it; `placeholders_session`: only the Session rules it out;
+  `placeholders_composed`: the substitute, beside another substitute or unchanged text, spells another record's full
+  name or identifier). It is `None` without a stable Session.
 - Two different values never share a substitute across those calls, and a new substitute never equals a value an
   earlier call replaced. Known limit: a name an earlier call detected as a separate first and last name is not matched
   as a full name, so a later call can still use that full name as a substitute.
@@ -251,15 +257,20 @@ session = Session.restore(SessionSnapshot.from_bytes(saved))
   replayed, because fallbacks are not reused. These entries are bookkeeping, not assignments.
 - `Session()` without `stable_replacements=True` retains nothing, and the call behaves as it does without
   `session=`. A custom replace runner is called as it is without `session=`, so a `run()` or
-  `generate_validated_maps()` override written before `session` existed keeps working, as does a
-  `run_with_detection()` override.
+  `run_with_detection()` override written before `session` existed keeps working.
+- A custom replacement-map workflow is not supported in record mode: without a stable Session, Substitute asks for
+  one substitute per value, by id, and a custom replace runner whose map workflow overrides
+  `generate_validated_maps()` is rejected with `InvalidConfigError` before detection. Under a stable Session it is
+  rejected as above. To change the replace model, set it through `model_configs`.
 
 See [Graph SDK reference](graph-sdk/reference.md#session-provisional) for the Session itself.
 
 To read what a row was given, `result.replacement_map(row)` returns its entries as `Replacement(original, label,
-synthetic, placeholder)`. `placeholder` is a token-shape check tied to the entry's label: it is true when the substitute
-has the form of a placeholder for that label, such as `[SUBSTITUTE_FIRST_NAME_1]` for `first_name`, in any letter
-case (`[substitute_first_name_1]` too); a token shaped for another label reads false. It holds whether Anonymizer minted
+synthetic, placeholder)`. `placeholder` is a token-shape check tied to the labels of the entry's value: it is true when
+the substitute has the form of a placeholder, such as `[SUBSTITUTE_FIRST_NAME_1]` for `first_name`, in any letter
+case (`[substitute_first_name_1]` too), for any label among the row's entries with the same original and substitute.
+In `"record"`, a value detected under two labels gets one placeholder, named for the label of its first mention, and
+each of its entries reads true; a token shaped for a label the value was not detected under reads false. It holds whether Anonymizer minted
 it in this call, the Session held it from an earlier call, or the model proposed it. `result.session_changes` counts
 only the placeholders minted in the call.
 
@@ -288,7 +299,9 @@ outside the result raises `IndexError`, as does a result from a custom `replace_
 carries no outcomes.
 
 In Replace mode, `not_met` means the row's replacements did not all land: its required `replacements_applied` check
-failed, for example because the replacement map omitted a detected entity.
+failed, for example because the replacement map omitted a detected entity. A Substitute row is also `not_met`, with
+cause `identifier_in_output`, and not released when its text still spells another record's full name or identifier with
+no substitute left under it to replace.
 
 Redact, Hash and Substitute rows (not Annotate) also carry the advisory `no_detected_value_added`. The replaced text
 is scanned whole, replacements included:

@@ -32,6 +32,7 @@ from anonymizer.engine.constants import (
     COL_REPLACEMENT_MAP,
     COL_REPLACEMENT_RETRY_CONTEXT,
     COL_REWRITTEN_TEXT,
+    COL_SLOTS_FOR_REPLACE,
     COL_TEXT,
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
@@ -45,9 +46,9 @@ from anonymizer.engine.replace.llm_replace_workflow import (
     LlmReplaceWorkflow,
     _collision_safe_synthetic,
     _fold_replacement_maps,
-    _is_placeholder,
 )
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
+from anonymizer.engine.replace.substitute_text import _is_placeholder
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
 from anonymizer.graph import SessionSnapshot
@@ -55,6 +56,7 @@ from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import InvalidConfigError, InvalidDetectorResultError
 from anonymizer.interface.results import AnonymizerResult, Replacement, SessionCallChanges
 from tests.engine import test_replace_detect_failures as rejected
+from tests.engine.slot_answers import by_id
 
 LABELS = {"Alice": "first_name", "ALICE": "first_name", "Bob": "first_name", "Carol": "first_name"}
 LABELS |= {"Dave": "first_name", "Zed": "first_name", "Paris": "city"}
@@ -129,7 +131,7 @@ def _protect(
             }
             for text in out[COL_TEXT]
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     anonymizer = anonymizer or Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, detector))
     call = anonymizer.preview if preview else anonymizer.run
@@ -579,7 +581,11 @@ def _hooked(hook: str) -> Anonymizer:
     return Anonymizer(detection_workflow=detector, replace_runner=runner)
 
 
-@pytest.mark.parametrize("hook", list(_HOOKS))
+# Record mode does not call generate_validated_maps(), so an override of it is refused there too.
+_VALIDATED_MAPS = ("old-validated-maps", "dropping-validated-maps")
+
+
+@pytest.mark.parametrize("hook", [hook for hook in _HOOKS if hook not in _VALIDATED_MAPS])
 @pytest.mark.parametrize("session", [_UNSET, None, Session()], ids=["absent", "none", "off-session"])
 @pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
 def test_an_old_hook_override_works_without_a_stable_session(
@@ -590,6 +596,18 @@ def test_an_old_hook_override_works_without_a_stable_session(
     output = _protect(tmp_path, texts, proposals, session, anonymizer=_hooked(hook), trace=True, preview=preview)
     pd.testing.assert_frame_equal(output, expected)
     assert list(output["text_replaced"]) == ["Bob lives in Lyon."]
+
+
+@pytest.mark.parametrize("hook", _VALIDATED_MAPS)
+@pytest.mark.parametrize("session", [_UNSET, None, Session()], ids=["absent", "none", "off-session"])
+@pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
+def test_a_validated_maps_override_is_refused_without_a_stable_session(
+    tmp_path: Path, hook: str, session: Session | None, preview: bool
+) -> None:
+    with pytest.raises(InvalidConfigError, match="custom replacement-map workflow is not supported in record mode"):
+        _protect(
+            tmp_path, ["Alice lives in Paris."], {"Alice": "Bob"}, session, anonymizer=_hooked(hook), preview=preview
+        )
 
 
 _NAMED = {
@@ -1153,6 +1171,35 @@ def _scripted(
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
         answer = script.pop(0)
+        if COL_SLOTS_FOR_REPLACE in out.columns:  # record mode's per-slot request: answer each line by its id
+            if requests is not None:
+                requests.append(
+                    [
+                        ([line["value"] for line in row[COL_SLOTS_FOR_REPLACE]], row.get(COL_REPLACEMENT_RETRY_CONTEXT))
+                        for _, row in out.iterrows()
+                    ]
+                )
+            out[COL_REPLACEMENT_MAP] = [
+                {
+                    "replacements": [
+                        {"id": line["id"], "synthetic": _echo(line["value"], given)[1]}
+                        for line in lines
+                        for given in [
+                            next(
+                                (
+                                    answer[(line["value"], lb)]
+                                    for lb in line["labels_str"].split(", ")
+                                    if (line["value"], lb) in answer
+                                ),
+                                answer.get(line["value"]),
+                            )
+                        ]
+                        if given is not None
+                    ]
+                }
+                for lines in out[COL_SLOTS_FOR_REPLACE]
+            ]
+            return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
         if requests is not None:
             requests.append(
                 [
@@ -1173,7 +1220,7 @@ def _scripted(
             }
             for row in out[COL_ENTITIES_FOR_REPLACE]
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     source = tmp_path / f"scripted-{len(list(tmp_path.iterdir()))}.csv"
     pd.DataFrame({"text": texts}).to_csv(source, index=False)
@@ -1213,7 +1260,7 @@ def test_a_retried_pair_cannot_take_a_substitute_the_session_holds(tmp_path: Pat
         out[COL_REPLACEMENT_MAP] = [
             {"replacements": [{"original": o, "label": "first_name", "synthetic": s} for o, s in pairs]}
         ] * len(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     source = tmp_path / "retry.csv"
     pd.DataFrame({"text": ["Carol met Dave."]}).to_csv(source, index=False)
@@ -1343,7 +1390,7 @@ def test_stable_session_substitutes_stay_unique_and_fixed_across_retried_calls(
             }
             for row in out[COL_ENTITIES_FOR_REPLACE]
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     adapter = Mock()
     adapter.run_workflow.side_effect = run_workflow

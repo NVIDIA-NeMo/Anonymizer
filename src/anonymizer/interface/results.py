@@ -12,7 +12,7 @@ from anonymizer.config.replace_strategies import Annotate, Hash, ReplaceMethod
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, COL_SENSITIVITY_DISPOSITION
 from anonymizer.engine.graph_core.execution import TargetOutcome
-from anonymizer.engine.graph_core.session import SessionChanges
+from anonymizer.engine.graph_core.session import SessionChanges, normalize
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.replace.llm_replace_workflow import is_placeholder
 from anonymizer.engine.rewrite.rewrite_workflow import rewrite_leftovers
@@ -34,19 +34,22 @@ class SessionCallChanges:
     placeholders_protected: int = 0
     placeholders_taken: int = 0
     placeholders_session: int = 0
+    placeholders_composed: int = 0
 
     @classmethod
     def _of(cls, changes: SessionChanges, placeholders: dict[str, int]) -> SessionCallChanges:
         added = changes.accepted - changes.fallbacks
-        counts = (placeholders.get(cause, 0) for cause in ("protected", "taken", "session"))
+        counts = (placeholders.get(cause, 0) for cause in ("protected", "taken", "session", "composed"))
         return cls(added, changes.reused, changes.revised, changes.ignored, changes.fallbacks, *counts)
 
 
 @dataclass(frozen=True)
 class Replacement:
-    """One replacement map entry. ``placeholder`` is a token-shape check tied to the entry's label: it is true when
-    ``synthetic`` has the shape of a placeholder for ``label``, such as ``[SUBSTITUTE_FIRST_NAME_1]``
-    for ``first_name``, in any letter case; a token shaped for another label reads false. It does not say who
+    """One replacement map entry. ``placeholder`` is a token-shape check tied to the labels of the entry's value: it is
+    true when ``synthetic`` has the shape of a placeholder, such as ``[SUBSTITUTE_FIRST_NAME_1]`` for ``first_name``, in
+    any letter case, for any label among the row's entries with the same original and substitute (case and whitespace
+    ignored). A value detected under two labels gets one placeholder, named for one of them, and every entry of it
+    reads true; a token shaped for a label the value was not detected under reads false. It does not say who
     produced it: Anonymizer may have minted it in this call, the Session may have held it
     from an earlier call, or the model may have proposed it. The result's ``session_changes`` counts only the
     placeholders minted in the call."""
@@ -118,7 +121,14 @@ class _DisplayMixin:
             return ()
         entries = _normalize_replacement_map(self.trace_dataframe[COL_REPLACEMENT_MAP].iloc[row])
         parts = [(str(e.get("original", "")), str(e.get("label", "")), str(e.get("synthetic", ""))) for e in entries]
-        return tuple(Replacement(o, lb, s, is_placeholder(lb, s)) for o, lb, s in parts if o and lb and s)
+        labels: dict[tuple[str, str], set[str]] = {}
+        for o, lb, s in parts:
+            labels.setdefault((normalize(o), normalize(s)), set()).add(lb)
+        return tuple(
+            Replacement(o, lb, s, any(is_placeholder(other, s) for other in labels[(normalize(o), normalize(s))]))
+            for o, lb, s in parts
+            if o and lb and s
+        )
 
     def leftovers(self, row: int) -> tuple[Leftover, ...]:
         """Each detected value of output row ``row`` as the leftover check counts it, in ``cause`` order: Replace's

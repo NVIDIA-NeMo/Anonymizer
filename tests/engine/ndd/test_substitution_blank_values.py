@@ -27,6 +27,7 @@ from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, NddAdapter
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult, LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from tests.engine.ndd.stub_provider import Script, stub_provider
+from tests.engine.slot_answers import wire_answers
 
 
 def _inputs() -> pd.DataFrame:
@@ -60,22 +61,20 @@ def _record(prompt: str) -> str:
     return "bad" if "BAD_RECORD" in prompt else "good"
 
 
-def _response(record: str, synthetic: str) -> tuple[int, str, str]:
-    return (
-        200,
-        json.dumps(
-            {
-                "replacements": [
-                    {
-                        "original": "Alice" if record == "bad" else "Bob",
-                        "label": "first_name",
-                        "synthetic": synthetic,
-                    }
-                ]
-            }
-        ),
-        "stop",
+def _response(prompt: str, record: str, synthetic: str) -> tuple[int, str, str]:
+    """The record's one answer: by id when the response schema is the per-slot one (Substitute), else in the pair
+    shape (Rewrite's map)."""
+    parts = [message.get("content") for message in json.loads(prompt)]
+    text = "\n".join(
+        part.get("text", "") if isinstance(part, dict) else str(part)
+        for content in parts
+        for part in (content if isinstance(content, list) else [content])
     )
+    answer = wire_answers(text, lambda _value: synthetic)
+    if answer is None:
+        pair = {"original": "Alice" if record == "bad" else "Bob", "label": "first_name", "synthetic": synthetic}
+        answer = {"replacements": [pair]}
+    return 200, json.dumps(answer), "stop"
 
 
 def _run(
@@ -126,7 +125,7 @@ def test_blank_substitute_is_schema_rejected_while_valid_record_survives(
     def reply(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
         record = _record(prompt)
         requests[record] += 1
-        return _response(record, blank if record == "bad" else "N")
+        return _response(prompt, record, blank if record == "bad" else "N")
 
     result = _run(tmp_path, reply, preview_num_records)
 
@@ -153,8 +152,8 @@ def test_blank_substitute_uses_existing_schema_restart_before_completeness_check
         requests[record] += 1
         if record == "bad":
             bad_prompts.append(prompt)
-            return _response(record, "\t" if requests[record] == 1 else "Maya")
-        return _response(record, "N")
+            return _response(prompt, record, "\t" if requests[record] == 1 else "Maya")
+        return _response(prompt, record, "N")
 
     result = _run(tmp_path, reply, preview_num_records, schema_restarts=1)
 
@@ -175,7 +174,7 @@ def test_nonblank_substitute_is_preserved_without_another_call(
     def reply(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
         record = _record(prompt)
         requests[record] += 1
-        return _response(record, synthetic)
+        return _response(prompt, record, synthetic)
 
     result = _run(tmp_path, reply, preview_num_records)
 
@@ -197,7 +196,7 @@ def test_shared_rewrite_map_generation_rejects_blank_without_completeness_retry(
     def reply(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
         record = _record(prompt)
         requests[record] += 1
-        return _response(record, "\u202f\u2009" if record == "bad" else "N")
+        return _response(prompt, record, "\u202f\u2009" if record == "bad" else "N")
 
     result = _run(tmp_path, reply, preview_num_records, map_only=True)
 

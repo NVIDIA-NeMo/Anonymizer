@@ -31,6 +31,7 @@ from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
 from anonymizer.interface.anonymizer import Anonymizer
+from tests.engine.slot_answers import by_id
 
 
 def builtin_stub(run: Any) -> EntityDetectionWorkflow:
@@ -62,7 +63,7 @@ def test_a_substitute_row_keeping_a_placeholder_is_flagged_not_failed(synthetic:
         out[COL_REPLACEMENT_MAP] = [
             {"replacements": [{"original": "Alice", "label": "first_name", "synthetic": synthetic}]}
         ] * len(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     data = TextRecordsInput(records=[TextRecord(id="r", text="Alice wrote.")])
     with patch.object(NddAdapter, "run_workflow", run_workflow):
@@ -159,7 +160,7 @@ def test_a_forwarding_run_override_flags_a_kept_placeholder_like_the_built_in_ru
         out[COL_REPLACEMENT_MAP] = [
             {"replacements": [{"original": "Alice", "label": "first_name", "synthetic": synthetic}]}
         ] * len(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     kwargs: dict[str, Any] = {}
     if runner == "forwarding-run":
