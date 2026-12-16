@@ -113,7 +113,7 @@ class ReviewFlag(StrEnum):
     PLACEHOLDER_IN_TEXT = "placeholder_in_text"
 
 
-class Finding(StrEnum):
+class ReviewFinding(StrEnum):
     """One thing an advisory check found in a released row, named for what was found. A finding never changes
     qualification or release. Declaration order is the order ``findings(row)`` reports them in."""
 
@@ -127,17 +127,17 @@ class Finding(StrEnum):
     qualification (``not_assessed`` there means no check is required)."""
 
     @classmethod
-    def of(cls, check: str, status: str) -> Finding | None:
+    def of(cls, check: str, status: str) -> ReviewFinding | None:
         """The finding an advisory with this check and status reports, or None."""
         return _FINDINGS.get((check, status))
 
 
 # The one table from an advisory (check, status) to its finding; every other advisory reports none.
-_FINDINGS: dict[tuple[str, str], Finding] = {
-    ("no_detected_value_added", "failed"): Finding.DETECTED_VALUE_IN_OUTPUT,
-    ("no_detected_value_added", "could_not_assess"): Finding.COULD_NOT_ASSESS,
-    (ReviewFlag.UNDETECTED_VALUE_KEPT.value, "failed"): Finding.VARIANT_KEPT,
-    (ReviewFlag.UNDETECTED_VALUE_KEPT.value, "could_not_assess"): Finding.COULD_NOT_ASSESS,
+_FINDINGS: dict[tuple[str, str], ReviewFinding] = {
+    ("no_detected_value_added", "failed"): ReviewFinding.DETECTED_VALUE_IN_OUTPUT,
+    ("no_detected_value_added", "could_not_assess"): ReviewFinding.COULD_NOT_ASSESS,
+    (ReviewFlag.UNDETECTED_VALUE_KEPT.value, "failed"): ReviewFinding.VARIANT_KEPT,
+    (ReviewFlag.UNDETECTED_VALUE_KEPT.value, "could_not_assess"): ReviewFinding.COULD_NOT_ASSESS,
 }
 
 
@@ -152,15 +152,15 @@ def advisory_checks_ran(advisories: Iterable[Iterable[tuple[str, str]]]) -> tupl
     return tuple(c for c in ADVISORY_CHECKS if c in seen)
 
 
-def findings_of(advisories: Iterable[tuple[str, str]], checks: Iterable[str] = ()) -> tuple[Finding, ...]:
-    """The findings of a row's advisories, given as (check, status) pairs: each once, in ``Finding`` order. Each of
+def findings_of(advisories: Iterable[tuple[str, str]], checks: Iterable[str] = ()) -> tuple[ReviewFinding, ...]:
+    """The findings of a row's advisories, given as (check, status) pairs: each once, in ``ReviewFinding`` order. Each of
     ``checks`` (the advisory checks the run ran) that the row has no advisory for reads ``could_not_assess``."""
     pairs = list(advisories)
     missing = set(checks) - {check for check, _ in pairs}
-    found = {f for check, status in pairs if (f := Finding.of(check, status)) is not None}
+    found = {f for check, status in pairs if (f := ReviewFinding.of(check, status)) is not None}
     if missing:
-        found.add(Finding.COULD_NOT_ASSESS)
-    return tuple(f for f in Finding if f in found)
+        found.add(ReviewFinding.COULD_NOT_ASSESS)
+    return tuple(f for f in ReviewFinding if f in found)
 
 
 def missed_repeat(mode: Mode) -> RepeatHandling:

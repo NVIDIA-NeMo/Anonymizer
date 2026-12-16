@@ -14,7 +14,7 @@ from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP,
 from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.graph_core.session import SessionChanges
 from anonymizer.engine.ndd.adapter import FailedRecord
-from anonymizer.engine.protection_policy import Finding, findings_of
+from anonymizer.engine.protection_policy import ReviewFinding, findings_of
 from anonymizer.engine.replace.llm_replace_workflow import is_placeholder
 from anonymizer.engine.rewrite.rewrite_workflow import rewrite_leftovers
 from anonymizer.engine.row_partitioning import cell_text
@@ -105,8 +105,8 @@ class _DisplayMixin:
             raise IndexError(f"Record index {row} is out of bounds for {len(outcomes)} records.")
         return outcomes[row]
 
-    def findings(self, row: int) -> tuple[Finding, ...]:
-        """What the advisory checks of output row ``row`` found, each once, in ``Finding`` declaration order
+    def findings(self, row: int) -> tuple[ReviewFinding, ...]:
+        """What the advisory checks of output row ``row`` found, each once, in ``ReviewFinding`` declaration order
         (``detected_value_in_output``, ``variant_kept``, ``could_not_assess``); empty when they found nothing. Read
         from ``outcome(row).advisories``: a failed ``no_detected_value_added`` is ``detected_value_in_output``, a
         failed ``undetected_value_kept`` is ``variant_kept``, and either one's ``could_not_assess``, or no advisory for

@@ -67,7 +67,7 @@ from anonymizer.engine.ndd.model_loader import (
     parse_model_providers,
     validate_model_alias_references,
 )
-from anonymizer.engine.protection_policy import Finding
+from anonymizer.engine.protection_policy import ReviewFinding
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
@@ -2181,7 +2181,7 @@ def test_an_unplaced_row_reads_could_not_assess_for_the_checks_the_run_ran(tmp_p
         evaluated = anonymizer.evaluate(run_result)
 
     assert evaluated.dataframe["review_findings"].tolist() == [["could_not_assess"]] * 2
-    assert evaluated.findings(0) == (Finding.COULD_NOT_ASSESS,)
+    assert evaluated.findings(0) == (ReviewFinding.COULD_NOT_ASSESS,)
 
 
 @pytest.mark.parametrize("mode", list(_MODES))

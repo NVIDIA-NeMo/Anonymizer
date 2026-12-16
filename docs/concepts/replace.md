@@ -329,7 +329,7 @@ qualification or release.
 
 ### Findings
 
-`result.findings(row)` names what the advisories of a row found, as `Finding` members (exported from `anonymizer`),
+`result.findings(row)` names what the advisories of a row found, as `ReviewFinding` members (exported from `anonymizer`),
 each once and in this order. The Replace frame's `review_findings` column holds the same names. A finding never changes
 the row's qualification or release.
 

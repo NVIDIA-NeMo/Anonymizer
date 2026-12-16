@@ -22,7 +22,7 @@ from data_designer.engine.models.clients.types import AssistantMessage, ChatComp
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.replace_strategies import Redact, Substitute
 from anonymizer.engine.detection.repeat_spans import repeat_spans
-from anonymizer.engine.protection_policy import Finding
+from anonymizer.engine.protection_policy import ReviewFinding
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
 from anonymizer.engine.value_matching import normalized
 from anonymizer.interface.anonymizer import Anonymizer
@@ -210,7 +210,7 @@ def test_a_case_variant_is_kept_and_raises_the_advisory(tmp_path: Path, strategy
     assert "Alice" not in replaced
     assert result.outcome(0).qualification == "met"
     assert _advisories(result) == {"no_detected_value_added": "passed", "undetected_value_kept": "failed"}
-    assert result.findings(0) == (Finding.VARIANT_KEPT,)
+    assert result.findings(0) == (ReviewFinding.VARIANT_KEPT,)
     assert result.dataframe["review_findings"].tolist() == [["variant_kept"]]
     [leftover] = result.leftovers(0)
     assert (leftover.value, leftover.in_source, leftover.detected, leftover.in_output) == ("Alice", 2, 1, 1)
@@ -225,7 +225,7 @@ def test_a_kept_copy_nobody_judged_is_reported_as_kept(tmp_path: Path) -> None:
     assert result.dataframe["text_replaced"].iloc[0] == "Ask [REDACTED_FIRST_NAME] if she may stay."
     assert result.outcome(0).qualification == "met"
     assert _advisories(result)["undetected_value_kept"] == "failed"
-    assert result.findings(0) == (Finding.VARIANT_KEPT,)
+    assert result.findings(0) == (ReviewFinding.VARIANT_KEPT,)
     assert result.dataframe["review_findings"].tolist() == [["variant_kept"]]
 
 

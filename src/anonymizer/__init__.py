@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from anonymizer.config.rewrite import PrivacyGoal
     from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
     from anonymizer.engine.ndd.failed_record import FailedRecord
-    from anonymizer.engine.protection_policy import Finding
+    from anonymizer.engine.protection_policy import ReviewFinding
     from anonymizer.engine.value_matching import Leftover, MatchKey
     from anonymizer.interface.anonymizer import Anonymizer as Anonymizer
     from anonymizer.interface.errors import (
@@ -90,7 +90,7 @@ _EXPORTS = {
     "DetectorResult": "anonymizer.engine.detection.result",
     "DetectorRow": "anonymizer.engine.detection.result",
     "FailedRecord": "anonymizer.engine.ndd.failed_record",
-    "Finding": "anonymizer.engine.protection_policy",
+    "ReviewFinding": "anonymizer.engine.protection_policy",
     "Leftover": "anonymizer.engine.value_matching",
     "MatchKey": "anonymizer.engine.value_matching",
     "LoggingConfig": "anonymizer.logging",
@@ -137,7 +137,6 @@ __all__ = [
     "DetectorRow",
     "EvaluateConfig",
     "FailedRecord",
-    "Finding",
     "GlinerEndpoint",
     "Hash",
     "InvalidConfigError",
@@ -155,6 +154,7 @@ __all__ = [
     "RegexLimits",
     "RegexRule",
     "RegexValidationResult",
+    "ReviewFinding",
     "Rewrite",
     "RiskTolerance",
     "RunConfig",

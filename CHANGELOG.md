@@ -457,7 +457,7 @@ list; CSV writes the names joined by `;`. Annotate runs neither check, so an Ann
 does a result from a custom `replace_runner`, or an `evaluate()` of either. On those, and on a Rewrite result,
 `findings(row)` raises `IndexError`. Qualification, release and advisories are unchanged.
 - What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
-  names as `Finding` members.
+  names as `ReviewFinding` members.
 - Changed in: #491.
 
 **Substitute refuses a substitute that holds another record's full name or identifier.** A substitute that contains, as a whole
@@ -908,7 +908,7 @@ These are additions and break nothing.
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
-- `result.findings(row)` on `run()` and `preview()` results, and `Finding`, the `StrEnum` it returns, exported from
+- `result.findings(row)` on `run()` and `preview()` results, and `ReviewFinding`, the `StrEnum` it returns, exported from
   `anonymizer`. A member has a name only. It raises `IndexError` where `outcome(row)` does,
   and on an Annotate or Rewrite result, whose run performs no advisory check (#491).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).

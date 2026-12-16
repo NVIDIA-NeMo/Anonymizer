@@ -13,8 +13,8 @@ from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.protection_policy import (
     FailureReason,
     FailureStep,
-    Finding,
     RepeatHandling,
+    ReviewFinding,
     ReviewFlag,
     findings_of,
     missed_repeat,
@@ -104,8 +104,8 @@ def test_a_failure_step_counts_under_its_field() -> None:
 
 
 def test_finding_names_and_order() -> None:
-    assert [f.value for f in Finding] == ["detected_value_in_output", "variant_kept", "could_not_assess"]
-    assert not hasattr(Finding.VARIANT_KEPT, "level")
+    assert [f.value for f in ReviewFinding] == ["detected_value_in_output", "variant_kept", "could_not_assess"]
+    assert not hasattr(ReviewFinding.VARIANT_KEPT, "level")
 
 
 def test_findings_map_each_advisory_once_in_finding_order() -> None:
@@ -117,5 +117,9 @@ def test_findings_map_each_advisory_once_in_finding_order() -> None:
         ("no_detected_value_added", "passed"),
         ("entity_coverage", "failed"),  # an evaluate() judge reports no finding
     ]
-    assert findings_of(advisories) == (Finding.DETECTED_VALUE_IN_OUTPUT, Finding.VARIANT_KEPT, Finding.COULD_NOT_ASSESS)
+    assert findings_of(advisories) == (
+        ReviewFinding.DETECTED_VALUE_IN_OUTPUT,
+        ReviewFinding.VARIANT_KEPT,
+        ReviewFinding.COULD_NOT_ASSESS,
+    )
     assert findings_of([("no_detected_value_added", "passed"), ("undetected_value_kept", "passed")]) == ()
