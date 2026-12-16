@@ -50,6 +50,7 @@ def make_mdx_safe(text: str) -> str:
     lines = []
     fence = ""
     for line in text.splitlines():
+        # Keep fenced notebook code verbatim, including braces and angle brackets.
         marker = re.match(r"^\s*(`{3,}|~{3,})", line)
         if marker:
             token = marker[1]
@@ -60,15 +61,20 @@ def make_mdx_safe(text: str) -> str:
             lines.append(line)
             continue
         if not fence:
+            # Drop legacy Sphinx role markers while keeping the inline code they introduce.
             line = re.sub(r":(?:meth|class|func|attr|mod):(?=`)", "", line)
             parts = re.split(r"(`+[^`]*`+)", line)
             for index, part in enumerate(parts):
                 if part.startswith("`"):
+                    # Entities display literally in inline code. A pipe still needs an escape in a table.
                     part = html.unescape(part)
                     if line.lstrip().startswith("|"):
                         part = part.replace("|", r"\|")
                 else:
+                    # Saved outputs can contain dictionary literals and <entity, label>
+                    # annotations. Escape them so MDX doesn't read them as JavaScript or JSX.
                     part = part.replace(r"\_", "&#95;").replace("{", "&#123;").replace("}", "&#125;")
+                    # Preserve Markdown autolinks before escaping other angle brackets.
                     part = re.sub(r"<(https?://[^>]+)>", r"[\1](\1)", part)
                     part = part.replace("<", "&lt;")
                 parts[index] = part
