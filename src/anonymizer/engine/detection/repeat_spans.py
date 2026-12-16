@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from bisect import insort
 from collections.abc import Mapping
+from dataclasses import dataclass
 from operator import attrgetter
 
 from anonymizer.engine.detection.ledger import LedgerEntry, SpreadPolicy, spreads
@@ -20,7 +21,6 @@ from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.engine.schemas.detection import EntitySchema
 from anonymizer.engine.spans import Span, Spans, relation, straddlers
 from anonymizer.engine.value_matching import MatchMode, entity_spans, exact_spans, matcher, plain_outside
-from anonymizer.folds import value_key
 
 _Part = tuple[int, int, str]
 _BY_START = attrgetter("start", "end")
@@ -69,16 +69,40 @@ def _cover_labels(originals: list[_Part]) -> dict[tuple[int, int], str]:
     return {extent: _union_label(group) for extent, group in members.items()}
 
 
+@dataclass(frozen=True)
+class Spread:
+    """What the repeat step adds for one record: the spans (``repeat_spans``) and, of the occurrences behind them,
+    those found through an entry's upper-case spelling (``LedgerEntry.upper_spellings``), in position order. A case
+    copy's span is ``added``'s span at that extent, or the union that covers it."""
+
+    added: list[EntitySchema]
+    case_copies: tuple[Span, ...] = ()
+
+
 def repeat_spans(
     text: str, kept: EntitiesSchema, ledger: Mapping[str, LedgerEntry], policy: SpreadPolicy = spreads
 ) -> list[EntitySchema]:
+    """The spans ``spread`` adds, with no case copy (no ``copies_at``)."""
+    return spread(text, kept, ledger, policy).added
+
+
+def spread(
+    text: str,
+    kept: EntitiesSchema,
+    ledger: Mapping[str, LedgerEntry],
+    policy: SpreadPolicy = spreads,
+    copies_at: frozenset[Span] = frozenset(),
+) -> Spread:
     """A labelled span (``source="repeat"``) at each occurrence of a ledger spelling outside every kept span.
 
-    Every spelling of every ledger entry is searched in ``MatchMode.EXACT`` (``exact_spans``: the spelling as given,
+    Every spelling of every ledger entry, and every upper-case spelling (``LedgerEntry.upper_spellings``) that is not
+    already some entry's spelling, is searched in ``MatchMode.EXACT`` (``exact_spans``: the spelling as given,
     so "may" gains no span from a reported ``May``), and a spelling the matcher cannot judge (a one-character key in
     an unspaced script) by each plain match outside the kept spans. An occurrence is added when ``policy`` allows it
     for its entry, labelled with the entry's ``label``: spellings with one ``value_key`` (case and whitespace
-    variants) share that label, and a spelling that differs otherwise (an accent, a normalization form) has its own.
+    variants) share that label, and a spelling that differs otherwise (an accent, a normalization form) has its own; an
+    upper-case spelling takes its entry's label and is added only at an extent in ``copies_at`` (the extents a
+    detector proposed and the validator dropped), so with none given no case copy is added.
     An occurrence that contains, or lies inside, a kept or an earlier added span is added, and the collapse keeps the
     outer span. An occurrence that straddles one is added as their union: the cover of the occurrence and every span
     it straddles, widened until no kept or added span straddles the cover. The union takes the label of its longest
@@ -89,21 +113,42 @@ def repeat_spans(
     spans = entity_spans(text, kept.entities)
     detected = Spans(span for span, _ in spans if span is not None)
     kept_parts: list[_Part] = [(span.start, span.end, label) for span, label in spans if span is not None]
+    rule = matcher(MatchMode.EXACT)
+    # Each spelling, and its match key, names its entry: an entry's own spellings first, then the upper-case
+    # spellings no entry already holds. An upper-case spelling can have another ``value_key`` than its entry ("IŞIK"
+    # for "Işık"), so the entry is looked up here, not by key.
+    owner: dict[str, LedgerEntry] = {}
+    for entry in ledger.values():
+        for spelling in entry.spellings:
+            if spelling:
+                owner.setdefault(spelling, entry)
+                owner.setdefault(rule.key(spelling), entry)
     spellings = list(dict.fromkeys(s for entry in ledger.values() for s in entry.spellings if s))
+    upper: set[str] = set()
+    for entry in ledger.values():
+        for spelling in entry.upper_spellings:
+            if spelling not in owner and rule.key(spelling) not in owner:
+                owner[spelling] = owner[rule.key(spelling)] = entry
+                upper.update((spelling, rule.key(spelling)))
+                spellings.append(spelling)
     found: set[tuple[int, int, str]] = set()
     for key, matches in exact_spans(text, spellings).items():
         found.update((u.start, u.end, key) for u in detected.uncovered(matches))
-    rule = matcher(MatchMode.EXACT)
     for spelling in spellings:
         if not rule.judges(spelling):
             found.update((u.start, u.end, spelling) for u in plain_outside(spelling, text, detected))
     occurrences: list[_Part] = []
+    case_copies: list[Span] = []
     for start, end, spelling in sorted(found):
-        entry = ledger[value_key(spelling)]
+        entry = owner[spelling]
+        if spelling in upper and Span(start, end) not in copies_at:
+            continue
         if policy(entry, Span(start, end)) and entry.label:
             occurrences.append((start, end, entry.label))
+            if spelling in upper:
+                case_copies.append(Span(start, end))
     if not occurrences:
-        return []
+        return Spread([])
     cover_labels = _cover_labels(kept_parts + occurrences)
     # The kept spans, and the added spans in two sorted lists; a union's label comes from ``cover_labels``, so only
     # its extent is kept.
@@ -132,4 +177,4 @@ def repeat_spans(
                 source="repeat",
             )
         )
-    return added
+    return Spread(added, tuple(case_copies))

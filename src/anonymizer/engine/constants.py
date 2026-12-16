@@ -64,6 +64,9 @@ COL_ADMITTED_CANDIDATES = "_admitted_candidates"
 COL_DETECTED_ENTITIES = "_detected_entities"
 COL_TAGGED_TEXT = "tagged_text"
 COL_ENTITIES_BY_VALUE = "_entities_by_value"
+# The built-in detector's repeat spans found through an upper-case copy of a kept name, each at an extent the
+# validator dropped (``detection_workflow._case_copy_evidence``).
+COL_REPEAT_CASE_COPIES = "_repeat_case_copies"
 COL_REPLACED_TEXT = "__nemo_anonymizer_text_output__"
 # Replace (Substitute): the replaced text keeps a placeholder substitute of the row's own replacement map.
 COL_PLACEHOLDER_IN_TEXT = "placeholder_in_text"
