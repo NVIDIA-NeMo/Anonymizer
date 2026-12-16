@@ -271,6 +271,28 @@ matched exactly.
   value under different labels.
 - Changed in: #512.
 
+**An upper-case copy of a detected name that the validator dropped is spanned as a repeat.** When the built-in detector
+spans the repeats it missed, a value labelled `first_name` or `last_name`, detected in title case and at least three
+letters long ("Dana", "O'Brien", "Smith-Jones"), also gets a span at an all-upper-case copy ("DANA", "O'BRIEN",
+"SMITH-JONES") with the detected value's label, but only where the detector proposed a span at exactly that copy and the
+validator dropped it (the augmenter's suggestions are not validated, so they never count). Substitute writes the same
+replacement there, re-cased ("Carol" becomes "CAROL"). Before, the copy kept its text and the advisory
+`undetected_value_kept` failed for the row. A copy nobody proposed still keeps its text and the advisory still flags it,
+and so does a copy of a name shorter than three letters ("AL" for "Al"); letters are counted without accents,
+apostrophes or hyphens. Where the detection trace does not record what was proposed and dropped, no copy is spanned. A
+custom detector has no validator, so it gets no upper-case copies. Nothing else is case-folded: no other label, no other
+case, and a value detected in upper case gives no span to a copy in another case. Title case and upper case are Python's
+`str.istitle` and `str.upper`, without a locale, so a name in a script without case (Han, Arabic, Hebrew) gets no copy,
+a copy spelled otherwise ("ΝΙΚΟΣ" without the accent of "Νίκος", "STRAUẞ" for "Strauß") gets no span, and a name with an
+inner capital ("McDonald") is not title case. A name that is also an ordinary word (Will, May, Hope) is still replaced
+in all-caps text where it was proposed and dropped: with "Will" kept, a proposed and dropped "WILL" in "THE WILL OF THE
+PEOPLE" is spanned and replaced. One exception to the same replacement: a copy whose case-folded key differs from the
+kept spelling's ("IŞIK", with a dotless ı, for "Işık") is spanned and replaced, but with the model's own substitute, not
+the kept value's re-cased.
+- What to do: nothing. Expect more spans (`"source": "repeat"`) in `final_entities` for records that repeat a name in
+  upper case where the validator dropped the copy.
+- Changed in: #TBD.
+
 ### Detection contract
 
 **A custom `detection_workflow` is called with `options`, `context` and `latent_goal`.** `run(dataframe, *,
