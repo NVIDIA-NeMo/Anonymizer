@@ -42,6 +42,7 @@ class MatchSite(StrEnum):
     UNSPANNED_PAIRS = "unspanned_pairs"
     FORWARDER = "forwarder"
     REPLACE_ADVISORY = "replace_advisory"
+    SUBSTITUTE_IDENTIFIERS = "substitute_identifiers"
     REWRITE_LEFTOVERS = "rewrite_leftovers"
     REWRITE_BASELINE = "rewrite_baseline"
     LEFTOVERS_REPORT = "leftovers_report"
@@ -101,6 +102,17 @@ CHECKS: dict[MatchSite, Check] = {
         (
             ("`no_detected_value_added`", "Replace", "folded", "advisory"),
             ("`undetected_value_kept`", "Replace, Rewrite", "folded", "advisory in Replace, review flag in Rewrite"),
+        ),
+    ),
+    S.SUBSTITUTE_IDENTIFIERS: Check(
+        frozenset({R.FOLDED, R.LABEL_KEY}),
+        (
+            (
+                "Another record's identifier in a substitute",
+                "Replace (Substitute)",
+                "folded",
+                "the mention falls back to its own proposal, and to a placeholder when that holds one too",
+            ),
         ),
     ),
     S.REWRITE_LEFTOVERS: Check(
@@ -258,9 +270,15 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
     "engine/replace/llm_replace_workflow.py": (
         ("LlmReplaceWorkflow.generate_validated_maps", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_collision_safe_synthetic", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_composed_names", "label_key", R.LABEL_KEY, S.SUBSTITUTE_IDENTIFIERS),
+        ("_fold_frame", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_fold_replacement_maps", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_fold_replacement_maps.collides_in_view", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_fold_replacement_maps.render", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_has_id_token", "normalized", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_label_kind", "label_key", R.LABEL_KEY, S.SUBSTITUTE_IDENTIFIERS),
+        ("_long_enough_to_refuse", "normalized", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_name_like", "label_key", R.LABEL_KEY, S.SUBSTITUTE_IDENTIFIERS),
         ("_placeholder_pattern", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
         ("_placeholder_pattern", "re.compile", R.WORD_REGEX, S.PLACEHOLDER),
         ("is_placeholder", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
