@@ -1,15 +1,5 @@
-#!/usr/bin/env -S uv run --script
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#     "beautifulsoup4==4.14.3",
-#     "markdownify==1.2.3",
-#     "nbconvert==7.17.2",
-#     "nbformat==5.10.4",
-# ]
-# ///
 
 """Render saved Jupyter notebooks as Fern MDX without executing them."""
 
@@ -21,13 +11,13 @@ import json
 import re
 import sys
 from collections.abc import Mapping
-from importlib import import_module
 from pathlib import Path
 from posixpath import join, normpath
 from urllib.parse import urlsplit, urlunsplit
 
 import nbformat
 from bs4 import BeautifulSoup
+from markdownify import markdownify
 from nbconvert import MarkdownExporter
 
 HEADER = """---
@@ -108,8 +98,6 @@ def rewrite_link(match: re.Match[str], notebook: Path, aliases: Mapping[str, str
 
 def prepare_outputs(notebook: nbformat.NotebookNode) -> None:
     """Convert saved HTML outputs to static Markdown."""
-    # This dependency is resolved by the uv script environment.
-    markdownify = import_module("markdownify").markdownify
     for cell in notebook.cells:
         for output in cell.get("outputs", []):
             data = output.get("data", {})
