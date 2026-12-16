@@ -97,7 +97,11 @@ occurs in "José". What edits the text or fails a row matches the reported spell
 normalization: "Mary Jane" does not occur in "Mary Jane" split across two lines, "Alice" does not occur in fullwidth
 "Ａlice", and "Le" does not occur in a decomposed "Lê". Neither rule starts a match on, or ends one before, a combining
 mark or a spacing mark (such as a Devanagari vowel sign), so "राम" does not occur in "रामायण", and a folded value does
-not occur inside another word ("स" does not occur in "सीता"). A zero-width joiner or variation selector after a value
+not occur inside another word ("स" does not occur in "सीता"). Accents are the marks on Latin, Greek and Cyrillic
+letters and the vowel points of Arabic and Hebrew, and the nukta is treated as an accent, so "ज़रा" occurs in "जरा"; the
+vowel signs, viramas and tone marks of other scripts, such as Devanagari, Thai or the kana voicing marks, are part of
+the spelling, so "मरा" does not occur in "मेरा" and "ガス" does not occur in "カステラ".
+A zero-width joiner or variation selector after a value
 blocks it only when it joins an emoji or a mark, so "Alice" directly before a joiner still occurs; a zero-width
 non-joiner never blocks. The folded rule also ignores invisible format characters (soft hyphen, zero-width space, word
 joiner, bidi marks, byte-order mark), so a name with one inside still occurs; a zero-width space or word joiner between
