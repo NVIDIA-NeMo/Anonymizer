@@ -180,6 +180,11 @@ def _advisories(result: Any) -> dict[str, str]:
     return {a.check: a.status for a in result.outcome(0).advisories}
 
 
+def _minted(strategy: str) -> dict[str, str]:
+    """Substitute's extra advisory: no placeholder was minted for these rows."""
+    return {"placeholder_in_text": "passed"} if strategy == "substitute" else {}
+
+
 @pytest.mark.parametrize("strategy", ["redact", "substitute"])
 def test_a_kept_common_word_raises_the_undetected_value_kept_advisory(tmp_path: Path, strategy: str) -> None:
     """ "may" after a detected ``May`` is kept, the row stays met, and the folded count flags it as an advisory."""
@@ -195,7 +200,11 @@ def test_exact_repeats_pass_the_undetected_value_kept_advisory(tmp_path: Path, s
     result = _run(tmp_path, "Alice Smith met Alice.", strategy)
 
     assert "Alice" not in result.dataframe["text_replaced"].iloc[0]
-    assert _advisories(result) == {"no_detected_value_added": "passed", "undetected_value_kept": "passed"}
+    assert _advisories(result) == {
+        "no_detected_value_added": "passed",
+        "undetected_value_kept": "passed",
+        **_minted(strategy),
+    }
     assert result.findings(0) == ()
     assert result.dataframe["review_findings"].tolist() == [[]]
 
@@ -209,7 +218,11 @@ def test_a_case_variant_is_kept_and_raises_the_advisory(tmp_path: Path, strategy
     assert replaced.endswith(" met alice.")
     assert "Alice" not in replaced
     assert result.outcome(0).qualification == "met"
-    assert _advisories(result) == {"no_detected_value_added": "passed", "undetected_value_kept": "failed"}
+    assert _advisories(result) == {
+        "no_detected_value_added": "passed",
+        "undetected_value_kept": "failed",
+        **_minted(strategy),
+    }
     assert result.findings(0) == (ReviewFinding.VARIANT_KEPT,)
     assert result.dataframe["review_findings"].tolist() == [["variant_kept"]]
     [leftover] = result.leftovers(0)

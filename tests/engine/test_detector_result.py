@@ -697,7 +697,7 @@ def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(
                 {"replacements": [{"original": "QA-7410", "label": "id", "synthetic": synthetic[t]}]}
                 for t in out[COL_TEXT]
             ]
-            return LlmReplaceResult(dataframe=out, failed_records=[])
+            return LlmReplaceResult(dataframe=out, failed_records=[], placeholders=((),) * len(out))
 
     data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
     anonymizer = Anonymizer(

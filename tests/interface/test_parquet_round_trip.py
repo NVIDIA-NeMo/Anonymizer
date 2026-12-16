@@ -62,11 +62,19 @@ def _outcome(*advisories: tuple[str, AdvisoryStatus]) -> TargetOutcome:
 
 
 _OUTCOMES = (
-    _outcome(("no_detected_value_added", "failed"), ("undetected_value_kept", "failed")),
-    _outcome(("no_detected_value_added", "passed"), ("undetected_value_kept", "passed")),
-    _outcome(("no_detected_value_added", "could_not_assess"), ("undetected_value_kept", "could_not_assess")),
+    _outcome(
+        ("no_detected_value_added", "failed"), ("undetected_value_kept", "failed"), ("placeholder_in_text", "failed")
+    ),
+    _outcome(
+        ("no_detected_value_added", "passed"), ("undetected_value_kept", "passed"), ("placeholder_in_text", "passed")
+    ),
+    _outcome(
+        ("no_detected_value_added", "could_not_assess"),
+        ("undetected_value_kept", "could_not_assess"),
+        ("placeholder_in_text", "could_not_assess"),
+    ),
 )
-_NAMES = [["detected_value_in_output", "variant_kept"], [], ["could_not_assess"]]
+_NAMES = [["detected_value_in_output", "variant_kept", "placeholder_in_output"], [], ["could_not_assess"]]
 
 
 @pytest.mark.parametrize("suffix", [".parquet", ".csv"])
@@ -81,7 +89,11 @@ def test_review_findings_round_trip_through_both_file_formats(tmp_path: Path, su
 
     if suffix == ".csv":
         saved = pd.read_csv(path, keep_default_na=False)
-        assert saved[COL_REVIEW_FINDINGS].tolist() == ["detected_value_in_output;variant_kept", "", "could_not_assess"]
+        assert saved[COL_REVIEW_FINDINGS].tolist() == [
+            "detected_value_in_output;variant_kept;placeholder_in_output",
+            "",
+            "could_not_assess",
+        ]
         names = [cell.split(";") if cell else [] for cell in saved[COL_REVIEW_FINDINGS]]
     else:
         names = pd.read_parquet(path)[COL_REVIEW_FINDINGS].map(_plain).tolist()

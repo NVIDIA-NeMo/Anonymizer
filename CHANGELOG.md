@@ -449,13 +449,17 @@ missed-repeat spans) is unchanged.
 
 **Replace rows report what their advisories found.** The Replace `dataframe` and `trace_dataframe` gain a column,
 `review_findings`: a list of finding names per row, empty when none. Redact, Hash and Substitute results have it even
-with no output rows. `detected_value_in_output` is a failed
-`no_detected_value_added`, `variant_kept` a failed `undetected_value_kept` (intended behaviour), and
-`could_not_assess` either check's `could_not_assess`, or a row with no assessment from a check the run performed, such
-as a row `evaluate()` cannot place (not the row's qualification). Parquet keeps the
-list; CSV writes the names joined by `;`. Annotate runs neither check, so an Annotate result has no such column; nor
-does a result from a custom `replace_runner`, or an `evaluate()` of either. On those, and on a Rewrite result,
-`findings(row)` raises `IndexError`. Qualification, release and advisories are unchanged.
+with no output rows. `detected_value_in_output` is a failed `no_detected_value_added`, `variant_kept` a failed
+`undetected_value_kept` (intended behaviour), `placeholder_in_output` a failed `placeholder_in_text`, and
+`could_not_assess` any of these checks' `could_not_assess`, or a row with no assessment from a check the run performed,
+such as a row `evaluate()` cannot place (not the row's qualification). Substitute rows gain the advisory
+`placeholder_in_text`, `failed` when a detected mention was replaced with a placeholder Substitute minted in this call;
+it reads Substitute's record of the placeholders it placed, not the text. A placeholder a stable Session holds from an
+earlier call is not reported, and one the model echoes from retry context counts as its proposal. Without that record
+the advisory reads `could_not_assess`. The `placeholder_in_text` column is unchanged. Parquet keeps the list; CSV
+writes the names joined by `;`. Annotate runs none of these checks, so an Annotate result has no such column; nor does
+a result from a custom `replace_runner`, or an `evaluate()` of either. On those, and on a Rewrite result,
+`findings(row)` raises `IndexError`. Qualification and release are unchanged, as are Redact and Hash advisories.
 - What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
   names as `ReviewFinding` members.
 - Changed in: #491.
@@ -908,9 +912,9 @@ These are additions and break nothing.
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
-- `result.findings(row)` on `run()` and `preview()` results, and `ReviewFinding`, the `StrEnum` it returns, exported from
-  `anonymizer`. A member has a name only. It raises `IndexError` where `outcome(row)` does,
-  and on an Annotate or Rewrite result, whose run performs no advisory check (#491).
+- `result.findings(row)` on `run()` and `preview()` results, and `ReviewFinding`, the `StrEnum` it returns, exported
+  from `anonymizer`. A member has a name only. It raises `IndexError` where `outcome(row)` does, and on an Annotate or
+  Rewrite result, whose run performs no advisory check (#491).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
 - `Leftover`, the type `result.leftovers(row)` returns, and `MatchKey`, the type of its new `key` field, both exported
   from `anonymizer`. `key` is the value's identity under the match mode that produced the `Leftover`, and values with

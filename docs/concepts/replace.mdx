@@ -59,6 +59,12 @@ a custom `replace_runner` carries no outcomes, so their results, and an `evaluat
 Substitute results have a `placeholder_in_text` column. It is `True` when a row's replaced text keeps one of the
 `[SUBSTITUTE_<LABEL>_<n>]` placeholders of that row's own replacement map, so the row needs a reader. It is not a
 failure: the row is released and its outcome stays `met`. Redact, Hash and Annotate results have no such column.
+Substitute rows also carry the advisory `placeholder_in_text`: `failed` when a detected mention of the row was replaced
+with a placeholder that Substitute minted in this call, `passed` otherwise. It reads the placeholders Substitute
+recorded, not the text, so a placeholder-shaped string already in the input, or one the model proposed, does not fail
+it; the column above can still be `True` for such a proposal. A placeholder the model echoes from retry context counts
+as its proposal, and a placeholder a stable Session holds from an earlier call is not reported. Its `cause` is
+`placeholders:<n>`, the number of mentions so replaced; without Substitute's record it reads `could_not_assess`.
 
 Before discarding a mapping, Substitute can reconcile a copied original that
 differs only in no-break spaces (`U+00A0`), thin spaces (`U+2009`), narrow no-break
@@ -340,7 +346,8 @@ the row's qualification or release.
 | --- | --- | --- |
 | `detected_value_in_output` | `no_detected_value_added` is `failed` | The replaced text holds a detected value; read the row. |
 | `variant_kept` | `undetected_value_kept` is `failed` | A variant of a detected value outside the spans is kept, as intended. |
-| `could_not_assess` | either is `could_not_assess`, or the row has no assessment from a check the run performed | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
+| `placeholder_in_output` | `placeholder_in_text` is `failed` (Substitute only) | Substitute placed a placeholder it minted; nothing leaks, read the row. |
+| `could_not_assess` | any of them is `could_not_assess`, or the row has no assessment from a check the run performed | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
 
 `findings(row)` raises `IndexError` where `outcome(row)` does, and on a result whose run performed no advisory check:
 Annotate, Rewrite, and an `evaluate()` of a result from a custom `replace_runner` or `rewrite_runner`.

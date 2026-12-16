@@ -107,7 +107,8 @@ class FailureStep(StrEnum):
 
 
 class ReviewFlag(StrEnum):
-    """The Rewrite metrics that flag a met row for review. Substitute output sets ``placeholder_in_text`` the same way."""
+    """The Rewrite metrics that flag a met row for review. Substitute output sets ``placeholder_in_text`` the same way,
+    and its verifier ``verify-placeholder-in-text`` reports it as an advisory check."""
 
     UNDETECTED_VALUE_KEPT = "undetected_value_kept"
     PLACEHOLDER_IN_TEXT = "placeholder_in_text"
@@ -122,6 +123,9 @@ class ReviewFinding(StrEnum):
     VARIANT_KEPT = "variant_kept"
     """``undetected_value_kept`` failed: a variant of a detected value that detection did not span is kept, as
     Replace replaces spans only."""
+    PLACEHOLDER_IN_OUTPUT = "placeholder_in_output"
+    """``placeholder_in_text`` failed: Substitute placed a placeholder of its own, minted where a substitute collided
+    with a value in the record. It leaks nothing; read the row."""
     COULD_NOT_ASSESS = "could_not_assess"
     """An advisory check could not decide for the row, including a stale assessment. It is not the row's
     qualification (``not_assessed`` there means no check is required)."""
@@ -138,6 +142,8 @@ _FINDINGS: dict[tuple[str, str], ReviewFinding] = {
     ("no_detected_value_added", "could_not_assess"): ReviewFinding.COULD_NOT_ASSESS,
     (ReviewFlag.UNDETECTED_VALUE_KEPT.value, "failed"): ReviewFinding.VARIANT_KEPT,
     (ReviewFlag.UNDETECTED_VALUE_KEPT.value, "could_not_assess"): ReviewFinding.COULD_NOT_ASSESS,
+    (ReviewFlag.PLACEHOLDER_IN_TEXT.value, "failed"): ReviewFinding.PLACEHOLDER_IN_OUTPUT,
+    (ReviewFlag.PLACEHOLDER_IN_TEXT.value, "could_not_assess"): ReviewFinding.COULD_NOT_ASSESS,
 }
 
 

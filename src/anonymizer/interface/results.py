@@ -107,10 +107,11 @@ class _DisplayMixin:
 
     def findings(self, row: int) -> tuple[ReviewFinding, ...]:
         """What the advisory checks of output row ``row`` found, each once, in ``ReviewFinding`` declaration order
-        (``detected_value_in_output``, ``variant_kept``, ``could_not_assess``); empty when they found nothing. Read
-        from ``outcome(row).advisories``: a failed ``no_detected_value_added`` is ``detected_value_in_output``, a
-        failed ``undetected_value_kept`` is ``variant_kept``, and either one's ``could_not_assess``, or no advisory for
-        a check the run performed, is ``could_not_assess``. Other advisories, such as ``evaluate()`` judges, report
+        (``detected_value_in_output``, ``variant_kept``, ``placeholder_in_output``, ``could_not_assess``); empty when
+        they found nothing. Read from ``outcome(row).advisories``: a failed ``no_detected_value_added`` is
+        ``detected_value_in_output``, a failed ``undetected_value_kept`` is ``variant_kept``, a failed Substitute
+        ``placeholder_in_text`` is ``placeholder_in_output``, and any one's ``could_not_assess``, or no advisory for a
+        check the run performed, is ``could_not_assess``. Other advisories, such as ``evaluate()`` judges, report
         none. Findings never change qualification or release. ``row`` is a row position, not an index label; a Replace
         frame holds the same names in ``review_findings``.
 

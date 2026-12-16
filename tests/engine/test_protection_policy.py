@@ -104,8 +104,12 @@ def test_a_failure_step_counts_under_its_field() -> None:
 
 
 def test_finding_names_and_order() -> None:
-    assert [f.value for f in ReviewFinding] == ["detected_value_in_output", "variant_kept", "could_not_assess"]
-    assert not hasattr(ReviewFinding.VARIANT_KEPT, "level")
+    assert [f.value for f in ReviewFinding] == [
+        "detected_value_in_output",
+        "variant_kept",
+        "placeholder_in_output",
+        "could_not_assess",
+    ]
 
 
 def test_findings_map_each_advisory_once_in_finding_order() -> None:
@@ -115,11 +119,13 @@ def test_findings_map_each_advisory_once_in_finding_order() -> None:
         ("no_detected_value_added", "could_not_assess"),
         ("no_detected_value_added", "failed"),
         ("no_detected_value_added", "passed"),
+        ("placeholder_in_text", "failed"),
         ("entity_coverage", "failed"),  # an evaluate() judge reports no finding
     ]
     assert findings_of(advisories) == (
         ReviewFinding.DETECTED_VALUE_IN_OUTPUT,
         ReviewFinding.VARIANT_KEPT,
+        ReviewFinding.PLACEHOLDER_IN_OUTPUT,
         ReviewFinding.COULD_NOT_ASSESS,
     )
     assert findings_of([("no_detected_value_added", "passed"), ("undetected_value_kept", "passed")]) == ()

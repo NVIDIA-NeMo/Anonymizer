@@ -168,6 +168,7 @@ def test_substitute_runner_applies_generated_map(
             }
         ),
         failed_records=[FailedRecord(record_id="r1", step="replace-map-generation", reason="none")],
+        placeholders=((),),
         source_positions=(0,),
     )
     runner = ReplacementWorkflow(llm_workflow=llm_workflow)
@@ -206,6 +207,7 @@ def test_malformed_entities_row_fails_while_others_are_replaced(
         return LlmReplaceResult(
             dataframe=dataframe.assign(**{COL_REPLACEMENT_MAP: [{"replacements": replacements}] * len(dataframe)}),
             failed_records=[],
+            placeholders=((),) * len(dataframe),
         )
 
     llm_workflow = Mock()
@@ -529,6 +531,7 @@ def test_runner_does_not_invoke_judges(
             }
         ),
         failed_records=[],
+        placeholders=((),),
         source_positions=(0,),
     )
     detection_judge = Mock()
@@ -738,7 +741,12 @@ def test_run_reports_each_rows_protection_outcome(omit_bob: bool, tmp_path: Path
     def _generate_validated_maps(dataframe: pd.DataFrame, **_: object) -> LlmReplaceResult:
         maps = [{"replacements": replacements}] * len(dataframe)
         frame = dataframe.assign(**{COL_REPLACEMENT_MAP: maps})
-        return LlmReplaceResult(dataframe=frame, failed_records=[], source_positions=tuple(range(len(frame))))
+        return LlmReplaceResult(
+            dataframe=frame,
+            failed_records=[],
+            source_positions=tuple(range(len(frame))),
+            placeholders=((),) * len(frame),
+        )
 
     llm_workflow = Mock()
     llm_workflow.generate_validated_maps.side_effect = _generate_validated_maps
@@ -952,6 +960,7 @@ def test_leftovers_explain_a_substitute_that_brings_a_value_back(tmp_path: Path)
     llm_workflow.generate_validated_maps.side_effect = lambda frame, **_: LlmReplaceResult(
         dataframe=frame.assign(**{COL_REPLACEMENT_MAP: [{"replacements": replacements}]}),
         failed_records=[],
+        placeholders=((),),
         source_positions=(0,),
     )
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
