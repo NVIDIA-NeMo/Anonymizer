@@ -974,7 +974,6 @@ def test_leftovers_explain_a_substitute_that_brings_a_value_back(tmp_path: Path)
     (advisory,) = _added(result.outcome(0))
     assert (advisory.check, advisory.status, advisory.cause) == ("no_detected_value_added", "failed", "e1:N1,D1,O1")
     assert result.findings(0) == (Finding.DETECTED_VALUE_IN_OUTPUT,)
-    assert result.findings(0)[0].level == "review"
     assert result.dataframe["review_findings"].tolist() == [["detected_value_in_output"]]
     assert result.outcome(0).qualification == "met"
     _agrees(result, 0, advisory.cause)

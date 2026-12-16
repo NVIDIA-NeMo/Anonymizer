@@ -115,23 +115,14 @@ class ReviewFlag(StrEnum):
 
 class Finding(StrEnum):
     """One thing an advisory check found in a released row, named for what was found. A finding never changes
-    qualification or release. ``level`` is ``"review"`` (look at the row) or ``"note"`` (intended behaviour, listed
-    so it is visible). Declaration order is the order ``findings(row)`` reports them in."""
+    qualification or release. Declaration order is the order ``findings(row)`` reports them in."""
 
-    level: Literal["review", "note"]
-
-    def __new__(cls, value: str, level: Literal["review", "note"]) -> Finding:
-        member = str.__new__(cls, value)
-        member._value_ = value
-        member.level = level
-        return member
-
-    DETECTED_VALUE_IN_OUTPUT = "detected_value_in_output", "review"
+    DETECTED_VALUE_IN_OUTPUT = "detected_value_in_output"
     """``no_detected_value_added`` failed: a detected value occurs in the output text."""
-    VARIANT_KEPT = "variant_kept", "note"
+    VARIANT_KEPT = "variant_kept"
     """``undetected_value_kept`` failed: a variant of a detected value that detection did not span is kept, as
     Replace replaces spans only."""
-    COULD_NOT_ASSESS = "could_not_assess", "review"
+    COULD_NOT_ASSESS = "could_not_assess"
     """An advisory check could not decide for the row, including a stale assessment. It is not the row's
     qualification (``not_assessed`` there means no check is required)."""
 

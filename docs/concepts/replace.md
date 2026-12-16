@@ -333,11 +333,11 @@ qualification or release.
 each once and in this order. The Replace frame's `review_findings` column holds the same names. A finding never changes
 the row's qualification or release.
 
-| Finding | Advisory | `level` | Meaning |
-| --- | --- | --- | --- |
-| `detected_value_in_output` | `no_detected_value_added` is `failed` | `review` | The replaced text holds a detected value; read the row. |
-| `variant_kept` | `undetected_value_kept` is `failed` | `note` | A variant of a detected value outside the spans is kept, as intended. |
-| `could_not_assess` | either is `could_not_assess`, or the row has no assessment from a check the run performed | `review` | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
+| Finding | Advisory | Meaning |
+| --- | --- | --- |
+| `detected_value_in_output` | `no_detected_value_added` is `failed` | The replaced text holds a detected value; read the row. |
+| `variant_kept` | `undetected_value_kept` is `failed` | A variant of a detected value outside the spans is kept, as intended. |
+| `could_not_assess` | either is `could_not_assess`, or the row has no assessment from a check the run performed | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
 
 `findings(row)` raises `IndexError` where `outcome(row)` does, and on a result whose run performed no advisory check:
 Annotate, Rewrite, and an `evaluate()` of a result from a custom `replace_runner` or `rewrite_runner`.

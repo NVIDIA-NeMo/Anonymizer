@@ -103,12 +103,9 @@ def test_a_failure_step_counts_under_its_field() -> None:
     assert {step for step in FailureStep if step.count_field == "unknown"} == unknown
 
 
-def test_finding_names_levels_and_order() -> None:
-    assert [(f.value, f.level) for f in Finding] == [
-        ("detected_value_in_output", "review"),
-        ("variant_kept", "note"),
-        ("could_not_assess", "review"),
-    ]
+def test_finding_names_and_order() -> None:
+    assert [f.value for f in Finding] == ["detected_value_in_output", "variant_kept", "could_not_assess"]
+    assert not hasattr(Finding.VARIANT_KEPT, "level")
 
 
 def test_findings_map_each_advisory_once_in_finding_order() -> None:

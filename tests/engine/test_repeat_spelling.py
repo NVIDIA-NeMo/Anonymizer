@@ -211,7 +211,6 @@ def test_a_case_variant_is_kept_and_raises_the_advisory(tmp_path: Path, strategy
     assert result.outcome(0).qualification == "met"
     assert _advisories(result) == {"no_detected_value_added": "passed", "undetected_value_kept": "failed"}
     assert result.findings(0) == (Finding.VARIANT_KEPT,)
-    assert result.findings(0)[0].level == "note"
     assert result.dataframe["review_findings"].tolist() == [["variant_kept"]]
     [leftover] = result.leftovers(0)
     assert (leftover.value, leftover.in_source, leftover.detected, leftover.in_output) == ("Alice", 2, 1, 1)
