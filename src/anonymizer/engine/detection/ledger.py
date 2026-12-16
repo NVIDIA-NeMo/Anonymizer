@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from operator import attrgetter
 from typing import Literal
 
@@ -56,6 +57,11 @@ class LedgerEntry:
     occurrences: tuple[Occurrence, ...]
     labels: tuple[str, ...]
     label: str | None
+
+    @cached_property
+    def released(self) -> frozenset[Span]:
+        """The spans of the entry's released occurrences, computed once per entry so ``spreads`` is a lookup."""
+        return frozenset(o.span for o in self.occurrences if o.decision == "released")
 
 
 def _position(o: Occurrence) -> tuple[int, int, str, str, str, str]:
@@ -115,4 +121,4 @@ def spreads(entry: LedgerEntry, at: Span) -> bool:
     one of its own occurrences at exactly ``at`` is released. Offsets are compared for equality, never containment,
     so a released range never exempts another span inside or around it. Nothing marks an occurrence released yet,
     so today this is the filter "the entry has a label"."""
-    return entry.label is not None and not any(o.span == at and o.decision == "released" for o in entry.occurrences)
+    return entry.label is not None and at not in entry.released

@@ -179,6 +179,34 @@ def test_a_released_occurrence_does_not_spread_at_exactly_its_offsets() -> None:
     assert spreads(entry, Span(0, 5))
 
 
+def test_repeat_spans_skips_a_released_occurrence_at_exactly_its_offsets() -> None:
+    text = "Alice Lee met Alice, and Alice."
+    kept = [_at(text, "Alice", "first_name")]
+    (entry,) = build_ledger(kept, []).values()
+    assert entry.released == frozenset()
+    released = Occurrence(span=Span(14, 19), spelling="Alice", label="first_name", source="detector",
+                          decision="released")  # fmt: skip
+    entry = dataclasses.replace(entry, occurrences=(*entry.occurrences, released))
+    assert entry.released == frozenset({Span(14, 19)})
+    added = repeat_spans(text, EntitiesSchema(entities=kept), {entry.key: entry})
+    assert [(e.start_position, e.end_position, e.label) for e in added] == [(25, 30, "first_name")]
+
+
+def test_many_kept_and_missed_copies_of_one_value_all_spread() -> None:
+    unit = "Mr. Alvarez said yes. "
+    text = unit * 400
+    kept = [_at_offset(unit, i) for i in range(0, 400, 2)]
+    added = repeat_spans(text, EntitiesSchema(entities=kept), build_ledger(kept, []))
+    assert [(e.start_position, e.end_position, e.label) for e in added] == [
+        (i * len(unit) + 4, i * len(unit) + 11, "last_name") for i in range(1, 400, 2)
+    ]
+
+
+def _at_offset(unit: str, i: int) -> EntitySchema:
+    start = i * len(unit) + 4
+    return EntitySchema(value="Alvarez", label="last_name", start_position=start, end_position=start + 7)
+
+
 def test_the_written_label_is_the_first_label_whenever_there_are_labels() -> None:
     rng = random.Random(5)
     text = " ".join(rng.choice(["Ana", "ANA", "Bo", "bo", "Cy"]) for _ in range(60))
