@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Callable, Collection, Sequence
 from typing import TypeVar
 
@@ -64,17 +64,18 @@ def apply_validation_admission(
     for request_id, inventory in inventories_by_id.items():
         response = responses_by_id[request_id]
         assigned_aliases = {entry.alias for entry in inventory.entries}
-        duplicate_aliases = find_duplicate_assigned_aliases(
-            decisions=response.decisions,
-            assigned_aliases=assigned_aliases,
+        decisions_by_alias, agreed_count, conflicting_aliases = _resolve_repeated_aliases(
+            response.decisions, assigned_aliases
         )
-        if duplicate_aliases:
-            raise ValueError(
-                f"validation response {request_id!r} contains duplicate assigned aliases {duplicate_aliases}"
+        if agreed_count or conflicting_aliases:
+            logger.warning(
+                "validation response %s: %d aliases answered more than once; "
+                "%d agreed, %d disagreed and kept as fallback",
+                request_id,
+                agreed_count + len(conflicting_aliases),
+                agreed_count,
+                len(conflicting_aliases),
             )
-        decisions_by_alias = {
-            decision.id: decision for decision in response.decisions if decision.id in assigned_aliases
-        }
         unknown_alias_count = sum(decision.id not in assigned_aliases for decision in response.decisions)
         if unknown_alias_count:
             logger.warning(
@@ -89,10 +90,18 @@ def apply_validation_admission(
             if entry.observation_ref in admissions_by_observation:
                 raise ValueError("an observation was assigned to more than one validation request")
             _validate_inventory_entry(observation, entry)
-            decision = decisions_by_alias.get(entry.alias)
+            if entry.alias in conflicting_aliases:
+                admissions_by_observation[entry.observation_ref] = AdmissionResult(
+                    observation_ref=observation.ref,
+                    route=observation.admission_route,
+                    status=AdmissionStatus.fallback_protected,
+                    effective_label=observation.label,
+                    reason=AdmissionReason.conflicting_decisions_fallback,
+                )
+                continue
             admissions_by_observation[entry.observation_ref] = _admit_llm_observation(
                 observation=observation,
-                decision=decision,
+                decision=decisions_by_alias.get(entry.alias),
             )
 
     def admitted(observation: Observation) -> AdmissionResult:
@@ -211,15 +220,39 @@ def _apply_label_eligibility(
     return result.model_copy(update={"effective_label": normalized_label})
 
 
-def find_duplicate_assigned_aliases(
-    *,
+def _resolve_repeated_aliases(
     decisions: Sequence[RawValidationDecisionSchema],
     assigned_aliases: Collection[str],
-) -> list[str]:
-    """Return repeated aliases authorized by a validation request."""
+) -> tuple[dict[str, RawValidationDecisionSchema], int, set[str]]:
+    """Resolve a response that answers an assigned alias more than once.
+
+    Answers agree when they carry the same decision and, for a relabel, the same proposed label under the label
+    fold admission applies (:func:`normalize_entity_label`). Agreeing answers resolve to the first one, score
+    included. Any disagreement, a missing decision beside a given one among them, puts the alias in the returned
+    conflict set; admission keeps that span as a fallback under its detected label. Unknown aliases are ignored.
+
+    Returns the decision per resolved alias, the count of repeated aliases that agreed, and the conflicting aliases.
+    """
     assigned = set(assigned_aliases)
-    counts = Counter(decision.id for decision in decisions if decision.id in assigned)
-    return sorted(alias for alias, count in counts.items() if count > 1)
+    answers: dict[str, list[RawValidationDecisionSchema]] = defaultdict(list)
+    for decision in decisions:
+        if decision.id in assigned:
+            answers[decision.id].append(decision)
+
+    def answer_key(decision: RawValidationDecisionSchema) -> tuple[object, str]:
+        label = normalize_entity_label(decision.proposed_label) if decision.decision is ValidationChoice.reclass else ""
+        return decision.decision, label
+
+    resolved: dict[str, RawValidationDecisionSchema] = {}
+    agreed = 0
+    conflicting: set[str] = set()
+    for alias, given in answers.items():
+        if len({answer_key(decision) for decision in given}) > 1:
+            conflicting.add(alias)
+            continue
+        agreed += len(given) > 1
+        resolved[alias] = given[0]
+    return resolved, agreed, conflicting
 
 
 def _admit_llm_observation(

@@ -193,7 +193,7 @@ records use the same caller-provided IDs in `result.failed_records`. Use
 | `gliner_threshold` | `0.3` | GLiNER confidence threshold (0.0--1.0). Lower values detect more entities but may increase false positives. |
 | `builtin_regexes` | `True` | Enable built-in recognizers for supported labels in the effective detection scope. |
 | `regex_rules` | `[]` | Custom `RegexRule` patterns and per-label `BuiltinRegex` settings. |
-| `validator` | `LLMValidator()` | The validator that judges each detected candidate, chosen by its `kind`. `LLMValidator` (`kind: llm`, the only kind) has `max_entities_per_call` (default `100`): the number of detected entities to validate per LLM call, which may be exceeded to keep detections covering the same text together (see [Chunked validation](#chunked-validation)); and `excerpt_window_chars` (default `500`): characters of context included before and after a chunk's entity spans in the validator prompt, which bounds per-chunk prompt size and is not the model's context-window limit. In YAML, `detect: {validator: {max_entities_per_call: 50}}`; on the CLI, `--validator.max-entities-per-call 50`. |
+| `validator` | `LLMValidator()` | The validator that judges each detected candidate, chosen by its `kind`. `LLMValidator` (`kind: llm`, the only kind) has `max_entities_per_call` (default `100`): the number of detected entities to validate per LLM call, which may be exceeded to keep detections covering the same text together (see [Chunked validation](#chunked-validation)); and `excerpt_window_chars` (default `500`): characters of context included before and after a chunk's entity spans in the validator prompt, which widens the excerpt but does not bound the prompt (see [Chunked validation](#chunked-validation) for the limit that does). In YAML, `detect: {validator: {max_entities_per_call: 50}}`; on the CLI, `--validator.max-entities-per-call 50`. |
 
 ---
 
@@ -373,13 +373,15 @@ validator code.
 
 ## Chunked validation
 
-When a row has many detected entities, Anonymizer splits validation across LLM calls using `validator.max_entities_per_call`. Detections that cover some of the same text stay together so the validator can compare them—for example, `San Diego` detected as a city and `Diego` detected as a first name. If keeping related detections together requires exceeding the limit, Anonymizer sends them in a separate call and logs a warning. The call must still fit the model's context window.
+When a row has many detected entities, Anonymizer splits validation across LLM calls using `validator.max_entities_per_call`. Detections that cover some of the same text stay together so the validator can compare them, for example, `San Diego` detected as a city and `Diego` detected as a first name. If keeping related detections together requires exceeding the limit, Anonymizer sends them in a separate call and logs a warning.
 
-Each response is bound to its request inventory. Multi-chunk requests receive a source excerpt with `validator.excerpt_window_chars` before and after the assigned spans. Only candidates assigned to that request are tagged; neighboring detections remain plain text. Single-chunk requests receive the full text supplied to detection by default (currently the whole document).
+Every validator call is also held to an internal size limit of 15,640 estimated tokens, where an estimated token is 2.7 bytes of the prompt as sent, in UTF-8. The limit fits a model with a 32,768-token context window that reserves 16,384 tokens for the reply, with some margin. A call over it is split into smaller calls; a group of overlapping detections over it on its own is sent as is, with a warning. Counting bytes rather than characters covers scripts such as Chinese, Japanese, Korean and Thai, where a character costs more tokens than in English. The estimate is not the model's own count: text that is mostly digits can be under-counted on a model that reads one digit per token, and can still reach the window. For a smaller window, lower `validator.max_entities_per_call`.
 
-The chunked path is always on; if a row has fewer candidates than the limit, it runs as a single call and is exactly equivalent to the unchunked behavior. Tuning guidance:
+Each response is bound to its request inventory. Multi-chunk requests receive a source excerpt with `validator.excerpt_window_chars` before and after the assigned spans. Only candidates assigned to that request are tagged; neighboring detections remain plain text. Single-chunk requests receive the full text supplied to detection by default (currently the whole document) when that call fits the internal size limit, and an excerpt otherwise. The excerpt spans every assigned entity plus `validator.excerpt_window_chars` on each side, so that setting widens the context and does not bound it.
 
-- **Raise `validator.max_entities_per_call`** if your validator has a large context window and you want fewer, larger calls.
+The chunked path is always on; if a row has fewer candidates than the limit and its prompt fits the internal size limit, it runs as a single call, as before. Tuning guidance:
+
+- **Raise `validator.max_entities_per_call`** if your validator has a large context window and you want fewer, larger calls, up to the internal size limit.
 - **Lower it** if you hit provider rate limits or want more uniform per-call latency.
 - **Raise `validator.excerpt_window_chars`** when short windows hide the context needed to disambiguate entities (e.g., `"John"` as first name vs. last name depends on surrounding text).
 - **Lower it** to reduce per-chunk prompt tokens, at the risk of lower validation quality on context-sensitive labels.
@@ -392,13 +394,13 @@ Each validator call includes the full resolved label/example pairs. Lowering `va
 
 Pools also act as **failover**. If a chunk's assigned alias can't complete the call (an unrecoverable rate limit, a 5xx that didn't clear on retry, a malformed response), the same chunk is automatically retried against the other aliases in your pool before the row is given up on. A chunk only fails once every alias in the pool has failed for it. This is a cheap way to harden validation against any one endpoint having a bad day, on top of the load-spreading role.
 
-Validation aliases identify observations only within one request. Decisions are consumed once and cannot veto independently admitted augmenter findings. Unknown response aliases are ignored. Returning an assigned alias more than once invalidates the response, even if the decisions agree: a single-alias pool gets one bounded retry, while a multi-alias pool moves to the next member. Unresolved duplicate aliases fail the record rather than becoming fallback protection.
+Validation aliases identify observations only within one request. Decisions are consumed once and cannot veto independently admitted augmenter findings. Unknown response aliases are ignored. An assigned alias answered more than once is resolved at admission and is not retried. Answers agree when they give the same decision and, for a relabel, the same proposed label (compared after trimming and case folding); agreeing answers are applied once. Answers that disagree keep the span protected under its detected label, the same fallback an omitted decision gets, recorded under its own reason.
 
 In an otherwise successful response, a missing/unusable decision or an empty reclassification label can retain an eligible candidate's original exact span and label as `fallback_protected`. This is a conservative protection measure, not explicit model acceptance, and grants no accepted provenance. It does not override an explicit drop or configured label exclusions.
 
 #### What happens when a row can't be validated
 
-If every alias fails on any required validation chunk, the row is **dropped from the output** rather than returned as a successful partial result. This differs from an omitted decision in a successful response, which can use the exact-span fallback described above. Transport failures, invalid required response fields, and unresolved duplicate assigned aliases are failures, not omissions.
+If every alias fails on any required validation chunk, the row is **dropped from the output** rather than returned as a successful partial result. This differs from an omitted decision in a successful response, which can use the exact-span fallback described above. Transport failures and invalid required response fields are failures, not omissions.
 
 A detector text/source mismatch also fails the record instead of silently skipping the observation. This check allows case-folded comparison and surrounding-whitespace normalization of detector-echoed text, then publishes the actual source substring. It does not mean every malformed detector payload is rejected: malformed entries and unusable bounds can still be ignored by the parser. A detector span that ends past the text also fails the record.
 
