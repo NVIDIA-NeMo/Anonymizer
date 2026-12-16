@@ -25,6 +25,7 @@ from cyclopts.exceptions import (
 from pydantic import ValidationError
 from rich.text import Text
 
+from anonymizer.config.validator import VALIDATOR_KINDS
 from anonymizer.engine.graph_core.public_kernel import GraphRejection
 from anonymizer.interface.cli.params import EXIT_INPUT, EXIT_USAGE
 from anonymizer.interface.errors import AnonymizerIOError, InvalidConfigError, InvalidInputError
@@ -34,9 +35,19 @@ from anonymizer.interface.errors import AnonymizerIOError, InvalidConfigError, I
 Arguments = Callable[[], dict[str, Any]]
 
 
+def _without_validator_tag(loc: tuple[Any, ...]) -> tuple[Any, ...]:
+    """``loc`` without the validator's kind tag, which pydantic puts after ``validator``
+    (``detect.validator.llm.max_entities_per_call``); no flag or file key spells it."""
+    for index, part in enumerate(loc[:-1]):
+        if part == "validator" and loc[index + 1] in VALIDATOR_KINDS:
+            return loc[: index + 1] + loc[index + 2 :]
+    return loc
+
+
 def _flag_for(argument: Any, loc: tuple[Any, ...]) -> str | None:
     """The flag for a pydantic error location under ``argument``: the child whose field path is the longest prefix
     of ``loc``. A field with no flag (the hash key) is named by its variable."""
+    loc = _without_validator_tag(loc)
     best: tuple[int, str] | None = None
     stack = [argument]
     while stack:
@@ -82,6 +93,7 @@ def _flag_after_parse(
 ) -> str | None:
     """The name for an error raised after parsing, such as from ``AnonymizerConfig``: its flag, or, for a value
     that came from the ``--config`` file at ``path`` rather than from a flag in ``given``, the file and field path."""
+    loc = _without_validator_tag(loc)
     parameter, rest = _error_root(mode, loc)
     if path is not None and given is not None and not _given_at(given.get(parameter, {}), rest):
         return f"{path}: {'.'.join(map(str, loc))}"
@@ -92,7 +104,7 @@ def _describe(error: ValidationError, name_for: Callable[[tuple[Any, ...]], str 
     """A validation error by flag, without the input values, which can hold the hash key."""
     parts = []
     for item in error.errors(include_input=False, include_url=False):
-        where = name_for(item["loc"]) or ".".join(str(part) for part in item["loc"]) or "value"
+        where = name_for(item["loc"]) or ".".join(str(part) for part in _without_validator_tag(item["loc"])) or "value"
         parts.append(f"{where}: {item['msg'].removeprefix('Value error, ')}")
     return "; ".join(parts)
 

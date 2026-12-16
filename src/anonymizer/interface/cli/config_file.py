@@ -27,6 +27,7 @@ from yaml.scanner import ScannerError
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect
 from anonymizer.config.replace_strategies import HASH_KEY_ENV, names_the_key
+from anonymizer.config.validator import REMOVED_DETECT_FIELDS, removed_detect_fields_message
 from anonymizer.interface.cli.errors import Arguments, _describe, _flag_after_parse
 from anonymizer.interface.cli.params import MODES, RunOptions, env_only
 from anonymizer.interface.errors import InvalidConfigError
@@ -82,6 +83,8 @@ def _check_file_fields(path: Path, data: dict[str, Any], model: type[BaseModel],
     for key, value in data.items():
         info = model.model_fields.get(str(key))
         if info is None:
+            if model is Detect and key in REMOVED_DETECT_FIELDS:
+                raise InvalidConfigError(f"{path}: {where}.{key}: {removed_detect_fields_message([str(key)])}")
             raise InvalidConfigError(f"{path}: {where}.{key}: unknown field")
         nested = _model_of(info.annotation)
         if nested is None or value is None:

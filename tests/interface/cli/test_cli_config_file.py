@@ -14,9 +14,11 @@ import pandas as pd
 import pytest
 import yaml
 
+from anonymizer.config.anonymizer_config import Detect
 from anonymizer.config.replace_strategies import Hash
 from anonymizer.config.rewrite import DEFAULT_PRESERVE_TEXT, RiskTolerance
 from anonymizer.interface.cli.app import app
+from anonymizer.interface.cli.config_file import _model_of
 
 
 @pytest.fixture
@@ -516,3 +518,35 @@ def test_a_non_null_other_mode_is_still_refused(
         _error(capsys)
         == f"Error: {path}: the file sets rewrite, but this command is redact; use the matching subcommand"
     )
+
+
+@pytest.mark.parametrize("kind", ["llm", "LLM", None])
+def test_the_file_validator_mapping_takes_a_flag_over_it(csv_file: Path, tmp_path: Path, kind: str | None) -> None:
+    validator: dict[str, Any] = {"max_entities_per_call": 25, "excerpt_window_chars": 900}
+    if kind is not None:
+        validator["kind"] = kind
+    config_path = _write(tmp_path, {"detect": {"validator": validator}, "replace": {"kind": "redact"}})
+    code, config = _validated(
+        ["redact", "--config", str(config_path), "--source", str(csv_file), "--validator.max-entities-per-call", "50"]
+    )
+    assert code == 0 and config is not None
+    assert config.detect.validator.max_entities_per_call == 50
+    assert config.detect.validator.excerpt_window_chars == 900  # from the file
+
+
+@pytest.mark.parametrize("key", ["validation_max_entities_per_call", "validation_excerpt_window_chars"])
+def test_a_removed_detect_key_in_the_file_names_the_validator(
+    csv_file: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str
+) -> None:
+    config_path = _write(tmp_path, {"detect": {key: 5}, "replace": {"kind": "redact"}})
+    code, config = _validated(["redact", "--config", str(config_path), "--source", str(csv_file)])
+    assert code == 2 and config is None
+    error = _error(capsys)
+    assert f"detect.{key}: " in error
+    assert "validator=LLMValidator(...)" in error
+
+
+def test_the_cli_helpers_see_the_validator_model() -> None:
+    """Tripwire: a second validator kind makes the field a union, which ``_model_of`` does not see; that PR must teach
+    the helpers (``_model_of``, ``_drop_replaced``, ``_check_file_fields``) to pick the member by kind."""
+    assert _model_of(Detect.model_fields["validator"].annotation) is not None

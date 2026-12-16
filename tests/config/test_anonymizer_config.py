@@ -32,6 +32,7 @@ from anonymizer.config.replace_strategies import (
     Substitute,
 )
 from anonymizer.config.rewrite import PrivacyGoal, RiskTolerance
+from anonymizer.config.validator import LLMValidator
 from anonymizer.engine.constants import DEFAULT_ENTITY_LABELS
 
 
@@ -473,32 +474,44 @@ def test_both_modes_set_exits() -> None:
         AnonymizerConfig(replace=Redact(), rewrite=Rewrite())
 
 
-def test_detect_chunked_validation_defaults() -> None:
+def test_detect_validator_defaults() -> None:
     config = AnonymizerConfig(replace=Redact())
-    assert config.detect.validation_max_entities_per_call == 100
-    assert config.detect.validation_excerpt_window_chars == 500
+    assert config.detect.validator == LLMValidator(max_entities_per_call=100, excerpt_window_chars=500)
+    assert config.detect.resolve().validator == config.detect.validator
 
 
-def test_detect_chunked_validation_accepts_overrides() -> None:
+def test_detect_validator_accepts_overrides() -> None:
     config = AnonymizerConfig(
-        detect={
-            "validation_max_entities_per_call": 25,
-            "validation_excerpt_window_chars": 1000,
-        },
+        detect={"validator": {"kind": "llm", "max_entities_per_call": 25, "excerpt_window_chars": 1000}},
         replace=Redact(),
     )
-    assert config.detect.validation_max_entities_per_call == 25
-    assert config.detect.validation_excerpt_window_chars == 1000
+    assert config.detect.validator == LLMValidator(max_entities_per_call=25, excerpt_window_chars=1000)
 
 
-def test_detect_validation_max_entities_per_call_must_be_positive() -> None:
-    with pytest.raises(ValidationError):
-        AnonymizerConfig(detect={"validation_max_entities_per_call": 0}, replace=Redact())
+@pytest.mark.parametrize("kind", ["LLM", None])
+def test_detect_validator_kind_is_case_insensitive_and_optional(kind: str | None) -> None:
+    validator = {"max_entities_per_call": 50} if kind is None else {"kind": kind, "max_entities_per_call": 50}
+    assert Detect.model_validate({"validator": validator}).validator == LLMValidator(max_entities_per_call=50)
 
 
-def test_detect_validation_excerpt_window_chars_must_be_positive() -> None:
-    with pytest.raises(ValidationError):
-        AnonymizerConfig(detect={"validation_excerpt_window_chars": 0}, replace=Redact())
+def test_detect_validator_rejects_an_unknown_kind() -> None:
+    with pytest.raises(ValidationError, match="does not match any of the expected tags"):
+        Detect.model_validate({"validator": {"kind": "regex"}})
+
+
+@pytest.mark.parametrize("field", ["max_entities_per_call", "excerpt_window_chars"])
+def test_detect_validator_fields_must_be_positive(field: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        AnonymizerConfig(detect={"validator": {field: 0}}, replace=Redact())
+    assert exc_info.value.errors()[0]["loc"] == ("detect", "validator", "llm", field)
+
+
+@pytest.mark.parametrize("field", ["validation_max_entities_per_call", "validation_excerpt_window_chars"])
+def test_detect_removed_validation_fields_name_the_validator(field: str) -> None:
+    with pytest.raises(ValidationError, match=r"validator=LLMValidator\(\.\.\.\)"):
+        Detect.model_validate({field: 5})
+    with pytest.raises(ValidationError, match=r"validator=LLMValidator\(\.\.\.\)"):
+        AnonymizerConfig.model_validate({"detect": {field: 5}, "replace": {"kind": "redact"}})
 
 
 # ── excluded_entity_labels ────────────────────────────────────────────────────

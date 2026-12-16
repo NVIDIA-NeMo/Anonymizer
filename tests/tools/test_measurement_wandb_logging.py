@@ -136,6 +136,16 @@ def test_benchmark_detect_metadata_includes_post_exclusion_effective_labels(
     assert metadata["effective_entity_label_count"] == 1
 
 
+def test_benchmark_detect_metadata_reads_the_validator_into_flat_keys(run_benchmarks_tool: ModuleType) -> None:
+    metadata = run_benchmarks_tool._detect_metadata(
+        {"gliner_threshold": 0.4, "validator": {"max_entities_per_call": 12, "excerpt_window_chars": 200}}
+    )
+
+    assert metadata["gliner_threshold"] == 0.4
+    assert metadata["validation_max_entities_per_call"] == 12
+    assert metadata["validation_excerpt_window_chars"] == 200
+
+
 def test_build_wandb_metadata_projects_sweep_run_tags(tmp_path: Path, run_benchmarks_tool: ModuleType) -> None:
     spec = _minimal_benchmark_spec(
         run_benchmarks_tool,

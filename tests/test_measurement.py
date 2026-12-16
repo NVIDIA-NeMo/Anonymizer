@@ -40,6 +40,7 @@ from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.config.rewrite import PrivacyGoal
+from anonymizer.config.validator import LLMValidator
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
     COL_AUGMENTED_ENTITIES,
@@ -505,7 +506,7 @@ def test_anonymizer_records_per_record_measurement_without_raw_pii(tmp_path: Pat
 
     with measurement_session(collector):
         anonymizer.run(
-            config=AnonymizerConfig(replace=Redact(), detect=Detect(validation_max_entities_per_call=2)),
+            config=AnonymizerConfig(replace=Redact(), detect=Detect(validator=LLMValidator(max_entities_per_call=2))),
             data=AnonymizerInput(source=str(input_csv)),
         )
 
