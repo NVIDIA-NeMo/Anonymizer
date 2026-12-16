@@ -58,8 +58,14 @@ Substitute rows also carry the advisory `placeholder_in_text`: `failed` when a d
 with a placeholder that Substitute minted in this call, `passed` otherwise. It reads the placeholders Substitute
 recorded, not the text, so a placeholder-shaped string already in the input, or one the model proposed, does not fail
 it; the column above can still be `True` for such a proposal. A placeholder the model echoes from retry context counts
-as its proposal, and a placeholder a stable Session holds from an earlier call is not reported. Its `cause` is
-`placeholders:<n>`, the number of mentions so replaced; without Substitute's record it reads `could_not_assess`.
+as its proposal. Its `cause` is `placeholders:<n>`, the number of mentions so replaced; without Substitute's record it
+reads `could_not_assess`.
+
+The finding `placeholder_in_output` covers only a placeholder Substitute minted in this call. Under a stable Session, a
+value whose first proposal in the Session was refused keeps the placeholder it was given for the life of the Session: in
+later calls the `placeholder_in_text` column stays `True` for its rows, while `review_findings` is empty for them. A
+placeholder minted for a value that already holds a Session substitute stays in that record, and later calls use the
+value's own substitute.
 
 Before discarding a mapping, Substitute can reconcile a copied original that
 differs only in no-break spaces (`U+00A0`), thin spaces (`U+2009`), narrow no-break
@@ -343,7 +349,7 @@ the row's qualification or release.
 | --- | --- | --- |
 | `detected_value_in_output` | `no_detected_value_added` is `failed` | The replaced text holds a detected value; read the row. |
 | `variant_kept` | `undetected_value_kept` is `failed` | A variant of a detected value outside the spans is kept, as intended. |
-| `placeholder_in_output` | `placeholder_in_text` is `failed` (Substitute only) | Substitute placed a placeholder it minted; nothing leaks, read the row. |
+| `placeholder_in_output` | `placeholder_in_text` is `failed` (Substitute only) | Substitute placed a placeholder it minted in this call; nothing leaks, read the row. |
 | `could_not_assess` | any of them is `could_not_assess`, or the row has no assessment from a check the run performed | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
 
 `findings(row)` raises `IndexError` where `outcome(row)` does, and on a result whose run performed no advisory check:

@@ -454,12 +454,16 @@ with no output rows. `detected_value_in_output` is a failed `no_detected_value_a
 `could_not_assess` any of these checks' `could_not_assess`, or a row with no assessment from a check the run performed,
 such as a row `evaluate()` cannot place (not the row's qualification). Substitute rows gain the advisory
 `placeholder_in_text`, `failed` when a detected mention was replaced with a placeholder Substitute minted in this call;
-it reads Substitute's record of the placeholders it placed, not the text. A placeholder a stable Session holds from an
-earlier call is not reported, and one the model echoes from retry context counts as its proposal. Without that record
-the advisory reads `could_not_assess`. The `placeholder_in_text` column is unchanged. Parquet keeps the list; CSV
-writes the names joined by `;`. Annotate runs none of these checks, so an Annotate result has no such column; nor does
-a result from a custom `replace_runner`, or an `evaluate()` of either. On those, and on a Rewrite result,
-`findings(row)` raises `IndexError`. Qualification and release are unchanged, as are Redact and Hash advisories.
+it reads Substitute's record of the placeholders it placed, not the text. The finding `placeholder_in_output` covers only
+a placeholder minted in this call: under a stable Session, a value whose first proposal in the Session was refused
+keeps the placeholder it was given for the life of the Session, so in later calls the `placeholder_in_text` column stays
+`True` for its rows while `review_findings` is empty for them. A placeholder minted for a value that already holds a
+Session substitute stays in that record, and later calls use the value's own substitute. A placeholder the model echoes
+from retry context counts as its proposal. Without that record the advisory reads `could_not_assess`. The
+`placeholder_in_text` column is unchanged. Parquet keeps the list; CSV writes the names joined by `;`. Annotate runs
+none of these checks, so an Annotate result has no such column; nor does a result from a custom `replace_runner`, or an
+`evaluate()` of either. On those, and on a Rewrite result, `findings(row)` raises `IndexError`. Qualification and release
+are unchanged, as are Redact and Hash advisories.
 - What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
   names as `ReviewFinding` members.
 - Changed in: #491.
