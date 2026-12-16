@@ -955,6 +955,21 @@ def test_host_available_memory_reads_the_process_cgroup_first(
     assert backend._host_available_memory(_cgroup_root(tmp_path, own, files)) == expected
 
 
+@pytest.mark.parametrize(
+    ("quota_left", "mem_available", "expected"),
+    [(16 << 30, 1 << 30, 1 << 30), (1 << 30, 16 << 30, 1 << 30)],
+)
+def test_host_available_memory_takes_the_smaller_of_quota_and_mem_available(
+    tmp_path: Path, quota_left: int, mem_available: int, expected: int
+) -> None:
+    limit = 20 << 30
+    root = _cgroup_root(
+        tmp_path, "/gliner", {"gliner/memory.max": str(limit), "gliner/memory.current": str(limit - quota_left)}
+    )
+    (root / "proc/meminfo").write_text(f"MemAvailable: {mem_available // 1024} kB\n")
+    assert backend._host_available_memory(root) == expected
+
+
 class _FakeCuda:
     def __init__(self) -> None:
         self.peak = 0

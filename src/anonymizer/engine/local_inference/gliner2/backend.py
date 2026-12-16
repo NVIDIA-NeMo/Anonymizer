@@ -407,7 +407,17 @@ def _capped(value: float, cap: int | None) -> float:
 
 
 def _host_available_memory(root: Path = Path("/")) -> int | None:
-    """Memory left to this process: its cgroup v2 limit when one is set, else MemAvailable."""
+    """Memory left to this process: the smaller of its cgroup v2 quota left and MemAvailable.
+
+    A quota can exceed what the host has free, so both are read; whichever is readable is used when only one is.
+    """
+    quota = _cgroup_memory_left(root)
+    host = _mem_available(root)
+    readable = [value for value in (quota, host) if value is not None]
+    return min(readable) if readable else None
+
+
+def _cgroup_memory_left(root: Path) -> int | None:
     for group in _own_cgroups(root):
         try:
             limit = (group / "memory.max").read_text().strip()
@@ -416,6 +426,10 @@ def _host_available_memory(root: Path = Path("/")) -> int | None:
                 return max(int(limit) - current, 0)
         except (OSError, ValueError):
             continue
+    return None
+
+
+def _mem_available(root: Path) -> int | None:
     try:
         for line in (root / "proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
