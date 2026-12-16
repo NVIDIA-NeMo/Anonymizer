@@ -594,6 +594,17 @@ def test_run_metadata_describes_in_memory_records() -> None:
     assert run_record["input_has_id_column"] is True
 
 
+def test_detect_config_metadata_reads_the_validator_into_flat_keys() -> None:
+    from anonymizer.measurement.records.run import _detect_config_metadata
+
+    metadata = _detect_config_metadata(
+        Detect(validator=LLMValidator(max_entities_per_call=12, excerpt_window_chars=200))
+    )
+
+    assert metadata["validation_max_entities_per_call"] == 12
+    assert metadata["validation_excerpt_window_chars"] == 200
+
+
 def test_detect_config_metadata_exclusions_none_when_not_set() -> None:
     from anonymizer.measurement.records.run import _detect_config_metadata
 

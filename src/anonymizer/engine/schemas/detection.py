@@ -426,7 +426,7 @@ class RawValidationDecisionSchema(BaseModel):
             return None
         try:
             score = float(value)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
         return score if math.isfinite(score) and 0.0 <= score <= 1.0 else None
 

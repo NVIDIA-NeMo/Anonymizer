@@ -7,10 +7,16 @@ import inspect
 import logging
 
 import pytest
+from pydantic import ValidationError
 
-from anonymizer.engine.detection.admission import apply_validation_admission, find_duplicate_assigned_aliases
+from anonymizer.engine.detection.admission import (
+    _apply_regex_label_eligibility,
+    apply_validation_admission,
+    find_duplicate_assigned_aliases,
+)
 from anonymizer.engine.schemas import (
     AdmissionReason,
+    AdmissionResult,
     AdmissionResults,
     AdmissionRoute,
     AdmissionStatus,
@@ -226,6 +232,41 @@ def test_the_score_survives_the_label_eligibility_rebuild() -> None:
     )
 
     assert (result.reason, result.score) == (AdmissionReason.ineligible_label, 0.8)
+
+
+def test_the_score_survives_the_regex_evidence_rebuild() -> None:
+    observation = _observation("o1", "ABC", "token", 0, 3)
+    kept = AdmissionResult(
+        observation_ref=observation.ref,
+        route=AdmissionRoute.llm_validation,
+        status=AdmissionStatus.accepted,
+        effective_label="token",
+        reason=AdmissionReason.validator_keep,
+        score=0.6,
+    )
+
+    (result,) = _apply_regex_label_eligibility(
+        results=(kept,),
+        observations_by_ref={observation.ref: observation},
+        constrained_labels=("token",),
+        evidence_candidates=(),
+        source_text_ref=_source_ref(),
+    )
+
+    assert (result.reason, result.score) == (AdmissionReason.missing_regex_evidence, 0.6)
+
+
+@pytest.mark.parametrize("score", [-0.1, 1.1, float("nan"), float("inf")])
+def test_admission_result_score_is_bounded(score: float) -> None:
+    with pytest.raises(ValidationError):
+        AdmissionResult(
+            observation_ref=ObservationRef(detection_result_id="r1", observation_id="o1"),
+            route=AdmissionRoute.llm_validation,
+            status=AdmissionStatus.accepted,
+            effective_label="first_name",
+            reason=AdmissionReason.validator_keep,
+            score=score,
+        )
 
 
 def test_inventory_reference_to_another_detection_result_is_rejected() -> None:

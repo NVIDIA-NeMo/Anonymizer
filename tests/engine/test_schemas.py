@@ -137,7 +137,7 @@ def test_raw_validation_decision_reads_a_score(raw: object, expected: float) -> 
     assert payload.decisions[0].score == expected
 
 
-@pytest.mark.parametrize("raw", [None, "high", float("nan"), float("inf"), -0.1, 1.5, True, [0.5], {"p": 0.5}])
+@pytest.mark.parametrize("raw", [None, "high", float("nan"), float("inf"), -0.1, 1.5, True, [0.5], {"p": 0.5}, 10**400])
 def test_raw_validation_decision_turns_an_unusable_score_into_none(raw: object) -> None:
     payload = RawValidationDecisionsSchema.model_validate(
         {"decisions": [{"id": "c1", "decision": "keep", "score": raw}]}
