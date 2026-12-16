@@ -8,10 +8,11 @@ Text-matching rules in the package, one place each:
 - Value occurrence (this module): ``MatchMode.EXACT`` for checks that edit text or fail a row (the Replace and
   Rewrite leftover checks, ``unspanned_value``, repeat spans) and for finding a substitute where Replace inserted it
   (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
-  measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
-  ``normalized``), and Substitute's check that a substitute holds no identifier from another record of the call
-  (``FoldedValues``, with ``word_runs`` for the scope rule in ``engine/replace/llm_replace_workflow.py``).
-- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
+  measured leak count, the display's map fallback for originals, ``unspanned_pairs``), and Substitute's check that a
+  substitute holds no identifier from another record of the call (``FoldedValues``, with ``word_runs`` for the scope
+  rule in ``engine/replace/llm_replace_workflow.py``).
+- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
+  the labels of detection repeats (``engine/detection/ledger.py``).
   ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
   ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
@@ -64,8 +65,7 @@ class MatchMode(StrEnum):
 
     ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, the measured leak count
     (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
-    step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
-    inserted it, in the display's map fallback."""
+    step. ``EXACT`` also finds a substitute where Replace inserted it, in the display's map fallback."""
 
     EXACT = "exact"
     FOLDED = "folded"

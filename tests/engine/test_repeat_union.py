@@ -16,7 +16,9 @@ import anonymizer.engine.detection.repeat_spans as module
 from anonymizer.engine.detection.repeat_spans import repeat_spans
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
 from anonymizer.engine.spans import Span, Spans, relation
-from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, normalized, plain_outside
+from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, plain_outside
+from anonymizer.folds import value_key
+from tests.detector_results import repeat_ledger
 
 
 def _kept(text: str, *spans: tuple[str, str, int]) -> EntitiesSchema:
@@ -31,14 +33,14 @@ def _kept(text: str, *spans: tuple[str, str, int]) -> EntitiesSchema:
 
 
 def _added(text: str, kept: EntitiesSchema, labels: dict[str, str]) -> list[tuple[str, str]]:
-    added = repeat_spans(text, kept, list(labels), {normalized(v): label for v, label in labels.items()})
+    added = repeat_spans(text, kept, repeat_ledger(labels))
     assert all(a.source == "repeat" and text[a.start_position : a.end_position] == a.value for a in added)
     return [(a.value, a.label) for a in added]
 
 
 def _outermost(text: str, kept: EntitiesSchema, labels: dict[str, str]) -> list[tuple[str, str]]:
     """The added spans no other added span contains: what the detect step's collapse keeps."""
-    added = repeat_spans(text, kept, list(labels), {normalized(v): label for v, label in labels.items()})
+    added = repeat_spans(text, kept, repeat_ledger(labels))
     return [
         (a.value, a.label)
         for a in added
@@ -122,12 +124,7 @@ def test_the_union_label_counts_an_occurrence_processed_after_its_cover_formed()
 
 def test_identical_covers_get_one_label() -> None:
     kept = _kept(_STRADDLE_CHAIN, ("York Mary", "city", 0))
-    added = repeat_spans(
-        _STRADDLE_CHAIN,
-        kept,
-        list(_STRADDLE_CHAIN_LABELS),
-        {normalized(v): label for v, label in _STRADDLE_CHAIN_LABELS.items()},
-    )
+    added = repeat_spans(_STRADDLE_CHAIN, kept, repeat_ledger(_STRADDLE_CHAIN_LABELS))
     by_extent: dict[tuple[int, int], set[str]] = {}
     for a in added:
         by_extent.setdefault((a.start_position, a.end_position), set()).add(a.label)
@@ -141,7 +138,7 @@ def test_overlapping_repeats_do_bounded_work() -> None:
     kept = EntitiesSchema(entities=[EntitySchema(value=value, label="first_name", start_position=0, end_position=15)])
     tracemalloc.start()
     try:
-        added = repeat_spans(text, kept, [value], {normalized(value): "first_name"})
+        added = repeat_spans(text, kept, repeat_ledger({value: "first_name"}))
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -160,7 +157,7 @@ def test_a_row_with_no_missed_repeat_compares_no_spans(monkeypatch: pytest.Monke
         entities.append(EntitySchema(value=word, label="first_name", start_position=at, end_position=at + len(word)))
         at += len(word) + 1
     assert (
-        repeat_spans(text, EntitiesSchema(entities=entities), words, {normalized(w): "first_name" for w in words}) == []
+        repeat_spans(text, EntitiesSchema(entities=entities), repeat_ledger(dict.fromkeys(words, "first_name"))) == []
     )
     assert calls == []
 
@@ -180,7 +177,7 @@ def _reference_repeat_spans(
     for value in distinct:
         if not matcher(MatchMode.EXACT).judges(value):
             found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
-    occurrences = [(s, e, labels[normalized(v)]) for s, e, v in sorted(set(found)) if labels.get(normalized(v))]
+    occurrences = [(s, e, labels[value_key(v)]) for s, e, v in sorted(set(found)) if labels.get(value_key(v))]
     parts = originals + occurrences
     groups = [{i} for i in range(len(parts))]
     for i, j in itertools.combinations(range(len(parts)), 2):
@@ -226,8 +223,9 @@ def test_the_sorted_lookups_match_the_brute_force_step(seed: int) -> None:
         )
     kept = EntitiesSchema(entities=entities)
     values = [e.value for e in entities] + rng.sample(["Ann", "Bo", "Ann Bo", "Cy"], 2)
-    labels = {normalized(v): rng.choice("abc") for v in values}
-    got = [(a.value, a.label, a.start_position, a.end_position) for a in repeat_spans(text, kept, values, labels)]
+    labels = {value_key(v): rng.choice("abc") for v in values}
+    ledger = repeat_ledger({v: labels[value_key(v)] for v in values})
+    got = [(a.value, a.label, a.start_position, a.end_position) for a in repeat_spans(text, kept, ledger)]
     assert got == _reference_repeat_spans(text, kept, values, labels)
 
 
@@ -245,3 +243,14 @@ def test_crossing_lookup_matches_brute_force(seed: int) -> None:
         assert sorted(set(index.crossing(probe)), key=lambda s: (s.start, s.end)) == [
             s for s in index if relation(probe, s).straddling
         ]
+
+
+def test_an_injected_policy_that_refuses_one_occurrence_drops_exactly_that_span() -> None:
+    text = "Ana Lee met Bo. Ana Lee left. Bo and Ana Lee stayed, then Bo went."
+    kept = _kept(text, ("Ana Lee", "full_name", 0), ("Bo", "first_name", 0))
+    ledger = repeat_ledger({"Ana Lee": "full_name", "Bo": "first_name"})
+    every = repeat_spans(text, kept, ledger)
+    refused = Span(every[1].start_position, every[1].end_position)
+    fewer = repeat_spans(text, kept, ledger, lambda entry, at: at != refused)
+    assert len(every) == 4
+    assert fewer == every[:1] + every[2:]
