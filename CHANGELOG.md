@@ -291,7 +291,7 @@ kept spelling's ("IŞIK", with a dotless ı, for "Işık") is spanned and replac
 the kept value's re-cased.
 - What to do: nothing. Expect more spans (`"source": "repeat"`) in `final_entities` for records that repeat a name in
   upper case where the validator dropped the copy.
-- Changed in: #TBD.
+- Changed in: #514.
 
 ### Detection contract
 
