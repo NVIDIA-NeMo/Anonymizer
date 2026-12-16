@@ -269,7 +269,7 @@ lines) shared a label before and still do. Which occurrences get a repeat span i
 matched exactly.
 - What to do: nothing. Expect a different label on a repeat only in a row that detected two such spellings of one
   value under different labels.
-- Changed in: #TBD.
+- Changed in: #512.
 
 ### Detection contract
 
