@@ -184,7 +184,8 @@ comparisons, `repr()` and serialized output are unchanged.
 `excerpt_window_chars` (default `500`). Passing either old name, in Python, in a YAML or JSON config or in a
 `--config` file, raises an error that names `validator=LLMValidator(...)`. `DetectionOptions` has `validator` in place
 of the two fields, for custom detection workflows. Run metadata keeps its flat `validation_max_entities_per_call` and
-`validation_excerpt_window_chars` keys.
+`validation_excerpt_window_chars` keys. A `--config` file whose `detect.validator.kind` is not `llm` is refused,
+with or without a `--validator.*` flag; a flag never replaces the file's `kind`.
 - What to do: write `Detect(validator=LLMValidator(max_entities_per_call=50))`; in YAML,
   `detect: {validator: {max_entities_per_call: 50}}` (`kind` may be omitted); on the CLI,
   `--validator.max-entities-per-call 50` and `--validator.excerpt-window-chars 200`. A custom workflow reads
