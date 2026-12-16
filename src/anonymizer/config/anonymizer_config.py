@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any
@@ -184,147 +183,6 @@ def _decode_json(text: str, field: str) -> Any:
         raise ValueError(f"{field} given as text must be JSON: {exc}") from exc
 
 
-OTHER_LABEL_GROUP = "other"
-"""The group that receives effective labels no configured group names."""
-
-
-class DetectionLabelGroup(FrozenConfig):
-    """One group of entity labels that the detector looks for in its own call (split detection)."""
-
-    name: str = Field(
-        min_length=1,
-        description=(
-            "Group name: lowercase letters, digits and underscores. It names the group's detector column and model "
-            f"alias. Effective labels that no group names go to a group named {OTHER_LABEL_GROUP!r}."
-        ),
-    )
-    labels: list[str] = Field(min_length=1, description="Labels this group's detector call looks for.")
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        if not re.fullmatch(r"[a-z0-9_]+", value):
-            raise ValueError("DetectionLabelGroup.name must use only lowercase letters, digits and underscores.")
-        return value
-
-    @field_validator("labels")
-    @classmethod
-    def validate_labels(cls, value: list[str]) -> list[str]:
-        cleaned = [reject_reserved_entity_label(key) for label in value if (key := normalize_entity_label(label))]
-        if not cleaned:
-            raise ValueError("DetectionLabelGroup.labels must not be empty.")
-        return list(dict.fromkeys(cleaned))
-
-
-DEFAULT_LABEL_GROUPS: tuple[DetectionLabelGroup, ...] = (
-    DetectionLabelGroup(name="person", labels=["first_name", "last_name", "user_name"]),
-    DetectionLabelGroup(
-        name="geo_address",
-        labels=[
-            "street_address",
-            "city",
-            "county",
-            "state",
-            "country",
-            "postcode",
-            "coordinate",
-            "place_name",
-            "landmark",
-        ],
-    ),
-    DetectionLabelGroup(
-        name="org_work_education",
-        labels=[
-            "company_name",
-            "organization_name",
-            "occupation",
-            "employment_status",
-            "education_level",
-            "university",
-            "degree",
-            "field_of_study",
-            "court_name",
-            "prison_detention_facility",
-        ],
-    ),
-    DetectionLabelGroup(
-        name="sensitive_attributes",
-        labels=[
-            "age",
-            "gender",
-            "sexuality",
-            "political_view",
-            "race_ethnicity",
-            "religious_belief",
-            "language",
-            "nationality",
-            "blood_type",
-        ],
-    ),
-    DetectionLabelGroup(
-        name="dates_amounts",
-        labels=["date_of_birth", "date", "date_time", "time", "monetary_amount"],
-    ),
-    DetectionLabelGroup(
-        name="contact_digital",
-        labels=[
-            "email",
-            "phone_number",
-            "fax_number",
-            "url",
-            "ipv4",
-            "ipv6",
-            "mac_address",
-            "device_identifier",
-            "http_cookie",
-            "api_key",
-            "password",
-            "pin",
-        ],
-    ),
-    DetectionLabelGroup(
-        name="identifiers_financial",
-        labels=[
-            "ssn",
-            "national_id",
-            "tax_id",
-            "account_number",
-            "credit_debit_card",
-            "cvv",
-            "bank_routing_number",
-            "swift_bic",
-            "medical_record_number",
-            "health_plan_beneficiary_number",
-            "certificate_license_number",
-            "unique_id",
-            "employee_id",
-            "customer_id",
-            "vehicle_identifier",
-            "license_plate",
-            "biometric_identifier",
-        ],
-    ),
-)
-"""The built-in split-detection grouping, used by ``Detect(label_groups="default")``. It covers every label in
-``DEFAULT_ENTITY_LABELS`` once."""
-
-
-def resolve_label_groups(
-    groups: list[DetectionLabelGroup] | tuple[DetectionLabelGroup, ...],
-    effective_labels: tuple[str, ...] | list[str],
-) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """Assign every effective label to exactly one group, in effective-label order.
-
-    A group keeps only its labels in the effective scope, and a group left empty is dropped. Effective labels that
-    no group names go to the group named ``OTHER_LABEL_GROUP``, which is added last when no group has that name.
-    """
-    group_of: dict[str, str] = {label: group.name for group in groups for label in group.labels}
-    assigned: dict[str, list[str]] = {group.name: [] for group in groups}
-    for label in effective_labels:
-        assigned.setdefault(group_of.get(normalize_entity_label(label), OTHER_LABEL_GROUP), []).append(label)
-    return tuple((name, tuple(labels)) for name, labels in assigned.items() if labels)
-
-
 class Detect(FrozenConfig):
     """Configuration for the entity detection stage."""
 
@@ -396,19 +254,6 @@ class Detect(FrozenConfig):
         ),
     )
 
-    label_groups: Annotated[list[DetectionLabelGroup] | None, cyclopts.Parameter(accepts_keys=False, n_tokens=-1)] = (
-        Field(
-            default=None,
-            description=(
-                "Split detection (experimental): run one detector call per label group instead of one call with every "
-                "label, then validate the union of all groups' candidates once. None (the default) keeps one call. "
-                '"default" uses the built-in grouping (`DEFAULT_LABEL_GROUPS`); a list of `DetectionLabelGroup` sets '
-                f"custom groups. Effective labels no group names go to a group named {OTHER_LABEL_GROUP!r}. Also accepts "
-                'JSON text: \'[{"name": "person", "labels": ["first_name", "last_name"]}]\'.'
-            ),
-        )
-    )
-
     def resolve(self) -> DetectionOptions:
         """Resolve this configuration into the values detection reads for one call.
 
@@ -438,9 +283,6 @@ class Detect(FrozenConfig):
             builtin_regexes=detect.builtin_regexes,
             regex_rules=tuple(detect.regex_rules),
             regex_limits=detect.regex_limits,
-            label_groups=None
-            if detect.label_groups is None
-            else resolve_label_groups(detect.label_groups, ordered_labels),
         )
 
     @field_validator("entity_labels")
@@ -484,51 +326,6 @@ class Detect(FrozenConfig):
                 # One item may hold a whole list of rules: JSON text, or the list cyclopts decoded from it.
                 rules.extend(decoded if isinstance(decoded, list) else [decoded])
             return rules
-        return value
-
-    @field_validator("label_groups", mode="before")
-    @classmethod
-    def decode_label_groups(cls, value: Any) -> Any:
-        """Accept "default" for the built-in grouping, and groups given as JSON text (the CLI's form)."""
-        if isinstance(value, str):
-            value = "default" if value.strip() == "default" else _decode_json(value, "label_groups")
-        if (
-            isinstance(value, list)
-            and value
-            and all(isinstance(item, str) and item.strip() == "default" for item in value)
-        ):
-            value = "default"  # the CLI's --label-groups default
-        if value == "default":
-            return list(DEFAULT_LABEL_GROUPS)
-        if isinstance(value, (list, tuple)):
-            groups: list[Any] = []
-            for item in value:
-                decoded = _decode_json(item, "label_groups") if isinstance(item, str) else item
-                # One item may hold a whole list of groups: JSON text, or the list cyclopts decoded from it.
-                groups.extend(decoded if isinstance(decoded, list) else [decoded])
-            return groups
-        return value
-
-    @field_validator("label_groups")
-    @classmethod
-    def validate_label_groups(cls, value: list[DetectionLabelGroup] | None) -> list[DetectionLabelGroup] | None:
-        if value is None:
-            return value
-        if not value:
-            raise ValueError('label_groups must not be empty. Use None for one detector call, or "default".')
-        names = [group.name for group in value]
-        duplicate_names = sorted({name for name in names if names.count(name) > 1})
-        if duplicate_names:
-            raise ValueError(f"label_groups names must be unique. Duplicates: {duplicate_names}")
-        seen: dict[str, str] = {}
-        duplicate_labels: set[str] = set()
-        for group in value:
-            for label in group.labels:
-                if label in seen:
-                    duplicate_labels.add(label)
-                seen.setdefault(label, group.name)
-        if duplicate_labels:
-            raise ValueError(f"Each label may belong to one label group only. Repeated: {sorted(duplicate_labels)}")
         return value
 
     @field_validator("entity_label_examples", mode="before")

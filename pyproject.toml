@@ -119,6 +119,13 @@ include = ["src/anonymizer/engine/local_inference/gliner2/backend.py"]
 allowed-unresolved-imports = ["torch", "gliner2"]
 
 [[tool.ty.overrides]]
+include = ["tools/serve_pii_tracer.py"]
+
+[tool.ty.overrides.analysis]
+# The PII-Tracer reference server runs where torch and transformers>=5.2 are installed, not the main environment.
+allowed-unresolved-imports = ["transformers"]
+
+[[tool.ty.overrides]]
 include = ["tools/inference_service_compiler/vllm_compat.py"]
 
 [tool.ty.overrides.analysis]

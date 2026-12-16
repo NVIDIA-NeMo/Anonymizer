@@ -44,7 +44,7 @@ from anonymizer.engine.constants import (
     DEFAULT_ENTITY_LABELS,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow, detector_raw_column
 from anonymizer.engine.detection.regex_detection import detect_regex_entities
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_loader import parse_model_configs
@@ -100,17 +100,22 @@ def test_regex_validation_plugin_dependencies_do_not_require_downstream_results(
     assert COL_AUGMENTED_CANDIDATES not in config.required_columns
 
 
-def test_split_detection_builder_round_trips_through_native_data_designer_config(tmp_path: Path) -> None:
+def test_additional_detector_builder_round_trips_through_native_data_designer_config(tmp_path: Path) -> None:
     seed_path = tmp_path / "seed.parquet"
     pd.DataFrame({COL_TEXT: ["Alice", "Bob"]}).to_parquet(seed_path, index=False)
     parsed_models = parse_model_configs(None)
-    detector = parsed_models.selected_models.detection.entity_detector
+    detection = parsed_models.selected_models.detection
+    detector = next(c for c in parsed_models.model_configs if c.alias == detection.entity_detector)
+    tracer = detector.model_copy(update={"alias": "pii-tracer", "model": "perplexity-ai/PII-Tracer"})
     workflow = EntityDetectionWorkflow(adapter=NddAdapter(data_designer=cast(DataDesigner, Mock())))
 
     builder = workflow.build_detection_builder_for_seed(
         seed_path=seed_path,
-        options=Detect(entity_labels=["first_name", "city"], label_groups="default").resolve(),
-        context=detection_context(parsed_models.model_configs, parsed_models.selected_models.detection),
+        options=Detect(entity_labels=["first_name", "email"]).resolve(),
+        context=detection_context(
+            [*parsed_models.model_configs, tracer],
+            detection.model_copy(update={"additional_entity_detectors": ["pii-tracer"]}),
+        ),
     )
     payload = builder.get_builder_config().to_json()
     assert payload is not None
@@ -119,14 +124,13 @@ def test_split_detection_builder_round_trips_through_native_data_designer_config
     assert restored.get_builder_config().to_dict() == builder.get_builder_config().to_dict()
     combine = next(column for column in restored.get_column_configs() if column.name == COL_RAW_DETECTED)
     assert isinstance(combine, DetectionTransformConfig)
-    assert combine.operation == DetectionTransformOperation.COMBINE_GROUP_DETECTIONS
-    assert combine.required_columns == ["_raw_detected_entities__person", "_raw_detected_entities__geo_address"]
-    labels = {
-        config.alias: (config.inference_parameters.extra_body or {}).get("labels")
-        for config in restored.model_configs
-        if config.alias.startswith(f"{detector}__")
-    }
-    assert labels == {f"{detector}__person": ["first_name"], f"{detector}__geo_address": ["city"]}
+    assert combine.operation == DetectionTransformOperation.COMBINE_DETECTOR_OUTPUTS
+    assert combine.required_columns == [
+        COL_TEXT,
+        detector_raw_column(0, detection.entity_detector),
+        detector_raw_column(1, "pii-tracer"),
+    ]
+    assert "pii-tracer" in {config.alias for config in restored.model_configs}
 
 
 def test_detection_builder_round_trips_through_native_data_designer_config(tmp_path: Path) -> None:
@@ -185,10 +189,10 @@ def test_detection_builder_round_trips_through_native_data_designer_config(tmp_p
     assert all(column.column_type != "custom" for column in columns)
 
     transforms = [column for column in columns if isinstance(column, DetectionTransformConfig)]
-    # Every operation except split detection's fan-in, which only label_groups adds.
+    # Every operation except the fan-in, which only additional_entity_detectors adds.
     assert {DetectionTransformOperation(column.operation) for column in transforms} == set(
         DetectionTransformOperation
-    ) - {DetectionTransformOperation.COMBINE_GROUP_DETECTIONS}
+    ) - {DetectionTransformOperation.COMBINE_DETECTOR_OUTPUTS}
     merge_transform = next(
         column
         for column in transforms

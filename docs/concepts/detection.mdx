@@ -194,7 +194,6 @@ records use the same caller-provided IDs in `result.failed_records`. Use
 | `gliner_threshold` | `0.3` | GLiNER confidence threshold (0.0--1.0). Lower values detect more entities but may increase false positives. |
 | `builtin_regexes` | `True` | Enable built-in recognizers for supported labels in the effective detection scope. |
 | `regex_rules` | `[]` | Custom `RegexRule` patterns and per-label `BuiltinRegex` settings. |
-| `label_groups` | `None` | Experimental split detection: one detector call per label group, `"default"` for the built-in grouping. See [Split detection](#split-detection). |
 | `validation_max_entities_per_call` | `100` | Number of detected entities to validate per LLM call. This limit may be exceeded to keep detections covering the same text together. See [Chunked validation](#chunked-validation). |
 | `validation_excerpt_window_chars` | `500` | Characters of context included before and after a chunk's entity spans in the validator prompt. Bounds per-chunk prompt size; not the model's context-window limit. |
 
@@ -374,47 +373,50 @@ is consumed across bounded matching batches; Python validation callbacks and tim
 between batches do not consume it. This is not a sandbox or execution timeout for
 validator code.
 
-## Split detection
+## Additional entity detectors
 
-GLiNER scores every label it is given against the text, and recall drops as the label list grows. Split detection
-(experimental, off by default) sends each record to the detector once per **label group**, each call carrying only
-that group's labels, then validates and merges the result as usual:
+GLiNER finds most PII, but a second detector with different strengths catches part of what it misses. List
+further detector aliases under `additional_entity_detectors` (empty by default). Each runs once per record next to
+`entity_detector`; their candidates are combined before the one validation pass, and validation, augmentation and
+overlap resolution are unchanged.
 
-```python
-from anonymizer import Detect, DetectionLabelGroup
-
-# The built-in grouping (DEFAULT_LABEL_GROUPS): person, geo_address, org_work_education,
-# sensitive_attributes, dates_amounts, contact_digital, identifiers_financial.
-detect = Detect(label_groups="default")
-
-# Custom groups. Effective labels no group names go to a group named "other".
-detect = Detect(
-    entity_labels=["first_name", "last_name", "city", "country", "ticket_id"],
-    label_groups=[
-        DetectionLabelGroup(name="person", labels=["first_name", "last_name"]),
-        DetectionLabelGroup(name="geo", labels=["city", "country"]),
-    ],
-)  # three detector calls per record: person, geo, and other (ticket_id)
+```yaml
+model_configs:
+  - alias: pii-tracer
+    model: perplexity-ai/PII-Tracer
+    provider: pii-tracer-local
+    skip_health_check: true
+providers:
+  - name: pii-tracer-local
+    endpoint: http://127.0.0.1:8002/v1
+    api_key: EMPTY
+selected_models:
+  detection:
+    additional_entity_detectors: [pii-tracer]
 ```
 
-How it works:
+An additional detector must answer the same chat-completion contract as the GLiNER server: the text in the last
+message, `{"entities": [{text, label, start, end, score}]}` as the reply content. Detection labels and
+`gliner_threshold` are sent to every detector in `extra_body`; a fixed-taxonomy detector may ignore the labels.
+Labels outside Anonymizer's set are mapped: `private_person` → `first_name`, `private_email` → `email`,
+`private_phone` → `phone_number`, `private_address` → `street_address`, `private_url` → `url`,
+`private_date` → `date`, `secret` → `password`, `other_pii` → `unique_id`. Mapped entities outside the effective
+label scope (strict `entity_labels`, `excluded_entity_labels`) are dropped. A `private_person` span that other
+detectors already split into `first_name`/`last_name` spans is dropped, so the finer labels win.
 
-- Each group keeps only its labels in the effective detection scope (after `entity_labels`, exclusions, and labels a
-  regex rule fully constrains); a group left with no labels is not called. A label may belong to one group only.
-- Each group calls a copy of the `entity_detector` alias named `<alias>__<group>`, with the group's labels and the
-  same `gliner_threshold`. `max_parallel_requests` applies per alias, so the detector endpoint can receive up to one
-  alias's limit per group at once.
-- The groups' candidates are combined before validation. A span that two groups report with the same label is kept
-  once; spans that overlap or share offsets with different labels are all kept. The validator then runs **once** per
-  record on the union, and overlaps are resolved by the same rules as for one detector call
-  (see [Overlapping detections](#overlapping-detections)). Augmentation and finalization are unchanged.
-- Each group's raw detector output stays in `result.trace_dataframe` as `_raw_detected_entities__<group>`.
+[`perplexity-ai/PII-Tracer`](https://huggingface.co/perplexity-ai/PII-Tracer) (MIT, 0.6B) is the detector this was
+measured with. `tools/serve_pii_tracer.py` serves a pinned revision on this contract (it needs `torch` and
+`transformers>=5.2`, and loads the repository's model code with `trust_remote_code`):
 
-Cost: one detector call per group per record instead of one, and typically more candidates for the validator, since
-each call competes over fewer labels. Measure on your data before enabling it; the default grouping has not been
-benchmarked yet.
+```bash
+python tools/serve_pii_tracer.py --host 127.0.0.1 --port 8002 --device cuda
+```
 
-On the CLI, pass `--label-groups default` or a JSON list of groups.
+On a detector-only benchmark of 16 PII datasets (about 6,100 records; the default GLiNER2 model, no validator), adding
+PII-Tracer and raising `gliner_threshold` to `0.4` raised recall from 85% to 90% at about the same number of
+candidates per record, with recall and precision at least as high as GLiNER alone at `0.3` on every dataset. The
+gains are mostly names, contact details and identifiers. Each additional detector is one more call per record, and
+`max_parallel_requests` applies per alias.
 
 ## Chunked validation
 
@@ -591,13 +593,14 @@ For `gliner_threshold`, start with the default `0.3`. If you're seeing too many 
 
 ## Model roles
 
-The detection pipeline uses three model roles, each mapped to a model alias in the bundled configs:
+The detection pipeline uses these model roles, each mapped to a model alias in the bundled configs:
 
 | Role | Default alias | Purpose |
 |------|--------------|---------|
 | `entity_detector` | [`gliner-pii-detector`](https://huggingface.co/fastino/gliner2-privacy-filter-PII-multi) | GLiNER2 PII model, served through a compatible local endpoint. |
 | `entity_validator` | [`gpt-oss-120b`](https://openrouter.ai/openai/gpt-oss-120b) | Validates and reclassifies detected entities. |
 | `entity_augmenter` | [`gpt-oss-120b`](https://openrouter.ai/openai/gpt-oss-120b) | Finds entities the NER model missed. |
+| `additional_entity_detectors` | none | Further detectors whose candidates join the main detector's. See [Additional entity detectors](#additional-entity-detectors). |
 | `latent_detector` | [`nemotron-30b-thinking`](https://openrouter.ai/nvidia/nemotron-3-nano-30b-a3b) | Identifies inferable entities (rewrite only). |
 
 See [Models](/concepts/models) for how to override these.

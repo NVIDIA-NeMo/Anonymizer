@@ -38,6 +38,7 @@ from anonymizer.engine.constants import (
     COL_VALIDATION_CANDIDATES,
     COL_VALIDATION_DECISIONS,
     COL_VALIDATION_INVENTORIES,
+    DETECTOR_LABEL_MAP,
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.admission import apply_validation_admission
@@ -86,29 +87,72 @@ def prepare_detector_source(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def combine_group_detections(row: dict[str, Any], *, group_raw_columns: list[str]) -> dict[str, Any]:
-    """Split detection's fan-in: combine each label group's raw detector output into ``COL_RAW_DETECTED``.
+def combine_detector_outputs(
+    row: dict[str, Any],
+    *,
+    detector_raw_columns: list[str],
+    allowed_entity_labels: list[str] | None = None,
+    excluded_entity_labels: list[str] | None = None,
+) -> dict[str, Any]:
+    """Fan-in for several entity detectors: combine their raw outputs into ``COL_RAW_DETECTED``.
 
-    The groups' entity lists are concatenated in group order. An entity that two groups both report at the same
-    offsets with the same label is kept once, with its highest score. Overlapping or same-span entities with
-    different labels are all kept: the validator and ``reconcile_candidates`` decide between them, as they do for
-    one detector call's overlapping alternatives. The required columns are the configured group columns, so this
-    is not a ``custom_column_generator``; ``DetectionTransformConfig`` declares them.
+    Each entity's label is mapped through ``DETECTOR_LABEL_MAP`` (fixed-taxonomy detectors such as PII-Tracer
+    report ``private_person`` and the like), then entities outside the label scope (``allowed_entity_labels`` when
+    labels are strict, ``excluded_entity_labels`` always) are dropped. Outputs are concatenated in detector order;
+    an entity two detectors report at the same offsets with the same label is kept once, with its highest score.
+    Overlapping or same-span entities with different labels are all kept: the validator and
+    ``reconcile_candidates`` decide between them, as they do for one detector call's overlapping alternatives. The
+    required columns are the configured detector columns, so this is not a ``custom_column_generator``;
+    ``DetectionTransformConfig`` declares them.
     """
+    allowed = label_keys(allowed_entity_labels) if allowed_entity_labels is not None else None
+    excluded = label_keys(excluded_entity_labels)
+    text = str(row.get(COL_TEXT, ""))
     combined: dict[tuple[object, object, str], dict[str, object]] = {}
-    for column in group_raw_columns:
+    full_names: set[tuple[object, object, str]] = set()
+    for column in detector_raw_columns:
         for entity in _extract_raw_entities(row.get(column, "")):
-            label = entity.get("label")
-            key = (
-                entity.get("start"),
-                entity.get("end"),
-                normalize_entity_label(label) if isinstance(label, str) else "",
-            )
+            raw_label = entity.get("label")
+            if not isinstance(raw_label, str) or not raw_label.strip():
+                continue
+            native = normalize_entity_label(raw_label)
+            label = DETECTOR_LABEL_MAP.get(native, raw_label.strip())
+            if not in_label_scope(label, excluded=excluded, allowed=allowed):
+                continue
+            entity = {**entity, "label": label}
+            key = (entity.get("start"), entity.get("end"), normalize_entity_label(label))
+            if native == FULL_NAME_DETECTOR_LABEL:
+                full_names.add(key)
             kept = combined.get(key)
             if kept is None or _raw_score(entity) > _raw_score(kept):
                 combined[key] = entity
+    # A full-name span another detector already split into name parts is dropped: the parts carry finer labels,
+    # and reconciliation would otherwise prefer the longer span with a coarse first_name label.
+    name_parts = [
+        (start, end)
+        for (start, end, label), entity in combined.items()
+        if label in _NAME_PART_LABELS and isinstance(start, int) and isinstance(end, int)
+    ]
+    for key in full_names:
+        start, end, _ = key
+        if isinstance(start, int) and isinstance(end, int) and _covered(text, start, end, name_parts, key):
+            combined.pop(key, None)
     row[COL_RAW_DETECTED] = json.dumps({"entities": list(combined.values())}, ensure_ascii=False)
     return row
+
+
+FULL_NAME_DETECTOR_LABEL = "private_person"
+_NAME_PART_LABELS = frozenset({"first_name", "last_name"})
+
+
+def _covered(text: str, start: int, end: int, parts: list[tuple[int, int]], key: tuple[object, object, str]) -> bool:
+    """Whether every non-space character of ``text[start:end]`` lies in some other span of ``parts``."""
+    others = [(s, e) for s, e in parts if (s, e) != (key[0], key[1])]
+    if not others or not 0 <= start < end <= len(text):
+        return False
+    return all(
+        text[i].isspace() or not text[i].isalnum() or any(s <= i < e for s, e in others) for i in range(start, end)
+    )
 
 
 def _raw_score(entity: dict[str, object]) -> float:

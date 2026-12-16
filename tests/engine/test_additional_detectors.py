@@ -1,0 +1,289 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Additional entity detectors: one call per detector, combined before the one validation pass."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pandas as pd
+import pytest
+from data_designer.config.column_configs import LLMTextColumnConfig
+from data_designer.config.models import ModelConfig
+from data_designer.engine.models.clients import factory as client_factory
+from data_designer.engine.models.clients.types import AssistantMessage, ChatCompletionRequest, ChatCompletionResponse
+from data_designer.interface.data_designer import DataDesigner
+
+from anonymizer.config.anonymizer_config import Detect
+from anonymizer.config.models import DetectionModelSelection
+from anonymizer.config.regex import BuiltinRegex
+from anonymizer.engine.constants import COL_DETECTED_ENTITIES, COL_RAW_DETECTED, COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.detection.custom_columns import combine_detector_outputs
+from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow, detector_raw_column
+from anonymizer.engine.ndd.adapter import NddAdapter
+from anonymizer.engine.ndd.model_loader import load_default_model_selection, validate_model_alias_references
+from anonymizer.engine.workflow_columns.detection.config import DetectionTransformConfig, DetectionTransformOperation
+from tests.conftest import detection_context
+from tests.scripted_models import PROVIDER, model
+
+_DETECTOR = "scripted-detector"
+_TRACER = "scripted-tracer"
+_VALIDATOR = "scripted-validator"
+_AUGMENTER = "scripted-augmenter"
+
+
+def _selection(*extra: str) -> DetectionModelSelection:
+    return DetectionModelSelection(
+        entity_detector=_DETECTOR,
+        entity_validator=[_VALIDATOR],
+        entity_augmenter=_AUGMENTER,
+        latent_detector=_AUGMENTER,
+        additional_entity_detectors=list(extra),
+    )
+
+
+def _models() -> list[ModelConfig]:
+    return [model(_DETECTOR), model(_TRACER), model(_VALIDATOR), model(_AUGMENTER)]
+
+
+def _spec(detect: Detect, *extra: str) -> tuple[list[ModelConfig], list[Any]]:
+    context = detection_context(_models(), _selection(*extra))
+    return EntityDetectionWorkflow(adapter=Mock())._build_detection_spec(options=detect.resolve(), context=context)
+
+
+def _entity(text: str, label: str, start: int, score: float = 0.9) -> dict[str, Any]:
+    return {"text": text, "label": label, "start": start, "end": start + len(text), "score": score}
+
+
+# --- model selection ---------------------------------------------------------------------------------------------------
+
+
+def test_additional_detectors_default_to_none() -> None:
+    assert load_default_model_selection().detection.additional_entity_detectors == []
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, []), ("a", ["a"]), (["a", " b ", "a", ""], ["a", "b"]), (("a",), ["a"])],
+)
+def test_additional_detectors_normalize(value: object, expected: list[str]) -> None:
+    assert (
+        _selection()
+        .model_copy()
+        .model_validate({**_selection().model_dump(), "additional_entity_detectors": value})
+        .additional_entity_detectors
+        == expected
+    )
+
+
+def test_unknown_additional_detector_alias_is_reported() -> None:
+    selection = load_default_model_selection().model_copy(update={"detection": _selection("not-in-pool")})
+
+    with pytest.raises(ValueError, match=r"detection\.additional_entity_detectors\[0\]='not-in-pool'"):
+        validate_model_alias_references(_models(), selection)
+
+
+# --- workflow spec -----------------------------------------------------------------------------------------------------
+
+
+def test_without_additional_detectors_the_spec_has_one_detector_call() -> None:
+    model_configs, columns = _spec(Detect(entity_labels=["first_name", "city"]))
+
+    detectors = [c for c in columns if isinstance(c, LLMTextColumnConfig)]
+    assert [(c.name, c.model_alias) for c in detectors] == [(COL_RAW_DETECTED, _DETECTOR)]
+    tracer = next(c for c in model_configs if c.alias == _TRACER)
+    assert tracer.inference_parameters.extra_body is None  # untouched when it is not a detector
+    assert not any(isinstance(c, DetectionTransformConfig) and c.name == COL_RAW_DETECTED for c in columns)
+
+
+def test_additional_detectors_get_one_column_each_and_one_validation_pass() -> None:
+    model_configs, columns = _spec(Detect(entity_labels=["first_name", "email"], gliner_threshold=0.4), _TRACER)
+
+    detectors = [c for c in columns if isinstance(c, LLMTextColumnConfig)]
+    assert [(c.name, c.model_alias) for c in detectors] == [
+        (detector_raw_column(0, _DETECTOR), _DETECTOR),
+        (detector_raw_column(1, _TRACER), _TRACER),
+    ]
+    for alias in (_DETECTOR, _TRACER):
+        body = next(c for c in model_configs if c.alias == alias).inference_parameters.extra_body or {}
+        assert body["labels"] == ["email", "first_name"] and body["threshold"] == 0.4
+    combine = next(c for c in columns if c.name == COL_RAW_DETECTED)
+    assert isinstance(combine, DetectionTransformConfig)
+    assert combine.operation == DetectionTransformOperation.COMBINE_DETECTOR_OUTPUTS
+    assert combine.required_columns == [COL_TEXT, *(c.name for c in detectors)]
+    assert combine.allowed_entity_labels == ["email", "first_name"]
+    assert sum(1 for c in columns if c.column_type == "anonymizer-chunked-validation") == 1
+
+
+def test_detector_column_names_are_unique_and_safe() -> None:
+    assert detector_raw_column(1, "pii-tracer/v1.2") == "_raw_detected_entities__1_pii_tracer_v1_2"
+    assert detector_raw_column(1, "a") != detector_raw_column(2, "a")
+
+
+def test_the_main_detector_listed_again_runs_once() -> None:
+    _, columns = _spec(Detect(entity_labels=["first_name"]), _DETECTOR)
+
+    assert [c.name for c in columns if isinstance(c, LLMTextColumnConfig)] == [COL_RAW_DETECTED]
+
+
+def test_only_regex_constrained_labels_fall_back_to_the_skipped_single_call() -> None:
+    detect = Detect(entity_labels=["email"], regex_rules=[BuiltinRegex(label="email", detect_additional_matches=False)])
+    _, columns = _spec(detect, _TRACER)
+
+    detectors = [c for c in columns if isinstance(c, LLMTextColumnConfig)]
+    assert len(detectors) == 1 and detectors[0].name == COL_RAW_DETECTED and detectors[0].skip is not None
+
+
+def test_combine_config_survives_export_round_trip() -> None:
+    _, columns = _spec(Detect(entity_labels=["first_name"]), _TRACER)
+
+    combine = next(c for c in columns if c.name == COL_RAW_DETECTED)
+    restored = DetectionTransformConfig.model_validate(combine.model_dump(mode="json"))
+    assert restored == combine
+    assert restored.required_columns == [COL_TEXT, detector_raw_column(0, _DETECTOR), detector_raw_column(1, _TRACER)]
+
+
+# --- fan-in ------------------------------------------------------------------------------------------------------------
+
+
+def test_combine_maps_native_labels_and_keeps_one_copy_of_an_identical_span() -> None:
+    row = {
+        "a": json.dumps({"entities": [_entity("Jordan", "first_name", 0, 0.6), _entity("Paris", "city", 20, 0.5)]}),
+        "b": json.dumps(
+            {"entities": [_entity("Jordan", "private_person", 0, 0.8), _entity("Jordan", "country", 0, 0.4)]}
+        ),
+    }
+
+    combined = json.loads(combine_detector_outputs(row, detector_raw_columns=["a", "b"])[COL_RAW_DETECTED])["entities"]
+
+    assert [(e["text"], e["label"], e["score"]) for e in combined] == [
+        ("Jordan", "first_name", 0.8),  # private_person -> first_name, same span: higher score, first position
+        ("Paris", "city", 0.5),
+        ("Jordan", "country", 0.4),  # same span, different label: both kept for the validator to decide
+    ]
+
+
+def test_combine_keeps_unmapped_labels_and_drops_out_of_scope_ones() -> None:
+    row = {
+        "a": json.dumps(
+            {
+                "entities": [
+                    _entity("a@b.co", "private_email", 0),
+                    _entity("Ann", "private_person", 10),
+                    _entity("2020-01-01", "private_date", 20),
+                    _entity("X-9", "ticket_id", 40),
+                ]
+            }
+        )
+    }
+
+    permissive = combine_detector_outputs(dict(row), detector_raw_columns=["a"], excluded_entity_labels=["date"])
+    strict = combine_detector_outputs(
+        dict(row), detector_raw_columns=["a"], allowed_entity_labels=["email", "first_name"]
+    )
+
+    labels = lambda r: [e["label"] for e in json.loads(r[COL_RAW_DETECTED])["entities"]]
+    assert labels(permissive) == ["email", "first_name", "ticket_id"]
+    assert labels(strict) == ["email", "first_name"]
+
+
+def test_a_full_name_split_by_another_detector_is_dropped_and_kept_otherwise() -> None:
+    text = "Dr. Jordan Lee met Ann Kim."
+    gliner = {"entities": [_entity("Jordan", "first_name", 4), _entity("Lee", "last_name", 11)]}
+    tracer = {"entities": [_entity("Jordan Lee", "private_person", 4), _entity("Ann Kim", "private_person", 19)]}
+    row = {COL_TEXT: text, "a": json.dumps(gliner), "b": json.dumps(tracer)}
+
+    combined = json.loads(combine_detector_outputs(row, detector_raw_columns=["a", "b"])[COL_RAW_DETECTED])
+
+    assert [(e["text"], e["label"]) for e in combined["entities"]] == [
+        ("Jordan", "first_name"),
+        ("Lee", "last_name"),
+        ("Ann Kim", "first_name"),  # GLiNER missed this name: the tracer's span is kept
+    ]
+
+
+def test_combine_tolerates_empty_and_malformed_output() -> None:
+    row = {"a": "", "b": "not json", "c": {"entities": [_entity("Ann", "first_name", 3), {"label": None}]}}
+
+    combined = json.loads(combine_detector_outputs(row, detector_raw_columns=["a", "b", "c"])[COL_RAW_DETECTED])
+
+    assert [e["text"] for e in combined["entities"]] == ["Ann"]
+
+
+# --- end to end through DataDesigner -----------------------------------------------------------------------------------
+
+_TEXT = "Jordan Lee wrote from jlee@example.com."
+_REPLIES = {
+    _DETECTOR: {"entities": [_entity("Jordan", "first_name", 0), _entity("Lee", "last_name", 7)]},
+    # A fixed-taxonomy detector: full name and email in its own labels.
+    _TRACER: {
+        "entities": [_entity("Jordan Lee", "private_person", 0), _entity("jlee@example.com", "private_email", 22)]
+    },
+}
+
+
+class _Client:
+    """Detectors answer by alias; the validator keeps every candidate; the augmenter adds none."""
+
+    def __init__(self, alias: str, log: dict[str, list[ChatCompletionRequest]]) -> None:
+        self._alias = alias
+        self._log = log
+
+    def _reply(self, request: ChatCompletionRequest) -> str:
+        self._log[self._alias].append(request)
+        if self._alias in _REPLIES:
+            return json.dumps(_REPLIES[self._alias])
+        if self._alias == _VALIDATOR:
+            prompt = json.dumps(request.messages, default=str)
+            ids = re.findall(r"'id': '([^']+)', 'conflict_group_id'", prompt)
+            return json.dumps(
+                {"decisions": [{"id": i, "decision": "keep", "proposed_label": None, "reason": "test"} for i in ids]}
+            )
+        return '```json\n{"entities": []}\n```'
+
+    def completion(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        return ChatCompletionResponse(message=AssistantMessage(content=self._reply(request)))
+
+    async def acompletion(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        return self.completion(request)
+
+    def supports_chat_completion(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+def test_additional_detector_runs_once_per_record_and_its_candidates_are_validated_with_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log: dict[str, list[ChatCompletionRequest]] = defaultdict(list)
+
+    def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> _Client:
+        return _Client(model_config.alias, log)
+
+    monkeypatch.setattr(client_factory, "create_model_client", create_model_client)
+    adapter = NddAdapter(data_designer=DataDesigner(artifact_path=tmp_path, model_providers=[PROVIDER]))
+    frame = pd.DataFrame({COL_TEXT: [_TEXT], RECORD_ID_COLUMN: ["r0"]})
+
+    result = EntityDetectionWorkflow(adapter=adapter).detect_and_validate_entities(
+        frame,
+        options=Detect().resolve(),
+        context=detection_context(_models(), _selection(_TRACER)),
+    )
+
+    assert result.failed_records == []
+    assert len(log[_DETECTOR]) == len(log[_TRACER]) == len(log[_VALIDATOR]) == 1
+    entities = {(e["value"], e["label"]) for e in result.dataframe[COL_DETECTED_ENTITIES].iloc[0]["entities"]}
+    # The tracer's email is new; its full-name span is dropped because GLiNER already split the name into parts.
+    assert entities == {("Jordan", "first_name"), ("Lee", "last_name"), ("jlee@example.com", "email")}
+    assert detector_raw_column(1, _TRACER) in result.dataframe.columns

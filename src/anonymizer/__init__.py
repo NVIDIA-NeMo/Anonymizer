@@ -21,11 +21,9 @@ if TYPE_CHECKING:
 
     from anonymizer import graph as graph
     from anonymizer.config.anonymizer_config import (
-        DEFAULT_LABEL_GROUPS,
         AnonymizerConfig,
         AnonymizerInput,
         Detect,
-        DetectionLabelGroup,
         EvaluateConfig,
         Rewrite,
         RiskTolerance,
@@ -66,8 +64,6 @@ _EXPORTS = {
     "AnonymizerConfig": "anonymizer.config.anonymizer_config",
     "AnonymizerInput": "anonymizer.config.anonymizer_config",
     "Detect": "anonymizer.config.anonymizer_config",
-    "DetectionLabelGroup": "anonymizer.config.anonymizer_config",
-    "DEFAULT_LABEL_GROUPS": "anonymizer.config.anonymizer_config",
     "EvaluateConfig": "anonymizer.config.anonymizer_config",
     "Rewrite": "anonymizer.config.anonymizer_config",
     "RiskTolerance": "anonymizer.config.anonymizer_config",
@@ -133,9 +129,7 @@ __all__ = [
     "BUILTIN_REGEX_LABELS",
     "BuiltinRegex",
     "DEFAULT_ENTITY_LABELS",
-    "DEFAULT_LABEL_GROUPS",
     "Detect",
-    "DetectionLabelGroup",
     "DetectedSpan",
     "DetectorResult",
     "DetectorRow",
