@@ -320,27 +320,38 @@ def _adjacent_placeholders(
     changed in ``replacement_map`` only: the row's decisions keep the Session's assignment, so the refusal stays local
     to this Record. Returns the number of entries changed, counted under the cause ``composed``."""
     entries = replacement_map.get("replacements", [])
-    by_pair = {(e["original"], e["label"]): e for e in entries}
-    by_text = {e["original"]: e for e in entries}
+    # A key is the entry's value as the Session folds it and its label, so every spelling of a refused value takes the
+    # one placeholder (a map keeps one entry per spelling, each with the value's substitute recased).
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for e in entries:
+        by_key.setdefault((_fold(e["original"]), e["label"]), []).append(e)
+    by_text = {_fold(e["original"]): (_fold(e["original"]), e["label"]) for e in entries}
     ordered = sorted(mentions, key=lambda m: m.start)
     values: dict[Mention, str] = {}
     keys: dict[Mention, tuple[str, str]] = {}
     for m in ordered:
-        entry = by_pair.get((mention_text(m), m.label)) or by_text.get(mention_text(m))
-        if entry is not None:
-            values[m], keys[m] = entry["synthetic"], (entry["original"], entry["label"])
-    fixed = {key for key, entry in by_pair.items() if is_placeholder(entry["label"], entry["synthetic"])}
+        key = (_fold(mention_text(m)), m.label)
+        key = key if key in by_key else by_text.get(key[0])
+        if key is not None:
+            original = mention_text(m)
+            group = by_key[key]
+            entry = next((e for e in group if e["original"] == original), group[0])
+            values[m], keys[m] = entry["synthetic"], key
+    fixed = {key for key, group in by_key.items() if any(is_placeholder(key[1], e["synthetic"]) for e in group)}
     protected: set[str] = {_fold(e["original"]) for e in entries} | {_fold(e["synthetic"]) for e in entries}
 
     def mint(key: tuple[str, str]) -> str:
         label = key[1]
-        index = 1 + sum(is_placeholder(label, e["synthetic"]) for e in entries if e["label"] == label)
+        index = 1 + len(
+            {e["synthetic"] for e in entries if e["label"] == label and is_placeholder(label, e["synthetic"])}
+        )
         guards: tuple[Any, ...] = (protected,)
         if view is not None:
-            guards = (*guards, _AssignedElsewhere(view, (BY_VALUE, label, _fold(key[0]))))
+            guards = (*guards, _AssignedElsewhere(view, (BY_VALUE, label, key[0])))
         token = _collision_safe_synthetic(label, index=index, protected_original_values=guards)
         protected.add(_fold(token))
-        by_pair[key]["synthetic"] = token
+        for entry in by_key[key]:
+            entry["synthetic"] = token
         return token
 
     source = ordered[0].datum.text if ordered else ""
