@@ -21,11 +21,24 @@ from data_designer.engine.models.clients.types import AssistantMessage, ChatComp
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.replace_strategies import Redact, Substitute
-from anonymizer.engine.constants import COL_ADMISSION_RESULTS, COL_REPEAT_CASE_COPIES, COL_SEED_DETECTION_RESULT
+from anonymizer.engine.constants import (
+    COL_ADMISSION_RESULTS,
+    COL_ENTITIES_FOR_REPLACE,
+    COL_REPEAT_CASE_COPIES,
+    COL_SEED_DETECTION_RESULT,
+)
 from anonymizer.engine.detection.detection_workflow import _case_copy_evidence, _validator_drops
 from anonymizer.engine.detection.ledger import build_ledger
 from anonymizer.engine.detection.repeat_spans import repeat_spans, spread
-from anonymizer.engine.schemas import AdmissionReason, AdmissionResults, EntitiesSchema, EntitySchema
+from anonymizer.engine.graph_core.session import Session
+from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow, _case_copies
+from anonymizer.engine.schemas import (
+    AdmissionReason,
+    AdmissionResults,
+    EntitiesByValueSchema,
+    EntitiesSchema,
+    EntitySchema,
+)
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.interface.anonymizer import Anonymizer
 
@@ -186,6 +199,8 @@ _TEXT = "Dana Lee signed the lease. Witness: DANA LEE."
 _E2E_DETECTED = [("Dana", "first_name", 0), ("Lee", "last_name", 5), ("DANA", "first_name", 36)]
 # Upper-case values the scripted validator keeps; it drops every other upper-case value.
 _E2E_KEPT_UPPER: frozenset[str] = frozenset()
+# Originals the scripted map step leaves out of its reply.
+_E2E_OMITTED: frozenset[str] = frozenset()
 
 
 def _e2e_reply(alias: str, request: ChatCompletionRequest) -> str:
@@ -220,12 +235,14 @@ def _e2e_reply(alias: str, request: ChatCompletionRequest) -> str:
         # The model's own answer for each copy; the copy shares its entry's key, so it gets the kept value's instead.
         {"original": "DANA", "label": "first_name", "synthetic": "ERIN"},
         {"original": "LEE", "label": "last_name", "synthetic": "HALL"},
+        {"original": "Işık", "label": "first_name", "synthetic": "Ayla"},
+        {"original": "IŞIK", "label": "first_name", "synthetic": "EMRE"},
         {"original": "Anna Lee", "label": "first_name", "synthetic": "Rosa Diaz"},
         {"original": "ANNA LEE", "label": "first_name", "synthetic": "ROSA DIAZ"},
         {"original": "LEE HOSPITAL", "label": "organization", "synthetic": "OAK CLINIC"},
         {"original": "ANNA LEE HOSPITAL", "label": "organization", "synthetic": "PINE CLINIC"},
     ]
-    return json.dumps({"replacements": replacements})
+    return json.dumps({"replacements": [r for r in replacements if r["original"] not in _E2E_OMITTED]})
 
 
 class _Client:
@@ -288,6 +305,99 @@ def test_a_dropped_upper_case_copy_is_spanned_substituted_and_recorded(tmp_path:
     assert leftovers["DANA"].in_output == 0 and not leftovers["DANA"].undetected_kept
     assert leftovers["Lee"].undetected_kept
     assert leftovers["Lee"].undetected_spans == Spans([Span(41, 44)])
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize("stable", [False, True], ids=["record", "stable-session"])
+def test_the_copy_is_not_requested_and_takes_the_kept_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool
+) -> None:
+    """The map step asks for "Dana" and "Lee" only, not the copy "DANA", so a reply without a pair for the copy still
+    releases the row, and the copy gets the kept value's replacement re-cased."""
+    module = __import__(__name__, fromlist=["_"])
+    monkeypatch.setattr(module, "_E2E_OMITTED", frozenset({"DANA"}))
+    requested: list[list[str]] = []
+    run_generation = LlmReplaceWorkflow._run_generation
+
+    def spy(self: LlmReplaceWorkflow, dataframe: pd.DataFrame, **kwargs: Any) -> Any:
+        requested.extend([e["value"] for e in cell] for cell in dataframe[COL_ENTITIES_FOR_REPLACE])
+        return run_generation(self, dataframe, **kwargs)
+
+    monkeypatch.setattr(LlmReplaceWorkflow, "_run_generation", spy)
+    source = tmp_path / "in.csv"
+    pd.DataFrame({"text": [_TEXT]}).to_csv(source, index=False)
+    session: dict[str, Any] = {"session": Session(stable_replacements=True)} if stable else {}
+    result = Anonymizer(artifact_path=tmp_path / "artifacts").run(
+        config=AnonymizerConfig(replace=Substitute()),
+        data=AnonymizerInput(source=str(source), text_column="text"),
+        **session,
+    )
+
+    assert result.failed_records == []
+    assert requested == [["Dana", "Lee"]]
+    assert result.dataframe["text_replaced"].iloc[0] == "Carol Moss signed the lease. Witness: CAROL LEE."
+    assert {(r.original, r.synthetic) for r in result.replacement_map(0)} == {
+        ("Dana", "Carol"),
+        ("Lee", "Moss"),
+        ("DANA", "CAROL"),
+    }
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize("stable", [False, True], ids=["record", "stable-session"])
+def test_a_copy_with_another_folded_key_also_takes_the_kept_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool
+) -> None:
+    """ "IŞIK" folds to another key than "Işık" (dotless ı), but it is still the copy of "Işık": it is not requested
+    and gets "Işık"'s replacement re-cased, not the model's answer for "IŞIK"."""
+    module = __import__(__name__, fromlist=["_"])
+    monkeypatch.setattr(module, "_E2E_DETECTED", [("Işık", "first_name", 0), ("IŞIK", "first_name", 25)])
+    source = tmp_path / "in.csv"
+    pd.DataFrame({"text": ["Işık signed. Witness: Mr IŞIK."]}).to_csv(source, index=False)
+    session: dict[str, Any] = {"session": Session(stable_replacements=True)} if stable else {}
+    result = Anonymizer(artifact_path=tmp_path / "artifacts").run(
+        config=AnonymizerConfig(replace=Substitute()),
+        data=AnonymizerInput(source=str(source), text_column="text"),
+        **session,
+    )
+
+    assert result.failed_records == []
+    assert result.dataframe["text_replaced"].iloc[0] == "Ayla signed. Witness: Mr AYLA."
+    assert {(r.original, r.synthetic) for r in result.replacement_map(0)} == {("Işık", "Ayla"), ("IŞIK", "AYLA")}
+
+
+def test_a_detected_upper_case_value_is_still_requested() -> None:
+    """Only a copy the repeat step spanned is left out of the request: a value the detector reported in upper case,
+    or one with no title-case value under its label, is requested as before."""
+    by_value = EntitiesByValueSchema.model_validate(
+        {
+            "entities_by_value": [
+                {"value": "Dana", "labels": ["first_name"]},
+                {"value": "DANA", "labels": ["first_name"]},
+                {"value": "LEE", "labels": ["last_name"]},
+            ]
+        }
+    )
+
+    def spans(*rows: tuple[str, int, str]) -> dict[str, Any]:
+        return {
+            "entities": [
+                {
+                    "value": v,
+                    "label": "first_name" if v.lower() == "dana" else "last_name",
+                    "start_position": at,
+                    "end_position": at + len(v),
+                    "source": src,
+                }
+                for v, at, src in rows
+            ]
+        }
+
+    assert _case_copies(by_value, spans(("Dana", 0, "detector"), ("DANA", 9, "repeat"), ("LEE", 14, "repeat"))) == {
+        ("DANA", "first_name"): "Dana"
+    }
+    assert _case_copies(by_value, spans(("Dana", 0, "detector"), ("DANA", 9, "detector"))) == {}
+    assert _case_copies(by_value, spans(("Dana", 0, "detector"), ("DANA", 9, "detector"), ("DANA", 20, "repeat"))) == {}
 
 
 def test_an_upper_case_spelling_the_entry_already_holds_is_not_a_case_copy() -> None:
