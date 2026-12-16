@@ -307,14 +307,36 @@ def group_overlapping_spans(
     return [tuple(group) for group in groups]
 
 
+def straddlers(by_start: Sequence[Span], by_end: Sequence[Span], span: Span) -> list[Span]:
+    """The spans that straddle ``span``, given the same non-empty spans ordered by start and by end.
+
+    A span straddles ``[start, end)`` exactly when it starts strictly inside and ends after ``end``, or ends strictly
+    inside and starts before ``start``; each case is one bisect and a scan over the spans starting (or ending) inside.
+    """
+    start, end = span.start, span.end
+    hits = []
+    i = bisect_right(by_start, start, key=attrgetter("start"))
+    while i < len(by_start) and by_start[i].start < end:
+        if by_start[i].end > end:
+            hits.append(by_start[i])
+        i += 1
+    i = bisect_right(by_end, start, key=attrgetter("end"))
+    while i < len(by_end) and by_end[i].end < end:
+        if by_end[i].start < start:
+            hits.append(by_end[i])
+        i += 1
+    return hits
+
+
 class Spans(Sequence[Span]):
     """An immutable set of spans, ordered by start and then end; duplicates collapse."""
 
-    __slots__ = ("_outer", "_outer_starts", "_spans")
+    __slots__ = ("_by_end", "_outer", "_outer_starts", "_spans")
 
     _spans: tuple[Span, ...]
     _outer: tuple[Span, ...] | None
     _outer_starts: tuple[int, ...]
+    _by_end: tuple[Span, ...] | None
 
     def __init__(self, spans: Iterable[Span] = ()) -> None:
         unique = dict.fromkeys(spans)
@@ -323,6 +345,7 @@ class Spans(Sequence[Span]):
                 raise TypeError(f"Spans holds Span values, got {span!r}")
         object.__setattr__(self, "_spans", tuple(sorted(unique, key=_BOUNDS)))
         object.__setattr__(self, "_outer", None)  # outermost spans, computed on first use
+        object.__setattr__(self, "_by_end", None)  # spans by end, computed on first use
 
     def __setattr__(self, name: str, value: Any) -> NoReturn:
         raise AttributeError("Spans is immutable")
@@ -417,6 +440,14 @@ class Spans(Sequence[Span]):
         outer = self._outermost()
         k = bisect_right(self._outer_starts, inner.start) - 1
         return outer[k] if k >= 0 and inner in outer[k] else None
+
+    def crossing(self, span: Span) -> list[Span]:
+        """The spans that straddle ``span`` (``relation(span, s).straddling``)."""
+        by_end = self._by_end
+        if by_end is None:
+            by_end = tuple(sorted(self._spans, key=lambda s: (s.end, s.start)))
+            object.__setattr__(self, "_by_end", by_end)
+        return straddlers(self._spans, by_end, span)
 
     def uncovered(self, inner: Iterable[Span]) -> Spans:
         """The spans of ``inner`` that no span of this set contains."""
