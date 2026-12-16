@@ -240,13 +240,15 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_validate_url", "unicodedata.normalize", R.NFC, S.NOT_A_VALUE_MATCH),
     ),
     "engine/detection/repeat_spans.py": (
+        ("_cover_labels", "relation", R.GEOMETRY, S.REPEAT),
         ("first_labels", "normalized", R.FOLDED, S.REPEAT_LABEL),
+        ("repeat_spans", ".crossing", R.GEOMETRY, S.REPEAT),
         ("repeat_spans", "count_values", R.EXACT, S.REPEAT),
         ("repeat_spans", "entity_spans", R.SLICE, S.REPEAT),
         ("repeat_spans", "matcher", R.EXACT, S.REPEAT),
         ("repeat_spans", "normalized", R.FOLDED, S.REPEAT_LABEL),
         ("repeat_spans", "plain_outside", R.PLAIN, S.REPEAT),
-        ("repeat_spans", "relation", R.GEOMETRY, S.REPEAT),
+        ("repeat_spans", "straddlers", R.GEOMETRY, S.REPEAT),
     ),
     "engine/edits.py": (("Edits.admit", "group_overlapping_spans", R.GEOMETRY, S.EDIT_CONFLICTS),),
     "engine/evaluation/entity_coverage_judge.py": (

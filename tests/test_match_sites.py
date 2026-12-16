@@ -85,6 +85,7 @@ PRIMITIVES: dict[str, Rule] = {
     "anonymizer.engine.detection.detect_step.covered_spans": Rule.GEOMETRY,
     "anonymizer.engine.spans.relation": Rule.GEOMETRY,
     "anonymizer.engine.spans.group_overlapping_spans": Rule.GEOMETRY,
+    "anonymizer.engine.spans.straddlers": Rule.GEOMETRY,
     "unicodedata.normalize": Rule.NFC,
 }
 
@@ -102,6 +103,7 @@ METHODS: dict[str, Rule] = {
     "container_of": Rule.GEOMETRY,
     "uncovered": Rule.GEOMETRY,
     "overlaps": Rule.GEOMETRY,
+    "crossing": Rule.GEOMETRY,
 }
 
 REGEX_MODULES = frozenset({"re", "regex"})
