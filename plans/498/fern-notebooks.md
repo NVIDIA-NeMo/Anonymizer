@@ -3,9 +3,9 @@
 
 # Render Anonymizer notebooks as Fern MDX
 
-Use the same Python renderer as Safe Synthesizer. Keep Anonymizer's saved
-outputs, link rewriting, and build-time image extraction in the Anonymizer
-adapter. Use the existing notebook runner and publish workflow during the
+Use the same standalone Python exporter as Safe Synthesizer. Configure
+Anonymizer's saved outputs, legacy setup link, and notebook paths in its
+mise task. Use the existing notebook runner and publish workflow during the
 migration.
 
 Static MDX keeps the existing Fern navigation and gives readers the notebook
