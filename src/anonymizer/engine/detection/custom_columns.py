@@ -18,6 +18,7 @@ from data_designer.config import custom_column_generator
 
 from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.engine.constants import (
+    AUGMENTATION_DETECTION_RESULT_ID,
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
     COL_AUGMENTATION_DETECTION_RESULT,
@@ -186,8 +187,16 @@ def apply_validation_to_seed_entities(row: dict[str, Any]) -> dict[str, Any]:
     )
     row[COL_ADMITTED_CANDIDATES] = AdmittedCandidates(candidates=candidates).model_dump(mode="json")
     validated_seed = _project_admitted_candidates(candidates)
-    seed_entities = [entity.as_dict() for entity in validated_seed]
-    row[COL_SEED_ENTITIES_JSON] = json.dumps(seed_entities)
+    # The measurement baseline is the pre-augmenter view: drop candidates whose every lineage ref comes from the
+    # augmenter's result. Provenance, not the source label, decides: a protect-mode augmenter value can be "fallback".
+    pre_augmenter = tuple(
+        candidate
+        for candidate in candidates
+        if any(ref.detection_result_id != AUGMENTATION_DETECTION_RESULT_ID for ref in candidate.lineage)
+    )
+    row[COL_SEED_ENTITIES_JSON] = json.dumps(
+        [entity.as_dict() for entity in _project_admitted_candidates(pre_augmenter)]
+    )
     row[COL_INITIAL_TAGGED_TEXT] = build_conflict_aware_tagged_text(text=text, entities=validated_seed)
     return row
 
