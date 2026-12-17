@@ -23,6 +23,7 @@ from anonymizer.engine.detection.regex_detection import (
     resolve_regex_rules,
     validate_exportable_regex_rules,
 )
+from anonymizer.engine.workflow_columns.detection.config import RegexDetectionConfig
 
 
 @dataclass
@@ -1320,3 +1321,9 @@ def test_malformed_local_validation_result_fails_without_echoing_values(
         detect_regex_entities("private-token", rules=rules)
     assert "private-token" not in str(exc.value)
     assert "private-token" not in caplog.text
+
+
+def test_regex_detection_config_json_schema_omits_local_validator() -> None:
+    schema = RegexDetectionConfig.model_json_schema(mode="validation")
+
+    assert "local_validator" not in schema["$defs"]["ResolvedRegexRule"]["properties"]
