@@ -13,19 +13,16 @@ import hashlib
 import secrets
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from itertools import islice
 from typing import Any, Literal, NamedTuple, SupportsIndex, TypeAlias, cast, overload
 
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
+    _SEED_TABLE,
     CONTEXT,
-    DATUM,
-    IDENTITIES,
     MENTIONS,
-    RECORD,
     TEXT,
     Assessment,
     Assessor,
@@ -66,7 +63,7 @@ from anonymizer.engine.graph_core.kernel import (
     unit_terminal,
 )
 from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, kind
-from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Decision, Session, SessionChanges, SessionMode
+from anonymizer.engine.graph_core.session import DECISIONS, Decision, Session, SessionChanges, SessionMode
 
 Terminal = Literal["success", "failed", "cancelled", "blocked"]
 Qualification = Literal["met", "not_met", "not_assessed"]
@@ -90,17 +87,37 @@ class _RepairRecord(NamedTuple):
     start: int
 
 
-SEEDS = {
-    "text": TEXT,
-    "source": TEXT,
-    "mentions": MENTIONS,
-    "context": CONTEXT,
-    "target": DATUM,
-    "session": SESSION_VIEW,
-    "identities": IDENTITIES,
-    "record": RECORD,
-    "assess": ASSESSOR,
-}
+@dataclass(frozen=True)
+class LoweredNode:
+    """One node of the lowered plan, at its index in ``plan.nodes``: what admission, the result accessors and
+    reconciliation read per node, recorded once by lowering instead of in parallel tuples."""
+
+    index: int
+    name: str  # the flattened name, as in ``Workflow.flatten``
+    op: Operation
+    iteration: int = 0  # the Repair iteration; 0 outside a Repair
+    repair: str | None = None  # the full name of the innermost enclosing Repair
+    synthetic: bool = False  # a Repair's ``bound`` node: runs no caller code, so it needs no capability
+
+
+@dataclass(frozen=True)
+class NodeText:
+    """The ``text`` output of plan node ``node``: a candidate version."""
+
+    node: int
+
+
+@dataclass(frozen=True)
+class SourceText:
+    """The target's source text: the candidate version before any text operation, and seed evidence's subject."""
+
+
+SOURCE_TEXT = SourceText()
+Candidate: TypeAlias = NodeText | SourceText
+"""A candidate version, the value evidence is about and a path's final text; None where no arm is selected."""
+
+SEEDS = {s.name: s.kind for s in _SEED_TABLE}
+_NO_CANDIDATE_SEEDS = frozenset(s.name for s in _SEED_TABLE if not s.about_source)
 _SEAL_KEY = secrets.token_bytes(32)
 
 
@@ -131,9 +148,12 @@ class PreparedProtection:
     seal: str = field(default="", repr=False)
     session_mode: SessionMode = SessionMode()
     partial_release: bool = False
-    # Per node its iteration (0 outside a Repair); per Repair its record (_RepairRecord: name, bound, bound nodes, start).
+    # Per node its iteration (0 outside a Repair, as in ``_nodes``); per Repair its record (_RepairRecord: name, bound,
+    # bound nodes, start).
     _iterations: tuple[int, ...] = field(default=(), repr=False)
     _repairs: tuple[_RepairRecord, ...] = field(default=(), repr=False)
+    # One LoweredNode per plan node, in node order.
+    _nodes: tuple[LoweredNode, ...] = field(default=(), repr=False, compare=False)
 
     def summary(self) -> InspectionSummary:
         return InspectionSummary(self.names, len(self.graph.targets), self.planned_requests)
@@ -182,48 +202,30 @@ def _prepare(
     partial_release: bool = False,
 ) -> PreparedProtection:
     limits = limits or Limits()
-
-    def nested(w: Workflow) -> tuple[Workflow, ...]:
-        return tuple(
-            x
-            for s in w.steps
-            for x in (
-                (s,)
-                if isinstance(s, Workflow)
-                else (a for _, a in _arms(s))
-                if isinstance(s, Branch)
-                else (s.body, *((s.evaluate,) if isinstance(s.evaluate, Workflow) else ()))
-                if isinstance(s, Repair)
-                else ()
-            )
-        )
-
-    def requirements(w: Workflow) -> tuple[str, ...]:
-        return (*w.requires, *(c for s in nested(w) for c in requirements(s)))
-
-    def annotates(w: Workflow) -> bool:
-        return any(s.release != "protected" or annotates(s) for s in nested(w))
-
+    # Pass 1, the declared tree without expansion.
+    declared = _declared(workflow.steps)
     # A nested annotation keeps source text; releasing it as protected would drop that restriction. Any nested
     # release other than "protected" is refused, so a misspelled one cannot slip through.
-    if workflow.release == "protected" and annotates(workflow):
+    if workflow.release == "protected" and declared.annotates:
         raise GraphRejection("annotation_in_protected", workflow.name)
     # A nested workflow's requirements are requirements of the invocation.
-    workflow = replace(workflow, requires=tuple(dict.fromkeys(requirements(workflow))))
+    workflow = replace(workflow, requires=tuple(dict.fromkeys((*workflow.requires, *declared.requires))))
     # Counted from the declarations, so a Repair's bound is checked before it is expanded.
-    if _size(workflow.steps) > limits.max_operations:
+    if declared.size > limits.max_operations:
         raise GraphRejection("over_limit", "max_operations")
-    ops = workflow.flatten()
+    # Pass 2, the expansion: the plan's items and a LoweredNode per node, with the names of ``Workflow.flatten``.
+    # Lowering only builds them; it runs nothing and reads no callable.
+    lowered = _Lowered()
+    items = _lower(workflow.steps, "", lowered)
+    lowered_nodes = tuple(lowered.nodes)
+    ops = _operations(lowered_nodes)
     # A producer read selects an operation by its flattened name, so each name must be unique.
     if duplicates := [name for name, n in Counter(name for name, _ in ops).items() if n > 1]:
         raise GraphRejection("duplicate_operation_name", ", ".join(duplicates))
-    # Lowering only builds the plan's items; it runs nothing and reads no callable.
-    lowered = _Lowered()
-    items = _lower(workflow.steps, "", lowered)
     admitted = frozenset(name for name, _ in ops) if capabilities is None else frozenset(capabilities)
     # A Repair's synthetic ``bound`` nodes run no caller code, so they need no capability. Their names come from
     # the Repair declarations, and no caller operation can take one (``duplicate_operation_name``).
-    admitted |= lowered.bounds
+    admitted |= {n.name for n in lowered_nodes if n.synthetic}
     _admit(graph, ops, limits, admitted)
     if mode.stable_replacements and not any(DECISIONS in op.outputs.values() for _, op in ops):
         raise GraphRejection("session_without_resolution")
@@ -234,14 +236,15 @@ def _prepare(
         raise GraphRejection("over_request_budget")
     plan = compile_sequence(items, {**SEEDS, "context": _context_kind(graph)})
     nodes = plan.nodes
-    if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # flatten and lowering must agree
-        raise RuntimeError("lowered nodes differ from the flattened workflow")
-    finals = sorted(_versions(plan.exits["text"]))
-    for i in finals:
-        if i >= 0 and nodes[i].outputs["text"] != TEXT:
+    if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # node indices align with ``nodes``
+        raise RuntimeError("compiled nodes differ from the lowered nodes")
+    finals = _versions(plan.exits["text"])
+    final_nodes = sorted(c.node for c in finals if isinstance(c, NodeText))
+    for i in final_nodes:
+        if nodes[i].outputs["text"] != TEXT:
             raise GraphRejection("final_text_not_text", nodes[i].name)
-    final_text = max(finals) if finals[-1] >= 0 else None
-    by_final = _covering(ops, plan, frozenset(finals))
+    final_text = final_nodes[-1] if final_nodes else None
+    by_final = _covering(ops, plan, finals)
     covering = frozenset().union(*by_final.values())
     # Every path's final candidate must be able to answer every requirement.
     answered = [{c for i in by_final[f] for c in ops[i][1].checks} for f in finals]
@@ -264,8 +267,9 @@ def _prepare(
         admitted,
         final_text,
         session_mode=mode,
-        _iterations=tuple(lowered.iterations),
+        _iterations=tuple(n.iteration for n in lowered_nodes),
         _repairs=tuple(lowered.repairs),
+        _nodes=lowered_nodes,
         partial_release=partial_release,
     )
     return replace(prepared, seal=_seal(prepared))
@@ -277,53 +281,85 @@ def _arms(b: Branch) -> _Arms:
 
 @dataclass
 class _Lowered:
-    """What lowering records beside the kernel items: each node's iteration, and per Repair its name, bound and
-    the index of each iteration's ``bound`` node (iterations 1 and later)."""
+    """What lowering records beside the kernel items: a ``LoweredNode`` per node, and per Repair its record."""
 
-    iterations: list[int] = field(default_factory=list)
+    nodes: list[LoweredNode] = field(default_factory=list)
     repairs: list[_RepairRecord] = field(default_factory=list)
-    bounds: set[str] = field(default_factory=set)  # the names of the synthetic bound nodes
 
-    def node(self, name: str, op: Operation, iteration: int, **kw: Any) -> KNode:
-        self.iterations.append(iteration)
+    def node(
+        self, name: str, op: Operation, iteration: int, repair: str | None, synthetic: bool = False, **kw: Any
+    ) -> KNode:
+        self.nodes.append(LoweredNode(len(self.nodes), name, op, iteration, repair, synthetic))
         return KNode(name, op.inputs, op.outputs, op.fn, op.scope, **kw)
+
+
+class _Declared(NamedTuple):
+    """What the declared tree says before expansion."""
+
+    size: int  # the number of operations it flattens to
+    requires: tuple[str, ...]  # nested workflows' requirements, in declared order, each nested after its outer
+    annotates: bool  # some nested workflow's release is not "protected"
+
+
+def _declared(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> _Declared:
+    """One walk of the declared steps, expanding nothing."""
+    size, requires, annotates = 0, list[str](), False
+    for step in steps:
+        if isinstance(step, Workflow):
+            nested: tuple[Workflow, ...] = (step,)
+        elif isinstance(step, Branch):
+            nested = tuple(arm for _, arm in _arms(step))
+        elif isinstance(step, Repair):
+            nested = (step.body, *((step.evaluate,) if isinstance(step.evaluate, Workflow) else ()))
+        else:
+            size += 1
+            continue
+        inner = [_declared(w.steps) for w in nested]
+        for w, d in zip(nested, inner):
+            requires += (*w.requires, *d.requires)
+            annotates = annotates or w.release != "protected" or d.annotates
+        if isinstance(step, Repair):
+            ev = inner[1].size if len(inner) > 1 else 1
+            # per repair: bound, body, evaluate and the previous round's decide
+            size += ev + step.max_iterations * (1 + inner[0].size + ev + 1)
+        else:
+            size += (1 if isinstance(step, Branch) else 0) + sum(d.size for d in inner)
+    return _Declared(size, tuple(requires), annotates)
 
 
 def _size(steps: tuple[Operation | Workflow | Branch | Repair, ...]) -> int:
     """The number of operations ``steps`` flattens to, without expanding anything."""
-    n = 0
-    for step in steps:
-        if isinstance(step, Workflow):
-            n += _size(step.steps)
-        elif isinstance(step, Branch):
-            n += 1 + sum(_size(arm.steps) for _, arm in _arms(step))
-        elif isinstance(step, Repair):
-            ev = _size(step.evaluate.steps) if isinstance(step.evaluate, Workflow) else 1
-            # per repair: bound, body, evaluate and the previous round's decide
-            n += ev + step.max_iterations * (1 + _size(step.body.steps) + ev + 1)
-        else:
-            n += 1
-    return n
+    return _declared(steps).size
+
+
+def _operations(nodes: tuple[LoweredNode, ...]) -> _Flattened:
+    """``(name, operation)`` per node, as ``Workflow.flatten`` gives them."""
+    return tuple((n.name, n.op) for n in nodes)
 
 
 def _lower(
-    steps: tuple[Operation | Workflow | Branch | Repair, ...], prefix: str, acc: _Lowered, iteration: int = 0
+    steps: tuple[Operation | Workflow | Branch | Repair, ...],
+    prefix: str,
+    acc: _Lowered,
+    iteration: int = 0,
+    repair: str | None = None,
 ) -> tuple[KNode | KBranch | KScope, ...]:
     """Kernel items in the order and with the names of ``Workflow.flatten``."""
     out: list[KNode | KBranch | KScope] = []
     for step in steps:
         if isinstance(step, Workflow):
-            out.extend(_lower(step.steps, f"{prefix}{step.name}/", acc, iteration))
+            out.extend(_lower(step.steps, f"{prefix}{step.name}/", acc, iteration, repair))
         elif isinstance(step, Branch):
-            select = acc.node(f"{prefix}{step.name}/{step.select.name}", step.select, iteration)
+            select = acc.node(f"{prefix}{step.name}/{step.select.name}", step.select, iteration, repair)
             arms = tuple(
-                (key, _lower(arm.steps, f"{prefix}{step.name}/{key}/", acc, iteration)) for key, arm in _arms(step)
+                (key, _lower(arm.steps, f"{prefix}{step.name}/{key}/", acc, iteration, repair))
+                for key, arm in _arms(step)
             )
             out.append(KBranch(select, arms, step.outputs))
         elif isinstance(step, Repair):
             out.extend(_lower_repair(step, prefix, acc))
         else:
-            out.append(acc.node(f"{prefix}{step.name}", step, iteration))
+            out.append(acc.node(f"{prefix}{step.name}", step, iteration, repair))
     return tuple(out)
 
 
@@ -332,74 +368,52 @@ def _lower_repair(r: Repair, prefix: str, acc: _Lowered) -> list[KNode | KBranch
     ``repair`` (the next round). ``text`` and ``findings`` leave each branch, and the whole loop is one scope, so
     nothing else any round produces (round 0 included) is bound after it."""
     bounds: list[int] = []
+    name = f"{prefix}{r.name}"
 
     def round_(i: int) -> list[KNode | KBranch | KScope]:
         at = f"{prefix}{r.name}/{i}/"
         items: list[KNode | KBranch | KScope] = []
         if i:
-            bounds.append(len(acc.iterations))
-            acc.bounds.add(f"{at}bound")
-            items.append(acc.node(f"{at}bound", r.bound(i), i))
-            items.extend(_lower(r.body.steps, at, acc, i))
+            bounds.append(len(acc.nodes))
+            items.append(acc.node(f"{at}bound", r.bound(i), i, name, synthetic=True))
+            items.extend(_lower(r.body.steps, at, acc, i, name))
         if isinstance(r.evaluate, Workflow):
-            items.extend(_lower(r.evaluate.steps, at, acc, i))
+            items.extend(_lower(r.evaluate.steps, at, acc, i, name))
         else:
-            items.append(acc.node(f"{at}{r.evaluate.name}", r.evaluate, i))
+            items.append(acc.node(f"{at}{r.evaluate.name}", r.evaluate, i, name))
         if i < r.max_iterations:
-            decide = acc.node(f"{at}{r.decide.name}", r.decide, i)
+            decide = acc.node(f"{at}{r.decide.name}", r.decide, i, name)
             arms = (("pass", ()), ("repair", tuple(round_(i + 1))))
             items.append(KBranch(decide, arms, ("text", r.findings)))
         return items
 
-    start = len(acc.iterations)  # round 0's first node: dispatched only for a target that enters the loop
+    start = len(acc.nodes)  # round 0's first node: dispatched only for a target that enters the loop
     items = round_(0)
-    acc.repairs.append(_RepairRecord(f"{prefix}{r.name}", r.max_iterations, tuple(bounds), start))
+    acc.repairs.append(_RepairRecord(name, r.max_iterations, tuple(bounds), start))
     return [KScope(tuple(items), ("text", r.findings))]
 
 
-def _versions(source: KSource | KChoice, memo: dict[int, frozenset[int]] | None = None) -> frozenset[int]:
-    """The nodes a bound input can read on some path (-1: a seed).
+def _versions(source: KSource | KChoice, memo: dict[int, frozenset[Candidate]] | None = None) -> frozenset[Candidate]:
+    """The candidates a bound input can read on some path (a seed reads the source text).
 
     Memoized by ``id`` of each ``KChoice``: arms that all leave an output alone share one alternative, so sequential
     branches form a DAG whose paths double per branch. Not by value: a ``KChoice``'s own hash walks the same DAG."""
     if not isinstance(source, KChoice):
-        return frozenset({-1 if source.node is None else source.node})
+        return frozenset({SOURCE_TEXT if source.node is None else NodeText(source.node)})
     memo = {} if memo is None else memo
     if id(source) not in memo:
         memo[id(source)] = frozenset().union(*(_versions(alt, memo) for _, _, alt in source.alternatives))
     return memo[id(source)]
 
 
-def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[int]) -> dict[int, frozenset[int]]:
-    """Per final candidate, the verifiers whose every declared subject derives from it, from declared inputs and
-    outputs only.
-
-    A candidate version is the index of the operation whose ``text`` output it is, or -1 for the source text. The
-    seeds ``text``, ``source``, ``mentions`` and ``target`` derive from the source text; ``context``, ``session``,
-    ``identities``, ``record`` and ``assess`` from none. An output after a branch derives from what any arm passes on:
-    this is admission's view over every path, and ``_covers`` decides for the path a target took.
-    Interim rule: every output of a text-producing operation derives from the version it emits, so evidence it
-    returns beside its text counts as about that text. Any other operation's outputs derive from all its inputs.
-    """
-    outputs: list[dict[str, frozenset[int]]] = []
-    covering: dict[int, set[int]] = {f: set() for f in finals}
-    memo: dict[int, frozenset[int]] = {}  # by id of each KChoice, as in ``_versions``
-
-    def derived(source: KSource | KChoice) -> frozenset[int]:
-        if isinstance(source, KChoice):
-            if id(source) not in memo:
-                memo[id(source)] = frozenset().union(*(derived(alt) for _, _, alt in source.alternatives))
-            return memo[id(source)]
-        if source.node is None:
-            return (
-                frozenset()
-                if source.output in ("context", "session", "identities", "record", "assess")
-                else frozenset({-1})
-            )
-        return outputs[source.node][source.output]
+def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[Candidate]) -> dict[Candidate, frozenset[int]]:
+    """Per final candidate, the verifiers whose every declared subject derives from it on some path, by
+    :func:`_derives` in its admission mode; rejects a verifier subject that is invalid or about no candidate."""
+    covering: dict[Candidate, set[int]] = {f: set() for f in finals}
+    memo: dict[Hashable, frozenset[Candidate]] = {}
 
     for i, (name, op) in enumerate(ops):
-        read = {input_name: derived(source) for input_name, source in plan.sources[i].items()}
+        read = {input_name: _derives(plan, source, memo) for input_name, source in plan.sources[i].items()}
         if op.subject and not op.is_verifier:
             raise GraphRejection("verifier_subject_invalid", f"{name}: not a verifier")
         if op.is_verifier and op.checks and not op.subject:
@@ -412,8 +426,6 @@ def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[int]) -> dict[int,
         for f in finals:
             if op.subject and all(f in read[input_name] for input_name in op.subject):
                 covering[f].add(i)
-        made = frozenset({i}) if "text" in op.outputs else frozenset().union(*read.values())
-        outputs.append(dict.fromkeys(op.outputs, made))
     return {f: frozenset(v) for f, v in covering.items()}
 
 
@@ -730,7 +742,7 @@ class ProtectionResult:
                 cast(AttemptStatus, e.status.value),
                 e.reason,
                 e.ref,
-                self.prepared._iterations[e.node],
+                self.prepared._nodes[e.node].iteration,
             )
             for e in self.state.entries
         )
@@ -753,8 +765,8 @@ class ProtectionResult:
             failed = bool(row.closed) or KStatus.FAILED in row.status
             stopped = KStatus.CANCELLED if self.state.cancelled and not failed else KStatus.BLOCKED
             ledger += [
-                (d, name, (stopped if s == KStatus.PENDING else s).value, it)
-                for name, s, it in zip(self.prepared.names, row.status, self.prepared._iterations)
+                (d, n.name, (stopped if s == KStatus.PENDING else s).value, n.iteration)
+                for n, s in zip(self.prepared._nodes, row.status)
             ]
         return tuple(ledger) if iterations else tuple(e[:3] for e in ledger)
 
@@ -776,7 +788,7 @@ class ProtectionResult:
     def summary(self) -> InspectionSummary:
         p = self.prepared
         dispatched = {e.node for e in self.state.entries}
-        silent = all(p.workflow.flatten()[i][1].requests.bound == "none" for i in dispatched)
+        silent = all(p._nodes[i].op.requests.bound == "none" for i in dispatched)
         zero_or_unknown = Count(0 if silent else None, "exact" if silent else "unknown")
         retrieved = sum(r.status != "not_started" for r in self.retrievals)
         binding = Count(retrieved)
@@ -817,14 +829,14 @@ class ProtectionResult:
     def _observed_requests(self) -> tuple[Count, int]:
         """The reported sum: exact when every dispatched step declared ``none`` or reported (an invocation step
         once), a lower bound when only some reported, unknown when none did; and the sum itself."""
-        ops = self.prepared.workflow.flatten()
+        nodes = self.prepared._nodes
         total, covered, reported = 0, True, False
         for node in {e.node for e in self.state.entries}:
             entries = [e for e in self.state.entries if e.node == node]
             reports = [e.observed_requests for e in entries if e.observed_requests is not None]
             total += sum(reports)
             reported = reported or bool(reports)
-            _, op = ops[node]
+            op = nodes[node].op
             needed = 1 if op.scope == "phase_scoped" else len(entries)
             covered = covered and (op.requests.bound == "none" or len(reports) >= needed)
         if covered:
@@ -836,10 +848,10 @@ class ProtectionResult:
         when no text operation is on that path; earlier text is never substituted. Callers read it only for an
         available target (see ``_reconcile``)."""
         row = self.state.rows[self._index(target)]
-        final = _final_node(self.prepared, row)
-        if final == -1:
+        final = _final_candidate(self.prepared, row)
+        if isinstance(final, SourceText):
             return target.text
-        return None if final is None else row.outputs.get(final, {}).get("text")
+        return None if final is None else row.outputs.get(final.node, {}).get("text")
 
     @cached_property
     def _positions(self) -> dict[Datum, int]:
@@ -868,7 +880,7 @@ def protect(
     """
     if not isinstance(prepared, PreparedProtection) or prepared.seal != _seal(prepared):
         raise GraphRejection("not_prepared")
-    _admit(prepared.graph, prepared.workflow.flatten(), prepared.limits, prepared.capabilities)
+    _admit(prepared.graph, _operations(prepared._nodes), prepared.limits, prepared.capabilities)
     if _session_mode(session) != prepared.session_mode:
         raise GraphRejection("session_mismatch")
     # Without a Session, a fresh private off/off one: nothing else can hold it, and it accepts nothing.
@@ -906,33 +918,48 @@ def _reached(row: KRow, bounds: tuple[int, ...]) -> int:
     return max((i + 1 for i, b in enumerate(bounds) if row.status[b] == KStatus.SUCCEEDED), default=0)
 
 
-def _final_node(p: PreparedProtection, row: KRow) -> int | None:
-    """The node whose ``text`` is ``row``'s final candidate, -1 for the source text, None on an unselected path."""
+def _final_candidate(p: PreparedProtection, row: KRow) -> Candidate | None:
+    """``row``'s final candidate: the source text or a node's ``text``; None on an unselected path."""
     source = resolve(row, p.plan.exits["text"])
-    return None if source is None else -1 if source.node is None else source.node
-
-
-_NO_CANDIDATE_SEEDS = frozenset({"context", "session", "identities", "record", "assess"})
+    return None if source is None else SOURCE_TEXT if source.node is None else NodeText(source.node)
 
 
 def _derives(
-    p: PreparedProtection, row: KRow, source: KSource | KChoice, memo: dict[int, frozenset[int]]
-) -> frozenset[int]:
-    """The candidate versions ``source`` derives from on ``row``'s own path (the rule of ``_covering``).
+    plan: KPlan, source: KSource | KChoice, memo: dict[Hashable, frozenset[Candidate]], row: KRow | None = None
+) -> frozenset[Candidate]:
+    """The candidate versions ``source`` derives from. The one evidence rule, in two modes.
 
-    ``memo`` holds, per node already walked for ``row``, what its outputs derive from, so each node is walked once.
+    Admission (``row`` None) reads every arm of a branch: an output after it derives from what any arm passes on.
+    Per path (``row`` given) reads only the arms ``row`` took, and a source off that path derives from nothing. So
+    admission's coverage is a superset of any path's: a verifier about a version that is final only on another
+    path is counted at admission and on no path.
+
+    A seed derives from the source text when ``_SEED_TABLE`` says it is about it, else from none. Interim rule:
+    every output of a text-producing operation derives from the version it emits, so evidence it returns beside
+    its text counts as about that text; any other operation's outputs derive from all its inputs.
+
+    ``memo`` holds per node (and, at admission, per ``KChoice`` by ``id``, as in ``_versions``) what it derives
+    from, so each is walked once; one memo serves one mode and one row.
     """
-    found = resolve(row, source)
-    if found is None:
-        return frozenset()
+    if row is not None:
+        found = resolve(row, source)
+        if found is None:
+            return frozenset()
+    elif isinstance(source, KChoice):
+        key = ("choice", id(source))
+        if key not in memo:
+            memo[key] = frozenset().union(*(_derives(plan, alt, memo) for _, _, alt in source.alternatives))
+        return memo[key]
+    else:
+        found = source
     if found.node is None:
-        return frozenset() if found.output in _NO_CANDIDATE_SEEDS else frozenset({-1})
+        return frozenset() if found.output in _NO_CANDIDATE_SEEDS else frozenset({SOURCE_TEXT})
     node = found.node
     if node not in memo:
-        if "text" in p.plan.nodes[node].outputs:
-            memo[node] = frozenset({node})
+        if "text" in plan.nodes[node].outputs:
+            memo[node] = frozenset({NodeText(node)})
         else:
-            memo[node] = frozenset().union(*(_derives(p, row, s, memo) for s in p.plan.sources[node].values()))
+            memo[node] = frozenset().union(*(_derives(plan, s, memo, row) for s in plan.sources[node].values()))
     return memo[node]
 
 
@@ -940,16 +967,16 @@ def _covers(
     p: PreparedProtection,
     row: KRow,
     verifier: int,
-    final: int,
+    final: Candidate,
     subject: tuple[str, ...],
-    memo: dict[int, frozenset[int]],
+    memo: dict[Hashable, frozenset[Candidate]],
 ) -> bool:
     """Whether every subject input of ``verifier``, resolved on the arms ``row`` took, derives from ``final``.
 
     Admission's coverage is a union over every path; this is the check for the path the target actually took.
     """
     sources = p.plan.sources[verifier]
-    return bool(subject) and all(final in _derives(p, row, sources[input_name], memo) for input_name in subject)
+    return bool(subject) and all(final in _derives(p.plan, sources[input_name], memo, row) for input_name in subject)
 
 
 def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
@@ -1023,7 +1050,7 @@ def _assessing(p: PreparedProtection, run: str) -> KPlan:
 
         def call(**inputs: Any) -> Any:
             seed = inputs["assess"]
-            it = p._iterations[index]
+            it = p._nodes[index].iteration
             inputs["assess"] = tuple(a._issued(run, index, it) for a in seed) if phase else seed._issued(run, index, it)
             raw = node.impl(**inputs)
             if phase and isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
@@ -1142,30 +1169,42 @@ def _bind(g: ProtectionGraph, limits: Limits, cancelled: Any) -> tuple[list[Retr
     return retrievals, bound
 
 
+_Verdict = tuple[Terminal, Qualification, list[Reason]]
+
+
 def _reconcile(
     p: PreparedProtection,
     state: KState,
     retrievals: tuple[Retrieval, ...],
     run: str,
 ) -> ProtectionResult:
-    """Derive outcomes from the final state: terminal, qualification, then fixed-point release.
-
-    A covering verdict attributed to its target but not made by the ``assess`` its call received (see
-    ``_assessing``) is stale: it counts as ``stale_assessment`` for a required check and as ``could_not_assess`` for
-    an advisory one.
-    """
-    g = p.graph
-    requires = p.workflow.requires
-    checks_of = [[c for c in op.checks if c in requires] for _, op in p.workflow.flatten()]
-    advisory_of = [[c for c in op.checks if c not in requires] for _, op in p.workflow.flatten()]
-    subject_of = [op.subject for _, op in p.workflow.flatten()]
-    advice: list[tuple[Advisory, ...]] = []
-    consistent = True
-    verdicts: list[tuple[Terminal, Qualification, list[Reason]]] = []
+    """Derive outcomes from the final state: ``qualify`` each target, then ``release`` to a fixed point."""
     failures: dict[int, KEntry] = {}
     for e in state.entries:
         if e.status == KStatus.FAILED:
             failures.setdefault(e.unit, e)
+    verdicts, advice, consistent = qualify(p, state, run, failures)
+    outcomes = release(p, state, verdicts, advice, failures)
+    return ProtectionResult(p, state, retrievals, outcomes, consistent)
+
+
+def qualify(
+    p: PreparedProtection, state: KState, run: str, failures: Mapping[int, KEntry]
+) -> tuple[list[_Verdict], list[tuple[Advisory, ...]], bool]:
+    """Per target: terminal, qualification and reasons from the verdicts on its path, plus advisories.
+
+    A covering verdict attributed to its target but not made by the ``assess`` its call received (see
+    ``_assessing``) is stale: it counts as ``stale_assessment`` for a required check and as ``could_not_assess`` for
+    an advisory one. An inconsistent invocation qualifies nothing; its reason comes last.
+    """
+    g = p.graph
+    requires = p.workflow.requires
+    checks_of = [[c for c in n.op.checks if c in requires] for n in p._nodes]
+    advisory_of = [[c for c in n.op.checks if c not in requires] for n in p._nodes]
+    subject_of = [n.op.subject for n in p._nodes]
+    advice: list[tuple[Advisory, ...]] = []
+    consistent = True
+    verdicts: list[_Verdict] = []
     for u, d in enumerate(g.targets):
         row = state.rows[u]
         status = unit_terminal(row, state.cancelled)
@@ -1177,8 +1216,8 @@ def _reconcile(
         # Unattributed, foreign or swapped evidence from any verifier destroys attribution.
         assessments = [v for out in row.outputs.values() for v in out.values() if isinstance(v, Assessment)]
         consistent = consistent and all(a.target == d for a in assessments)
-        final = _final_node(p, row)
-        memo: dict[int, frozenset[int]] = {}
+        final = _final_candidate(p, row)
+        memo: dict[Hashable, frozenset[Candidate]] = {}
         verifiers = [
             i
             for i in sorted(p.covering_verifiers)
@@ -1191,7 +1230,7 @@ def _reconcile(
                 continue
             status = "passed" if a.satisfied is True else "could_not_assess" if a.satisfied is None else "failed"
             cause = "" if status == "passed" else a.reason
-            if a.target == d and not _fresh(a, d, run, i, p._iterations[i]):
+            if a.target == d and not _fresh(a, d, run, i, p._nodes[i].iteration):
                 status, cause = "could_not_assess", "stale_assessment"
             found += [Advisory(c, p.names[i], status, cause) for c in advisory_of[i]]
         advice.append(tuple(found))
@@ -1208,7 +1247,7 @@ def _reconcile(
                     continue
                 name, checks = p.names[i], checks_of[i]
                 covered.update(checks)
-                if a.target == d and not _fresh(a, d, run, i, p._iterations[i]):
+                if a.target == d and not _fresh(a, d, run, i, p._nodes[i].iteration):
                     reasons += [Reason("stale_assessment", c, name) for c in checks]
                 elif a.satisfied is None:
                     reasons += [Reason("could_not_assess", c, name, a.reason) for c in checks]
@@ -1219,6 +1258,22 @@ def _reconcile(
         verdicts.append((terminal, qual, reasons))
     if not consistent:  # the invocation is the whole call: nothing qualifies
         verdicts = [(t, "not_met", [*rs, Reason("inconsistent_invocation")]) for t, _, rs in verdicts]
+    return verdicts, advice, consistent
+
+
+def release(
+    p: PreparedProtection,
+    state: KState,
+    verdicts: list[_Verdict],
+    advice: list[tuple[Advisory, ...]],
+    failures: Mapping[int, KEntry],
+) -> tuple[TargetOutcome, ...]:
+    """Release met targets, then withhold to a fixed point by dependency and release unit, naming ``withheld_by``.
+
+    A met target that ends unreleased gets ``withheld`` (or ``annotation``) as its only reason, appended in place to
+    that target's reason list in ``verdicts``.
+    """
+    g = p.graph
     released = {d for d, (_, q, _) in zip(g.targets, verdicts) if q == "met"}
     if p.workflow.release != "protected":
         released = set()
@@ -1253,11 +1308,13 @@ def _reconcile(
         shared.update((m, causes) for m in members if m not in cause_set)
     outcomes = []
     for u, (d, (terminal, qual, reasons)) in enumerate(zip(g.targets, verdicts)):
-        final = _final_node(p, state.rows[u])
+        final = _final_candidate(p, state.rows[u])
         # A source-text final is available only once released: compose and the other reads do not check
         # protection, so a target that failed its checks must not hand back its source text.
         available = (
-            d in released if final == -1 else final is not None and "text" in state.rows[u].outputs.get(final, {})
+            d in released
+            if isinstance(final, SourceText)
+            else final is not None and "text" in state.rows[u].outputs.get(final.node, {})
         )
         if qual == "met" and d not in released and not reasons:
             reasons.append(Reason("withheld" if p.workflow.release == "protected" else "annotation"))
@@ -1265,4 +1322,4 @@ def _reconcile(
         error = failed.error if failed is not None and terminal != "success" else None
         by = shared.get(d) or tuple(withheld_by.get(d, ()))
         outcomes.append(TargetOutcome(terminal, qual, available, d in released, tuple(reasons), error, by, advice[u]))
-    return ProtectionResult(p, state, retrievals, tuple(outcomes), consistent)
+    return tuple(outcomes)

@@ -457,6 +457,27 @@ missed-repeat spans) is unchanged.
 - What to do: nothing.
 - Changed in: #457.
 
+**Replace rows report what their advisories found.** The Replace `dataframe` and `trace_dataframe` gain a column,
+`review_findings`: a list of finding names per row, empty when none. Redact, Hash and Substitute results have it even
+with no output rows. `detected_value_in_output` is a failed `no_detected_value_added`, `variant_kept` a failed
+`undetected_value_kept` (intended behaviour), `placeholder_in_output` a failed `placeholder_in_text`, and
+`could_not_assess` any of these checks' `could_not_assess`, or a row with no assessment from a check the run performed,
+such as a row `evaluate()` cannot place (not the row's qualification). Substitute rows gain the advisory
+`placeholder_in_text`, `failed` when a detected mention was replaced with a placeholder Substitute minted in this call;
+it reads Substitute's record of the placeholders it placed, not the text. The finding `placeholder_in_output` covers only
+a placeholder minted in this call: under a stable Session, a value whose first proposal in the Session was refused
+keeps the placeholder it was given for the life of the Session, so in later calls the `placeholder_in_text` column stays
+`True` for its rows while `review_findings` is empty for them. A placeholder minted for a value that already holds a
+Session substitute stays in that record, and later calls use the value's own substitute. A placeholder the model echoes
+from retry context counts as its proposal. Without that record the advisory reads `could_not_assess`. The
+`placeholder_in_text` column is unchanged. Parquet keeps the list; CSV writes the names joined by `;`. Annotate runs
+none of these checks, so an Annotate result has no such column; nor does a result from a custom `replace_runner`, or an
+`evaluate()` of either. On those, and on a Rewrite result, `findings(row)` raises `IndexError`. Qualification and release
+are unchanged, as are Redact and Hash advisories.
+- What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
+  names as `ReviewFinding` members.
+- Changed in: #491.
+
 **Substitute refuses a substitute that holds another record's full name or identifier.** A substitute that contains, as a whole
 word and ignoring case and accents, a value detected in another record of the same call is replaced by
 `[SUBSTITUTE_<LABEL>_<n>]` when that value is a name of two or more words (including a first and last name detected side
@@ -920,6 +941,9 @@ These are additions and break nothing.
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
+- `result.findings(row)` on `run()` and `preview()` results, and `ReviewFinding`, the `StrEnum` it returns, exported
+  from `anonymizer`. A member has a name only. It raises `IndexError` where `outcome(row)` does, and on an Annotate or
+  Rewrite result, whose run performs no advisory check (#491).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
 - `Leftover`, the type `result.leftovers(row)` returns, and `MatchKey`, the type of its new `key` field, both exported
   from `anonymizer`. `key` is the value's identity under the match mode that produced the `Leftover`, and values with
@@ -943,6 +967,13 @@ These are additions and break nothing.
   `exhausted`, all defaulting to the previous values outside a Repair (#477).
 
 ## Pending changes
+
+**The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the
+server holding that memory, and later requests could fail until a restart. The server now releases the memory and
+answers 503 with a message that says it ran out of memory; only requests batched with it are affected. Other
+detection failures answer 500 naming only the error class; invalid input still answers 422.
+- What to do: nothing; retry the request, or lower `batch_size`.
+- Changed in: #501.
 
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
