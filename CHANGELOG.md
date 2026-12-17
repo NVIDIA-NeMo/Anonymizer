@@ -460,7 +460,8 @@ missed-repeat spans) is unchanged.
 **Replace rows report what their advisories found.** The Replace `dataframe` and `trace_dataframe` gain a column,
 `review_findings`: a list of finding names per row, empty when none. Redact, Hash and Substitute results have it even
 with no output rows. `detected_value_in_output` is a failed `no_detected_value_added`, `variant_kept` a failed
-`undetected_value_kept` (intended behaviour), `placeholder_in_output` a failed `placeholder_in_text`, and
+`undetected_value_kept` (a detected value or its variant kept outside the spans: an ordinary word, or a missed
+mention of the same name), `placeholder_in_output` a failed `placeholder_in_text`, and
 `could_not_assess` any of these checks' `could_not_assess`, or a row with no assessment from a check the run performed,
 such as a row `evaluate()` cannot place (not the row's qualification). Substitute rows gain the advisory
 `placeholder_in_text`, `failed` when a detected mention was replaced with a placeholder Substitute minted in this call;
@@ -473,7 +474,9 @@ from retry context counts as its proposal. Without that record the advisory read
 `placeholder_in_text` column is unchanged. Parquet keeps the list; CSV writes the names joined by `;`. Annotate runs
 none of these checks, so an Annotate result has no such column; nor does a result from a custom `replace_runner`, or an
 `evaluate()` of either. On those, and on a Rewrite result, `findings(row)` raises `IndexError`. Qualification and release
-are unchanged, as are Redact and Hash advisories.
+are unchanged. `no_detected_value_added` and `undetected_value_kept` (and `result.leftovers(row)`) no longer count a
+detected value inside the label a replacement spells (a Redact or Hash token, a Substitute placeholder), so a detected
+"Court" is no longer reported because the output holds `[REDACTED_COURT_NAME]`.
 - What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
   names as `ReviewFinding` members.
 - Changed in: #491.

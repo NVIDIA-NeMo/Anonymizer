@@ -134,13 +134,15 @@ def count_values(
     values: Iterable[str] | None = None,
     *,
     mode: MatchMode,
+    skip_output: Spans | None = None,
 ) -> tuple[Leftover, ...]:
     """Count each distinct value (default: the detected spans' source text), keyed by ``matcher(mode).key``, in
     ``source`` and ``output``, ordered by position, values with no position last.
 
     ``entities`` are the row's detected ``(span, label)`` pairs in position order (sorted by start), each span inside
     ``source``; an entity without a usable span has ``None`` and keeps its position. Every match start counts,
-    overlapping matches included, and a match is detected when some detected span contains it.
+    overlapping matches included, and a match is detected when some detected span contains it. An output match inside
+    a span of ``skip_output`` (where Replace wrote a label) is not counted.
     """
     pipeline = _PIPELINES[mode]
     usable = {i: span for i, (span, _) in enumerate(entities) if span is not None}
@@ -167,7 +169,9 @@ def count_values(
             span=span,
             in_source=len(found.source),
             undetected_spans=detected.uncovered(found.source),
-            output_spans=found.output,
+            output_spans=found.output
+            if not skip_output
+            else Spans(s for s in found.output if skip_output.container_of(s) is None),
         )
         leftovers.append(leftover)
     leftovers.sort(key=lambda x: (x.position is None, x.position or 0, x.key))

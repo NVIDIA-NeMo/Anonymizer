@@ -61,6 +61,7 @@ class MatchSite(StrEnum):
     EDIT_CONFLICTS = "edit_conflicts"
     OVERLAP_GROUPING = "overlap_grouping"
     ERROR_REDACTION = "error_redaction"
+    INSERTED_LABEL = "inserted_label"
     NOT_A_VALUE_MATCH = "not_a_value_match"
 
 
@@ -198,6 +199,7 @@ CHECKS: dict[MatchSite, Check] = {
     ),
     S.OVERLAP_GROUPING: Check(frozenset({R.GEOMETRY})),
     S.ERROR_REDACTION: Check(frozenset({R.VALUE_KEY, R.WORD_REGEX})),
+    S.INSERTED_LABEL: Check(frozenset({R.PLAIN})),
     S.NOT_A_VALUE_MATCH: Check(frozenset({R.WORD_REGEX, R.NFC})),
 }
 
@@ -286,10 +288,8 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("is_placeholder", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
         ("placeholder_in_text", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
     ),
-    "engine/replace/route.py": (
-        ("_verify_no_original", "count_values", R.FOLDED, S.REPLACE_ADVISORY),
-        ("_verify_undetected_kept", "count_values", R.FOLDED, S.REPLACE_ADVISORY),
-    ),
+    "engine/replace/inserted_labels.py": (("label_spans", "occurrences", R.PLAIN, S.INSERTED_LABEL),),
+    "engine/replace/route.py": (("_leftovers", "count_values", R.FOLDED, S.REPLACE_ADVISORY),),
     "engine/rewrite/rewrite_workflow.py": (
         ("rewrite_leftovers", "count_values", R.FOLDED, S.REWRITE_LEFTOVERS),
         ("rewrite_leftovers", "entity_spans", R.SLICE, S.REWRITE_LEFTOVERS),
