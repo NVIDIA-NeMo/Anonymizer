@@ -101,6 +101,18 @@ def test_admission_counts_a_verifier_no_path_can_count() -> None:
     assert _covered(p) - counted == {"route/rewrite/v_src"}
 
 
+def test_final_text_names_the_last_text_operation_on_any_path() -> None:
+    g, _ = graph("plain")
+    p = prepare(g, _two_paths())
+    assert p.final_text is not None and p.names[p.final_text] == "route/rewrite/redact"
+    assert prepare(g, Workflow("w", (_verifier("v"),))).final_text is None
+    # Each arm ends in its own text operation: the last one in node order is named.
+    pick = Operation("pick", lambda text: "a", outputs={"arm": "arm"})
+    arms = {k: Workflow(k, (Operation(f"t{k}", lambda text: text),)) for k in ("a", "b")}
+    p = prepare(g, Workflow("w", (Branch("b", pick, arms),)))
+    assert p.final_text is not None and p.names[p.final_text] == "b/b/tb"
+
+
 def test_a_required_check_only_an_off_path_verifier_answers_is_rejected() -> None:
     """``v_src`` answers for the source text but not for ``redact``'s, the rewrite path's final candidate."""
     g, _ = graph("plain")
