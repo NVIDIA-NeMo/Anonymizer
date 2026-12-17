@@ -701,3 +701,47 @@ def test_two_detected_spellings_with_a_dotless_i_get_one_replacement(
 
     assert result.failed_records == []
     assert result.dataframe["text_replaced"].iloc[0] == "Ayla signed. Witness: Mr AYLA."
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize("name", ["Dana", "Işık"])
+def test_a_copy_keeps_its_source_when_a_longer_repeat_covers_the_kept_span(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """The detector keeps the first "Dana" and the last "Dana Lee". The repeat step spans "Dana Lee" over the kept
+    "Dana", so every remaining "Dana" span is a repeat; "DANA" is still its copy: it is not requested, and a reply
+    without it still releases the row."""
+    module = __import__(__name__, fromlist=["_"])
+    upper, full = name.upper(), f"{name} Lee"
+    text = f"{full} left. {name} stayed. {upper} spoke. {full} returned."
+    detected = [
+        (name, "first_name", 0),
+        (upper, "first_name", text.index(upper)),
+        (full, "first_name", text.rindex(full)),
+    ]
+    monkeypatch.setattr(module, "_E2E_DETECTED", detected)
+    reply = module._e2e_reply
+
+    def scripted_map(alias: str, request: ChatCompletionRequest) -> str:
+        out = json.loads(reply(alias, request))
+        if "replacements" in out:
+            answers = {name: "Carol", full: "Rosa Diaz"}
+            out = {"replacements": [{"original": o, "label": "first_name", "synthetic": s} for o, s in answers.items()]}
+        return json.dumps(out)
+
+    monkeypatch.setattr(module, "_e2e_reply", scripted_map)
+    source = tmp_path / "in.csv"
+    pd.DataFrame({"text": [text]}).to_csv(source, index=False)
+    result = Anonymizer(artifact_path=tmp_path / "artifacts").run(
+        config=AnonymizerConfig(replace=Substitute()), data=AnonymizerInput(source=str(source), text_column="text")
+    )
+
+    assert result.failed_records == []
+    assert result.dataframe["text_replaced"].iloc[0] == "Rosa Diaz left. Carol stayed. CAROL spoke. Rosa Diaz returned."
+
+
+def test_a_one_letter_value_is_not_its_own_case_copy() -> None:
+    """ "A" is both title case and upper case; it is never a copy of itself, so it stays requested."""
+    entities = EntitiesByValueSchema.model_validate({"entities_by_value": [{"value": "A", "labels": ["first_name"]}]})
+    span = {"value": "A", "label": "first_name", "start_position": 0, "end_position": 1, "source": "repeat"}
+    assert _case_copies(entities, {"entities": [span]}) == {}

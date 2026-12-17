@@ -380,13 +380,14 @@ def entity_pairs(entities: EntitiesByValueSchema) -> set[tuple[str, str]]:
 def _case_copies(entities: EntitiesByValueSchema, final_entities: object) -> dict[tuple[str, str], str]:
     """Each ``(value, label)`` pair of ``entities`` that is an upper-case copy the repeat step spanned, to the value it
     copies: a value in upper case whose every span in ``final_entities`` is a repeat (``source="repeat"``), with a
-    title-case value under the same label whose ``str.upper`` it is. The map step does not request a copy; it takes the
-    copied value's substitute (``_with_case_copies``)."""
+    title-case value under the same label whose ``str.upper`` it is. The copied value's own spans may all be repeats
+    too (a longer span can cover the one the detector kept); it is still requested. The map step does not request a
+    copy; it takes the copied value's substitute (``_with_case_copies``)."""
     spans = EntitiesSchema.from_raw(final_entities).entities
     repeated = {e.value for e in spans if e.source == "repeat"} - {e.value for e in spans if e.source != "repeat"}
     pairs = entity_pairs(entities)
     titled = {
-        (value.upper(), label): value for value, label in sorted(pairs) if value.istitle() and value not in repeated
+        (value.upper(), label): value for value, label in sorted(pairs) if value.istitle() and not value.isupper()
     }
     return {
         (value, label): titled[(value, label)]
