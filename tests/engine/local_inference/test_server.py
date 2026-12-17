@@ -571,3 +571,20 @@ def test_server_with_a_real_budget_answers_503_naming_the_window_tokens() -> Non
     assert response.status_code == 503
     assert re.search(r"one window of \d+ model tokens", response.json()["detail"])
     assert "Alice" not in response.text
+
+
+def test_a_failing_cleanup_after_out_of_memory_still_answers_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(backend, "_release_device_memory", Mock(side_effect=RuntimeError("sticky device error")))
+    with _serving_with_a_real_budget(_TokenModel(fail=True)) as client:
+        response = client.post("/v1/chat/completions", json=_detect_body(_BOUNDED_TEXT))
+    assert response.status_code == 503
+    assert re.search(r"one window of \d+ model tokens", response.json()["detail"])
+
+
+def test_a_failing_cleanup_after_detection_still_returns_the_entities(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(backend._CpuBudget, "after_group", Mock(side_effect=RuntimeError("sticky device error")))
+    with _serving_with_a_real_budget(_TokenModel()) as client:
+        response = client.post("/v1/chat/completions", json=_detect_body(_BOUNDED_TEXT))
+    assert response.status_code == 200
+    entities = json.loads(response.json()["choices"][0]["message"]["content"])["entities"]
+    assert [e["text"] for e in entities] == ["Alice", "Alice"]

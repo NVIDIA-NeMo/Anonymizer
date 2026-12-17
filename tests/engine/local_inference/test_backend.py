@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
 import random
 import re
 import sys
@@ -1168,3 +1169,19 @@ def test_a_memory_limit_bounds_what_the_process_holds_across_a_group(monkeypatch
     backend._extract_in_batches(cast(Any, _Model()), texts, lengths, ["x"], {}, budget, 32, 1)
     # Every window here fits the limit beside the weights, so the process never holds more than the limit.
     assert cuda.peak_reserved <= limit
+
+
+def test_calibration_fallback_survives_a_failing_cleanup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def calibrate(_: object) -> backend._CostModel:
+        raise _OutOfMemoryError("CUDA out of memory")
+
+    def release(_: object) -> None:
+        raise RuntimeError("sticky device error")
+
+    monkeypatch.setattr(backend, "_calibrate_cuda", calibrate)
+    monkeypatch.setattr(backend, "_release_device_memory", release)
+    with caplog.at_level(logging.WARNING):
+        assert backend._calibrate_or_fall_back(cast(Any, object()), "cuda") == backend._CPU_COST
+    assert "sticky device error" not in caplog.text

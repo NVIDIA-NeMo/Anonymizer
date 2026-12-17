@@ -252,6 +252,14 @@ def _release_device_memory(device: Device) -> None:
         torch.mps.empty_cache()
 
 
+def _clean_up(cleanup: Callable[[], object]) -> None:
+    """Run a memory cleanup whose failure must not replace the outcome it follows; log the class name only."""
+    try:
+        cleanup()
+    except Exception as exc:
+        logger.warning("GLiNER2 memory cleanup failed: %s", type(exc).__name__)
+
+
 # --- Memory budget -------------------------------------------------------------------------------------------------
 
 _MIB = 1 << 20
@@ -493,7 +501,7 @@ def _calibrate_or_fall_back(model: _BoundedGLiNER2, device: Device) -> _CostMode
         return _calibrate_cuda(model)
     except Exception as exc:
         failure = type(exc).__name__  # The class name only: no message text, no exception or frames kept.
-    _release_device_memory(device)
+    _clean_up(lambda: _release_device_memory(device))
     logger.warning("GLiNER2 memory calibration failed (%s); planning batches with the CPU cost constants", failure)
     return _CPU_COST
 
@@ -770,13 +778,13 @@ def _extract_in_batches(
                     results[index] = result
                 continue
             # Released outside the handler, so the failing frames are already gone.
-            budget.release()
+            _clean_up(budget.release)
             if len(batch) == 1:
                 raise DetectorOutOfMemory(texts=text_count, window_tokens=lengths[batch[0]])
             half = len(batch) // 2
             pending.append(batch[half:])
             pending.append(batch[:half])
-    budget.after_group()
+    _clean_up(budget.after_group)
     return results
 
 
