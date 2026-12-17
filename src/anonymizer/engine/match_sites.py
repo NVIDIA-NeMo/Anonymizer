@@ -308,7 +308,6 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
     "engine/replace/route.py": (
         ("_adjacent_placeholders", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_adjacent_placeholders.mint", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
-        ("_answer_identifiers", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_answer_identifiers", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_protect_rows.merged_inventory", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_record_identifiers", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),

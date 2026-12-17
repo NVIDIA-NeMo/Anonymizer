@@ -784,8 +784,14 @@ class FoldedValues:
 
     def holds(self, text: str) -> bool:
         """Whether some value occurs in ``text`` as a whole word, case and accents folded (``MatchMode.FOLDED``)."""
+        return bool(self.held(text))
+
+    def held(self, text: str) -> tuple[str, ...]:
+        """The values that occur in ``text`` as whole words, case and accents folded (``MatchMode.FOLDED``), in
+        ``values`` order: one fold of ``text`` and one match over the indexed candidates, whatever the number of
+        values."""
         if not self.values:
-            return False
+            return ()
         pipeline = _PIPELINES[MatchMode.FOLDED]
         folded = pipeline.views(text).folded.text
         candidates: list[str] = []
@@ -798,8 +804,10 @@ class FoldedValues:
                     candidates.extend(self._windows.get(tuple(runs[start:end]), ()))
             candidates.extend(_substrings(folded, self._needles, self._lengths))
         if not candidates:
-            return False
-        return any(found.source for found in pipeline.match(dict.fromkeys(candidates), text, "").values())
+            return ()
+        hits = {key for key, found in pipeline.match(dict.fromkeys(candidates), text, "").items() if found.source}
+        named = set(candidates)
+        return tuple(value for value in self.values if value in named and pipeline.key(value) in hits)
 
 
 def _substrings(text: str, index: dict[str, list[str]], lengths: Sequence[int]) -> Iterator[str]:

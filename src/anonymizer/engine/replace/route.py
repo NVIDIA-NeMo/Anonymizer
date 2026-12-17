@@ -488,13 +488,13 @@ def _answer_forms(request: ProposalRequest, answers: Mapping[str, str]) -> list[
 
 
 def _answer_identifiers(forms: Sequence[str], identifiers: FoldedValues) -> list[str]:
-    """The stretches of ``forms`` that match a value of ``identifiers``, as spelled in the form. ``identifiers.holds``
-    screens the forms first; only a form that holds one is matched value by value."""
+    """The stretches of ``forms`` that match a value of ``identifiers``, as spelled in the form. ``identifiers.held``
+    finds the values each form holds in one pass; only those are matched for their spans."""
     found: dict[str, None] = {}
     for form in forms:
-        if not identifiers.holds(form):
+        values = identifiers.held(form)
+        if not values:
             continue
-        values = [value for value in identifiers.values if FoldedValues((value,)).holds(form)]
         for leftover in count_values("", (), form, values=values, mode=MatchMode.FOLDED):
             found.update(dict.fromkeys(form[span.slice] for span in leftover.output_spans))
     return list(found)
