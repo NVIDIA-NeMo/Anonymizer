@@ -15,6 +15,7 @@ becomes ``fallback_protected``.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 import weakref
@@ -66,7 +67,10 @@ def register_caller_validator(validator: EntityValidator) -> str:
 
 
 def resolve_caller_validator(validator_id: str) -> EntityValidator:
-    validator = _CALLER_VALIDATORS.get(validator_id) or _STRONG_CALLER_VALIDATORS.get(validator_id)
+    # `is None`, not `or`: a validator may define __bool__ or __len__.
+    validator = _CALLER_VALIDATORS.get(validator_id)
+    if validator is None:
+        validator = _STRONG_CALLER_VALIDATORS.get(validator_id)
     if validator is None:
         raise ValueError("The caller's EntityValidator is not registered in this process.")
     return validator
@@ -136,12 +140,18 @@ def caller_validate_row(
 def _call(
     validator: EntityValidator, text: str, candidates: tuple[ValidationCandidate, ...]
 ) -> tuple[EntityDecision, ...]:
+    raised: str | None = None
     try:
         result = validator.validate_candidates(text, candidates)
     except Exception as exc:
-        # The type name only: the message may hold record text.
-        logger.warning("caller validator raised %s; the record fails", type(exc).__name__)
-        raise CallerValidatorError(CALLER_VALIDATOR_RAISED) from None
+        # Only the type name leaves the block; the message may hold record text. Logging and raising happen after the
+        # block ends, so a failing log handler cannot print or chain the caller's exception.
+        raised = type(exc).__name__
+    if raised is not None:
+        # A failing handler must not replace the record's fixed failure.
+        with contextlib.suppress(Exception):
+            logger.warning("caller validator raised %s; the record fails", raised)
+        raise CallerValidatorError(CALLER_VALIDATOR_RAISED)
     if inspect.isawaitable(result):
         close = getattr(result, "close", None)
         if callable(close):

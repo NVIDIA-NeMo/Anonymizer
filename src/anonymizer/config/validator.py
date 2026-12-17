@@ -109,7 +109,9 @@ class EntityValidator(FrozenConfig):
     def _require_subclass_instance(cls, data: Any) -> Any:
         target = type(data) if isinstance(data, EntityValidator) else cls
         if target is EntityValidator:
-            raise ValueError("subclass EntityValidator and pass an instance")
+            raise ValueError(
+                "subclass EntityValidator and pass an instance from Python; a mapping or file cannot select it"
+            )
         if target.validate_candidates is EntityValidator.validate_candidates:
             raise ValueError("an EntityValidator subclass must implement validate_candidates")
         return data

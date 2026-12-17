@@ -6,6 +6,8 @@ a run through the real DataDesigner engine with a scripted detector."""
 
 from __future__ import annotations
 
+import copy
+import gc
 import json
 import logging
 from collections import defaultdict
@@ -34,7 +36,12 @@ from anonymizer.engine.constants import (
     COL_VALIDATION_DECISIONS,
     COL_VALIDATION_INVENTORIES,
 )
-from anonymizer.engine.detection.caller_validation import CallerValidatorError, caller_validate_row
+from anonymizer.engine.detection.caller_validation import (
+    CallerValidatorError,
+    caller_validate_row,
+    register_caller_validator,
+    resolve_caller_validator,
+)
 from anonymizer.engine.detection.custom_columns import admit_validation_decisions
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow, _validation_column
 from anonymizer.engine.ndd.adapter import NddAdapter
@@ -258,7 +265,7 @@ def test_an_exception_fails_the_row_without_its_text() -> None:
     with pytest.raises(CallerValidatorError) as raised:
         _run(_two_anas(), boom)
     assert str(raised.value) == CALLER_VALIDATOR_RAISED
-    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
 
 
 @pytest.mark.parametrize(
@@ -382,3 +389,98 @@ def test_run_metadata_records_the_kind_and_no_llm_validation_chunks() -> None:
     assert _detect_config_metadata(Detect())["validator_kind"] == "llm"
     assert _validation_chunk_count(5, validation_max_entities_per_call=None) == 0
     assert _validation_chunk_count(5, validation_max_entities_per_call=2) == 3
+
+
+# --- logging and the validator registry ---
+
+
+class _BrokenHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        raise OSError("handler broke")
+
+
+def test_a_failing_log_handler_neither_leaks_the_exception_text_nor_replaces_the_error(
+    capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(text: str, candidates: Any) -> Any:
+        raise RuntimeError(f"cannot judge {SECRET}")
+
+    handler = _BrokenHandler()
+    target = logging.getLogger("anonymizer.engine.detection.caller_validation")
+    target.addHandler(handler)
+    try:
+        with caplog.at_level(logging.WARNING), pytest.raises(CallerValidatorError) as raised:
+            _run(_two_anas(), boom)
+    finally:
+        target.removeHandler(handler)
+    assert str(raised.value) == CALLER_VALIDATOR_RAISED
+    assert raised.value.__context__ is None
+    captured = capfd.readouterr()
+    assert SECRET not in captured.err + captured.out + caplog.text
+
+
+class _Falsy(EntityValidator):
+    def __bool__(self) -> bool:
+        return False
+
+    def __len__(self) -> int:
+        return 0
+
+    def validate_candidates(self, text: str, candidates: tuple[ValidationCandidate, ...]) -> list[EntityDecision]:
+        return []
+
+
+class _Slotted(EntityValidator):
+    __slots__ = ()
+
+    def validate_candidates(self, text: str, candidates: tuple[ValidationCandidate, ...]) -> list[EntityDecision]:
+        return []
+
+
+def test_a_falsy_validator_resolves() -> None:
+    validator = _Falsy()
+    assert resolve_caller_validator(register_caller_validator(validator)) is validator
+
+
+def test_each_live_instance_gets_its_own_id_and_reregistering_is_stable() -> None:
+    first, second = Scripted(), Scripted()
+    first_id = register_caller_validator(first)
+    assert register_caller_validator(first) == first_id
+    assert register_caller_validator(second) != first_id
+    assert resolve_caller_validator(first_id) is first
+    copied = copy.deepcopy(first)
+    copied_id = register_caller_validator(copied)
+    assert copied_id != first_id
+    assert resolve_caller_validator(copied_id) is copied
+
+
+def test_a_validator_without_weakref_support_takes_the_strong_fallback() -> None:
+    validator = _Slotted()
+    validator_id = register_caller_validator(validator)
+    assert resolve_caller_validator(validator_id) is validator
+
+
+def test_a_collected_validator_is_not_registered() -> None:
+    validator_id = register_caller_validator(Scripted())
+    gc.collect()
+    with pytest.raises(ValueError, match="not registered"):
+        resolve_caller_validator(validator_id)
+
+
+def test_a_failing_log_handler_still_gives_the_fixed_failed_record(
+    tmp_path: Path, scripted: dict[str, int], capfd: pytest.CaptureFixture[str]
+) -> None:
+    def boom(text: str, candidates: Any) -> Any:
+        raise RuntimeError(f"cannot judge {SECRET}")
+
+    handler = _BrokenHandler()
+    target = logging.getLogger("anonymizer.engine.detection.caller_validation")
+    target.addHandler(handler)
+    try:
+        result = _detect(tmp_path, boom)
+    finally:
+        target.removeHandler(handler)
+    (failed,) = result.failed_records
+    assert "raised an exception" in failed.reason
+    captured = capfd.readouterr()
+    assert SECRET not in captured.err + captured.out
