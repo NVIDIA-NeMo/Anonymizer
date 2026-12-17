@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import bisect
+import gc
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -188,6 +189,31 @@ def _load_weights(snapshot: Path, device: Device, dtype: Dtype) -> _LoadableGLiN
 def _warm_up(model: GLiNER2Like) -> None:
     """Run one tiny extraction so kernel compilation failures surface at load time."""
     model.batch_extract_entities([_WARMUP_TEXT], _WARMUP_LABELS, batch_size=1, threshold=0.5)
+
+
+def _is_out_of_memory(exc: BaseException) -> bool:
+    """Recognize an allocation failure by class name and message, without importing torch."""
+    if isinstance(exc, MemoryError) or any(cls.__name__ == "OutOfMemoryError" for cls in type(exc).__mro__):
+        return True
+    if isinstance(exc, RuntimeError):
+        message = str(exc).lower()
+        return "can't allocate memory" in message or "out of memory" in message
+    return False
+
+
+def _release_device_memory(device: Device) -> None:
+    """Collect unreachable objects, then return the device allocator's cached blocks."""
+    gc.collect()
+    if device == "cpu":
+        return
+    try:
+        import torch
+    except ImportError:
+        return
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif device == "mps" and torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
 
 def overlap_policy(flat_ner: bool) -> OverlapPolicy:
