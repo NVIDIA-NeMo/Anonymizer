@@ -3710,7 +3710,9 @@ prepares position plans for every distinct input length and keeps them, so laten
 with the number of distinct lengths seen (the 65<sup>th</sup> distinct length took 3.7 s and memory grew about 2 GB
 over 65 lengths in our measurements). Use it only for fixed-length batch workloads; float32 output is
 identical to standard attention. Requests use an inference batch size of 32 unless they pass <code>batch_size</code>. The
-startup log and <code>GET /v1/models</code> report the device, dtype, and attention in use.</p>
+startup log and <code>GET /v1/models</code> report the device, dtype, and attention in use.
+A request that runs out of device memory gets a 503 whose message says so; the server releases that memory, and
+later requests are unaffected. Retry it, or pass a smaller <code>batch_size</code>.</p>
 <p>A library-managed runtime takes its precision and attention from the <code>dtype</code> and <code>attention</code> arguments of
 <code>NativeGliner</code> and <code>native_runtime</code>, which override <code>ANONYMIZER_LOCAL_GLINER2_DTYPE</code> and
 <code>ANONYMIZER_LOCAL_GLINER2_ATTENTION</code>; with the default <code>"auto"</code> the variable still applies.
