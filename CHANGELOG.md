@@ -210,6 +210,16 @@ augmenter stops restarting and fails the record with the max_tokens reason, inst
   limit was degenerate output, such as repeated closing brackets or whitespace.
 - Changed in: #466.
 
+**A built-in repeat that straddles a kept span is protected as their union.** The built-in detector spans each missed
+repeat of a value it reported. An occurrence that straddled a kept span (as "the Convention" straddles "Convention for
+the Protection of Human Rights" in "of the Convention for the Protection of Human Rights") was released unreplaced in
+v0.6.0. Now one span covers the occurrence and every span it straddles, labelled with the label of its longest part,
+so the same parts give the same label wherever they repeat, and the occurrence is replaced. In Substitute the union is an
+ordinary detected value with its own replacement; in Rewrite the rewriter receives it as a span, and the parts' values
+stay in the replacement view.
+- What to do: nothing. A custom detector's straddling repeat still fails the record with `unspanned_value`.
+- Changed in: #493.
+
 **Detector spans are checked against the text.** A custom detector's spans must be half-open, inside the text,
 non-empty, labelled, and equal to the text they cover. v0.6.0 Replace skipped a span that broke these rules, or that
 overlapped an earlier span, and left any of its text that no earlier span covered in the output. Now:
@@ -330,11 +340,11 @@ detector.
   the detected spans, counted with case and accents folded; `result.leftovers(row)` shows the count. The exact match
   keeps whitespace and compatibility forms as spelled, with no Unicode normalization: "Mary Jane" gets no span on "Mary
   Jane" split across two lines, "Alice" none on fullwidth "Ａlice", and "Le" none on a decomposed "Lê". A repeat that
-  crosses a kept span's edge gets no span, and its row fails at `detect` with `unspanned_value`; such a row was released
-  before. `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span like any other span,
-  and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row with one repeat,
-  `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph Rewrite
-  `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
+  crosses a kept span's edge is protected as their union (see "A built-in repeat that straddles a kept span is
+  protected as their union"). `{text}_with_spans` tags the repeat. In Rewrite the rewriter receives the repeat span
+  like any other span, and `record_metrics` count it, in Rewrite only (Replace already counted repeat spans): for a row
+  with one repeat, `final_entity_count` and its `final_entity_label_counts` entry go from 1 to 2, and in a combined-graph
+  Rewrite `replacement_missing_final_entity_count` and its label count go from 1 to 2 when the rewrite keeps the value.
   Known limit: an occurrence spelled exactly like the detected value is still replaced when it is a different word or
   entity, such as the month in "May said she may come back in May." or the country in
   "Jordan flew to Jordan." with the name detected, because each repeat is not yet judged in its context.
@@ -416,7 +426,7 @@ a span or in `extra_values`, occurs in the text outside every kept span. That in
 without a span, and a value that crosses two spans. Replace changes spans only, so v0.6.0 returned such a value
 unreplaced. An occurrence is a whole word spelled exactly as reported: a case or accent variant ("may" for a reported
 `May`, "hạn" for `Hàn`) does not fail the row. Built-in detection protects such a repeat instead: Replace adds a span
-there (see "Detection contract"), and a repeat that crosses a kept span's edge fails the row with `unspanned_value`.
+there (see "Detection contract"), and a repeat that crosses a kept span's edge is protected as their union.
 - What to do: report a span for each occurrence, or read `failed_records`.
 - Changed in: #432, #451.
 
@@ -465,6 +475,42 @@ written with a soft hyphen after "Ana" no longer holds "Ana" in folded matching)
 missed-repeat spans) is unchanged.
 - What to do: nothing.
 - Changed in: #457.
+
+**Replace rows report what their advisories found.** The Replace `dataframe` and `trace_dataframe` gain a column,
+`review_findings`: a list of finding names per row, empty when none. Redact, Hash and Substitute results have it even
+with no output rows. `detected_value_in_output` is a failed `no_detected_value_added`, `variant_kept` a failed
+`undetected_value_kept` (intended behaviour), `placeholder_in_output` a failed `placeholder_in_text`, and
+`could_not_assess` any of these checks' `could_not_assess`, or a row with no assessment from a check the run performed,
+such as a row `evaluate()` cannot place (not the row's qualification). Substitute rows gain the advisory
+`placeholder_in_text`, `failed` when a detected mention was replaced with a placeholder Substitute minted in this call;
+it reads Substitute's record of the placeholders it placed, not the text. The finding `placeholder_in_output` covers only
+a placeholder minted in this call: under a stable Session, a value whose first proposal in the Session was refused
+keeps the placeholder it was given for the life of the Session, so in later calls the `placeholder_in_text` column stays
+`True` for its rows while `review_findings` is empty for them. A placeholder minted for a value that already holds a
+Session substitute stays in that record, and later calls use the value's own substitute. A placeholder the model echoes
+from retry context counts as its proposal. Without that record the advisory reads `could_not_assess`. The
+`placeholder_in_text` column is unchanged. Parquet keeps the list; CSV writes the names joined by `;`. Annotate runs
+none of these checks, so an Annotate result has no such column; nor does a result from a custom `replace_runner`, or an
+`evaluate()` of either. On those, and on a Rewrite result, `findings(row)` raises `IndexError`. Qualification and release
+are unchanged, as are Redact and Hash advisories.
+- What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
+  names as `ReviewFinding` members.
+- Changed in: #491.
+
+**Substitute refuses a substitute that holds another record's full name or identifier.** A substitute that contains, as a whole
+word and ignoring case and accents, a value detected in another record of the same call is replaced by
+`[SUBSTITUTE_<LABEL>_<n>]` when that value is a name of two or more words (including a first and last name detected side
+by side), an email address, phone number, ID, address or other direct identifier, a value under a name label or a label
+outside the built-in list that has a space-separated part of four or more characters holding a digit (`W3916020`,
+`jdoe42`), or a value of two or more words under a label outside the built-in list whose name ends in `name`
+(`pet_name`, not `diagnosis`). A single-word first or last name from another record can still be used. v0.6.0
+released such a substitute with every check passing. A substitute the Session holds is kept, except in a call whose
+records hold the value it matches. Known limits: a substitute is checked on its own, so two substitutes side by side
+can spell another record's full name; a later call without that value still uses a held substitute, even after an
+earlier call found it as a real value; and under a stable Session, a name an earlier call detected as a separate first
+and last name is not matched as a full name, so a later call can still use that full name as a substitute.
+- What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
+- Changed in: #503.
 
 ### Rewrite
 
@@ -899,6 +945,9 @@ These are additions and break nothing.
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`
   keeps that row's reasons (#426, #431).
+- `result.findings(row)` on `run()` and `preview()` results, and `ReviewFinding`, the `StrEnum` it returns, exported
+  from `anonymizer`. A member has a name only. It raises `IndexError` where `outcome(row)` does, and on an Annotate or
+  Rewrite result, whose run performs no advisory check (#491).
 - `Assessor` in `anonymizer.graph`, the type of a verifier's `assess` input (#469).
 - `Leftover`, the type `result.leftovers(row)` returns, and `MatchKey`, the type of its new `key` field, both exported
   from `anonymizer`. `key` is the value's identity under the match mode that produced the `Leftover`, and values with
@@ -923,6 +972,25 @@ These are additions and break nothing.
   `exhausted`, all defaulting to the previous values outside a Repair (#477).
 
 ## Pending changes
+
+**The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the
+server holding that memory, and later requests could fail until a restart. The server now releases the memory and
+answers 503 with a message that says it ran out of memory; only requests batched with it are affected. Other
+detection failures answer 500 naming only the error class; invalid input still answers 422.
+- What to do: nothing; retry the request, or lower `batch_size`.
+- Changed in: #501.
+
+**The local GLiNER2 server keeps each batch within the device's free memory.** It groups text windows by length in model
+tokens so each batch fits the memory free when it starts, and splits a window of more than 1024 model tokens of text
+into overlapping parts. Text with many model tokens per word (long URLs, identifiers, encoded data) is much less likely
+to run out of memory. `batch_size` is now an upper bound. Prose windows stay under the limit and give the same entities,
+with scores equal to within rounding. Entities in split windows can differ: on synthetic machine text (hashes,
+identifiers, long URLs, with names and emails mixed in) about the same names and every email were found, but about 25%
+more low-confidence entities came back on the machine strings themselves, some under different labels, and scores
+changed by up to 0.6. `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` caps the memory the server plans for.
+The local server now requires disentangled-flash 1.1.2 or later, so cached server environments rebuild (#441).
+- What to do: nothing; on a shared device, set the variable to leave room for other processes.
+- Changed in: #505.
 
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
@@ -952,6 +1020,12 @@ path outputs `text` (a verifier-only workflow, or an empty `Branch` arm), `prote
 and `content()` gave `None`. Such a target is now available, and every read returns its source text, once it is
 released. A target that is not released stays unavailable, so its source text is never returned (#477).
 - What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
+
+**Composing a copy of a graph target returns the graph's own text.** When no operation on a target's path outputs
+`text`, `compose`, `reconstruct` and `assemble_regions` given a copy of the target with changed text (for example
+`dataclasses.replace(target, text=...)`) returned the copy's text, which no verifier checked. They now return the
+text the graph was built with (#506).
+- What to do: nothing; pass the target the graph was built with.
 
 **A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
 `Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are
