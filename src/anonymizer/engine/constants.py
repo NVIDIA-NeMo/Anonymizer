@@ -23,6 +23,8 @@ RECORD_ID_COLUMN = "_anonymizer_record_id"
 # Step 1: GLiNER detection
 COL_DETECTOR_SOURCE = "_detector_source"
 COL_RAW_DETECTED = "_raw_detected_entities"
+# Per-view attempt counts of the detector column (one int per view, in view order); private trace.
+COL_DETECTOR_VIEW_ATTEMPTS = "_detector_view_attempts"
 # With additional entity detectors: each detector's raw output, before they are combined into COL_RAW_DETECTED.
 COL_RAW_DETECTED_BY_DETECTOR_PREFIX = "_raw_detected_entities__"
 

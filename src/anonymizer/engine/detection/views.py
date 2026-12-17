@@ -25,6 +25,7 @@ Everything here is pure; no model is called.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -34,6 +35,7 @@ import regex
 from anonymizer.folds import label_key
 
 _CUT_SEARCH_FRACTION = 0.2
+_OVERLAP_DIVISOR = 10
 _GRAPHEME = regex.compile(r"\X")
 _INLINE_WHITESPACE = frozenset(" \t")
 
@@ -173,3 +175,20 @@ def merge_view_entities(per_view: Sequence[Sequence[dict[str, Any]]]) -> tuple[l
 def _score(entity: dict[str, Any]) -> float:
     score = entity.get("score")
     return float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else float("-inf")
+
+
+def view_overlap_chars(view_chars: int) -> int:
+    """The overlap for a view size: a tenth of it, rounded up.
+
+    Guarantee: a value shorter than a fifth of the view size is shorter than twice the overlap, so at least one view
+    reads it whole (see ``shift_view_entities``). Twice the overlap stays under the size for every size of 20 or more.
+    """
+    return -(-view_chars // _OVERLAP_DIVISOR)
+
+
+def parse_raw_entities(raw_output: object) -> list[dict[str, Any]]:
+    """The entity dicts of one detector reply; a reply that is not the expected JSON raises so the view can be retried."""
+    payload = json.loads(raw_output) if isinstance(raw_output, str) else raw_output
+    if not isinstance(payload, dict) or not isinstance(payload.get("entities", []), list):
+        raise ValueError("detector reply is not an object with an entities list")
+    return [item for item in payload.get("entities", []) if isinstance(item, dict)]

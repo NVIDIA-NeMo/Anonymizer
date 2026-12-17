@@ -243,6 +243,7 @@ records use the same caller-provided IDs in `result.failed_records`. Use
 | `regex_rules` | `[]` | Custom `RegexRule` patterns and per-label `BuiltinRegex` settings. |
 | `validation_max_entities_per_call` | `100` | Number of detected entities to validate per LLM call. This limit may be exceeded to keep detections covering the same text together. See [Chunked validation](#chunked-validation). |
 | `validation_excerpt_window_chars` | `500` | Characters of context included before and after a chunk's entity spans in the validator prompt. Bounds per-chunk prompt size; not the model's context-window limit. |
+| `detector_view_chars` | `8000` | Longest text, in characters, the entity detector reads in one call (at least `1000`, or `None`). A longer record is read in views of at most this size, one detector call each, so a record of N characters costs about N / (0.8 x this size) detector calls. Neighbouring views overlap by a tenth of this size, rounded up: a value shorter than a fifth of it is read whole by at least one view. With several views, a reply that is not valid detector output is asked again once, and the record fails if it is invalid again; model errors are handled as for any detector call, and a retry after one calls every view again. A record at or under this size makes one detector call, as before, and its failures are handled as before. `None` never splits: every record goes to the detector whole, and the detector's own input limits apply. |
 
 ---
 

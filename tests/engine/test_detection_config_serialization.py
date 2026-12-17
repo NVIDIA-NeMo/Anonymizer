@@ -62,12 +62,20 @@ from anonymizer.engine.workflow_columns.detection.plugins import (
     chunked_validation_plugin,
     detection_transform_plugin,
     regex_detection_plugin,
+    view_detection_plugin,
 )
 from tests.conftest import detection_context
 
 
 @pytest.mark.parametrize(
-    "plugin", [detection_transform_plugin, chunked_validation_plugin, augmentation_plugin, regex_detection_plugin]
+    "plugin",
+    [
+        detection_transform_plugin,
+        chunked_validation_plugin,
+        augmentation_plugin,
+        regex_detection_plugin,
+        view_detection_plugin,
+    ],
 )
 def test_detection_plugin_satisfies_data_designer_contract(plugin: Plugin) -> None:
     assert_valid_plugin(plugin)

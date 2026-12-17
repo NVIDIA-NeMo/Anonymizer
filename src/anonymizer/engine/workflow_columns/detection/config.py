@@ -39,6 +39,35 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.regex_detection import ResolvedRegexRule
 
 
+class ViewDetectionConfig(SingleColumnConfig):
+    """The detector called once per view of the Record text, inside one cell; publishes one raw reply.
+
+    A Record at or under ``view_chars`` is one view and its reply is published unchanged.
+    """
+
+    column_type: Literal["anonymizer-view-detection"] = "anonymizer-view-detection"  # ty: ignore[invalid-mutable-override]
+    model_alias: str = Field(min_length=1)
+    view_chars: int | None = Field(default=None, gt=0)
+    """None never splits: the whole text is one view."""
+    attempts_column: str = Field(min_length=1)
+    enabled: bool = True
+
+    @staticmethod
+    def get_column_emoji() -> str:
+        return "D"
+
+    @property
+    def required_columns(self) -> list[str]:
+        return [COL_TEXT]
+
+    @property
+    def side_effect_columns(self) -> list[str]:
+        return [self.attempts_column]
+
+    def get_model_aliases(self) -> list[str]:
+        return [self.model_alias] if self.enabled else []
+
+
 class AugmentationConfig(SingleColumnConfig):
     """Model-backed occurrence-specific augmentation column."""
 

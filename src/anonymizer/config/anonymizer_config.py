@@ -183,6 +183,10 @@ def _decode_json(text: str, field: str) -> Any:
         raise ValueError(f"{field} given as text must be JSON: {exc}") from exc
 
 
+DEFAULT_DETECTOR_VIEW_CHARS = 8000
+MIN_DETECTOR_VIEW_CHARS = 1000
+
+
 class Detect(FrozenConfig):
     """Configuration for the entity detection stage."""
 
@@ -235,6 +239,17 @@ class Detect(FrozenConfig):
             "validator sees per chunk; it is NOT the LLM's context window limit."
         ),
     )
+    detector_view_chars: int | None = Field(
+        default=DEFAULT_DETECTOR_VIEW_CHARS,
+        ge=MIN_DETECTOR_VIEW_CHARS,
+        description=(
+            "Longest text, in characters, the entity detector reads in one call (at least 1000). A longer record is "
+            "read in views of at most this many characters, one detector call each; neighbouring views overlap by a "
+            "tenth of this size, rounded up, so a value shorter than a fifth of it is read whole by at least one "
+            "view. A record at or under this size makes one detector call, as before. None never splits: every "
+            "record goes to the detector whole, and the detector's own input limits apply."
+        ),
+    )
     builtin_regexes: bool = Field(
         default=True,
         description="Run built-in regex recognizers for labels in the effective detection scope.",
@@ -280,6 +295,7 @@ class Detect(FrozenConfig):
             gliner_threshold=detect.gliner_threshold,
             validation_max_entities_per_call=detect.validation_max_entities_per_call,
             validation_excerpt_window_chars=detect.validation_excerpt_window_chars,
+            detector_view_chars=detect.detector_view_chars,
             builtin_regexes=detect.builtin_regexes,
             regex_rules=tuple(detect.regex_rules),
             regex_limits=detect.regex_limits,

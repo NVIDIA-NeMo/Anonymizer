@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from functools import cached_property
 from typing import Any
@@ -12,6 +13,7 @@ from data_designer.engine.column_generators.generators.base import (
     ColumnGeneratorCellByCell,
     ColumnGeneratorWithModelRegistry,
 )
+from data_designer.engine.models.recipes.response_recipes import TextResponseRecipe
 
 from anonymizer.engine.constants import (
     COL_REGEX_ACCEPTED_ENTITIES,
@@ -27,6 +29,7 @@ from anonymizer.engine.detection.augmentation import (
     build_response_format_switch,
     reply_char_limit,
 )
+from anonymizer.engine.detection.backend import _coerce_int
 from anonymizer.engine.detection.chunked_validation import (
     ChunkedValidationParams,
     chunked_validate_row_async,
@@ -46,6 +49,15 @@ from anonymizer.engine.detection.regex_detection import (
     calculate_regex_timeout,
     detect_regex_entities,
 )
+from anonymizer.engine.detection.view_calls import ViewReplyError, call_per_view
+from anonymizer.engine.detection.views import (
+    ViewRange,
+    merge_view_entities,
+    parse_raw_entities,
+    shift_view_entities,
+    split_views,
+    view_overlap_chars,
+)
 from anonymizer.engine.ndd.adapter import effective_max_tokens
 from anonymizer.engine.schemas import EntitiesSchema, SourceTextRef
 from anonymizer.engine.workflow_columns.detection.config import (
@@ -54,6 +66,7 @@ from anonymizer.engine.workflow_columns.detection.config import (
     DetectionTransformConfig,
     DetectionTransformOperation,
     RegexDetectionConfig,
+    ViewDetectionConfig,
 )
 
 _TRANSFORMS: dict[DetectionTransformOperation, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -90,6 +103,82 @@ class DetectionTransformGenerator(ColumnGeneratorCellByCell[DetectionTransformCo
                 regex_constrained_entity_labels=self.config.regex_constrained_entity_labels,
             )
         return _TRANSFORMS[operation](data)
+
+
+class ViewDetectionGenerator(ColumnGeneratorWithModelRegistry[ViewDetectionConfig]):
+    """Call the detector once per view of the Record text and publish one raw reply at Record offsets.
+
+    A Record at or under the view size is one view, sent and published exactly as the plain detector column does.
+    A longer Record's replies are parsed, shifted to Record offsets, filtered at cut edges and merged into one reply.
+    With several views, a reply in the wrong shape is asked again once and fails the Record if it is wrong again;
+    a model or provider error is never retried here and reaches the scheduler unchanged, as for one call.
+    """
+
+    _RECIPE = TextResponseRecipe()
+
+    @staticmethod
+    def get_generation_strategy() -> GenerationStrategy:
+        return GenerationStrategy.CELL_BY_CELL
+
+    def generate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
+        raise NotImplementedError("ViewDetectionGenerator is async-only; use agenerate().")
+
+    async def _ask(self, facade: Any, prompt: str) -> str:
+        run_config = self.resource_provider.run_config
+        reply, _trace = await facade.agenerate(
+            prompt=self._RECIPE.apply_recipe_to_user_prompt(prompt),
+            parser=self._RECIPE.parse,
+            max_correction_steps=run_config.max_conversation_correction_steps,
+            max_conversation_restarts=run_config.max_conversation_restarts,
+            purpose=f"running generation for column '{self.config.name}'",
+        )
+        return self._RECIPE.serialize_output(reply)
+
+    async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
+        if not self.config.enabled:
+            data[self.config.name] = ""
+            data[self.config.attempts_column] = []
+            return data
+        text = str(data[COL_TEXT])
+        if not text:
+            # As the plain detector column: an empty prompt fails the Record.
+            raise ValueError(f"{self.config.name}: the Record text is empty")
+        view_chars = self.config.view_chars
+        views = (
+            split_views(text, max_chars=view_chars, overlap_chars=view_overlap_chars(view_chars))
+            if view_chars is not None
+            else []
+        )
+        facade = self.get_model(self.config.model_alias)
+        max_parallel = max(1, int(getattr(facade, "max_parallel_requests", 1) or 1))
+
+        if len(views) <= 1:
+            # One call over the whole text, as the plain detector column: no retry, reply published unchanged, and
+            # a provider error left to the scheduler.
+            data[self.config.name] = await self._ask(facade, text)
+            data[self.config.attempts_column] = [1]
+            return data
+
+        async def one(view: ViewRange) -> list[dict[str, Any]]:
+            reply = await self._ask(facade, text[view.read_start : view.read_end])
+            try:
+                entities = [_with_int_offsets(entity) for entity in parse_raw_entities(reply)]
+                shifted, _dropped = shift_view_entities(view, entities, text_length=len(text))
+            except ValueError as exc:
+                raise ViewReplyError(type(exc).__name__) from exc
+            return shifted
+
+        outcomes = await call_per_view(views, one, step=self.config.name, max_parallel=max_parallel)
+        merged, _duplicates = merge_view_entities([outcome.value for outcome in outcomes])
+        data[self.config.name] = json.dumps({"entities": merged}, ensure_ascii=False)
+        data[self.config.attempts_column] = [outcome.attempts for outcome in outcomes]
+        return data
+
+
+def _with_int_offsets(entity: dict[str, Any]) -> dict[str, Any]:
+    """The entity with ``start`` and ``end`` read as the plain detector path reads them (an integral float or a
+    numeric string becomes an int)."""
+    return {**entity, "start": _coerce_int(entity.get("start")), "end": _coerce_int(entity.get("end"))}
 
 
 class ChunkedValidationGenerator(ColumnGeneratorWithModelRegistry[ChunkedValidationConfig]):

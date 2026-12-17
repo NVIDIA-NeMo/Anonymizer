@@ -28,7 +28,11 @@ from anonymizer.engine.detection.custom_columns import combine_detector_outputs
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow, detector_raw_column
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_loader import load_default_model_selection, validate_model_alias_references
-from anonymizer.engine.workflow_columns.detection.config import DetectionTransformConfig, DetectionTransformOperation
+from anonymizer.engine.workflow_columns.detection.config import (
+    DetectionTransformConfig,
+    DetectionTransformOperation,
+    ViewDetectionConfig,
+)
 from tests.conftest import detection_context
 from tests.scripted_models import PROVIDER, model
 
@@ -95,7 +99,7 @@ def test_unknown_additional_detector_alias_is_reported() -> None:
 def test_without_additional_detectors_the_spec_has_one_detector_call() -> None:
     model_configs, columns = _spec(Detect(entity_labels=["first_name", "city"]))
 
-    detectors = [c for c in columns if isinstance(c, LLMTextColumnConfig)]
+    detectors = [c for c in columns if isinstance(c, (LLMTextColumnConfig, ViewDetectionConfig))]
     assert [(c.name, c.model_alias) for c in detectors] == [(COL_RAW_DETECTED, _DETECTOR)]
     tracer = next(c for c in model_configs if c.alias == _TRACER)
     assert tracer.inference_parameters.extra_body is None  # untouched when it is not a detector
@@ -105,7 +109,7 @@ def test_without_additional_detectors_the_spec_has_one_detector_call() -> None:
 def test_additional_detectors_get_one_column_each_and_one_validation_pass() -> None:
     model_configs, columns = _spec(Detect(entity_labels=["first_name", "email"], gliner_threshold=0.4), _TRACER)
 
-    detectors = [c for c in columns if isinstance(c, LLMTextColumnConfig)]
+    detectors = [c for c in columns if isinstance(c, (LLMTextColumnConfig, ViewDetectionConfig))]
     assert [(c.name, c.model_alias) for c in detectors] == [
         (detector_raw_column(0, _DETECTOR), _DETECTOR),
         (detector_raw_column(1, _TRACER), _TRACER),
@@ -129,14 +133,14 @@ def test_detector_column_names_are_unique_and_safe() -> None:
 def test_the_main_detector_listed_again_runs_once() -> None:
     _, columns = _spec(Detect(entity_labels=["first_name"]), _DETECTOR)
 
-    assert [c.name for c in columns if isinstance(c, LLMTextColumnConfig)] == [COL_RAW_DETECTED]
+    assert [c.name for c in columns if isinstance(c, (LLMTextColumnConfig, ViewDetectionConfig))] == [COL_RAW_DETECTED]
 
 
 def test_only_regex_constrained_labels_fall_back_to_the_skipped_single_call() -> None:
     detect = Detect(entity_labels=["email"], regex_rules=[BuiltinRegex(label="email", detect_additional_matches=False)])
     _, columns = _spec(detect, _TRACER)
 
-    detectors = [c for c in columns if isinstance(c, LLMTextColumnConfig)]
+    detectors = [c for c in columns if isinstance(c, (LLMTextColumnConfig, ViewDetectionConfig))]
     assert len(detectors) == 1 and detectors[0].name == COL_RAW_DETECTED and detectors[0].skip is not None
 
 

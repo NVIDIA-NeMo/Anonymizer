@@ -38,6 +38,7 @@ anonymizer-detection-transform = "anonymizer.engine.workflow_columns.detection.p
 anonymizer-chunked-validation = "anonymizer.engine.workflow_columns.detection.plugins:chunked_validation_plugin"
 anonymizer-regex-detection = "anonymizer.engine.workflow_columns.detection.plugins:regex_detection_plugin"
 anonymizer-augmentation = "anonymizer.engine.workflow_columns.detection.plugins:augmentation_plugin"
+anonymizer-view-detection = "anonymizer.engine.workflow_columns.detection.plugins:view_detection_plugin"
 anonymizer-evaluation-judge = "anonymizer.engine.workflow_columns.evaluation.judge.plugins:judge_column_plugin"
 anonymizer-structured-response = "anonymizer.engine.workflow_columns.response.plugins:response_column_plugin"
 

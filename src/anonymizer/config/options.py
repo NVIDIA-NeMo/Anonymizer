@@ -32,6 +32,8 @@ class DetectionOptions:
     gliner_threshold: float
     validation_max_entities_per_call: int
     validation_excerpt_window_chars: int
+    detector_view_chars: int | None
+    """The detector reads a longer Record in views of at most this many characters."""
     builtin_regexes: bool
     regex_rules: tuple[BuiltinRegex | RegexRule, ...]
     regex_limits: RegexLimits
