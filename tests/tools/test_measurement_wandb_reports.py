@@ -894,3 +894,36 @@ def test_wandb_report_api_read_uses_guarded_resolved_environment(
     assert observed_environment[0]["WANDB_ERROR_REPORTING"] == "false"
     assert "WANDB_NOTES" not in observed_environment[0]
     assert dict(os.environ) == before
+
+
+def test_wandb_report_reads_old_validator_sweep_names_under_the_new_column(wandb_report_tool: ModuleType) -> None:
+    """v1 and v2 runs that swept the old validator names group with an arm that uses the new names."""
+    summary, config = _wandb_report_fixture()
+    path = wandb_report_tool.WandbRunPath(entity="entity", project="project", run_id="run-a")
+    old = "configs_all_detect_validation_max_entities_per_call"
+    new = "configs_all_detect_validator_max_entities_per_call"
+    sweep = {"sweep_id": "sweep-a", "sweep_arm_id": "arm-000"}
+    v1_config = {**config, **sweep, f"sweep_param_{old}": 25}
+    v2_config = {
+        **config,
+        "run_kind": "sweep_arm",
+        "measurement_schema_version": 2,
+        "benchmark": {**config["benchmark"], "measurement_schema_version": 2},
+        "sweep": {"id": "sweep-a", "arm_id": "arm-001", "params": {old: 50}},
+    }
+    current_config = {**v2_config, "sweep": {"id": "sweep-a", "arm_id": "arm-002", "params": {new: 100}}}
+    views = [
+        wandb_report_tool.parse_wandb_run_view(
+            SimpleNamespace(
+                id="run-a", name=name, group="group", job_type="benchmark-sweep", summary=summary, config=run_config
+            ),
+            run_path=path,
+            allowed_metrics=frozenset(wandb_report_tool._all_report_metrics()),
+        )
+        for name, run_config in (("v1", v1_config), ("v2", v2_config), ("current", current_config))
+    ]
+
+    assert [view.measurement_schema_version for view in views] == [1, 2, 2]
+    assert [view.metadata.sweep.params for view in views] == [{new: 25}, {new: 50}, {new: 100}]
+    assert wandb_report_tool.group_comparison(views).config_key == "sweep_arm_id"
+    assert wandb_report_tool._sweep_param_columns(views) == [f"config:sweep_param_{new}"]

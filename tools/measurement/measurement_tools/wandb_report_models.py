@@ -401,16 +401,38 @@ def _project_config(value: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+# Sweep parameters renamed when the validator settings moved onto Detect.validator. Runs recorded before the rename
+# are read under the new names, so arms on either side of it share one column.
+_RENAMED_SWEEP_PARAMETER_TAILS = {
+    "_detect_validation_excerpt_window_chars": "_detect_validator_excerpt_window_chars",
+    "_detect_validation_max_entities_per_call": "_detect_validator_max_entities_per_call",
+}
+
+
+def _current_sweep_parameter_name(key: str) -> str:
+    for old, new in _RENAMED_SWEEP_PARAMETER_TAILS.items():
+        if key.endswith(old):
+            return key.removesuffix(old) + new
+    return key
+
+
 def _project_sweep(config: dict[str, Any]) -> dict[str, Any] | None:
     raw = config.get("sweep")
     if isinstance(raw, dict):
-        return _project_fields(raw, SweepMetadata)
+        projected = _project_fields(raw, SweepMetadata)
+        if isinstance(projected.get("params"), dict):
+            projected["params"] = {
+                _current_sweep_parameter_name(key): value for key, value in projected["params"].items()
+            }
+        return projected
     sweep_id = config.get("sweep_id")
     arm_id = config.get("sweep_arm_id")
     if not isinstance(sweep_id, str) or not isinstance(arm_id, str):
         return None
     params = {
-        key.removeprefix("sweep_param_"): value for key, value in config.items() if key.startswith("sweep_param_")
+        _current_sweep_parameter_name(key.removeprefix("sweep_param_")): value
+        for key, value in config.items()
+        if key.startswith("sweep_param_")
     }
     return {"id": sweep_id, "arm_id": arm_id, "params": params}
 
