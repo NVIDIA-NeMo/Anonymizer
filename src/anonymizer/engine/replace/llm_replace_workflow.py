@@ -111,6 +111,7 @@ class LlmReplaceWorkflow:
         preview_num_records: int | None = None,
         consistency: Literal["record", "run"] = "record",
         session: SessionView | None = None,
+        restricting: pd.DataFrame | None = None,
     ) -> LlmReplaceResult:
         """Generate complete Substitute maps, retrying missing pairs once.
 
@@ -127,6 +128,9 @@ class LlmReplaceWorkflow:
         any other ``session`` is ignored. A requested pair the Session already
         holds counts as covered when the model omits it: it takes the Session's
         substitute, is not retried and cannot fail its record.
+
+        ``restricting`` holds the call's detection rows withheld before this step. They are never offered, but their
+        claims (``COL_DETECTED_CLAIMS``) and composed names join the identifiers no substitute may hold.
         """
         view = session if session is not None and session.mode.stable_replacements else None
         if view is not None:
@@ -137,6 +141,8 @@ class LlmReplaceWorkflow:
             raise AnonymizerWorkflowError(f"The Substitute map step's input has no {RECORD_ID_COLUMN} column")
         expected = [EntitiesByValueSchema.from_raw(raw) for raw in source[entities_column]]
         identifiers = _call_identifiers(source, expected)
+        if restricting is not None:
+            identifiers = tuple(dict.fromkeys((*identifiers, *_call_identifiers(restricting, []))))
         missing = [entity_pairs(entities) for entities in expected]
         accepted: list[dict[str, list[dict[str, str]]]] = [{"replacements": []} for _ in expected]
         pending = _pending(missing, preview_num_records)

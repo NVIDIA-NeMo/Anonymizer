@@ -194,10 +194,13 @@ def _substitute_map_step(
     failures: list[FailedRecord],
     frame: Callable[[tuple[Datum, ...]], tuple[pd.DataFrame, Sequence[Datum]]],
     placeholders: Counter[str],
+    withheld: Callable[[tuple[Datum, ...]], pd.DataFrame] | None = None,
 ) -> Operation:
     """One ``generate_validated_maps`` call over ``frame(target)``'s frame and the target each of its rows belongs to.
 
-    Under a stable Session, each row's decisions go out on its target's ``decisions`` output."""
+    ``withheld(target)`` is the detection frame's rows withheld before this step: never offered, they still restrict
+    the call's substitutes (``restricting``). Under a stable Session, each row's decisions go out on its target's
+    ``decisions`` output."""
 
     def generate_maps(target: tuple[Datum, ...], session: tuple[SessionView, ...]) -> list[dict[str, Any] | None]:
         source, owners = frame(target)
@@ -211,6 +214,9 @@ def _substitute_map_step(
         # exactly as before. ``consistency="session"`` arrives as that view, which the Anonymizer resolves in
         # preflight, so the fold reads no public consistency value.
         stable: dict[str, Any] = {"session": session[0]} if session and session[0].mode.stable_replacements else {}
+        held = withheld(target) if withheld is not None and _stock_maps(llm_workflow) else None
+        if held is not None and not held.empty:  # only the stock method takes it; an override keeps its old call
+            stable["restricting"] = held
         # The map workflow gets a copy: rows are placed by id against ``source``, which it cannot reorder or drop.
         result = llm_workflow.generate_validated_maps(
             source.copy(),
@@ -287,6 +293,7 @@ def run_replace_pipeline(
             failures,
             lambda target: _ready_rows(state.detection.frame.dataframe, state.detection.owners, target),
             placeholders,
+            lambda target: _withheld_rows(state.detection.frame.dataframe, state.detection.owners, target),
         )
     else:
 
@@ -356,6 +363,22 @@ def _ready_rows(
     ready = set(target)
     rows = [row for row, owner in enumerate(owners) if owner in ready]
     return frame.iloc[rows], [owners[row] for row in rows]
+
+
+def _stock_maps(llm_workflow: LlmReplaceWorkflow) -> bool:
+    """Whether ``llm_workflow.generate_validated_maps`` is the stock method bound to ``llm_workflow``: only that one is
+    known to take ``restricting``. An override written before it existed is called as before."""
+    method = llm_workflow.generate_validated_maps
+    return (
+        getattr(method, "__func__", None) is LlmReplaceWorkflow.generate_validated_maps
+        and getattr(method, "__self__", None) is llm_workflow
+    )
+
+
+def _withheld_rows(frame: pd.DataFrame, owners: Sequence[Datum], target: tuple[Datum, ...]) -> pd.DataFrame:
+    """``frame``'s returned rows whose owners are not in ``target``: withheld at ``detect`` (``_ready_rows``' rest)."""
+    ready = set(target)
+    return frame.iloc[[row for row, owner in enumerate(owners) if owner not in ready]]
 
 
 def _lower(dataframe: pd.DataFrame, text_column: str, entities_column: str) -> ProtectionGraph:
