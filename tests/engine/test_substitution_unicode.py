@@ -19,6 +19,10 @@ from anonymizer.engine.constants import (
     COL_REPLACED_TEXT,
     COL_REPLACEMENT_APPLICATION,
     COL_REPLACEMENT_MAP,
+    COL_REWRITE_BASELINE_TEXT,
+    COL_REWRITE_DISPOSITION_BLOCK,
+    COL_REWRITE_REPLACEMENT_READY,
+    COL_TAG_NOTATION,
     COL_TAGGED_TEXT,
     COL_TEXT,
 )
@@ -28,6 +32,7 @@ from anonymizer.engine.replace.llm_replace_workflow import (
     _filter_replacement_map_to_input_entities,
 )
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
+from anonymizer.engine.rewrite.rewrite_generation import _prepare_rewrite_tagged_text
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntityReplacementMapSchema
 
 _LABEL = "company_name"
@@ -234,6 +239,40 @@ def test_rewrite_map_generation_matches_under_the_value_fold(
     assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0] == {
         "replacements": [{"original": _NARROW, "label": _LABEL, "synthetic": "Nova Labs"}]
     }
+
+
+def test_rewrite_pre_replaces_a_hard_wrapped_value_the_map_model_returns_on_one_line(
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+) -> None:
+    """A detected person written across a line break comes back from the map model with one space. Its entry keeps
+    the requested spelling, so Rewrite applies the substitute before the model sees the text and the row is ready."""
+    wrapped = "Jordan\nLee"
+
+    def generate(frame: pd.DataFrame, **_: object) -> WorkflowRunResult:
+        output = frame.copy()
+        output[COL_REPLACEMENT_MAP] = [
+            {"replacements": [{"original": "Jordan Lee", "label": "person", "synthetic": "Sam Ortiz"}]}
+        ]
+        return WorkflowRunResult(dataframe=output, failed_records=[])
+
+    adapter = Mock()
+    adapter.run_workflow.side_effect = generate
+    source = _source([(wrapped, "person")])
+    mapped = LlmReplaceWorkflow(adapter=adapter).generate_map_only(
+        source,
+        model_configs=stub_model_configs,
+        selected_models=stub_replace_model_selection,
+    )
+    row = mapped.dataframe.iloc[0].to_dict()
+    row[COL_REWRITE_DISPOSITION_BLOCK] = [
+        {"entity_value": wrapped, "entity_label": "person", "protection_method_suggestion": "replace"}
+    ]
+    row[COL_TAG_NOTATION] = "bracket"
+    result = _prepare_rewrite_tagged_text(row)
+    assert result[COL_REWRITE_REPLACEMENT_READY] is True
+    assert result[COL_REWRITE_BASELINE_TEXT] == "Sam Ortiz."
+    assert result[COL_REPLACEMENT_APPLICATION]["applied_span_count"] == 1
 
 
 # A returned original matches the requested value under the value fold (``anonymizer.folds.value_key``).
