@@ -501,6 +501,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#which-matching-rule-each-check-uses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which matching rule each check uses
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#example-standard-vs-latent-entities" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3714,6 +3725,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#which-matching-rule-each-check-uses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Which matching rule each check uses
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#example-standard-vs-latent-entities" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4129,6 +4151,125 @@ rows by order or text. A Rewrite runner that overrides <code>run()</code> receiv
 as above, and a record with a straddling pair fails at the <code>detect</code> step with <code>overlapping_output_ownership</code>. A Replace
 runner whose <code>run()</code> forwards to <code>super().run()</code> fails a record whose spans break the contract at the <code>replace</code> step
 with the same reasons. In both, the other records proceed.</p>
+<h3 id="which-matching-rule-each-check-uses">Which matching rule each check uses<a class="headerlink" href="#which-matching-rule-each-check-uses" title="Permanent link">&para;</a></h3>
+<p>Each check that looks for a detected value in text, or decides that two values are the same value, uses one rule.
+<em>Exact</em> matches the value as spelled, as whole words. <em>Folded</em> also ignores case and accents, except that a code of up
+to three capital letters keeps its case. <em>Caseless</em> ignores case, with the same exception for short codes, and extra
+whitespace only.</p>
+<table>
+<thead>
+<tr>
+<th>Check</th>
+<th>Where it runs</th>
+<th>Rule</th>
+<th>What a match does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Repeat spans</td>
+<td>detection</td>
+<td>exact; a one-character value in a script without spaces matches anywhere</td>
+<td>adds a span</td>
+</tr>
+<tr>
+<td><code>unspanned_value</code></td>
+<td>detection (Replace)</td>
+<td>exact</td>
+<td>fails the row at <code>detect</code></td>
+</tr>
+<tr>
+<td>Unspanned pairs</td>
+<td>detection</td>
+<td>folded</td>
+<td>listed in the replacement view; nothing is edited</td>
+</tr>
+<tr>
+<td><code>no_detected_value_added</code></td>
+<td>Replace</td>
+<td>folded</td>
+<td>advisory</td>
+</tr>
+<tr>
+<td><code>undetected_value_kept</code></td>
+<td>Replace, Rewrite</td>
+<td>folded</td>
+<td>advisory in Replace, review flag in Rewrite</td>
+</tr>
+<tr>
+<td>Another record's identifier in a substitute</td>
+<td>Replace (Substitute)</td>
+<td>folded</td>
+<td>the mention falls back to its own proposal, and to a placeholder when that holds one too</td>
+</tr>
+<tr>
+<td><code>replacements_applied</code></td>
+<td>Rewrite</td>
+<td>folded</td>
+<td>fails the check; the text is withheld</td>
+</tr>
+<tr>
+<td>Rewrite baseline</td>
+<td>Rewrite</td>
+<td>case-sensitive substring, no word edges</td>
+<td>a value to replace that has no span of its own and occurs outside every substitute keeps Rewrite from starting from the replaced text</td>
+</tr>
+<tr>
+<td><code>result.leftovers(row)</code></td>
+<td>results</td>
+<td>folded</td>
+<td>reported</td>
+</tr>
+<tr>
+<td>Measured leak count</td>
+<td>measurement</td>
+<td>folded</td>
+<td>metric</td>
+</tr>
+<tr>
+<td>Display map fallback, originals</td>
+<td>display</td>
+<td>folded</td>
+<td>highlighted</td>
+</tr>
+<tr>
+<td>Display map fallback, substitutes</td>
+<td>display</td>
+<td>exact</td>
+<td>highlighted</td>
+</tr>
+<tr>
+<td>Coverage judge's candidates</td>
+<td>evaluation</td>
+<td>caseless for the literal filter, then <code>\w</code> word tokens for coverage</td>
+<td>a candidate with no caseless match in the text is dropped; one whose tokens match a detected value counts as covered</td>
+</tr>
+<tr>
+<td>Same value (Session, Hash, Substitute)</td>
+<td>Replace</td>
+<td>casefold plus collapsed whitespace</td>
+<td>one substitute or token</td>
+</tr>
+<tr>
+<td>Overlapping detections</td>
+<td>detection</td>
+<td>longest first, then earliest start</td>
+<td>the loser is dropped</td>
+</tr>
+<tr>
+<td>Nested labelled spans</td>
+<td>detection</td>
+<td>a labelled span wins over a span it contains; of identical spans, the first labelled one</td>
+<td>the inner span is dropped; in Rewrite its value stays in the replacement view</td>
+</tr>
+<tr>
+<td>Overlapping edits</td>
+<td>Replace, Rewrite, tagged text, display</td>
+<td>the order the caller's policy gives; Replace keeps the earlier span, and the outer one at the same start</td>
+<td>the blocked edit is not applied</td>
+</tr>
+</tbody>
+</table>
 <h3 id="example-standard-vs-latent-entities">Example: standard vs. latent entities<a class="headerlink" href="#example-standard-vs-latent-entities" title="Permanent link">&para;</a></h3>
 <p>Consider this short passage:</p>
 <blockquote>
