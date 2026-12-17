@@ -416,6 +416,15 @@ def _current_sweep_parameter_name(key: str) -> str:
     return key
 
 
+def stored_sweep_parameter_names(name: str) -> list[str]:
+    """Return the config names a sweep parameter may be stored under: the current name, then any older names."""
+    names = [name]
+    for old, new in _RENAMED_SWEEP_PARAMETER_TAILS.items():
+        if name.endswith(new):
+            names.append(name.removesuffix(new) + old)
+    return names
+
+
 def _project_sweep(config: dict[str, Any]) -> dict[str, Any] | None:
     raw = config.get("sweep")
     if isinstance(raw, dict):
