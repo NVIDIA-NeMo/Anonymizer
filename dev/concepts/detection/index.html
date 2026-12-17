@@ -490,6 +490,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#custom-detection-workflows" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3714,6 +3725,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#custom-detection-workflows" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4063,6 +4085,14 @@ label to every occurrence of the same text.</p>
 <h3 id="overlapping-detections">Overlapping detections<a class="headerlink" href="#overlapping-detections" title="Permanent link">&para;</a></h3>
 <p>Label eligibility is checked before overlap selection. Eligible detections with the same normalized label and source bounds are combined while retaining their independently accepted origins. Labels are normalized by trimming surrounding whitespace and case-folding.</p>
 <p>The final selection is deterministic and greedy: longer spans are considered first, with earlier starts breaking equal-length ties, and any later candidate overlapping a selected span is discarded. This is not an optimizer for maximum total covered characters. For identical bounds, explicit acceptance outranks fallback protection, then source priority applies; native confidence scores break ties only within a shared source/model calibration domain. Touching spans do not overlap.</p>
+<h3 id="known-limits">Known limits<a class="headerlink" href="#known-limits" title="Permanent link">&para;</a></h3>
+<ul>
+<li>A name with a particle or case suffix attached, such as Korean "민수가" or Tamil "வேலாயுதத்தின்", is not matched as a repeat of the detected name or by the checks that count kept values (the Replace advisory <code>undetected_value_kept</code>, Rewrite's <code>replacements_applied</code> and <code>result.leftovers(row)</code>), so in Replace an occurrence that detection missed keeps its text, and in Rewrite no deterministic check confirms that it was rewritten.</li>
+<li>With built-in detection, a name that detection finds only inside a longer detected name, such as "Viktor" inside "Viktor Sandoval", gets no span at its other occurrences, so a later "Viktor" on its own keeps its text unless detection finds it there too.</li>
+<li>A number written with other separators, such as "555.123.4567" for a detected "555-123-4567", is not matched as a repeat or by the checks that count kept values (the Replace advisory <code>undetected_value_kept</code>, Rewrite's <code>replacements_applied</code> and <code>result.leftovers(row)</code>), so in Replace an occurrence that detection missed keeps its text, and in Rewrite no deterministic check confirms that it was rewritten.</li>
+<li>In Thai, Lao, Khmer, Myanmar, Chinese and Japanese text, which is written without spaces, both rules can find a value of two or more characters inside a longer word, and the repeat step can find a one-character value inside one. So with "ชาย" detected, the "ชาย" inside "ผู้ชาย" gets a repeat span and Replace replaces it inside that word, and a different word that contains a detected value counts as that value in the Replace advisories <code>no_detected_value_added</code> and <code>undetected_value_kept</code>, Rewrite's <code>replacements_applied</code> check and <code>result.leftovers(row)</code>.</li>
+<li>A zero-width joiner or non-joiner inside a name hides it from the folded checks.</li>
+</ul>
 <h3 id="custom-detection-workflows">Custom detection workflows<a class="headerlink" href="#custom-detection-workflows" title="Permanent link">&para;</a></h3>
 <p>A custom <code>detection_workflow</code> returns a <code>DetectorResult</code> (exported from <code>anonymizer</code>). It holds one <code>DetectorRow</code> per
 input record it answers, named by that record's <code>_anonymizer_record_id</code> (the <code>TextRecord</code> id for <code>TextRecordsInput</code>,
@@ -4107,7 +4137,8 @@ occurs in "José". What edits the text or fails a row matches the reported spell
 normalization: "Mary Jane" does not occur in "Mary Jane" split across two lines, "Alice" does not occur in fullwidth
 "Ａlice", and "Le" does not occur in a decomposed "Lê". Neither rule starts a match on, or ends one before, a combining
 mark or a spacing mark (such as a Devanagari vowel sign), so "राम" does not occur in "रामायण", and a folded value does
-not occur inside another word ("स" does not occur in "सीता"). Accents are the marks on Latin, Greek and Cyrillic
+not occur inside another word ("स" does not occur in "सीता"), except in a script written without spaces (see
+<a href="#known-limits">Known limits</a>). Accents are the marks on Latin, Greek and Cyrillic
 letters and the vowel points of Arabic and Hebrew, and the nukta is treated as an accent, so "ज़रा" occurs in "जरा"; the
 vowel signs, viramas and tone marks of other scripts, such as Devanagari, Thai or the kana voicing marks, are part of
 the spelling, so "मरा" does not occur in "मेरा" and "ガス" does not occur in "カステラ".

@@ -503,6 +503,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Substitute">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3498,6 +3515,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Substitute">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3765,6 +3799,11 @@ AnonymizerConfig(replace=Substitute(
   replace:
     replacement_generator: your-model-alias</code></pre>
 </div>
+<h3 id="known-limits">Known limits<a class="headerlink" href="#known-limits" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Substitute refuses a replacement that holds another record's full name or a direct identifier of four or more characters (see <code>consistency</code> above), but not another record's single-word first or last name, or a value under a label such as <code>city</code>, <code>place_name</code>, <code>organization_name</code> or <code>date</code>. A first and last name replaced separately are each checked on their own, so two substitutes side by side can still spell another record's full name. In every <code>consistency</code> mode, a replacement can still be such a value detected elsewhere in the call, and the row is still released as <code>met</code>. If that matters for your data, compare each row's <code>result.replacement_map(row)</code> with the originals of the whole dataset.</li>
+<li>Substitute gives a partial name, a name with a title, and the same value detected under two labels each a substitute of its own, so "Dr. Moreno" and "Moreno" in one record can become two different people.</li>
+</ul>
 <hr />
 <h2 id="redact">Redact<a class="headerlink" href="#redact" title="Permanent link">&para;</a></h2>
 <p>Replaces entities with a label-based marker. The original text is removed entirely.</p>

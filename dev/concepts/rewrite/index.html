@@ -617,6 +617,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#model-roles" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3634,6 +3645,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#known-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known limits
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#model-roles" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4044,6 +4066,11 @@ flagged[["utility_score", "leakage_mass", "any_high_leaked"]].head()</code></pre
 </ul>
 <p><strong>Last resort:</strong> Manually edit or exclude records that resist automated repair — some text is inherently difficult to rewrite without losing utility or leaking identifiers, and requires your judgement as the expert.</p>
 <hr />
+<h2 id="known-limits">Known limits<a class="headerlink" href="#known-limits" title="Permanent link">&para;</a></h2>
+<ul>
+<li>In Thai, Lao, Khmer, Myanmar, Chinese and Japanese text, which is written without spaces, the <code>replacements_applied</code> check can find a value of two or more characters inside a longer word, so a rewrite that uses a different word containing a value the policy replaces fails <code>replacements_applied</code> and is withheld; <code>result.outcome(row)</code> shows the failed check and <code>trace_dataframe</code> keeps the withheld candidate.</li>
+<li>The replacement map given to the rewriter avoids only the originals of the same record, so a proposed replacement can be another record's detected original, such as a name or place from elsewhere in the dataset, and the row can still be released as <code>met</code>.</li>
+</ul>
 <h2 id="model-roles">Model roles<a class="headerlink" href="#model-roles" title="Permanent link">&para;</a></h2>
 <p>Rewrite uses multiple LLM roles. All default to models in the <a href="../models/">bundled configs</a>:</p>
 <table>
