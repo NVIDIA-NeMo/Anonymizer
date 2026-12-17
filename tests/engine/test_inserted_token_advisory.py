@@ -6,6 +6,10 @@ or a Substitute placeholder. A detected value that really reaches the output is 
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -167,3 +171,72 @@ def test_a_patch_that_is_not_the_templates_rendering_skips_nothing() -> None:
     assert rule("court_name", "[COURT_NAME]") == [(1, 11)]
     assert rule("court_name", "<COURT_NAME>") == []
     assert rule("court_name", "[COURT_NAME] x") == []
+
+
+@pytest.mark.parametrize(
+    ("value", "label", "strategy", "replaced"),
+    [
+        pytest.param(
+            "Court",
+            "court_name",
+            Hash(key="k" * 32, format_template="{digest:.0}[{label}]"),
+            "The [COURT_NAME] ruled.",
+            id="empty-digest",
+        ),
+    ],
+)
+def test_a_label_field_is_skipped_whatever_the_template_renders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str, label: str, strategy: ReplaceMethod, replaced: str
+) -> None:
+    """The template is rendered with the placed label and digest, so an empty digest field and a nested spec still
+    place the ``{label}`` field."""
+    monkeypatch.setitem(test_replace_session.LABELS, value, label)
+    kept: list[Any] = []
+    output = _protect(tmp_path, [f"The {value} ruled."], {}, strategy=strategy, kept=kept)
+
+    assert output["text_replaced"].tolist() == [replaced]
+    assert _advisories(kept[0], 0)["no_detected_value_added"] == ("passed", "")
+    assert _advisories(kept[0], 0)["undetected_value_kept"] == ("passed", "")
+    assert _agrees(kept[0], 0, "no_detected_value_added") == ""
+
+
+@pytest.mark.parametrize(
+    "template", ["[{label:>{label}}]", "{label:>{digest}}dead{digest:.3}", "{digest!r:>{digest}}{label}"]
+)
+def test_a_nested_spec_skips_nothing(template: str) -> None:
+    """A nested spec takes a width or precision from a value, so the template is never rendered for a candidate."""
+    strategy = (
+        Hash(key="k" * 32, format_template=template) if "digest" in template else Redact(format_template=template)
+    )
+    assert label_rule(strategy) is None
+
+
+@pytest.mark.parametrize(
+    ("template", "patch"),
+    [
+        pytest.param("<{digest:.0}{label:>{digest}}>", "<123456789012COURT_NAME>", id="width-from-digest"),
+        pytest.param("{label:>{digest}}dead{digest:.3}", "COURT_NAMEdead123", id="width-and-prefix"),
+        pytest.param(
+            "0012{digest:>{label}}-_{label:>{label}}-{digest:>{digest}}", "0012123456789012-_COURT_NAME-1", id="mixed"
+        ),
+    ],
+)
+def test_a_template_with_a_width_from_a_value_stays_bounded(template: str, patch: str) -> None:
+    """Rendering a width taken from a candidate digest once allocated hundreds of gigabytes. Under a 1 GiB
+    address-space cap and a timeout, the rule is absent (nothing is skipped) and the call returns at once."""
+    code = textwrap.dedent(
+        f"""
+        import resource
+        from anonymizer.config.replace_strategies import Hash
+        from anonymizer.engine.replace.inserted_labels import label_rule
+        resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+        rule = label_rule(Hash(key="k" * 32, digest_length=12, format_template={template!r}))
+        print(None if rule is None else rule("court_name", {patch!r}))
+        """
+    )
+    env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=10, env=env, check=False
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.strip() in {"None", "[]"}
