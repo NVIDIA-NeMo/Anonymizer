@@ -54,6 +54,7 @@ from anonymizer.engine.workflow_columns.detection.config import (
     ChunkedValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
+    DetectorCallConfig,
     RegexDetectionConfig,
 )
 from anonymizer.engine.workflow_columns.detection.impl import AugmentationGenerator, RegexDetectionGenerator
@@ -61,13 +62,21 @@ from anonymizer.engine.workflow_columns.detection.plugins import (
     augmentation_plugin,
     chunked_validation_plugin,
     detection_transform_plugin,
+    detector_call_plugin,
     regex_detection_plugin,
 )
 from tests.conftest import detection_context
 
 
 @pytest.mark.parametrize(
-    "plugin", [detection_transform_plugin, chunked_validation_plugin, augmentation_plugin, regex_detection_plugin]
+    "plugin",
+    [
+        detection_transform_plugin,
+        chunked_validation_plugin,
+        augmentation_plugin,
+        regex_detection_plugin,
+        detector_call_plugin,
+    ],
 )
 def test_detection_plugin_satisfies_data_designer_contract(plugin: Plugin) -> None:
     assert_valid_plugin(plugin)
@@ -456,7 +465,9 @@ def test_regex_constrained_detection_config_round_trips_with_model_columns_skipp
     columns = restored.get_column_configs()
 
     assert _get_gliner_labels_from_builder(builder) == []
-    assert next(column for column in columns if column.name == COL_RAW_DETECTED).skip is not None
+    detector = next(column for column in columns if column.name == COL_RAW_DETECTED)
+    assert isinstance(detector, DetectorCallConfig)
+    assert detector.enabled is False
     augmenter = next(column for column in columns if column.name == COL_AUGMENTED_ENTITIES)
     assert isinstance(augmenter, AugmentationConfig)
     assert augmenter.enabled is False

@@ -28,3 +28,9 @@ regex_detection_plugin = Plugin(
     impl_qualified_name="anonymizer.engine.workflow_columns.detection.impl.RegexDetectionGenerator",
     plugin_type=PluginType.COLUMN_GENERATOR,
 )
+
+detector_call_plugin = Plugin(
+    config_qualified_name="anonymizer.engine.workflow_columns.detection.config.DetectorCallConfig",
+    impl_qualified_name="anonymizer.engine.workflow_columns.detection.impl.DetectorCallGenerator",
+    plugin_type=PluginType.COLUMN_GENERATOR,
+)

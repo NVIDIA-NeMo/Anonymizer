@@ -39,6 +39,33 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.regex_detection import ResolvedRegexRule
 
 
+class DetectorCallConfig(SingleColumnConfig):
+    """The detector called on the Record text; publishes its raw reply once the reply parses.
+
+    A reply that does not parse is asked again once; a second one fails the Record at this column.
+    """
+
+    column_type: Literal["anonymizer-detector-call"] = "anonymizer-detector-call"  # ty: ignore[invalid-mutable-override]
+    model_alias: str = Field(min_length=1)
+    enabled: bool = True
+    """False publishes an empty reply without a call (no label is left for the detector)."""
+
+    @staticmethod
+    def get_column_emoji() -> str:
+        return "D"
+
+    @property
+    def required_columns(self) -> list[str]:
+        return [COL_TEXT]
+
+    @property
+    def side_effect_columns(self) -> list[str]:
+        return []
+
+    def get_model_aliases(self) -> list[str]:
+        return [self.model_alias] if self.enabled else []
+
+
 class AugmentationConfig(SingleColumnConfig):
     """Model-backed occurrence-specific augmentation column."""
 

@@ -953,6 +953,15 @@ These are additions and break nothing.
 
 ## Pending changes
 
+**A detector reply that does not parse fails its record.** The GLiNER2 detector's reply must be a JSON object with
+an `entities` list. A reply that was not (an empty or truncated body, an error document, or another schema) was read
+as no entities, and the record was released with no detector findings. The detector is now asked again once, and
+when the second reply does not parse either, the record fails at `detect` with the reason "the detector reply did not
+parse after 2 attempt(s)", which holds no record text and no reply text. This holds for every record length.
+Timeouts, authentication errors, rate limits and other provider errors keep their handling.
+- What to do: nothing. A record that fails with this reason points at the detector endpoint: check that it serves
+  the GLiNER2 reply format.
+
 **The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the
 server holding that memory, and later requests could fail until a restart. The server now releases the memory and
 answers 503 with a message that says it ran out of memory; only requests batched with it are affected. Other
