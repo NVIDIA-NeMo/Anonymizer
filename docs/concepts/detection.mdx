@@ -148,10 +148,8 @@ trace does not record what was proposed and dropped, no copy gets a span. Title 
 in upper case gives no span to a copy in another case. A name that is also an ordinary word, such as Will, May or Hope,
 can still be replaced in all-caps text: if the record keeps "Will" and the detector proposed "WILL" in "THE WILL OF THE
 PEOPLE" and the validator dropped it, that "WILL" is spanned and replaced. In Substitute the copy gets the kept value's
-replacement re-cased to upper case, and the model is not asked for the copy, also when its case-folded key differs from
-the kept spelling's ("IŞIK", with a dotless ı, for "Işık"). A placeholder is kept as is, and so is a replacement whose
-upper case is another value once case is folded (only a dotless ı does this, so "Işık" as the replacement for "Dana"
-stays "Işık" for "DANA", because "IŞIK" is another value): the copy then gets the replacement as it is. A custom
+replacement re-cased to upper case, and the model is not asked for the copy. A name with a dotless ı works the same
+way: "IŞIK" is the upper case of "Işık" and the two spellings are one value. A placeholder is kept as is. A custom
 detector has no validator, so it gets no upper-case copies. `final_entities` can therefore hold spans the model did not
 find (marked `"source": "repeat"`, with an `id` like any other span). In Substitute a union is an ordinary detected
 value, and the map step generates its replacement. A custom detector gets no repeat spans, so its straddling repeat

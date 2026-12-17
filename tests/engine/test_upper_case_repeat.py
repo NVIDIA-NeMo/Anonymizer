@@ -40,6 +40,7 @@ from anonymizer.engine.schemas import (
     EntitySchema,
 )
 from anonymizer.engine.spans import Span, Spans
+from anonymizer.graph import SessionSnapshot
 from anonymizer.interface.anonymizer import Anonymizer
 
 
@@ -345,11 +346,11 @@ def test_the_copy_is_not_requested_and_takes_the_kept_replacement(
 
 @pytest.mark.usefixtures("scripted")
 @pytest.mark.parametrize("stable", [False, True], ids=["record", "stable-session"])
-def test_a_copy_with_another_folded_key_also_takes_the_kept_replacement(
+def test_a_copy_with_a_dotless_i_also_takes_the_kept_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool
 ) -> None:
-    """ "IŞIK" folds to another key than "Işık" (dotless ı), but it is still the copy of "Işık": it is not requested
-    and gets "Işık"'s replacement re-cased, not the model's answer for "IŞIK"."""
+    """ "IŞIK" is the copy of "Işık" and the same value under the value key (the dotless ı folds to "i"): it is not
+    requested and gets "Işık"'s replacement re-cased, not the model's answer for "IŞIK"."""
     module = __import__(__name__, fromlist=["_"])
     monkeypatch.setattr(module, "_E2E_DETECTED", [("Işık", "first_name", 0), ("IŞIK", "first_name", 25)])
     source = tmp_path / "in.csv"
@@ -572,15 +573,19 @@ def test_a_covered_copy_is_recorded_with_the_outermost_label(
     ("substitute", "replaced"),
     [
         pytest.param("Carol", "Carol met EMRE. Later CAROL.", id="safe-recase"),
-        pytest.param("Işık", "Işık met EMRE. Later Işık.", id="recase-to-another-value"),
+        pytest.param(
+            "Işık",
+            "[SUBSTITUTE_FIRST_NAME_1] met EMRE. Later [SUBSTITUTE_FIRST_NAME_1].",
+            id="substitute-is-a-value-of-the-record",
+        ),
     ],
 )
-def test_a_copy_is_recased_only_when_the_recased_substitute_folds_to_the_checked_one(
+def test_a_copy_never_writes_a_value_of_the_record_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, substitute: str, replaced: str
 ) -> None:
-    """The fold checked the kept value's substitute against the record's values. "Işık" passes as the substitute for
-    "Dana" (dotless ı folds apart from "IŞIK"), but its upper case "IŞIK" is another value of the record, so the copy
-    "DANA" keeps the substitute as checked instead of writing that value back."""
+    """A substitute for "Dana" is re-cased for the copy "DANA". "Işık" as that substitute is the record's value
+    "IŞIK" under the value key (the dotless ı folds to "i"), so the fold refuses it for "Dana" and the copy takes the
+    same placeholder; the upper case of an accepted substitute is never another value."""
     module = __import__(__name__, fromlist=["_"])
     monkeypatch.setattr(
         module, "_E2E_DETECTED", [("Dana", "first_name", 0), ("IŞIK", "first_name", 9), ("DANA", "first_name", 21)]
@@ -605,3 +610,94 @@ def test_a_copy_is_recased_only_when_the_recased_substitute_folds_to_the_checked
     assert result.dataframe["text_replaced"].iloc[0] == replaced
     assert result.outcome(0).qualification == "met"
     assert {a.check: a.status for a in result.outcome(0).advisories}["no_detected_value_added"] == "passed"
+
+
+_DOTLESS_BOTH = ("Işık signed. Witness: Mr IŞIK.", [("Işık", "first_name", 0), ("IŞIK", "first_name", 25)], frozenset())
+_DOTLESS_UPPER = ("Mr IŞIK attended.", [("IŞIK", "first_name", 3)], frozenset({"IŞIK"}))
+_DOTLESS_TITLE = ("Işık attended.", [("Işık", "first_name", 0)], frozenset())
+_PLAIN_BOTH = ("Dana signed. Witness: Mr DANA.", [("Dana", "first_name", 0), ("DANA", "first_name", 25)], frozenset())
+_PLAIN_UPPER = ("Mr DANA attended.", [("DANA", "first_name", 3)], frozenset({"DANA"}))
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize("restore", [False, True], ids=["live", "restored"])
+@pytest.mark.parametrize(
+    ("calls", "texts"),
+    [
+        pytest.param(
+            [_DOTLESS_BOTH, _DOTLESS_UPPER],
+            ["Ayla signed. Witness: Mr AYLA.", "Mr Ayla attended."],
+            id="copy-then-detected",
+        ),
+        pytest.param(
+            [_DOTLESS_UPPER, _DOTLESS_BOTH],
+            ["Mr EMRE attended.", "EMRE signed. Witness: Mr EMRE."],
+            id="detected-then-copy",
+        ),
+        pytest.param(
+            [_DOTLESS_TITLE, _DOTLESS_UPPER, _DOTLESS_BOTH],
+            ["Ayla attended.", "Mr Ayla attended.", "Ayla signed. Witness: Mr AYLA."],
+            id="each-alone-then-copy",
+        ),
+        pytest.param(
+            [_PLAIN_BOTH, _PLAIN_UPPER],
+            ["Carol signed. Witness: Mr CAROL.", "Mr Carol attended."],
+            id="plain-copy-then-detected",
+        ),
+        pytest.param(
+            [_PLAIN_UPPER, _PLAIN_BOTH],
+            ["Mr ERIN attended.", "ERIN signed. Witness: Mr ERIN."],
+            id="plain-detected-then-copy",
+        ),
+    ],
+)
+def test_a_value_and_its_upper_case_copy_keep_one_session_assignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore: bool, calls: list[Any], texts: list[str]
+) -> None:
+    """Under one stable Session a value keeps one substitute across calls whether a call sees its upper-case spelling
+    as a copy the validator dropped or as a detected value, in either order, live or after a snapshot restore, with
+    or without a dotless ı. The Session holds one assignment; a held substitute keeps the letter case it was stored
+    in, as for any value."""
+    module = __import__(__name__, fromlist=["_"])
+    session = Session(stable_replacements=True)
+    replaced = []
+    for number, (text, detected, kept_upper) in enumerate(calls):
+        monkeypatch.setattr(module, "_E2E_DETECTED", detected)
+        monkeypatch.setattr(module, "_E2E_KEPT_UPPER", kept_upper)
+        source = tmp_path / f"in{number}.csv"
+        pd.DataFrame({"text": [text]}).to_csv(source, index=False)
+        result = Anonymizer(artifact_path=tmp_path / f"artifacts{number}").run(
+            config=AnonymizerConfig(replace=Substitute()),
+            data=AnonymizerInput(source=str(source), text_column="text"),
+            session=session,
+        )
+        assert result.failed_records == []
+        replaced.append(result.dataframe["text_replaced"].iloc[0])
+        assert session.size == 1
+        if restore:
+            session = Session.restore(SessionSnapshot.from_bytes(session.snapshot().to_bytes()))
+    assert replaced == texts
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize("stable", [False, True], ids=["record", "stable-session"])
+def test_two_detected_spellings_with_a_dotless_i_get_one_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool
+) -> None:
+    """With "Işık" and "IŞIK" both kept by the validator, the two spellings are one value: one replacement, re-cased,
+    not the model's separate answer for each."""
+    module = __import__(__name__, fromlist=["_"])
+    text, detected, _ = _DOTLESS_BOTH
+    monkeypatch.setattr(module, "_E2E_DETECTED", detected)
+    monkeypatch.setattr(module, "_E2E_KEPT_UPPER", frozenset({"IŞIK"}))
+    source = tmp_path / "in.csv"
+    pd.DataFrame({"text": [text]}).to_csv(source, index=False)
+    session: dict[str, Any] = {"session": Session(stable_replacements=True)} if stable else {}
+    result = Anonymizer(artifact_path=tmp_path / "artifacts").run(
+        config=AnonymizerConfig(replace=Substitute()),
+        data=AnonymizerInput(source=str(source), text_column="text"),
+        **session,
+    )
+
+    assert result.failed_records == []
+    assert result.dataframe["text_replaced"].iloc[0] == "Ayla signed. Witness: Mr AYLA."

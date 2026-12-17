@@ -54,8 +54,48 @@ def test_caseless_matching_uses_the_value_key_fold(value: str) -> None:
     assert matcher(MatchMode.CASELESS).key(value).casefold() == value_key(value)
 
 
+def test_a_value_and_its_recasings_share_one_key() -> None:
+    """``str.casefold`` keeps the dotless ı (U+0131) apart from "i" though both have the upper case "I"; the value
+    key folds it, so a value and its upper, lower or title case are one value. The scan covers every code point: a
+    second character like it (in a later Unicode version) fails here."""
+    import sys
+
+    assert value_key("Işık") == value_key("IŞIK") == value_key("işik")
+    assert value_key("kıl") == value_key("kil")  # the cost: values that differ only by "ı" and "i" are one value
+    assert value_key("İlker") != value_key("ILKER")  # the dotted İ is not folded; "İlker".upper() is "İLKER"
+    recased_apart = [
+        f"U+{point:04X}"
+        for point in range(sys.maxunicode + 1)
+        for char in [chr(point)]
+        if {value_key(char.upper()), value_key(char.lower()), value_key(char.title())} != {value_key(char)}
+    ]
+    assert recased_apart == []
+    plain_casefold_apart = [
+        f"U+{point:04X}"
+        for point in range(sys.maxunicode + 1)
+        if chr(point).upper().casefold() != chr(point).casefold()
+    ]
+    assert plain_casefold_apart == ["U+0131"]  # the one character the key folds beyond ``str.casefold``
+
+
+def test_hash_gives_a_value_and_its_upper_case_one_token() -> None:
+    hashed = Hash(key="pinned-key")
+    assert hashed.replace(text="Işık", label="first_name") == hashed.replace(text="IŞIK", label="first_name")
+    assert hashed.replace(text="IŞIK", label="first_name") == "<HASH_FIRST_NAME_d0f42e55c22c>"
+
+
+def test_caseless_matching_keeps_the_dotless_i_apart_where_value_key_does_not() -> None:
+    """The second place the two differ: the search keeps "ı" apart from "i", so "kıl" is not a literal of "kil"."""
+    from anonymizer.engine.value_matching import MatchMode, matcher
+
+    rule = matcher(MatchMode.CASELESS)
+    assert value_key("kıl") == value_key("kil")
+    assert not rule.match(["kıl"], "kil", "")[rule.key("kıl")].source
+    assert rule.match(["kıl"], "KIL kıl", "")[rule.key("kıl")].source
+
+
 def test_caseless_matching_keeps_short_codes_cased_where_value_key_does_not() -> None:
-    """The one place the two differ: ``is_short_code`` values ("ID") keep their case in the search, as in
+    """One place the two differ: ``is_short_code`` values ("ID") keep their case in the search, as in
     ``FOLDED``, so "ID" is not a literal of "an id"; ``value_key`` folds them like any value."""
     from anonymizer.engine.value_matching import MatchMode, matcher
 

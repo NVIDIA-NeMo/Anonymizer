@@ -115,8 +115,7 @@ def spread(
     kept_parts: list[_Part] = [(span.start, span.end, label) for span, label in spans if span is not None]
     rule = matcher(MatchMode.EXACT)
     # Each spelling, and its match key, names its entry: an entry's own spellings first, then the upper-case
-    # spellings no entry already holds. An upper-case spelling can have another ``value_key`` than its entry ("IŞIK"
-    # for "Işık"), so the entry is looked up here, not by key.
+    # spellings no entry already holds. The entry is looked up by spelling here, not by ``value_key``.
     owner: dict[str, LedgerEntry] = {}
     for entry in ledger.values():
         for spelling in entry.spellings:
