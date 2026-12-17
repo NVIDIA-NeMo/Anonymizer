@@ -201,7 +201,8 @@ mise run check
 ```
 
 `mise run check` runs `mise run check:format`, `mise run check:lint`, `mise run check:type`, `mise run check:lock`,
-`mise run check:license:headers`, and `mise run check:docs:pairs`. CI runs the same tasks as separate steps so failures identify the affected stage.
+`mise run check:license:headers`, and `mise run check:docs:pairs`. CI also runs `mise run house:check` to verify managed files, version pins, whitespace, and SPDX headers.
+Run `mise run house:fix` to repair baseline findings locally, then review the diff.
 
 Run the blocking type checker:
 

@@ -34,7 +34,10 @@ run = "uv run tools/codestyle/copyright_fixer.py ."
 
 ["check:license:headers"]
 description = "Check SPDX headers without modifying files."
-run = "uv run tools/codestyle/copyright_fixer.py --check ."
+run = [
+    "mise run house:check -- spdx",
+    "uv run tools/codestyle/copyright_fixer.py --check .",
+]
 
 ["check:lock"]
 description = "Verify that the root and serving-runtime lockfiles match their pyproject.toml files."
