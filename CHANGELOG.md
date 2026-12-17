@@ -958,7 +958,8 @@ an `entities` list. A reply that was not (an empty or truncated body, an error d
 as no entities, and the record was released with no detector findings. The detector is now asked again once, and
 when the second reply does not parse either, the record fails at `detect` with the reason "the detector reply did not
 parse after 2 attempt(s)", which holds no record text and no reply text. This holds for every record length.
-Timeouts, authentication errors, rate limits and other provider errors keep their handling.
+Timeouts, authentication errors, rate limits and other provider errors keep their handling. As with other detector
+errors, a burst of replies that do not parse can stop the whole run through the workflow's early shutdown.
 - What to do: nothing. A record that fails with this reason points at the detector endpoint: check that it serves
   the GLiNER2 reply format.
 
