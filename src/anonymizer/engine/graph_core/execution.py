@@ -62,6 +62,7 @@ from anonymizer.engine.graph_core.kernel import (
     run_in_frame,
     unit_terminal,
 )
+from anonymizer.engine.graph_core.outcomes import OutcomeErrorHandler, OutcomeLinks, OutcomeRun, link_outcomes
 from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, kind
 from anonymizer.engine.graph_core.session import DECISIONS, Decision, Session, SessionChanges, SessionMode
 
@@ -154,6 +155,7 @@ class PreparedProtection:
     _repairs: tuple[_RepairRecord, ...] = field(default=(), repr=False)
     # One LoweredNode per plan node, in node order.
     _nodes: tuple[LoweredNode, ...] = field(default=(), repr=False, compare=False)
+    _outcomes: OutcomeLinks | None = field(default=None, repr=False, compare=False)
 
     def summary(self) -> InspectionSummary:
         return InspectionSummary(self.names, len(self.graph.targets), self.planned_requests)
@@ -270,6 +272,7 @@ def _prepare(
         _iterations=tuple(n.iteration for n in lowered_nodes),
         _repairs=tuple(lowered.repairs),
         _nodes=lowered_nodes,
+        _outcomes=link_outcomes(ops, plan, frozenset(n.index for n in lowered_nodes if n.repair is not None)),
         partial_release=partial_release,
     )
     return replace(prepared, seal=_seal(prepared))
@@ -880,6 +883,17 @@ def protect(
     ``session`` (default: a fresh off/off Session private to the call) must have the mode ``prepare`` saw
     (``session_mismatch``) and no other execution may hold it (``session_busy``); both are checked before effects.
     """
+    return protect_with_outcome_errors(prepared, cancel=cancel, session=session)
+
+
+def protect_with_outcome_errors(
+    prepared: PreparedProtection,
+    *,
+    cancel: CancelToken | None = None,
+    session: Session | None = None,
+    on_error: OutcomeErrorHandler | None = None,
+) -> ProtectionResult:
+    """Private facade entry point for handling linked errors without placing them in the result."""
     if not isinstance(prepared, PreparedProtection) or prepared.seal != _seal(prepared):
         raise GraphRejection("not_prepared")
     _admit(prepared.graph, _operations(prepared._nodes), prepared.limits, prepared.capabilities)
@@ -888,7 +902,7 @@ def protect(
     # Without a Session, a fresh private off/off one: nothing else can hold it, and it accepts nothing.
     session = Session() if session is None else session
     with session._hold(), _measure("graph_protect", **_counts(prepared)) as m:
-        result = run_in_frame(_protect, prepared, session, token=cancel)
+        result = run_in_frame(_protect, prepared, session, on_error, token=cancel)
         m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
     return result
 
@@ -981,7 +995,7 @@ def _covers(
     return bool(subject) and all(final in _derives(p.plan, sources[input_name], memo, row) for input_name in subject)
 
 
-def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
+def _protect(p: PreparedProtection, session: Session, on_error: OutcomeErrorHandler | None = None) -> ProtectionResult:
     token = current_token()
     cancelled = (lambda: token.cancelled) if token is not None else (lambda: False)
     g = p.graph
@@ -1026,7 +1040,12 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
     for u in closed:
         apply(state, KClosed(u, "binding_failed"))
     run = secrets.token_hex(8)
-    execute(_assessing(p, run), state, cancelled, _mention_review(p))
+    host = OutcomeRun(p._outcomes, g.targets, on_error) if p._outcomes is not None else None
+    try:
+        execute(_assessing(p, run), state, cancelled, _mention_review(p), host)
+    finally:
+        if host is not None:
+            host.clear()
     with _measure("graph_reconcile", **_counts(p)) as m:
         result = _reconcile(p, state, tuple(retrievals), run)
         m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))

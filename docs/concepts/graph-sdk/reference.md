@@ -508,6 +508,22 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `session_mismatch` | At `protect`: a Session of another mode than the one prepared. |
 | `session_busy` | At `protect` or `snapshot`: another execution is using the Session. |
 
+**Internal workflow assembly**
+
+The engine reserves these diagnostics for links between built-in operations. They indicate an engine wiring error.
+The public SDK has no constructor for these links.
+
+| Code | Cause |
+|---|---|
+| `outcome_producer_missing` | The requested producer is absent. |
+| `outcome_producer_ambiguous` | Multiple operations publish the same port. |
+| `outcome_producer_already_declared` | One operation declares a second port. |
+| `outcome_producer_scope` | The producer is a verifier or runs per target. |
+| `outcome_producer_order` | The producer does not precede its consumer. |
+| `outcome_argument_collision` | Two inputs bind the same callback argument. |
+| `outcome_callback_signature` | The engine cannot bind the declared callback inputs. |
+| `outcome_topology_unsupported` | A linked operation uses branching or repair. |
+
 **At `protect`**
 
 | Code | Cause |

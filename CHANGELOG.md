@@ -903,6 +903,11 @@ These change no public name and no behaviour for supported input.
 - **The detect step publishes detection evidence.** Beside each target's `mentions`, the detect step publishes an
   internal `evidence` output: the values the detector reported without an accepted span, its latent entries and
   whether it answered with anything. Nothing public reads it yet, and failures are unchanged.
+- **Graph operations can be linked to an earlier step's results.** An internal phase-scoped operation can publish one
+  private value per target it returned, and a later internal operation can read that collection, or a reduction of
+  it, as extra arguments. The values never enter the graph result, and a linked operation's exception is kept out of
+  the result too; the runner logs its type name. Links are checked when the graph is prepared, before anything runs.
+  No built-in step uses them yet, and the public SDK has no constructor for them.
 
 ### New public names
 

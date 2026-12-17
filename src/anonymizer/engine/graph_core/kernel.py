@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from itertools import islice
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple, TypeVar
+from typing import Any, Literal, NamedTuple, Protocol, TypeVar
 
 from anonymizer.engine.graph_core.observe import activation
 from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, kind
@@ -438,8 +438,22 @@ class _KNoPath(TypeError):
 KReview = Callable[[int, list[tuple[int, dict[str, Any]]]], Mapping[int, str]]
 
 
+class KHost(Protocol):
+    """An optional execution-local host for private arguments and invocation publications."""
+
+    def inputs(self, node: int) -> Mapping[str, Any]: ...
+
+    def publication(self, node: int, units: Sequence[int], raw: Sequence[Any]) -> Sequence[Any]: ...
+
+    def error(self, node: int, unit: int, error: Exception) -> Exception | None: ...
+
+
 def _publish(
-    node: KNode, index: int, published: list[tuple[int, Any, int | None]], review: KReview | None
+    node: KNode,
+    index: int,
+    published: list[tuple[int, Any, int | None]],
+    review: KReview | None,
+    host: KHost | None,
 ) -> dict[int, KEvent]:
     """One event per unit of one publication: every value is checked and ``review`` sees the whole publication
     before any unit completes; a returned value that is not the node's outputs fails as ``invalid_output``."""
@@ -449,9 +463,11 @@ def _publish(
         try:
             accepted.append((unit, _outputs(node, raw), observed))
         except _KNoPath as exc:
-            events[unit] = KFailed(unit, index, "no_eligible_path", exc, observed)
+            error = host.error(index, unit, exc) if host is not None else exc
+            events[unit] = KFailed(unit, index, "no_eligible_path", error, observed)
         except Exception as exc:  # a registered kind's check or copy may raise anything
-            events[unit] = KFailed(unit, index, "invalid_output", exc, observed)
+            error = host.error(index, unit, exc) if host is not None else exc
+            events[unit] = KFailed(unit, index, "invalid_output", error, observed)
     rejected = review(index, [(unit, outputs) for unit, outputs, _ in accepted]) if review and accepted else {}
     for unit, outputs, observed in accepted:
         reason = rejected.get(unit)
@@ -463,17 +479,21 @@ def _publish(
     return events
 
 
-def _run_target(plan: KPlan, state: KState, index: int, unit: int, review: KReview | None) -> None:
+def _run_target(plan: KPlan, state: KState, index: int, unit: int, review: KReview | None, host: KHost | None) -> None:
     """One call for one unit; a raised ``Exception`` fails the unit as ``raised``."""
     apply(state, KDispatched(unit, index))
     node = plan.nodes[index]
     with activation() as observed:
         try:
-            raw = node.impl(**_inputs(plan, state.rows[unit], index))
+            inputs = _inputs(plan, state.rows[unit], index)
+            if host is not None:
+                inputs.update(host.inputs(index))
+            raw = node.impl(**inputs)
         except Exception as exc:
-            apply(state, KFailed(unit, index, "raised", exc, observed.requests))
+            error = host.error(index, unit, exc) if host is not None else exc
+            apply(state, KFailed(unit, index, "raised", error, observed.requests))
             return
-    apply(state, _publish(node, index, [(unit, raw, observed.requests)], review)[unit])
+    apply(state, _publish(node, index, [(unit, raw, observed.requests)], review, host)[unit])
 
 
 def _invocation_entries(raw: Any, expected: int) -> Sequence[Any]:
@@ -490,7 +510,9 @@ def _invocation_entries(raw: Any, expected: int) -> Sequence[Any]:
     raise TypeError(f"invocation operation returned {type(raw).__name__}{detail}, expected {expected} entries")
 
 
-def _run_invocation(plan: KPlan, state: KState, index: int, units: list[int], review: KReview | None) -> None:
+def _run_invocation(
+    plan: KPlan, state: KState, index: int, units: list[int], review: KReview | None, host: KHost | None
+) -> None:
     """One call over every unit; a returned ``None`` is ``missing_output``, an ``Exception`` instance ``raised``."""
     for unit in units:
         apply(state, KDispatched(unit, index))
@@ -500,19 +522,26 @@ def _run_invocation(plan: KPlan, state: KState, index: int, units: list[int], re
     raw: Any = None
     with activation() as observed:
         try:
-            raw = node.impl(**{input_name: tuple(args[input_name] for args in calls) for input_name in node.inputs})
+            inputs = {input_name: tuple(args[input_name] for args in calls) for input_name in node.inputs}
+            if host is not None:
+                inputs.update(host.inputs(index))
+            raw = node.impl(**inputs)
         except Exception as exc:
             raised = exc
     first = {units[0]: observed.requests}
     if raised is not None:
         for unit in units:
-            apply(state, KFailed(unit, index, "raised", raised, first.get(unit)))
+            error = host.error(index, unit, raised) if host is not None else raised
+            apply(state, KFailed(unit, index, "raised", error, first.get(unit)))
         return
     try:
         entries = _invocation_entries(raw, len(units))
+        if host is not None:
+            entries = host.publication(index, units, entries)
     except Exception as exc:
         for unit in units:
-            apply(state, KFailed(unit, index, "invalid_output", exc, first.get(unit)))
+            error = host.error(index, unit, exc) if host is not None else exc
+            apply(state, KFailed(unit, index, "invalid_output", error, first.get(unit)))
         return
     events: dict[int, KEvent] = {}
     published: list[tuple[int, Any, int | None]] = []
@@ -522,15 +551,22 @@ def _run_invocation(plan: KPlan, state: KState, index: int, units: list[int], re
             case None:
                 events[unit] = KFailed(unit, index, "missing_output", None, count)
             case Exception():
-                events[unit] = KFailed(unit, index, "raised", entry, count)
+                error = host.error(index, unit, entry) if host is not None else entry
+                events[unit] = KFailed(unit, index, "raised", error, count)
             case _:
                 published.append((unit, entry, count))
-    events.update(_publish(node, index, published, review))
+    events.update(_publish(node, index, published, review, host))
     for unit in units:
         apply(state, events[unit])
 
 
-def execute(plan: KPlan, state: KState, cancelled: Callable[[], bool], review: KReview | None = None) -> None:
+def execute(
+    plan: KPlan,
+    state: KState,
+    cancelled: Callable[[], bool],
+    review: KReview | None = None,
+    host: KHost | None = None,
+) -> None:
     """Run the nodes in order, each over every unit ready for it in order, on the calling thread.
 
     A unit is ready for a node once every node before it on that unit's own path has settled; a branch selector
@@ -540,9 +576,9 @@ def execute(plan: KPlan, state: KState, cancelled: Callable[[], bool], review: K
     Cancellation is checked before each per-target call and the invocation call. An ``Exception`` fails its unit
     (an invocation: every unit); ``BaseException`` (``KeyboardInterrupt``) propagates unchanged.
     """
-    for index, node in enumerate(plan.nodes):
+    for index in range(len(plan.nodes)):
         units = [unit for unit, row in enumerate(state.rows) if _ready(plan, row, index)]
-        if not step(plan, state, [(u, index) for u in units], cancelled, review):
+        if not step(plan, state, [(u, index) for u in units], cancelled, review, host):
             return
     if cancelled():
         apply(state, KCancelRequested())
@@ -554,6 +590,7 @@ def step(
     work: Sequence[tuple[int, int]],
     cancelled: Callable[[], bool],
     review: KReview | None = None,
+    host: KHost | None = None,
 ) -> bool:
     """Dispatch ``work``, pairs offered by :func:`ready` for one node, in order; False once cancelled.
 
@@ -570,7 +607,7 @@ def step(
         if cancelled():
             apply(state, KCancelRequested())
             return False
-        _run_invocation(plan, state, index, units, review)
+        _run_invocation(plan, state, index, units, review, host)
         for unit in units:
             _choose(plan, state, index, unit)
     else:
@@ -578,7 +615,7 @@ def step(
             if cancelled():
                 apply(state, KCancelRequested())
                 return False
-            _run_target(plan, state, index, unit, review)
+            _run_target(plan, state, index, unit, review, host)
             _choose(plan, state, index, unit)  # before the next check, so a completed choice survives cancellation
     return True
 
