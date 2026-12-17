@@ -110,6 +110,8 @@ def combine_detector_outputs(
     text = str(row.get(COL_TEXT, ""))
     combined: dict[tuple[object, object, str], dict[str, object]] = {}
     full_names: set[tuple[object, object, str]] = set()
+    # The best report per key from an origin the full-name rule does not cover; it survives that rule.
+    independent: dict[tuple[object, object, str], dict[str, object]] = {}
     for column in detector_raw_columns:
         for entity in _extract_raw_entities(row.get(column, "")):
             raw_label = entity.get("label")
@@ -123,11 +125,14 @@ def combine_detector_outputs(
             key = (entity.get("start"), entity.get("end"), normalize_entity_label(label))
             if native == FULL_NAME_DETECTOR_LABEL:
                 full_names.add(key)
+            elif key not in independent or _raw_score(entity) > _raw_score(independent[key]):
+                independent[key] = entity
             kept = combined.get(key)
             if kept is None or _raw_score(entity) > _raw_score(kept):
                 combined[key] = entity
-    # A full-name span another detector already split into name parts is dropped: the parts carry finer labels,
-    # and reconciliation would otherwise prefer the longer span with a coarse first_name label.
+    # A full-name report another detector already split into name parts is dropped: the parts carry finer labels,
+    # and reconciliation would otherwise prefer the longer span with a coarse first_name label. The rule covers the
+    # full-name origins only: an independent report of the same span and label keeps its place.
     name_parts = [
         (start, end)
         for (start, end, label), entity in combined.items()
@@ -136,7 +141,10 @@ def combine_detector_outputs(
     for key in full_names:
         start, end, _ = key
         if isinstance(start, int) and isinstance(end, int) and _covered(text, start, end, name_parts, key):
-            combined.pop(key, None)
+            if key in independent:
+                combined[key] = independent[key]
+            else:
+                combined.pop(key, None)
     row[COL_RAW_DETECTED] = json.dumps({"entities": list(combined.values())}, ensure_ascii=False)
     return row
 

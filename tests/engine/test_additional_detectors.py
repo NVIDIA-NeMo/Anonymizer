@@ -212,6 +212,35 @@ def test_a_full_name_split_by_another_detector_is_dropped_and_kept_otherwise() -
     ]
 
 
+_PRECISE = _entity("Jordan Lee", "first_name", 0, 0.98)
+_PARTS = [_entity("Jordan", "first_name", 0), _entity("Lee", "last_name", 7)]
+_COARSE = _entity("Jordan Lee", "private_person", 0, 0.11)
+
+
+@pytest.mark.parametrize("order", [["precise", "parts", "coarse"], ["coarse", "parts", "precise"]])
+def test_a_coarse_full_name_does_not_remove_an_independent_report_of_the_same_span(order: list[str]) -> None:
+    replies = {"precise": [_PRECISE], "parts": _PARTS, "coarse": [_COARSE]}
+    row = {COL_TEXT: "Jordan Lee called.", **{c: json.dumps({"entities": replies[c]}) for c in order}}
+
+    combined = json.loads(combine_detector_outputs(row, detector_raw_columns=order)[COL_RAW_DETECTED])["entities"]
+
+    assert sorted((e["text"], e["label"], e["score"]) for e in combined) == [
+        ("Jordan", "first_name", 0.9),
+        ("Jordan Lee", "first_name", 0.98),  # the precise report keeps its eligibility
+        ("Lee", "last_name", 0.9),
+    ]
+
+
+@pytest.mark.parametrize("order", [["parts", "coarse"], ["coarse", "parts"]])
+def test_a_coarse_full_name_with_no_independent_report_is_replaced_by_its_parts(order: list[str]) -> None:
+    replies = {"parts": _PARTS, "coarse": [_COARSE]}
+    row = {COL_TEXT: "Jordan Lee called.", **{c: json.dumps({"entities": replies[c]}) for c in order}}
+
+    combined = json.loads(combine_detector_outputs(row, detector_raw_columns=order)[COL_RAW_DETECTED])["entities"]
+
+    assert sorted((e["text"], e["label"]) for e in combined) == [("Jordan", "first_name"), ("Lee", "last_name")]
+
+
 def test_combine_tolerates_empty_and_malformed_output() -> None:
     row = {"a": "", "b": "not json", "c": {"entities": [_entity("Ann", "first_name", 3), {"label": None}]}}
 
