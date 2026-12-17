@@ -42,7 +42,7 @@ Supporting enums: Domain, EntitySource, EntityCategory, SensitivityLevel,
 from __future__ import annotations
 
 import logging
-from enum import Enum
+from enum import StrEnum, auto
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
@@ -54,7 +54,7 @@ logger = logging.getLogger("anonymizer.rewrite.sensitivity_disposition")
 # ---------------------------------------------------------------------------
 
 
-class Domain(str, Enum):
+class Domain(StrEnum):
     """Valid domain types for domain classification and meaning unit extraction.
 
     Adding a value here also requires a matching entry in ``DOMAIN_METADATA``
@@ -124,29 +124,29 @@ class EntityLabelClassificationsSchema(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class EntitySource(str, Enum):
-    tagged = "tagged"  # from GLiNER + LLM validation (explicit in text)
-    latent = "latent"  # from latent entity detection (inferred from context)
+class EntitySource(StrEnum):
+    tagged = auto()  # from GLiNER + LLM validation (explicit in text)
+    latent = auto()  # from latent entity detection (inferred from context)
 
 
-class EntityCategory(str, Enum):
-    direct_identifier = "direct_identifier"
-    quasi_identifier = "quasi_identifier"
-    latent_identifier = "latent_identifier"
+class EntityCategory(StrEnum):
+    direct_identifier = auto()
+    quasi_identifier = auto()
+    latent_identifier = auto()
 
 
-class SensitivityLevel(str, Enum):
-    low = "low"
-    medium = "medium"
-    high = "high"
+class SensitivityLevel(StrEnum):
+    low = auto()
+    medium = auto()
+    high = auto()
 
 
-class ProtectionMethod(str, Enum):
-    replace = "replace"
-    generalize = "generalize"
-    remove = "remove"
-    suppress_inference = "suppress_inference"
-    leave_as_is = "leave_as_is"
+class ProtectionMethod(StrEnum):
+    replace = auto()
+    generalize = auto()
+    remove = auto()
+    suppress_inference = auto()
+    leave_as_is = auto()
 
 
 class RawEntityDispositionSchema(BaseModel):
@@ -268,17 +268,17 @@ class SensitivityDispositionSchema(BaseModel):
         return "\n".join(lines)
 
 
-class StrictProtectionMethod(str, Enum):
-    replace = "replace"
-    generalize = "generalize"
-    remove = "remove"
-    suppress_inference = "suppress_inference"
+class StrictProtectionMethod(StrEnum):
+    replace = auto()
+    generalize = auto()
+    remove = auto()
+    suppress_inference = auto()
 
 
-class StrictSensitivityLevel(str, Enum):
-    low = "low"
-    medium = "medium"
-    high = "high"
+class StrictSensitivityLevel(StrEnum):
+    low = auto()
+    medium = auto()
+    high = auto()
 
 
 class StrictEntityDispositionSchema(EntityDispositionSchema):
@@ -349,9 +349,9 @@ class StrictRawSensitivityDispositionSchema(RawSensitivityDispositionSchema):
 # ---------------------------------------------------------------------------
 
 
-class MeaningUnitImportance(str, Enum):
-    critical = "critical"
-    important = "important"
+class MeaningUnitImportance(StrEnum):
+    critical = auto()
+    important = auto()
 
 
 class MeaningUnitSchema(BaseModel):
@@ -387,13 +387,16 @@ class QualityQAPairsSchema(BaseModel):
     items: list[QualityQAItemSchema]
 
 
-class PrivacyAnswer(str, Enum):
-    yes = "yes"
-    no = "no"
+class PrivacyAnswer(StrEnum):
+    yes = auto()
+    no = auto()
 
 
-_NULL_PRIVACY_ANSWER_REASON = "Model returned null answer; defaulted to highest-confidence leak."
+# The reason the schema gives a null answer it defaults; the privacy parser reads it to count the item as omitted.
+NULL_PRIVACY_ANSWER_REASON = "Model returned null answer; defaulted to highest-confidence leak."
 _NULL_PRIVACY_REASON = "Model returned no reason."
+_EMPTY_PRIVACY_REASON = "Model returned an empty reason."
+_PRIVACY_REASON_LIMIT = 200
 
 
 class PrivacyQuestionSchema(BaseModel):
@@ -481,7 +484,7 @@ class PrivacyAnswerItemSchema(BaseModel):
     id: int
     answer: PrivacyAnswer
     confidence: float = Field(ge=0.0, le=1.0)
-    reason: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=_PRIVACY_REASON_LIMIT)
     evidence: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
@@ -495,7 +498,7 @@ class PrivacyAnswerItemSchema(BaseModel):
         if "answer" in normalized and normalized["answer"] is None:
             normalized["answer"] = PrivacyAnswer.yes
             normalized["confidence"] = 1.0
-            normalized["reason"] = _NULL_PRIVACY_ANSWER_REASON
+            normalized["reason"] = NULL_PRIVACY_ANSWER_REASON
         elif "reason" in normalized and normalized["reason"] is None:
             normalized["reason"] = _NULL_PRIVACY_REASON
         return normalized
@@ -505,6 +508,15 @@ class PrivacyAnswerItemSchema(BaseModel):
     def normalize_null_confidence(cls, value: object) -> object:
         """Default an explicit JSON null to highest-confidence leakage."""
         return 1.0 if value is None else value
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def fit_reason(cls, value: object) -> object:
+        """Default a blank reason and cut a long one to the limit: the reason only informs repair, so neither
+        rejects the answer. The declared limits stay in the schema the model is shown."""
+        if not isinstance(value, str):
+            return value
+        return value[:_PRIVACY_REASON_LIMIT] if value.strip() else _EMPTY_PRIVACY_REASON
 
     @field_validator("evidence", mode="before")
     @classmethod

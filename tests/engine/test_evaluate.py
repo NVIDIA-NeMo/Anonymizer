@@ -3,15 +3,27 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 from data_designer.config.column_configs import CustomColumnConfig
 from data_designer.config.models import ModelConfig
+from data_designer.engine.models.errors import ModelGenerationValidationFailureError
 
 from anonymizer.config.models import RewriteModelSelection
 from anonymizer.config.rewrite import SENSITIVITY_WEIGHTS, EvaluationCriteria
-from anonymizer.engine.constants import COL_UTILITY_SCORE
+from anonymizer.engine.constants import (
+    COL_PRIVACY_ITEMS_OMITTED,
+    COL_PRIVACY_QA,
+    COL_PRIVACY_QA_REANSWER,
+    COL_REWRITTEN_TEXT,
+    COL_UTILITY_SCORE,
+)
+from anonymizer.engine.ndd.model_response import RunStop, run_stop
+from anonymizer.engine.rewrite import evaluate
 from anonymizer.engine.rewrite.evaluate import (
     EvaluateWorkflow,
     _normalize_answer_items,
@@ -243,3 +255,155 @@ def test_normalize_answer_items_drops_extra_and_duplicate_ids() -> None:
         default_item_factory=lambda item_id: {"id": item_id, "answer": "unknown"},
     )
     assert normalized == [{"id": 1, "answer": "first"}, {"id": 2, "answer": "unknown"}]
+
+
+# ---------------------------------------------------------------------------
+# Privacy omission marker
+# ---------------------------------------------------------------------------
+
+_TWO_ITEMS = {
+    "items": [
+        {
+            "id": i,
+            "question": "Q?",
+            "sensitivity": "high",
+            "entity_label": "x",
+            "entity_value": "v",
+            "category": "direct_identifier",
+        }
+        for i in (1, 2)
+    ]
+}
+
+
+def _answer(item_id: int, answer: str | None = "no") -> dict[str, Any]:
+    return {"id": item_id, "answer": answer, "confidence": 0.9, "reason": "Absent.", "evidence": []}
+
+
+class _Model:
+    """Parses ``reply`` with the column's parser, as the facade does; ``None`` never parses."""
+
+    def __init__(self, reply: str | None) -> None:
+        self._reply = reply
+
+    async def agenerate(self, *, parser: Any, **_: Any) -> Any:
+        if self._reply is None:
+            raise ModelGenerationValidationFailureError("unparsed")
+        return parser(self._reply), []
+
+
+def _marker(monkeypatch: pytest.MonkeyPatch, reply: str | None, text: str | None = "A rewrite.") -> Any:
+    monkeypatch.setattr(evaluate, "_render_privacy_reanswer_prompt", lambda row, ids=None: "prompt")
+    column = evaluate._make_privacy_reanswer_column("evaluator")
+    row = {COL_PRIVACY_QA: _TWO_ITEMS, COL_REWRITTEN_TEXT: text}
+    return asyncio.run(column(row, None, {"evaluator": _Model(reply)}))
+
+
+@pytest.mark.parametrize(
+    ("answers", "marker"),
+    [
+        ([_answer(1), _answer(2)], False),
+        ([_answer(1)], True),  # item 2 omitted
+        ([_answer(1), _answer(2, None)], True),  # an explicit null answer counts as omitted
+        ([_answer(1), _answer(2), _answer(3, None)], False),  # a null for an id not asked is dropped
+        ([_answer(1), _answer(2), _answer(2, None)], False),  # a null in a duplicate is dropped with it
+    ],
+    ids=["complete", "omitted", "null-answer", "null-for-an-id-not-asked", "null-in-a-duplicate"],
+)
+def test_privacy_column_marks_a_response_that_leaves_a_question_unanswered(
+    monkeypatch: pytest.MonkeyPatch, answers: list[dict[str, Any]], marker: bool
+) -> None:
+    row = _marker(monkeypatch, json.dumps({"answers": answers}))
+    assert row[COL_PRIVACY_ITEMS_OMITTED] is marker
+    assert [a["answer"] for a in row[COL_PRIVACY_QA_REANSWER]["answers"]] == ["no", "yes" if marker else "no"]
+
+
+@pytest.mark.parametrize(("reply", "text"), [(None, "A rewrite."), ("unused", None)], ids=["unavailable", "no-text"])
+def test_privacy_column_marks_nothing_when_no_response_was_used(
+    monkeypatch: pytest.MonkeyPatch, reply: str | None, text: str | None
+) -> None:
+    row = _marker(monkeypatch, reply, text)
+    assert row[COL_PRIVACY_QA_REANSWER] is None
+    assert row[COL_PRIVACY_ITEMS_OMITTED] is None
+
+
+def _privacy_column(selection: RewriteModelSelection) -> Any:
+    """The privacy column's generator, as ``EvaluateWorkflow`` declares it."""
+    columns = EvaluateWorkflow(adapter=Mock()).columns(selected_models=selection, evaluation=EvaluationCriteria())
+    (column,) = [c for c in columns if isinstance(c, CustomColumnConfig) and c.name == COL_PRIVACY_QA_REANSWER]
+    return column.generator_function
+
+
+class _Responses(_Model):
+    """Responds to each request with the next of ``responses``, parsed by the column's parser; records the ids each
+    request asked."""
+
+    def __init__(self, *responses: list[dict[str, Any]]) -> None:
+        super().__init__(None)
+        self._responses = list(responses)
+        self.asked: list[list[int]] = []
+
+    async def agenerate(self, *, parser: Any, **_: Any) -> Any:
+        asked, _defaulted = parser(json.dumps({"answers": []}))  # the parser fills every id the request asked
+        self.asked.append([item.id for item in asked.answers])
+        return parser(json.dumps({"answers": self._responses.pop(0)})), []
+
+
+def _ask_privacy(model: _Responses, selection: RewriteModelSelection) -> dict[str, Any]:
+    row = {COL_PRIVACY_QA: _TWO_ITEMS, COL_REWRITTEN_TEXT: "A rewrite."}
+    return asyncio.run(_privacy_column(selection)(row, None, {selection.evaluator: model}))
+
+
+@pytest.mark.parametrize("unanswered", [[_answer(1)], [_answer(1), _answer(2, None)]], ids=["omitted", "null-answer"])
+def test_privacy_column_asks_an_unanswered_question_again(
+    unanswered: list[dict[str, Any]], stub_rewrite_model_selection: RewriteModelSelection
+) -> None:
+    model = _Responses(unanswered, [{**_answer(2), "reason": "Asked again."}])
+    row = _ask_privacy(model, stub_rewrite_model_selection)
+    assert row[COL_PRIVACY_ITEMS_OMITTED] is False
+    assert [(a["id"], a["answer"]) for a in row[COL_PRIVACY_QA_REANSWER]["answers"]] == [(1, "no"), (2, "no")]
+    assert row[COL_PRIVACY_QA_REANSWER]["answers"][1]["reason"] == "Asked again."
+    assert model.asked == [[1, 2], [2]]  # the second request asks only the unanswered id
+
+
+def test_privacy_column_asks_again_once(stub_rewrite_model_selection: RewriteModelSelection) -> None:
+    model = _Responses([_answer(1)], [], [_answer(2)])
+    row = _ask_privacy(model, stub_rewrite_model_selection)
+    assert row[COL_PRIVACY_ITEMS_OMITTED] is True
+    assert [a["answer"] for a in row[COL_PRIVACY_QA_REANSWER]["answers"]] == ["no", "yes"]
+    assert model.asked == [[1, 2], [2]]
+
+
+class _OmitThenUnreadable:
+    """For rows evaluated one after another: each first privacy response omits id 2, and the response to asking
+    again never parses."""
+
+    def __init__(self) -> None:
+        self.requests = 0
+
+    async def agenerate(self, *, parser: Any, **_: Any) -> Any:
+        self.requests += 1
+        if self.requests % 2 == 0:
+            raise ModelGenerationValidationFailureError("unparsed")
+        return parser(json.dumps({"answers": [_answer(1)]})), []
+
+
+def test_an_unreadable_second_privacy_request_does_not_stop_the_step(
+    stub_rewrite_model_selection: RewriteModelSelection,
+) -> None:
+    """Each row counts once toward the step's stop: its first response is usable, so no row is refused."""
+    column = _privacy_column(stub_rewrite_model_selection)
+    alias = stub_rewrite_model_selection.evaluator
+    stop = RunStop(window=4, rate=0.5, row_key="key")
+    model = _OmitThenUnreadable()
+
+    async def evaluate_rows() -> list[dict[str, Any]]:
+        rows = [{"key": f"r{i}", COL_PRIVACY_QA: _TWO_ITEMS, COL_REWRITTEN_TEXT: f"Rewrite {i}."} for i in range(4)]
+        with run_stop(stop):
+            return [await column(row, None, {alias: model}) for row in rows]
+
+    rows = asyncio.run(evaluate_rows())
+    assert stop.stopped == []
+    assert stop.refusals.as_dict() == {}
+    assert [row[COL_PRIVACY_ITEMS_OMITTED] for row in rows] == [True] * 4  # kept, with item 2 scored as leaked
+    assert model.requests == 8

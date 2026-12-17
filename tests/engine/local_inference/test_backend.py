@@ -25,7 +25,7 @@ from anonymizer.engine.local_inference.gliner2.backend import (
     flatten_result,
     overlap_policy,
 )
-from anonymizer.engine.local_inference.gliner2.contract import DetectedEntity, Device, Label, OverlapPolicy, Span
+from anonymizer.engine.local_inference.gliner2.contract import Device, GlinerEntity, Label, OverlapPolicy, WireSpan
 from anonymizer.engine.schemas import SourceTextRef, SourceView
 
 
@@ -34,7 +34,7 @@ def _split_words(text: str, lower: bool = True) -> Iterator[tuple[str, int, int]
         yield match.group().lower() if lower else match.group(), match.start(), match.end()
 
 
-def _wire(entity: DetectedEntity) -> dict[str, Any]:
+def _wire(entity: GlinerEntity) -> dict[str, Any]:
     return {
         "text": entity.text,
         "label": entity.label,
@@ -80,15 +80,15 @@ def test_overlap_policy_retains_alternatives_when_not_flat() -> None:
     assert overlap_policy(False) == "allow"
 
 
-def _entity(text: str, start: int, end: int, score: float = 0.8, label: str = "pii") -> DetectedEntity:
-    return DetectedEntity(span=Span(start, end), label=Label(label), text=text, score=score)
+def _entity(text: str, start: int, end: int, score: float = 0.8, label: str = "pii") -> GlinerEntity:
+    return GlinerEntity(span=WireSpan(start, end), label=Label(label), text=text, score=score)
 
 
-def test_longest_overlap_contract_handles_disjoint_nested_crossing_and_same_span() -> None:
+def test_longest_overlap_contract_handles_disjoint_nested_straddling_and_same_span() -> None:
     entities = [
         _entity("outer", 0, 10, 0.7),
         _entity("nested", 2, 5, 0.99),
-        _entity("crossing", 8, 14, 0.6),
+        _entity("straddling", 8, 14, 0.6),
         _entity("disjoint", 20, 25, 0.5),
         _entity("same-span-lower", 20, 25, 0.4),
     ]
@@ -99,12 +99,12 @@ def test_longest_overlap_contract_handles_disjoint_nested_crossing_and_same_span
     ]
 
 
-def test_allow_overlap_contract_keeps_nested_crossing_and_same_span_alternatives() -> None:
+def test_allow_overlap_contract_keeps_nested_straddling_and_same_span_alternatives() -> None:
     outer = _entity("Alice Johnson", 0, 13, 0.9)
     inner = _entity("Alice", 0, 5, 0.6, label="first_name")
-    crossing = _entity("Johnson calls", 6, 19, 0.7)
+    straddling = _entity("Johnson calls", 6, 19, 0.7)
     duplicate = replace(inner, score=0.5)
-    assert _resolve_document_overlaps([outer, inner, crossing, duplicate], "allow") == [inner, outer, crossing]
+    assert _resolve_document_overlaps([outer, inner, straddling, duplicate], "allow") == [inner, outer, straddling]
 
 
 @pytest.mark.parametrize(
@@ -196,10 +196,10 @@ def test_disallow_equal_score_tie_uses_confidence_start_end_ranking() -> None:
     assert _resolve_document_overlaps([inner, outer], "disallow") == [outer]
 
 
-def _brute_force_best(candidates: list[DetectedEntity]) -> set[DetectedEntity]:
+def _brute_force_best(candidates: list[GlinerEntity]) -> set[GlinerEntity]:
     """Maximum total score, then most picks, then smallest sorted rank: the documented preference order."""
     best: tuple[float, int, tuple[tuple[float, int, int], ...]] | None = None
-    best_picks: set[DetectedEntity] = set()
+    best_picks: set[GlinerEntity] = set()
     for mask in range(1 << len(candidates)):
         picks = [candidate for index, candidate in enumerate(candidates) if mask >> index & 1]
         spans = sorted(pick.span for pick in picks)
@@ -219,7 +219,7 @@ def test_maximum_score_selection_matches_brute_force_including_ties(seed: int) -
     }
     # Scores are multiples of 1/8 so float sums are exact and ties are common.
     candidates = [
-        DetectedEntity(Span(start, end), Label("pii"), "x" * (end - start), rng.choice([0.25, 0.5, 0.5, 0.75, 1.0]))
+        GlinerEntity(WireSpan(start, end), Label("pii"), "x" * (end - start), rng.choice([0.25, 0.5, 0.5, 0.75, 1.0]))
         for start, end in sorted(boundaries)
     ]
     assert set(_maximum_score_non_overlapping(candidates)) == _brute_force_best(candidates)
@@ -575,3 +575,9 @@ def test_flash_that_cannot_load_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_loading(monkeypatch, flash_error=ImportError("no disentangled_flash"))
     with pytest.raises(RuntimeError, match=backend.ATTENTION_ENV):
         backend.load_model("cuda", attention="disentangled_flash")
+
+
+def test_flatten_result_does_not_print_a_malformed_entity() -> None:
+    with pytest.raises(ValueError) as raised:
+        flatten_result({"entities": {"id": ["MRN-QA-000001"]}})
+    assert "MRN-QA-000001" not in str(raised.value)

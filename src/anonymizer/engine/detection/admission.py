@@ -8,8 +8,8 @@ from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from typing import TypeVar
 
-from anonymizer.engine.constants import SOURCE_KIND_AUGMENTER
-from anonymizer.engine.detection.postprocess import is_reserved_entity_label
+from anonymizer.config.entity_labels import in_label_scope, is_reserved_entity_label, label_keys, normalize_entity_label
+from anonymizer.engine.constants import REGEX_SOURCE_KINDS, SOURCE_KIND_AUGMENTER
 from anonymizer.engine.schemas import (
     AdmissionReason,
     AdmissionResult,
@@ -28,6 +28,7 @@ from anonymizer.engine.schemas import (
     ValidationRequestDecisionSets,
     ValidationRequestInventory,
 )
+from anonymizer.engine.spans import Span
 
 _T = TypeVar("_T")
 logger = logging.getLogger("anonymizer.detection.admission")
@@ -94,29 +95,28 @@ def apply_validation_admission(
                 decision=decision,
             )
 
-    results: list[AdmissionResult] = []
-    for observation in detection_result.observations:
+    def admitted(observation: Observation) -> AdmissionResult:
         if observation.admission_route is AdmissionRoute.direct_acceptance:
-            reason = (
-                AdmissionReason.augmenter_output
-                if observation.source_kind == SOURCE_KIND_AUGMENTER
-                else AdmissionReason.direct_acceptance
+            return AdmissionResult(
+                observation_ref=observation.ref,
+                route=observation.admission_route,
+                status=AdmissionStatus.accepted,
+                effective_label=observation.label,
+                reason=(
+                    AdmissionReason.augmenter_output
+                    if observation.source_kind == SOURCE_KIND_AUGMENTER
+                    else AdmissionReason.direct_acceptance
+                ),
             )
-            results.append(
-                AdmissionResult(
-                    observation_ref=observation.ref,
-                    route=observation.admission_route,
-                    status=AdmissionStatus.accepted,
-                    effective_label=observation.label,
-                    reason=reason,
-                )
-            )
-            continue
         admission = admissions_by_observation.get(observation.ref)
         if admission is None:
             raise ValueError("an LLM-validated observation was not assigned to a validation request")
-        results.append(admission)
-    eligible = tuple(_apply_label_eligibility(result, effective_label_policy) for result in results)
+        return admission
+
+    eligible = tuple(
+        _apply_label_eligibility(admitted(observation), effective_label_policy)
+        for observation in detection_result.observations
+    )
     return _apply_regex_label_eligibility(
         results=eligible,
         observations_by_ref=observations_by_ref,
@@ -124,6 +124,11 @@ def apply_validation_admission(
         evidence_candidates=regex_evidence_candidates,
         source_text_ref=detection_result.source_view.source_text_ref,
     )
+
+
+def _effective_label_key(result: AdmissionResult) -> str:
+    """The normalized effective label of ``result``; empty when it has none."""
+    return normalize_entity_label(result.effective_label or "")
 
 
 def _apply_regex_label_eligibility(
@@ -135,50 +140,51 @@ def _apply_regex_label_eligibility(
     source_text_ref: SourceTextRef,
 ) -> tuple[AdmissionResult, ...]:
     """Restrict regex-only labels before any overlap can erase alternatives."""
-    constrained = {_normalize_label(label) for label in constrained_labels}
+    constrained = {normalize_entity_label(label) for label in constrained_labels}
     if not constrained:
         return results
-    evidence = {
-        (
-            observations_by_ref[result.observation_ref].start_position,
-            observations_by_ref[result.observation_ref].end_position,
-            _normalize_label(result.effective_label or ""),
-        )
+    evidence: set[tuple[Span, str]] = {
+        (observations_by_ref[result.observation_ref].span, _effective_label_key(result))
         for result in results
         if result.status is AdmissionStatus.accepted
-        and observations_by_ref[result.observation_ref].source_kind in {"regex_user", "regex_builtin"}
-        and _normalize_label(observations_by_ref[result.observation_ref].label)
-        == _normalize_label(result.effective_label or "")
+        and observations_by_ref[result.observation_ref].source_kind in REGEX_SOURCE_KINDS
+        and normalize_entity_label(observations_by_ref[result.observation_ref].label) == _effective_label_key(result)
     }
     evidence.update(
-        (candidate.start_position, candidate.end_position, _normalize_label(candidate.label))
+        (candidate.span, normalize_entity_label(candidate.label))
         for candidate in evidence_candidates
         if candidate.source_text_ref == source_text_ref
-        and any(origin.source_kind in {"regex_user", "regex_builtin"} for origin in candidate.accepted_origins)
+        and any(origin.source_kind in REGEX_SOURCE_KINDS for origin in candidate.accepted_origins)
     )
-    constrained_results: list[AdmissionResult] = []
-    for result in results:
+
+    def unsupported(result: AdmissionResult) -> bool:
+        """A retained result of a regex-only label with no regex evidence at its span (and not a regex's own
+        fallback)."""
         observation = observations_by_ref[result.observation_ref]
-        label = _normalize_label(result.effective_label or "")
+        label = _effective_label_key(result)
         original_regex_fallback = (
             result.status is AdmissionStatus.fallback_protected
-            and observation.source_kind in {"regex_user", "regex_builtin"}
-            and label == _normalize_label(observation.label)
+            and observation.source_kind in REGEX_SOURCE_KINDS
+            and label == normalize_entity_label(observation.label)
         )
-        if (
+        return (
             result.status is not AdmissionStatus.rejected
             and label in constrained
-            and (observation.start_position, observation.end_position, label) not in evidence
+            and (observation.span, label) not in evidence
             and not original_regex_fallback
-        ):
-            result = AdmissionResult(
-                observation_ref=result.observation_ref,
-                route=result.route,
-                status=AdmissionStatus.rejected,
-                reason=AdmissionReason.missing_regex_evidence,
-            )
-        constrained_results.append(result)
-    return tuple(constrained_results)
+        )
+
+    return tuple(
+        AdmissionResult(
+            observation_ref=result.observation_ref,
+            route=result.route,
+            status=AdmissionStatus.rejected,
+            reason=AdmissionReason.missing_regex_evidence,
+        )
+        if unsupported(result)
+        else result
+        for result in results
+    )
 
 
 def _apply_label_eligibility(
@@ -187,14 +193,12 @@ def _apply_label_eligibility(
 ) -> AdmissionResult:
     if result.status is AdmissionStatus.rejected:
         return result
-    normalized_label = _normalize_label(result.effective_label or "")
-    allowed = None if policy.allowed_labels is None else {_normalize_label(label) for label in policy.allowed_labels}
-    excluded = {_normalize_label(label) for label in policy.excluded_labels}
+    normalized_label = _effective_label_key(result)
+    allowed = None if policy.allowed_labels is None else label_keys(policy.allowed_labels)
     if (
         not normalized_label
         or is_reserved_entity_label(normalized_label)
-        or normalized_label in excluded
-        or (allowed is not None and normalized_label not in allowed)
+        or not in_label_scope(normalized_label, excluded=label_keys(policy.excluded_labels), allowed=allowed)
     ):
         return AdmissionResult(
             observation_ref=result.observation_ref,
@@ -203,10 +207,6 @@ def _apply_label_eligibility(
             reason=AdmissionReason.ineligible_label,
         )
     return result.model_copy(update={"effective_label": normalized_label})
-
-
-def _normalize_label(label: str) -> str:
-    return label.strip().casefold()
 
 
 def find_duplicate_assigned_aliases(
@@ -269,12 +269,7 @@ def _admit_llm_observation(
 
 
 def _validate_inventory_entry(observation: Observation, entry: ValidationInventoryEntry) -> None:
-    if (
-        observation.value != entry.value
-        or observation.label != entry.label
-        or observation.start_position != entry.start_position
-        or observation.end_position != entry.end_position
-    ):
+    if observation.value != entry.value or observation.label != entry.label or observation.span != entry.span:
         raise ValueError("validation inventory entry does not match its authoritative observation")
 
 

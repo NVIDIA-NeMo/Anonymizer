@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from data_designer.config import custom_column_generator
-from data_designer.config.column_configs import CustomColumnConfig, LLMStructuredColumnConfig
+from data_designer.config.column_configs import CustomColumnConfig
 from data_designer.config.column_types import ColumnConfigT
 
 from anonymizer.config.models import RewriteModelSelection
@@ -15,12 +15,14 @@ from anonymizer.engine.constants import (
     COL_DOMAIN,
     COL_DOMAIN_SUPPLEMENT,
     COL_DOMAIN_SUPPLEMENT_PRIVACY,
+    COL_DOMAIN_UNAVAILABLE,
     COL_TEXT,
     _jinja,
 )
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
-from anonymizer.engine.prompt_utils import substitute_placeholders
+from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholders
 from anonymizer.engine.schemas import Domain, DomainClassificationSchema
+from anonymizer.engine.workflow_columns.response.config import ResponseColumnConfig
 
 # ---------------------------------------------------------------------------
 # Single source of truth for rewrite-domain metadata.
@@ -203,7 +205,7 @@ def _get_domain_classification_prompt(data_summary: str | None = None) -> str:
     if data_summary and data_summary.strip():
         # TODO: align entity detection prompts (validation, augment, latent) to use "Dataset description:" label
         data_context_section = (
-            f"\n<data_context>\nDataset description: {data_summary.strip()}\n\n"
+            f"\n<data_context>\nDataset description: {jinja_literal(data_summary.strip())}\n\n"
             "Use this context to help disambiguate when the text could fit multiple domains.\n"
             "</data_context>\n"
         )
@@ -233,6 +235,9 @@ Choose the domain that best reflects how the text is meant to be used or interpr
             "<<DATA_CONTEXT>>": data_context_section,
         },
     )
+
+
+UNAVAILABLE_DOMAIN = DomainClassificationSchema(domain=Domain.OTHER, domain_confidence=0.0).model_dump(mode="json")
 
 
 # ---------------------------------------------------------------------------
@@ -270,11 +275,14 @@ class DomainClassificationWorkflow:
     ) -> list[ColumnConfigT]:
         domain_alias = resolve_model_alias("domain_classifier", selected_models)
         return [
-            LLMStructuredColumnConfig(
+            # The domain only selects prompt guidance, so a response that never parses falls back to OTHER.
+            ResponseColumnConfig(
                 name=COL_DOMAIN,
                 prompt=_get_domain_classification_prompt(data_summary),
                 model_alias=domain_alias,
                 output_format=DomainClassificationSchema,
+                unavailable=UNAVAILABLE_DOMAIN,
+                unavailable_marker=COL_DOMAIN_UNAVAILABLE,
             ),
             CustomColumnConfig(
                 name=COL_DOMAIN_SUPPLEMENT,

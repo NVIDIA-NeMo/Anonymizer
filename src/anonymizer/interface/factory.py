@@ -13,8 +13,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from data_designer.config.models import ChatCompletionInferenceParams, ModelConfig, ModelProvider
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 
+from anonymizer.config.base import HiddenInputModel
 from anonymizer.engine.local_inference.gliner2 import MODEL_ID
 from anonymizer.engine.local_inference.gliner2.contract import (
     DEFAULT_CHUNK_LENGTH,
@@ -41,7 +42,7 @@ NATIVE_DETECTION_DEFAULTS: Mapping[str, int] = MappingProxyType(
 )
 
 
-class NativeGliner(BaseModel):
+class NativeGliner(HiddenInputModel):
     """Request the library-managed native GLiNER2 runtime."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -51,12 +52,12 @@ class NativeGliner(BaseModel):
     attention: AttentionRequest = "auto"
 
 
-class GlinerEndpoint(BaseModel):
+class GlinerEndpoint(HiddenInputModel):
     """Connect to an already-managed GLiNER-compatible HTTP endpoint."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    url: str = Field(min_length=1)
+    url: str = Field(min_length=1, repr=False)  # may hold credentials
     model: str = Field(min_length=1)
     api_key_env: str | None = Field(min_length=1)
 
@@ -140,7 +141,7 @@ def _create_endpoint_anonymizer(
 
 
 @dataclass(frozen=True, slots=True)
-class NativeRuntimeSession:
+class NativeRuntime:
     """A native endpoint and client factory valid for its enclosing context."""
 
     endpoint: GlinerEndpoint
@@ -153,7 +154,7 @@ class NativeRuntimeSession:
         artifact_path: str | Path | None = None,
         data_designer_run_config: RunConfig | None = None,
     ) -> Anonymizer:
-        """Construct a client connected to this session's endpoint."""
+        """Construct a client connected to this runtime's endpoint."""
         parsed, providers = _parse_gliner_model_inputs(model_configs=model_configs, model_providers=model_providers)
         return _create_endpoint_anonymizer(
             endpoint=self.endpoint,
@@ -168,7 +169,7 @@ class NativeRuntimeSession:
 @contextmanager
 def native_runtime(
     *, device: DeviceRequest = "auto", dtype: DtypeRequest = "auto", attention: AttentionRequest = "auto"
-) -> Generator[NativeRuntimeSession]:
+) -> Generator[NativeRuntime]:
     """Run native GLiNER for the duration of a client session.
 
     An existing singleton is borrowed and remains running after exit. Nested
@@ -178,7 +179,7 @@ def native_runtime(
 
     request = NativeGliner(device=device, dtype=dtype, attention=attention)
     with runtime_context(request.device, request.dtype, request.attention) as runtime:
-        yield NativeRuntimeSession(endpoint=_native_endpoint(runtime))
+        yield NativeRuntime(endpoint=_native_endpoint(runtime))
 
 
 def _parse_gliner_model_inputs(
@@ -240,4 +241,4 @@ def _build_gliner_model_configuration(
     )
 
 
-__all__ = ["GlinerEndpoint", "NativeGliner", "NativeRuntimeSession", "create_anonymizer", "native_runtime"]
+__all__ = ["GlinerEndpoint", "NativeGliner", "NativeRuntime", "create_anonymizer", "native_runtime"]

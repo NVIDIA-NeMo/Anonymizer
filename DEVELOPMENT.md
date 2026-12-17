@@ -51,6 +51,11 @@ test jobs install; it matches `all`.
 The hooks install into `.git/hooks`. A `core.hooksPath` left over from another hook manager points Git elsewhere and
 silently disables them; run `git config --unset core.hooksPath` before `mise run hooks:install`.
 
+Optional engine dependencies (for example `gliner2` in the `notebooks` extra) are installed only by their profile. The
+default `dev` environment does not have them, so `mise run test` checks that the package and its default paths work
+without them. Run the tests that need one after `mise run deps:sync <profile>`. To add such a dependency, follow
+[Optional engine dependencies](STYLEGUIDE.md#optional-engine-dependencies).
+
 If you work from a fork, add the upstream remote:
 
 ```bash

@@ -96,6 +96,42 @@ def test_committed_change_to_both_sides_passes(repo: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("deleted_suffix", [".md", ".mdx"])
+@pytest.mark.parametrize("committed", [False, True])
+def test_mixed_edit_delete_pair_fails(repo: Path, deleted_suffix: str, committed: bool) -> None:
+    deleted = f"docs/concepts/replace{deleted_suffix}"
+    remaining = next(name for name in PAIR if name != deleted)
+    (repo / deleted).unlink()
+    (repo / remaining).write_text("edited\n", encoding="utf-8")
+    if committed:
+        _git(repo, "commit", "--quiet", "-am", "docs: delete one format and edit the other")
+
+    result = _run_check(repo)
+
+    assert result.returncode == 1
+    assert f"{remaining} exists but {deleted} is missing" in result.stderr
+
+
+def test_deleting_both_formats_passes(repo: Path) -> None:
+    for name in PAIR:
+        (repo / name).unlink()
+
+    result = _run_check(repo)
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("has_notebook", [False, True])
+def test_new_mdx_requires_markdown_unless_notebook_exists(repo: Path, has_notebook: bool) -> None:
+    (repo / "docs/concepts/tutorial.mdx").write_text("generated\n", encoding="utf-8")
+    if has_notebook:
+        (repo / "docs/concepts/tutorial.ipynb").write_text("{}\n", encoding="utf-8")
+
+    result = _run_check(repo)
+
+    assert result.returncode == (0 if has_notebook else 1), result.stderr
+
+
 def test_missing_merge_base_reports_how_to_fix(repo: Path) -> None:
     _git(repo, "switch", "--quiet", "--orphan", "unrelated")
     _git(repo, "commit", "--quiet", "--allow-empty", "-m", "chore: unrelated history")

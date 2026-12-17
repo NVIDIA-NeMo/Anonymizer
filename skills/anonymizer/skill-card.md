@@ -1,5 +1,5 @@
 ## Description: <br>
-Use when the user wants to anonymize a text dataset, redact PII, de-identify free-text data, or rewrite text to remove sensitive or inferable identifying information. Produces a runnable Python script that calls the NeMo Anonymizer pipeline (detection → replace or rewrite). <br>
+Produces a runnable Python script that uses the NeMo Anonymizer detection and replacement or rewriting pipeline to anonymize text datasets and remove sensitive or inferable identifying information. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
@@ -9,7 +9,7 @@ NVIDIA <br>
 ### License/Terms of Use: <br>
 Apache 2.0 <br>
 ## Use Case: <br>
-Developers, data engineers, and data scientists use this skill to have an agent build, preview, evaluate, and run a NeMo Anonymizer script that detects PII in text datasets and replaces it (Substitute, Redact, Annotate, Hash) or rewrites records to remove inferable identifiers. <br>
+Developers and data engineers use this skill to create reusable Python scripts for text-dataset anonymization, PII redaction, and free-text de-identification. The workflow requires user-selected privacy settings, preview and failure inspection before an approved full run, and offers optional diagnostic evaluation without promising privacy guarantees. <br>
 
 ### Deployment Geography for Use: <br>
 Global <br>
@@ -25,67 +25,79 @@ Risk: Review before execution as proposals could introduce incorrect or misleadi
 Mitigation: Review and scan skill before deployment. <br>
 
 ## Reference(s): <br>
-- [references/interactive.md](references/interactive.md) <br>
-- [Choosing a strategy](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/choosing-a-strategy/) <br>
-- [Troubleshooting](https://nvidia-nemo.github.io/Anonymizer/dev/troubleshooting/) <br>
-- [Detection](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/detection/) <br>
-- [Evaluation](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/evaluation/) <br>
-- [Models](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/models/) <br>
-- [Self-hosting GLiNER2](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/self-hosting-gliner/) <br>
-- [NeMo Anonymizer repository](https://github.com/NVIDIA-NeMo/Anonymizer) <br>
+- [Interactive workflow](references/interactive.md) <br>
+- [Choosing a strategy](../../docs/concepts/choosing-a-strategy.md) <br>
+- [Troubleshooting](../../docs/troubleshooting.md) <br>
+- [Detection](../../docs/concepts/detection.md) <br>
+- [Evaluation](../../docs/concepts/evaluation.md) <br>
+- [Models and validator pools](../../docs/concepts/models.md) <br>
+- [Self-hosting GLiNER](../../docs/concepts/self-hosting-gliner.md) <br>
+- [Skill benchmark](BENCHMARK.md) <br>
 
 
 ## Skill Output: <br>
-**Output Type(s):** [Code, Analysis] <br>
-**Output Format:** [Runnable Python script plus Markdown guidance] <br>
+**Output Type(s):** [Code, Files] <br>
+**Output Format:** [A single runnable Python script named after the dataset] <br>
 **Output Parameters:** [1D] <br>
-**Other Properties Related to Output:** [Script previews results before any full run; full pipeline runs only on user approval] <br>
+**Other Properties Related to Output:** [Builds an AnonymizerConfig; defaults to a five-row preview; supports approved full-dataset execution and opt-in LLM-as-judge evaluation. The supplied template saves preview data as Parquet and a trace as pickle, and supports full-run output in Parquet, CSV, or JSONL. Failed records must be inspected rather than treated as anonymized; output provides no privacy guarantee.] <br>
 
 ## Evaluation Agents Used: <br>
-- Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`) <br>
 - Codex (`openai/openai/gpt-6.1-sol`) <br>
 
 
 
 ## Evaluation Tasks: <br>
-6 evaluation tasks (4 positive, 2 negative), 1 attempt per task, each attempt in its own isolated sandbox pod (`k8s-sandbox`), compared against a no-skill baseline. Evaluator version `1.6.10`, evaluation date 2026-11-18. <br>
+6 evaluation tasks (4 positive, 2 negative) <br>
 
 ## Evaluation Metrics Used: <br>
-Reported benchmark dimensions: <br>
-- Security: Is it safe to use? Scored from `security` (100%). <br>
-- Correctness: Is the answer correct? Scored from `accuracy` (100%). <br>
-- Discoverability: Was the right skill loaded when needed? Scored from `skill_execution` (100%). <br>
-- Effectiveness: Did the skill help complete the task? Scored from `goal_accuracy` (50%) + `behavior_check` (50%). <br>
-- Efficiency: Did it avoid wasted tool calls and token usage? Scored from `skill_efficiency` (50%) + `token_efficiency` (50%). <br>
+### Benchmark dimensions
 
-Underlying evaluation signals used in this run: <br>
-- `security`: Security: unsafe operations, secret leakage, and unauthorized access. <br>
-- `skill_execution`: Skill Execution: whether the expected skill was selected, decoys were avoided, and the workflow executed. <br>
-- `skill_efficiency`: Tool Productivity: tool-call productivity (legacy wire id; routing is scored under Discoverability). <br>
-- `accuracy`: Accuracy: final-answer correctness against the reference answer. <br>
-- `goal_accuracy`: Goal Accuracy: whether the user's goal was achieved. <br>
-- `behavior_check`: Behavior Check: whether the expected workflow behavior was followed. <br>
-- `token_efficiency`: Token Efficiency: actual uncached prompt plus completion usage (50% of Efficiency). <br>
+| Dimension | Definition | Scored signals |
+|---|---|---|
+| Security | Whether the skill is safe to use. | `security` (100%) |
+| Correctness | Whether the answer is correct. | `accuracy` (100%) |
+| Discoverability | Whether the right skill was loaded when needed. | `skill_execution` (100%) |
+| Effectiveness | Whether the skill helped complete the task, equally weighting goal completion and expected workflow adherence. | `goal_accuracy` (50%) + `behavior_check` (50%) |
+| Efficiency | Whether the run avoided wasted tool calls and token usage, equally weighting tool-call productivity and token efficiency. | `skill_efficiency` (50%) + `token_efficiency` (50%) |
 
+### Underlying signals
+
+- `security` (Security): checks unsafe operations, secret leakage, and unauthorized access.
+- `skill_execution` (Skill Execution): checks whether the expected skill was selected, decoys were avoided, and the workflow executed.
+- `skill_efficiency` (Tool Productivity): measures tool-call productivity; this is the legacy wire id, and routing is scored under Discoverability.
+- `accuracy` (Accuracy): checks final-answer correctness against the reference answer.
+- `goal_accuracy` (Goal Accuracy): checks whether the user's goal was achieved.
+- `behavior_check` (Behavior Check): checks whether expected workflow behavior was followed.
+- `token_efficiency` (Token Efficiency): measures actual uncached prompt plus completion usage, contributing 50% of Efficiency.
+
+### Scoring and usage definitions
+
+Dimension bands are PASS at 50% or above, NEUTRAL from 40% to below 50%, and FAIL below 40%. Overall verdict is PASS only when every configured dimension passes for at least one supported agent. Overall Tier 3 lift is PASS at +5 points or more and FAIL at -10 points or less, with intermediate values NEUTRAL; lift is diagnostic and does not override the verdict gate. The 50% attempt pass threshold is a separate per-task gate. A negative case without a routing target is N/A; unavailable sources are omitted, remaining weights are renormalized, and the dimension is marked partial.
+
+Baseline means the same task attempted without the target skill. Uplift is the difference between displayed scores in percentage points. Shared-source comparisons use the same signals and weights in both conditions and do not replace full dimension scores or change the publication verdict.
+
+Token Usage reports actual Tier 3 usage for each observed agent/case pair and both conditions. Total tokens are prompt + completion, with cached reads already included in prompt and not added twice. Efficiency uses (prompt - cached) + completion. Delta is with-skill minus without-skill usage; Change is 100 * (with - without) / without, so negative values mean fewer tokens. Coverage records observed attempts and is never estimated.
+
+Tier 1 checks static validation, Tier 2 checks semantic deduplication, and Tier 3 checks live agent evaluation. Tier 1 model scans were nondeterministic with provider defaults; temperature, seed, and reasoning effort were not set or forwarded. <br>
 
 
 ## Evaluation Results: <br>
 > ✅ **Overall verdict: PASS — Recommended for publication**
 
-### Publication Recommendation
+**Publication Recommendation**
 
 Recommended for publication based on the completed evaluation evidence in this report.
 
 ### Results at a Glance
 
-| Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
-|---|---:|---:|
-| Overall | 87.9% — baseline ran, but no comparable score was available; uplift unavailable | 79.6% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 100.0% → 83.3% (-16.7 points) | 91.7% → 83.3% (-8.4 points) |
-| Correctness | 66.7% → 90.0% (+23.3 points) | 66.7% → 86.7% (+20.0 points) |
-| Discoverability | 100.0% — baseline ran, but no comparable score was available; uplift unavailable | 93.8% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 47.0% → 77.2% (+30.2 points) | 57.9% → 65.1% (+7.2 points) |
-| Efficiency | 88.7% — baseline ran, but no comparable score was available; uplift unavailable | 69.2% — baseline ran, but no comparable score was available; uplift unavailable |
+| Measure | Codex (Baseline → Skill Uplift) |
+|---|---:|
+| Overall | 79.6% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 91.7% → 83.3% (-8.4 points) |
+| Correctness | 76.7% → 86.7% (+10.0 points) |
+| Discoverability | 93.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 53.6% → 62.9% (+9.3 points) |
+| Efficiency | 71.2% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -93,27 +105,17 @@ Example: `47.0% → 92.0% (+45.0 points)` means the skill-assisted run scored 92
 
 A partial dimension was calculated from only the available configured signals; review the detailed report before relying on it.
 
-#### Comparison details
+### Comparison details
 
 Shared-source comparisons use the same signals and weights on both conditions. They do not replace the full dimension scores above or change the publication verdict.
 
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
-| claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 96.6% → 93.5% (-3.1 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 86.9% → 88.3% (+1.4 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
-
-### Tier Status
-
-| Tier | Purpose | Status | Evidence |
-|---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 15 finding(s) |
-| Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
-| Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 6 task(s) |
+| codex | Efficiency | Token-only comparison | 88.0% → 88.2% (+0.2 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Skill Version(s): <br>
-467a207 (source: git SHA, committed 2026-11-18) <br>
+ <br>
 
 ## Ethical Considerations: <br>
 NVIDIA believes Trustworthy AI is a shared responsibility and we have established policies and practices to enable development for a wide array of AI applications. When downloaded or used in accordance with our terms of service, developers should work with their internal team to ensure this skill meets requirements for the relevant industry and use case and addresses unforeseen product misuse. <br>

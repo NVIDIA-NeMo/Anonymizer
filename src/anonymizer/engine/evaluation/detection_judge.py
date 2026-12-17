@@ -8,7 +8,7 @@ import logging
 from typing import ClassVar, cast
 
 import pandas as pd
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from anonymizer.engine.constants import (
     COL_DETECTION_INVALID_ENTITIES,
@@ -19,7 +19,7 @@ from anonymizer.engine.constants import (
     ENTITY_LABEL_EXAMPLES,
     _jinja,
 )
-from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
+from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow, _VerdictSchema
 from anonymizer.engine.prompt_utils import substitute_placeholders
 from anonymizer.engine.schemas import EntitiesByValueSchema
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeKind
@@ -43,7 +43,10 @@ class InvalidDetectedEntity(BaseModel):
     )
 
 
-class DetectionJudgmentSchema(BaseModel):
+class DetectionJudgmentSchema(_VerdictSchema):
+    VERDICT: ClassVar[str] = "all_valid"
+    DETAILS: ClassVar[str] = "invalid_entities"
+
     all_valid: bool = Field(
         description="True only if every detected entity is a correct (value, label) detection in context."
     )
@@ -51,25 +54,6 @@ class DetectionJudgmentSchema(BaseModel):
         default_factory=list,
         description="Every detected entity that is not a valid detection. Empty when all_valid is True.",
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_positive_null_details(cls, value: object) -> object:
-        if (
-            not isinstance(value, dict)
-            or value.get("all_valid") is not True
-            or value.get("invalid_entities") is not None
-        ):
-            return value
-        return {**value, "invalid_entities": []}
-
-    @model_validator(mode="after")
-    def validate_verdict_details_consistency(self) -> DetectionJudgmentSchema:
-        if self.all_valid and self.invalid_entities:
-            raise ValueError("invalid_entities must be empty when all_valid is True.")
-        if not self.all_valid and not self.invalid_entities:
-            raise ValueError("invalid_entities must be non-empty when all_valid is False.")
-        return self
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +212,6 @@ class DetectionJudgeWorkflow(_BaseJudgeWorkflow):
             except Exception:
                 logger.warning(
                     "Could not parse entities_by_value for a row; treating as no entities.",
-                    exc_info=True,
                 )
                 return EntitiesByValueSchema(entities_by_value=[])
 

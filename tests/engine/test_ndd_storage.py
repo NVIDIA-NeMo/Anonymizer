@@ -26,10 +26,13 @@ from data_designer.engine.models.facade import ModelFacade
 from data_designer.interface.data_designer import DataDesigner
 from data_designer.interface.errors import DataDesignerGenerationError
 
+from anonymizer.config.anonymizer_config import Detect
 from anonymizer.config.models import DetectionModelSelection, ReplaceModelSelection
+from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
     COL_LATENT_ENTITIES,
+    COL_REPLACEMENT_APPLICATION,
     COL_REPLACEMENT_MAP,
     COL_SEED_ENTITIES,
     COL_TAG_NOTATION,
@@ -45,6 +48,7 @@ from anonymizer.engine.ndd.storage import prepare_json_storage_column, prepare_j
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.interface.errors import AnonymizerWorkflowError
+from tests.conftest import detection_context
 
 _USER_JSON_TEXT = "user_json_text"
 _PLUGIN_DIAGNOSTIC = "plugin_diagnostic"
@@ -128,6 +132,32 @@ def test_json_handoff_roundtrip_preserves_logical_shapes(tmp_path: Path, values:
     assert read_storage_plan(pq.read_schema(second_source.path)).columns == {COL_VALIDATION_DECISIONS: [[]]}
     assert original.attrs == {}
     assert original[COL_VALIDATION_DECISIONS].tolist() == values
+
+
+def _application(counts: dict[str, int]) -> dict[str, Any]:
+    skipped = sum(counts.values())
+    return {
+        "targeted_span_count": 2,
+        "applied_span_count": 2 - skipped,
+        "skipped_span_count": skipped,
+        "skipped_span_label_counts": counts,
+    }
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [_application({}), _application({})],
+        [_application({}), _application({"city": 1})],
+    ],
+    ids=["all-empty", "mixed"],
+)
+def test_replacement_application_seed_roundtrip_is_exact(tmp_path: Path, values: list[Any]) -> None:
+    original = pd.DataFrame({COL_REPLACEMENT_APPLICATION: values})
+    source = LocalFileSeedSource.from_dataframe(prepare_json_storage_seed(original), str(tmp_path / "seed.parquet"))
+    restored = read_parquet_dataset(Path(source.path))
+
+    assert restored[COL_REPLACEMENT_APPLICATION].tolist() == values
 
 
 def test_arrow_backed_batch_column_is_materialized_without_dtype_reuse(tmp_path: Path) -> None:
@@ -320,15 +350,17 @@ def test_actual_workflow_handoff_from_batch_loaded_detection(
     else:
         result = EntityDetectionWorkflow(adapter).identify_latent_entities(
             detected.dataframe,
-            model_configs=configs,
-            selected_models=DetectionModelSelection(
-                entity_detector="synthetic",
-                entity_validator=["synthetic"],
-                entity_augmenter="synthetic",
-                latent_detector="synthetic",
+            options=Detect(gliner_threshold=0.3).resolve(),
+            context=detection_context(
+                configs,
+                DetectionModelSelection(
+                    entity_detector="synthetic",
+                    entity_validator=["synthetic"],
+                    entity_augmenter="synthetic",
+                    latent_detector="synthetic",
+                ),
             ),
-            gliner_detection_threshold=0.3,
-            privacy_goal=None,
+            latent_goal=PrivacyGoal(protect="Protect names from disclosure.", preserve="Keep the meaning of the text."),
         )
         assert result.dataframe[COL_LATENT_ENTITIES].tolist() == [{"latent_entities": []}] * len(texts)
     assert detected.failed_records == []
