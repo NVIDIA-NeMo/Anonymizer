@@ -262,7 +262,12 @@ def _make_quality_answer_parser(
 
 
 _OMITTED_PRIVACY_ANSWER_REASON = "Model omitted this item; defaulted to highest-confidence leak."
-_UNANSWERED_REASONS = frozenset({_OMITTED_PRIVACY_ANSWER_REASON, NULL_PRIVACY_ANSWER_REASON})
+_CONFLICTING_PRIVACY_ANSWER_REASON = (
+    "Model gave conflicting answers to this item; defaulted to highest-confidence leak."
+)
+_UNANSWERED_REASONS = frozenset(
+    {_OMITTED_PRIVACY_ANSWER_REASON, NULL_PRIVACY_ANSWER_REASON, _CONFLICTING_PRIVACY_ANSWER_REASON}
+)
 
 
 def _unanswered(answers: PrivacyAnswersSchema) -> list[int]:
@@ -278,6 +283,7 @@ def _make_privacy_answer_parser(
         obj = recipe.parse(response)
         payload = obj.model_dump() if hasattr(obj, "model_dump") else obj
         omitted = _omits(payload.get("answers"), expected_ids)
+        conflicted = _resolve_conflicts(payload.get("answers"), expected_ids)
         payload["answers"] = _normalize_answer_items(
             payload.get("answers"),
             expected_ids=expected_ids,
@@ -292,7 +298,7 @@ def _make_privacy_answer_parser(
         )
         # An explicit null answer leaves the question as unanswered as an omitted id: both count as defaulted. Only the
         # kept items count: normalization drops ids nobody asked about and every copy of a duplicate id but the first.
-        defaulted = omitted or _null_answer(payload["answers"])
+        defaulted = omitted or conflicted or _null_answer(payload["answers"])
         return PrivacyAnswersSchema.model_validate(payload, context={"expected_ids": expected_ids}), defaulted
 
     return parser
@@ -325,6 +331,50 @@ def _omits(raw_items: Any, expected_ids: list[int]) -> bool:
     """Whether a response's items leave out an expected id, which ``_normalize_answer_items`` then defaults."""
     given = {item.get("id") for item in raw_items if isinstance(item, dict)} if isinstance(raw_items, list) else set()
     return not set(expected_ids) <= given
+
+
+def _resolve_conflicts(raw_items: Any, expected_ids: list[int]) -> bool:
+    """Replace, in place, the answers to an expected id that disagree with one fail-closed unanswered item.
+
+    Answers to one id disagree when their ``answer`` or their ``confidence`` differ (a null answer, which the schema
+    has already defaulted, takes no part and keeps its current handling). Either changes the
+    leakage the id scores, so keeping the first would let the reply's order decide qualification. The conflict then
+    counts as unanswered, like an omission, and is asked again. Copies that agree on both are left for
+    ``_normalize_answer_items``, which keeps the first, as for any duplicate. Returns whether any id conflicted.
+    """
+    if not isinstance(raw_items, list):
+        return False
+    expected = set(expected_ids)
+    seen: dict[int, set[tuple[Any, Any]]] = {}
+    for item in raw_items:
+        if not isinstance(item, dict) or item.get("id") not in expected:
+            continue
+        if item.get("answer") is not None and item.get("reason") != NULL_PRIVACY_ANSWER_REASON:
+            seen.setdefault(item["id"], set()).add((item.get("answer"), item.get("confidence")))
+    conflicting = {item_id for item_id, values in seen.items() if len(values) > 1}
+    if not conflicting:
+        return False
+    kept: list[Any] = []
+    placed: set[int] = set()
+    for item in raw_items:
+        item_id = item.get("id") if isinstance(item, dict) else None
+        if item_id not in conflicting:
+            kept.append(item)
+            continue
+        if item_id in placed:
+            continue  # one fail-closed item stands in the first copy's place; later copies are dropped
+        placed.add(item_id)
+        kept.append(
+            {
+                "id": item_id,
+                "answer": "yes",
+                "confidence": 1.0,
+                "reason": _CONFLICTING_PRIVACY_ANSWER_REASON,
+                "evidence": [],
+            }
+        )
+    raw_items[:] = kept
+    return True
 
 
 def _null_answer(items: Any) -> bool:

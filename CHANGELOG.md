@@ -593,6 +593,16 @@ null answer is still scored as leaked with full confidence. The row's outcome is
   often your evaluator model leaves questions out.
 - Changed in: #448.
 
+**Contradictory answers to a Rewrite privacy question count as unanswered.** When the privacy evaluation gives one
+question two or more answers that differ in `answer` or `confidence`, the question is unanswered, as for an omitted
+question or a null answer: one more request asks it again, and a conflict that remains is scored as leaked with full
+confidence and, in the final round, withholds the row with `privacy_coverage` (cause `privacy_items_omitted`). Before,
+the first answer was kept, so the order of the answers in the response could release or withhold the same text.
+Copies that agree on both fields keep the first copy, as before.
+- Cost: one more privacy request for each evaluation with a contradictory pair.
+- What to do: nothing; the end-of-run coverage warning also counts rows whose conflict remained.
+- Changed in: this change.
+
 **`Rewrite.instructions` reaches the rewrite.** It used to be accepted and never read. It is now given to the rewrite
 and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,
 the disposition and domain steps and the judges do not see it. `run rewrite --instructions ...` sets it.
