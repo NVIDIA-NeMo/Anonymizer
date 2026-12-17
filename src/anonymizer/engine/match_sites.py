@@ -43,6 +43,7 @@ class MatchSite(StrEnum):
     FORWARDER = "forwarder"
     REPLACE_ADVISORY = "replace_advisory"
     SUBSTITUTE_IDENTIFIERS = "substitute_identifiers"
+    SUBSTITUTE_IDENTIFIER_OVERLAP = "substitute_identifier_overlap"
     REWRITE_LEFTOVERS = "rewrite_leftovers"
     REWRITE_BASELINE = "rewrite_baseline"
     LEFTOVERS_REPORT = "leftovers_report"
@@ -105,17 +106,18 @@ CHECKS: dict[MatchSite, Check] = {
         ),
     ),
     S.SUBSTITUTE_IDENTIFIERS: Check(
-        # GEOMETRY: which placed substitute an identifier match in the rendered record overlaps (record mode).
-        frozenset({R.FOLDED, R.LABEL_KEY, R.GEOMETRY}),
+        frozenset({R.FOLDED, R.LABEL_KEY}),
         (
             (
                 "Another record's identifier in a substitute",
                 "Replace (Substitute)",
-                "folded",
+                "folded; labels compared stripped and casefolded",
                 "the mention falls back to its own proposal, and to a placeholder when that holds one too",
             ),
         ),
     ),
+    # Which placed substitute an identifier match in the rendered record overlaps (record mode).
+    S.SUBSTITUTE_IDENTIFIER_OVERLAP: Check(frozenset({R.GEOMETRY})),
     S.REWRITE_LEFTOVERS: Check(
         frozenset({R.FOLDED, R.SLICE}),
         (("`replacements_applied`", "Rewrite", "folded", "fails the check; the text is withheld"),),
@@ -292,12 +294,12 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_refusal", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_render_value", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_still_held", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
-        ("adjacent_refusals", ".overlaps", R.GEOMETRY, S.SUBSTITUTE_IDENTIFIERS),
+        ("adjacent_refusals", ".overlaps", R.GEOMETRY, S.SUBSTITUTE_IDENTIFIER_OVERLAP),
         ("adjacent_refusals", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("check", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("check_answers", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("check_answers", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
-        ("identifier_hits", ".overlaps", R.GEOMETRY, S.SUBSTITUTE_IDENTIFIERS),
+        ("identifier_hits", ".overlaps", R.GEOMETRY, S.SUBSTITUTE_IDENTIFIER_OVERLAP),
         ("identifier_hits", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("plan_uses", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("slot_of", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
