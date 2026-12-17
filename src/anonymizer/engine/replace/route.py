@@ -7,7 +7,9 @@ Each row lowers to one target datum whose exact, non-overlapping entity spans ar
 (``replace``: the 0.4.0 per-row replacement) followed by a verifier (``verify-patches``: one patch per accepted
 mention, checked by source-plus-patches reconstruction). Except under Annotate, a second verifier
 (``verify-no-original``) reports the non-required check ``no_detected_value_added`` as an advisory, and a third
-(``verify-undetected-kept``) the advisory ``undetected_value_kept``. The legacy DataFrame projection derives from the
+(``verify-undetected-kept``) the advisory ``undetected_value_kept``. Substitute adds a fourth
+(``verify-placeholder-in-text``), the advisory ``placeholder_in_text``, read from the placeholders its map step placed.
+The legacy DataFrame projection derives from the
 canonical result without rerunning work; Annotate output is an annotation result and is never Protected.
 
 Substitute runs as one invocation. Its phase-scoped ``substitute-map`` step makes one ``LlmReplaceWorkflow`` call
@@ -67,6 +69,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult
+from anonymizer.engine.graph_core.public_kernel import register_kind
 from anonymizer.engine.graph_core.session import BY_VALUE, DECISIONS, SESSION_VIEW, Decision, Session, SessionView, Slot
 from anonymizer.engine.graph_core.session import normalize as _fold
 from anonymizer.engine.ndd.adapter import FailedRecord
@@ -135,6 +138,11 @@ _PLACEHOLDER_CAUSES = {
     "adjacent_identifier": "composed",
 }
 _RECORD_BASES: frozenset[str] = frozenset({"proposal", "placeholder"})  # the only bases record mode makes
+# The placeholders the Substitute map step placed in a row's map: the one record ``placeholder_in_text`` reads.
+# None when the map workflow kept no such record: the advisory then could not assess.
+PLACEHOLDERS = register_kind(
+    "placed-placeholders", lambda v: v is None or (isinstance(v, tuple) and all(isinstance(p, str) for p in v))
+)
 
 
 def run_local_route(
@@ -207,18 +215,22 @@ def _flag_placeholders(output_df: pd.DataFrame) -> None:
     ]
 
 
-def _unrepeated(result: LlmReplaceResult) -> tuple[pd.DataFrame, Sequence[tuple[Decision, ...]]]:
-    """``result``'s rows and decisions less every row whose record id repeats, when rows are placed by id: such a
-    row cannot be told from its copy, so its record gets no map and fails as unanswered."""
+def _unrepeated(
+    result: LlmReplaceResult,
+) -> tuple[pd.DataFrame, Sequence[tuple[Decision, ...]], Sequence[tuple[str, ...]] | None]:
+    """``result``'s rows, decisions and placed placeholders less every row whose record id repeats, when rows are
+    placed by id: such a row cannot be told from its copy, so its record gets no map and fails as unanswered."""
     frame = result.dataframe
     if result.source_positions is not None or RECORD_ID_COLUMN not in frame.columns:
-        return frame, result.decisions
+        return frame, result.decisions, result.placeholders
     ids = frame[RECORD_ID_COLUMN].astype(str).tolist()
     counts = Counter(ids)
     keep = [row for row, record_id in enumerate(ids) if counts[record_id] == 1]
     if len(keep) == len(ids):
-        return frame, result.decisions
-    return frame.iloc[keep].reset_index(drop=True), [result.decisions[row] for row in keep] if result.decisions else ()
+        return frame, result.decisions, result.placeholders
+    decisions = [result.decisions[row] for row in keep] if result.decisions else ()
+    placeholders = None if result.placeholders is None else [result.placeholders[row] for row in keep]
+    return frame.iloc[keep].reset_index(drop=True), decisions, placeholders
 
 
 def _unanswered(
@@ -307,18 +319,18 @@ def _slot_map_step(
         "substitute-map",
         generate_uses,
         {"target": DATUM, "mentions": MENTIONS},
-        {"replacement_map": REPLACEMENT_MAP, "uses": SLOT_USES},
+        {"replacement_map": REPLACEMENT_MAP, "uses": SLOT_USES, "placeholders": PLACEHOLDERS},
         Requests.opaque(),
     )
 
 
 def _adjacent_placeholders(
     replacement_map: dict[str, Any], mentions: Sequence[Mention], identifiers: FoldedValues, view: SessionView | None
-) -> int:
+) -> tuple[str, ...]:
     """Under a stable Session, give a row's map entry a placeholder when its substitute, beside another substitute or
     kept text, spells a call identifier (``adjacent_refusals``, keyed by the entry's original and label). The entry is
     changed in ``replacement_map`` only: the row's decisions keep the Session's assignment, so the refusal stays local
-    to this Record. Returns the number of entries changed, counted under the cause ``composed``."""
+    to this Record. Returns the placeholders minted, one per refused entry, counted under the cause ``composed``."""
     entries = replacement_map.get("replacements", [])
     # A key is the entry's value as the Session folds it and its label, so every spelling of a refused value takes the
     # one placeholder (a map keeps one entry per spelling, each with the value's substitute recased).
@@ -355,8 +367,14 @@ def _adjacent_placeholders(
         return token
 
     source = ordered[0].datum.text if ordered else ""
-    refused = adjacent_refusals(source, ordered, values, keys, identifiers, mint, fixed)
-    return len(refused)
+    minted: list[str] = []
+
+    def mint_and_record(key: tuple[str, str]) -> str:
+        minted.append(mint(key))
+        return minted[-1]
+
+    adjacent_refusals(source, ordered, values, keys, identifiers, mint_and_record, fixed)
+    return tuple(minted)
 
 
 def _record_outputs(
@@ -451,6 +469,8 @@ def _record_outputs(
             "identifiers": _answer_identifiers(forms, identifiers),
             "listed": [form for form in forms if _fold(form) in listed_folds],
         },
+        # Every placeholder placed in this Record, refused or adjacent: the record ``placeholder_in_text`` reads.
+        "placeholders": tuple(dict.fromkeys(record[m][1] for m in ordered if record[m][2] == "placeholder")),
     }
 
 
@@ -542,7 +562,8 @@ def _substitute_map_step(
 ) -> Operation:
     """One ``generate_validated_maps`` call over ``frame(target)``'s frame and the target each of its rows belongs to.
 
-    Under a stable Session, each row's decisions go out on its target's ``decisions`` output."""
+    Under a stable Session, each row's decisions go out on its target's ``decisions`` output. Each row's placed
+    placeholders (``LlmReplaceResult.placeholders``) go out on its ``placeholders`` output."""
 
     def generate_maps(
         target: tuple[Datum, ...], session: tuple[SessionView, ...], mentions: tuple[tuple[Mention, ...], ...]
@@ -567,15 +588,21 @@ def _substitute_map_step(
         )
         failures.extend(result.failed_records)
         placeholders.update(result.placeholder_counts)
-        returned, decisions = _unrepeated(result)
+        returned, decisions, placed = _unrepeated(result)
         positions = resolve_source_positions(source, returned, result.source_positions)
         due = answered_positions(source, map_arguments.get("preview_num_records"))  # a preview answers its first rows
         failures.extend(_unanswered(source, due, positions, result.failed_records))
         maps = returned[COL_REPLACEMENT_MAP] if COL_REPLACEMENT_MAP in returned.columns else repeat({}, len(positions))
         decisions = decisions or repeat((), len(positions))
+        # Without a record of one per returned row, no row's advisory can be assessed.
+        placed = placed if placed is not None and len(placed) == len(positions) else [None] * len(positions)
         entries: list[dict[str, Any]] = [
-            {"replacement_map": {"replacements": [dict(vars(r)) for r in _parse_replacements(rmap)]}, "decisions": d}
-            for rmap, d in zip(maps, decisions)
+            {
+                "replacement_map": {"replacements": [dict(vars(r)) for r in _parse_replacements(rmap)]},
+                "decisions": d,
+                "placeholders": p,
+            }
+            for rmap, d, p in zip(maps, decisions, placed)
         ]
         by_owner = dict(zip(owners, per_target(entries, positions, len(owners))))
         identifiers = FoldedValues(_call_identifiers(source, _entities_by_value(source)))
@@ -585,17 +612,19 @@ def _substitute_map_step(
         by_datum = dict(zip(target, mentions))
         for datum, entry in by_owner.items():
             if isinstance(entry, dict):
-                if count := _adjacent_placeholders(
-                    entry["replacement_map"], by_datum.get(datum, ()), identifiers, view
-                ):
-                    placeholders["composed"] += count
+                minted = _adjacent_placeholders(entry["replacement_map"], by_datum.get(datum, ()), identifiers, view)
+                if minted:
+                    placeholders["composed"] += len(minted)
+                if minted and entry["placeholders"] is not None:
+                    # The row's record of placed placeholders holds these too, so ``placeholder_in_text`` sees them.
+                    entry["placeholders"] = tuple(dict.fromkeys((*entry["placeholders"], *minted)))
         return [by_owner.get(datum) for datum in target]
 
     return Operation.phase_scoped(
         "substitute-map",
         generate_maps,
         {"target": DATUM, "session": SESSION_VIEW, "mentions": MENTIONS},
-        {"replacement_map": REPLACEMENT_MAP, "decisions": DECISIONS},
+        {"replacement_map": REPLACEMENT_MAP, "decisions": DECISIONS, "placeholders": PLACEHOLDERS},
         Requests.opaque(),
     )
 
@@ -707,6 +736,7 @@ def run_replace_pipeline(
         outcomes=outcomes,
         session_changes=result.session_changes,
         placeholder_counts=dict(placeholders),
+        advisory_checks=declared_advisory_checks(result.prepared.workflow),
     )
 
 
@@ -864,6 +894,22 @@ def _protect_rows(
             subject=("text",),
         )
         operations = (*operations, no_original, kept)
+    if map_step is not None:  # only Substitute mints placeholders
+        placeholder = Operation.verifier(
+            "verify-placeholder-in-text",
+            _verify_placeholder_in_text,
+            {
+                "text": TEXT,
+                "source": TEXT,
+                "mentions": MENTIONS,
+                "replacement_map": REPLACEMENT_MAP,
+                "placeholders": PLACEHOLDERS,
+                "assess": ASSESSOR,
+            },
+            checks=(ReviewFlag.PLACEHOLDER_IN_TEXT.value,),
+            subject=("text",),
+        )
+        operations = (*operations, placeholder)
     operations = (*(s for s in (detect_op, map_step) if s is not None), *operations)
     release = "annotation" if annotate else "protected"
     workflow = Workflow(name, operations, release=release, requires=("replacements_applied",))
@@ -991,6 +1037,28 @@ def _verify_undetected_kept(text: str, source: str, mentions: tuple[Mention, ...
         return assess(None, "check_error")
 
 
+def _verify_placeholder_in_text(
+    text: str,
+    source: str,
+    mentions: tuple[Mention, ...],
+    replacement_map: dict,
+    placeholders: tuple[str, ...] | None,
+    assess: Assessor,
+) -> Assessment:
+    """Whether no accepted mention's substitute is a placeholder the map step placed in the row (``placeholders``, the
+    fold's record). It reads that record and the patches, never ``text``, the rendered candidate, so a
+    placeholder-shaped string the input already holds, or one the model proposed, does not fail it. Without that record it could not assess. Edits
+    nothing; the cause counts the mentions. Never raises: an error could not be assessed."""
+    if placeholders is None:
+        return assess(None, "no_placeholder_record")
+    try:
+        placed = set(placeholders)
+        count = sum(1 for patch in _patches(source, mentions, replacement_map) if patch in placed)
+        return assess(not count, f"placeholders:{count}" if count else "")
+    except Exception:
+        return assess(None, "check_error")
+
+
 def _log_stats(maps: pd.Series) -> None:
     if not logger.isEnabledFor(logging.DEBUG):
         return
@@ -1000,3 +1068,11 @@ def _log_stats(maps: pd.Series) -> None:
         total += n
         logger.debug("  record replacement count: %d", n)
     logger.debug("replacement stats: %d unique entities replaced", total)
+
+
+def declared_advisory_checks(workflow: Workflow) -> tuple[str, ...]:
+    """The checks ``workflow``'s verifiers declare that it does not require, in operation order: what its advisories
+    report whatever the data. Empty for Annotate, which declares only the required ``replacements_applied``."""
+    required = set(workflow.requires)
+    checks = (c for _, op in workflow.flatten() if op.is_verifier for c in op.checks if c not in required)
+    return tuple(dict.fromkeys(checks))

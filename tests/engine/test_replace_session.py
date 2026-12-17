@@ -211,6 +211,36 @@ def test_a_placeholder_from_an_earlier_call_is_not_reused(tmp_path: Path) -> Non
     assert list(second["text_replaced"]) == ["[SUBSTITUTE_FIRST_NAME_2]."]
 
 
+def test_a_placeholder_held_from_an_earlier_call_is_kept_and_only_the_column_reports_it(tmp_path: Path) -> None:
+    """Known limit: the finding covers a placeholder minted in this call, so a later call that reuses the Session's
+    placeholder shows the column ``placeholder_in_text`` as true and an empty ``review_findings``."""
+    session, kept = Session(stable_replacements=True), []
+    _protect(tmp_path, ["Alice and Carol."], {"Alice": "Bob", "Carol": "Bob"}, session, kept=kept)
+    first = kept[-1].dataframe
+    assert list(first["text_replaced"]) == ["Bob and [SUBSTITUTE_FIRST_NAME_1]."]
+    assert list(first["placeholder_in_text"]) == [True]
+    assert [list(row) for row in first["review_findings"]] == [["placeholder_in_output"]]
+    # The model now offers Carol a free substitute; the Session keeps the placeholder it assigned in the first call.
+    second = _protect(tmp_path, ["Carol is here."], {"Carol": "Zed"}, session, kept=kept)
+    assert list(second["text_replaced"]) == ["[SUBSTITUTE_FIRST_NAME_1] is here."]
+    assert list(second["placeholder_in_text"]) == [True]
+    assert [list(row) for row in second["review_findings"]] == [[]]
+
+
+def test_a_record_local_placeholder_is_not_held_and_later_calls_use_the_values_own_substitute(tmp_path: Path) -> None:
+    """The limit above does not reach a placeholder minted for a value that already holds a Session substitute."""
+    session, kept = Session(stable_replacements=True), []
+    _protect(tmp_path, ["Alice is here."], {"Alice": "Bob"}, session, kept=kept)
+    second = _protect(tmp_path, ["Alice and Bob."], {"Alice": "Bob", "Bob": "Carl"}, session, kept=kept)
+    assert list(second["text_replaced"]) == ["[SUBSTITUTE_FIRST_NAME_1] and Carl."]
+    assert list(second["placeholder_in_text"]) == [True]
+    assert [list(row) for row in second["review_findings"]] == [["placeholder_in_output"]]
+    third = _protect(tmp_path, ["Alice."], {"Alice": "Zed"}, session, kept=kept)
+    assert list(third["text_replaced"]) == ["Bob."]
+    assert list(third["placeholder_in_text"]) == [False]
+    assert [list(row) for row in third["review_findings"]] == [[]]
+
+
 def test_a_record_local_placeholder_is_not_reused_in_a_later_call(tmp_path: Path) -> None:
     session, results = Session(stable_replacements=True), []
     # Alice's run-wide Bob collides with the real Bob in the second record, so Alice takes a placeholder there only.

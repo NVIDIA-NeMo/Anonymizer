@@ -165,6 +165,58 @@ def test_final_text_of_another_kind_is_rejected() -> None:
     assert rejected.value.code == "final_text_not_text"
 
 
+def test_final_text_of_another_kind_names_the_lowest_node_first() -> None:
+    kind = graph.register_kind("test-alt-text", lambda value: isinstance(value, str))
+    pick = graph.Operation("pick", lambda text: "a", outputs={"arm": "arm"})
+
+    def bad(name: str) -> graph.Operation:
+        return graph.Operation(name, lambda text: text, outputs={"text": kind})
+
+    scope = graph.GraphScope()
+    g = graph.ProtectionGraph(scope, (scope.datum("t"),))
+    for arms in ({"a": ("a", "x"), "b": ("b", "y")}, {"b": ("b", "y"), "a": ("a", "x")}):
+        steps = {key: graph.Workflow(w, (bad(n),)) for key, (w, n) in arms.items()}
+        with pytest.raises(graph.GraphRejection) as rejected:
+            graph.prepare(g, graph.Workflow("w", (graph.Branch("b", pick, steps),)))
+        first = "b/a/x" if next(iter(arms)) == "a" else "b/b/y"
+        assert (rejected.value.code, rejected.value.detail) == ("final_text_not_text", first)
+
+
+SEED_KINDS = {
+    "text": "text",
+    "source": "text",
+    "mentions": "mentions",
+    "context": "context",
+    "target": "datum",
+    "session": "session-view",
+    "identities": "identities",
+    "record": "record",
+}
+
+
+def test_every_seed_has_a_value_of_its_kind() -> None:
+    seen: dict[str, Any] = {}
+
+    def read(**inputs: Any) -> str:
+        seen.update(inputs)
+        return inputs["text"]
+
+    def check(assess: graph.Assessor) -> graph.Assessment:
+        seen["assess"] = assess
+        return assess(True)
+
+    scope = graph.GraphScope()
+    t = scope.datum("Alice")
+    g = graph.ProtectionGraph(scope, (t,))
+    reader = graph.Operation("read", read, SEED_KINDS, {"text": "text"})
+    verifier = graph.Operation.verifier("v", check, {"assess": "assessor"})
+    result = graph.protect(graph.prepare(g, graph.Workflow("w", (reader, verifier))))
+    assert result.outcome(t).terminal == "success"
+    assert set(seen) == {*SEED_KINDS, "assess"}
+    assert (seen["text"], seen["source"], seen["target"], seen["record"]) == ("Alice", "Alice", t, g.record_of(t))
+    assert isinstance(seen["assess"], graph.Assessor)
+
+
 @pytest.mark.parametrize("release", ["Annotation", "annotated", "protected"])
 def test_nested_release_other_than_protected_is_rejected(release: str) -> None:
     scope = graph.GraphScope()
