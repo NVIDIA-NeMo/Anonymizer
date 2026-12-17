@@ -1004,6 +1004,18 @@ detection failures answer 500 naming only the error class; invalid input still a
 - What to do: nothing; retry the request, or lower `batch_size`.
 - Changed in: #501.
 
+**The local GLiNER2 server keeps each batch within the device's free memory.** It groups text windows by length in model
+tokens so each batch fits the memory free when it starts, and splits a window of more than 1024 model tokens of text
+into overlapping parts. Text with many model tokens per word (long URLs, identifiers, encoded data) is much less likely
+to run out of memory. `batch_size` is now an upper bound. Prose windows stay under the limit and give the same entities,
+with scores equal to within rounding. Entities in split windows can differ: on synthetic machine text (hashes,
+identifiers, long URLs, with names and emails mixed in) about the same names and every email were found, but about 25%
+more low-confidence entities came back on the machine strings themselves, some under different labels, and scores
+changed by up to 0.6. `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` caps the memory the server plans for.
+The local server now requires disentangled-flash 1.1.2 or later, so cached server environments rebuild (#441).
+- What to do: nothing; on a shared device, set the variable to leave room for other processes.
+- Changed in: #505.
+
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
 name. `dataframe` and `trace_dataframe` now keep the input's index labels and name,
@@ -1032,6 +1044,12 @@ path outputs `text` (a verifier-only workflow, or an empty `Branch` arm), `prote
 and `content()` gave `None`. Such a target is now available, and every read returns its source text, once it is
 released. A target that is not released stays unavailable, so its source text is never returned (#477).
 - What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
+
+**Composing a copy of a graph target returns the graph's own text.** When no operation on a target's path outputs
+`text`, `compose`, `reconstruct` and `assemble_regions` given a copy of the target with changed text (for example
+`dataclasses.replace(target, text=...)`) returned the copy's text, which no verifier checked. They now return the
+text the graph was built with (#506).
+- What to do: nothing; pass the target the graph was built with.
 
 **A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
 `Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are

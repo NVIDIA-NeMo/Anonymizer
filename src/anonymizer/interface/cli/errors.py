@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import functools
+import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -170,6 +171,26 @@ def _format_error(exc: cyclopts.CycloptsError) -> Text:
     else:
         message = _parse_message(exc)
     return Text(f"Error: {message}")
+
+
+def _validator_json_kind_error(tokens: list[str]) -> str | None:
+    """The error for a ``--validator`` JSON object that sets ``kind``, or None. ``kind`` has no flag
+    (``cyclopts.Parameter(parse=False)``), and cyclopts raises a bare ``ValueError`` when a JSON object fills it, so
+    the command line is checked before parsing, with the message an unknown key gets."""
+    for index, token in enumerate(tokens):
+        if token == "--validator" and index + 1 < len(tokens):
+            value = tokens[index + 1]
+        elif token.startswith("--validator="):
+            value = token.split("=", 1)[1]
+        else:
+            continue
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and "kind" in parsed:
+            return "--validator: invalid value; expected LLMValidator"
+    return None
 
 
 def _cli_error_handler(mode: str, fn: Callable[..., None], arguments: Arguments | None = None) -> Callable[..., None]:

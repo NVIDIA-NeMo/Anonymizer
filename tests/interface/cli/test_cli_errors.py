@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import json
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +18,7 @@ from anonymizer.config.anonymizer_config import AnonymizerConfig
 from anonymizer.engine.io.reader import read_input
 from anonymizer.interface.cli.app import _command_arguments, app
 from anonymizer.interface.cli.errors import _cli_error_handler, _describe, _flag_after_parse
+from anonymizer.interface.cli.main import main
 from anonymizer.interface.errors import AnonymizerIOError, InvalidConfigError
 
 
@@ -305,3 +307,23 @@ def test_the_fallback_location_drops_the_validator_tag() -> None:
     message = _describe(raised.value, lambda loc: None)
     assert "detect.validator.max_entities_per_call: Input should be greater than 0" in message
     assert ".llm." not in message
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        ["--validator", '{"kind":"llm","max_entities_per_call":5}'],
+        ['--validator={"kind":"LLM"}'],
+    ],
+)
+def test_validator_json_with_kind_is_a_usage_error(
+    csv_file: Path, flag: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A ``--validator`` JSON object that sets ``kind`` exits 2 with one line, not a ``ValueError`` traceback."""
+    monkeypatch.setattr(sys, "argv", ["anonymizer", "validate", "redact", "--source", str(csv_file), *flag])
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().err == "Error: --validator: invalid value; expected LLMValidator\n"
