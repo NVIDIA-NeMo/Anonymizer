@@ -137,6 +137,7 @@ def run_invocation(
     def remember(node: int, unit: int, error: Exception) -> None:
         errors[node, unit] = error
 
+    unraised: Counter[tuple[str, str]] = Counter()
     try:
         if prepared._outcomes is None:
             result = protect(prepared, session=session)
@@ -144,20 +145,25 @@ def run_invocation(
             result = protect_with_outcome_errors(prepared, session=session, on_error=remember)
         call_on_empty_input(graph, *on_empty)
         steps = [step for _, step in workflow.flatten()]
-        unraised: Counter[tuple[str, str]] = Counter()
+        first: BaseException | None = None
         for entry in result.state.entries:
             linked = errors.get((entry.node, entry.unit))
             error = entry.error if linked is None else linked
-            if error is not None and not steps[entry.node].is_verifier and not isinstance(error, tolerate):
-                raise error
-            if linked is not None:
+            if error is None:
+                continue
+            if not steps[entry.node].is_verifier and not isinstance(error, tolerate):
+                first = error if first is None else first
+            elif linked is not None:
                 # A linked error is kept out of the result, so name its type here or it leaves no trace.
                 unraised[steps[entry.node].name, type(linked).__name__] += 1
-        for (name, error_type), count in unraised.items():
-            logger.warning("Graph step %s failed for %d target(s) with %s.", name, count, error_type)
+        if first is not None:
+            raise first
         raise_if_cancelled(result)
         return result
     finally:
+        # Every entry is counted before the first error is raised, so a linked failure is logged either way.
+        for (name, error_type), count in unraised.items():
+            logger.warning("Graph step %s failed for %d target(s) with %s.", name, count, error_type)
         # A tolerated ordinary error can retain this frame through its traceback.
         errors.clear()
-        error = None
+        error = first = None

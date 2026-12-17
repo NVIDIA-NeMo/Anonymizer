@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import gc
+import logging
 import weakref
 from collections.abc import Iterator, MutableMapping, Sequence
 from dataclasses import dataclass, replace
@@ -123,8 +124,12 @@ def test_phase_and_target_consumers_share_a_frozen_projection_of_failed_targets(
     assert delivered[0] is not delivered[3]
 
 
-def _producer(name: str, port: OutcomePort[str], claim: str = "claim") -> graph.Operation:
+def _producer(
+    name: str, port: OutcomePort[str], claim: str = "claim", calls: list[str] | None = None
+) -> graph.Operation:
     def run(text: tuple[str, ...]) -> tuple[ProducedOutcome[str], ...]:
+        if calls is not None:
+            calls.append(name)
         return tuple(ProducedOutcome(name, claim) for _ in text)
 
     return produce_outcomes(graph.Operation.phase_scoped(name, run, outputs={"marker": TEXT}), port)
@@ -572,9 +577,39 @@ def test_facade_logs_a_linked_verifier_error_by_type_name_only(caplog: pytest.Lo
     messages = [record.getMessage() for record in caplog.records]
     assert any("check" in message and "ValueError" in message for message in messages), messages
     assert not any("secret" in message for message in messages)
+    standard = set(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
+    for record in caplog.records:
+        assert record.exc_info is None and record.exc_text is None
+        extra = {key: value for key, value in vars(record).items() if key not in standard}
+        assert not any("secret" in str(value) for value in extra.values()), extra
 
 
-def test_a_producer_declares_one_port_and_a_reader_each_argument_once() -> None:
+def test_facade_logs_a_linked_verifier_error_even_when_a_later_entry_raises(caplog: pytest.LogCaptureFixture) -> None:
+    from anonymizer.engine.graph_core.authoring import Limits
+    from anonymizer.engine.ndd.backend import run_invocation
+
+    data = _data("a", "b")
+    port: OutcomePort[str] = OutcomePort("claims", RETURNED)
+    need = OutcomeNeed(port, RETURNED)
+
+    def verify(text: str, assess: Any, raw: ProducerOutcomes[str]) -> Any:
+        raise ValueError("verifier")
+
+    def read(text: str, raw: ProducerOutcomes[str]) -> str:
+        if text == "b":
+            raise KeyError("reader")
+        return text
+
+    reader = consume_outcomes(graph.Operation("reader", read), raw=need)
+    verifier = consume_outcomes(graph.Operation.verifier("check", verify, checks=("c",), subject=("text",)), raw=need)
+    limits = Limits(max_operations=4, max_targets=4, max_mentions=0, max_context_items=0)
+    with caplog.at_level("WARNING"), pytest.raises(KeyError):
+        run_invocation(data, graph.Workflow("w", (_producer("producer", port), reader, verifier)), limits)
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("check" in message and "ValueError" in message for message in messages), messages
+
+
+def test_a_second_port_or_argument_is_refused_at_construction() -> None:
     port: OutcomePort[str] = OutcomePort("claims", RETURNED)
     producer = _producer("producer", port)
     with pytest.raises(graph.GraphRejection) as declared:
@@ -587,39 +622,48 @@ def test_a_producer_declares_one_port_and_a_reader_each_argument_once() -> None:
 
 
 class _CallableReader:
+    def __init__(self, calls: list[str]) -> None:
+        self.calls = calls
+
     def __call__(self, text: str, raw: ProducerOutcomes[str]) -> str:
+        self.calls.append("reader")
         return text
 
 
-def _rejection(steps: tuple[Any, ...]) -> str:
+def _rejection(steps: tuple[Any, ...]) -> graph.GraphRejection:
     with pytest.raises(graph.GraphRejection) as rejected:
         graph.prepare(_data("a"), graph.Workflow("w", steps))
-    return rejected.value.code
+    return rejected.value
 
 
 def test_every_other_link_shape_is_refused_at_prepare() -> None:
     port: OutcomePort[str] = OutcomePort("claims", RETURNED)
     need = OutcomeNeed(port, RETURNED)
-    producer = _producer("producer", port)
+    calls: list[str] = []
+    producer = _producer("producer", port, calls=calls)
 
     def verify(text: tuple[str, ...], assess: Any) -> Any:
+        calls.append("check")
         return tuple(ProducedOutcome(assess(True), "claim") for _ in text)
 
     verifier = graph.Operation.verifier("check", verify, checks=("c",), subject=("text",))
     verifier_producer = produce_outcomes(replace(verifier, scope="phase_scoped"), port)
-    assert _rejection((verifier_producer,)) == "outcome_producer_scope"
-    assert _rejection((producer, consume_outcomes(graph.Operation("reader", _CallableReader()), raw=need))) == (
-        "outcome_callback_signature"
-    )
+    assert _rejection((verifier_producer,)).code == "outcome_producer_scope"
+    assert _rejection(
+        (producer, consume_outcomes(graph.Operation("reader", _CallableReader(calls)), raw=need))
+    ).code == ("outcome_callback_signature")
     linked_selector = consume_outcomes(
-        graph.Operation("pick", lambda text, raw: "take", outputs={"arm": "arm"}), raw=need
+        graph.Operation("pick", lambda text, raw: calls.append("pick") or "take", outputs={"arm": "arm"}), raw=need
     )
     branch = graph.Branch(
         "branch", linked_selector, {"take": graph.Workflow("arm", (graph.Operation("noop", lambda text: text),))}
     )
-    assert _rejection((producer, branch)) == "outcome_topology_unsupported"
-    linked_body = consume_outcomes(graph.Operation("fix", lambda text, raw: text), raw=need)
+    assert _rejection((producer, branch)).code == "outcome_topology_unsupported"
+    linked_body = consume_outcomes(graph.Operation("fix", lambda text, raw: calls.append("fix") or text), raw=need)
     decide = graph.Operation("decide", lambda findings: "pass", inputs={"findings": FINDINGS}, outputs={"arm": "arm"})
     find = graph.Operation("find", lambda text: (), outputs={"findings": FINDINGS})
     repair = graph.Repair("repair", graph.Workflow("body", (linked_body,)), find, decide, 1)
-    assert _rejection((producer, repair)) == "outcome_topology_unsupported"
+    refused = _rejection((producer, repair))
+    assert refused.code == "outcome_topology_unsupported"
+    assert "fix" in str(refused), str(refused)
+    assert calls == []

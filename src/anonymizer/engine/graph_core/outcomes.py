@@ -43,7 +43,7 @@ class OutcomePort(Generic[T]):
     """
 
     name: str
-    coverage: OutcomeCoverage
+    coverage: OutcomeCoverage  # A declaration only: nothing reads it yet.
     freeze: Callable[[T], T] | None = field(default=None, repr=False)
     check: Callable[[object], bool] | None = field(default=None, repr=False)
 
@@ -61,7 +61,7 @@ class OutcomeNeed(Generic[T]):
     """An explicit port or projection and the coverage its reader requires."""
 
     source: OutcomePort[T] | OutcomeProjection[Any, T]
-    coverage: OutcomeCoverage
+    coverage: OutcomeCoverage  # A declaration only: nothing reads it yet.
 
     @property
     def port(self) -> OutcomePort[Any]:
