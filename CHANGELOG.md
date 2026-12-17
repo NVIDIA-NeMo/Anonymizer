@@ -953,11 +953,13 @@ These are additions and break nothing.
 
 ## Pending changes
 
-**Evaluating a Replace evaluation result reports this evaluation's judges.** Calling `evaluate()` on a Replace result
-that had already been evaluated could keep the earlier judge answer when the new judge found a miss, skipped a record
-or failed, so coverage and the other judge advisories could show an earlier pass. Each judge's answer now comes from
-the current call only; a record a judge did not answer reads as could not assess. Rewrite evaluation was not affected.
-- What to do: nothing; results from a re-evaluation now match evaluating the original result.
+**Evaluating an evaluation result reports this evaluation's judges.** Calling `evaluate()` on a result that had
+already been evaluated could keep earlier judge answers. A stale pass could hide a new miss, a skipped record or a
+failed judge, and a stale miss could hide a new pass. For Replace this affected coverage and the Substitute judge
+advisories. For Rewrite it affected `judge_evaluation`, `detection_valid` and the `detection-validity` advisory. Each
+active judge's answer now comes from the current call only, and a record a judge did not answer reads as could not
+assess. A judge that is not active in the later call keeps its earlier result.
+- What to do: nothing; evaluating an evaluated result now matches evaluating the original result.
 - Changed in: this release.
 
 **The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the

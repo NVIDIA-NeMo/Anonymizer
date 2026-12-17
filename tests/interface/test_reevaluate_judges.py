@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A second Replace evaluation reports its own judges' answers, never the previous call's."""
+"""A second evaluation reports its own judges' answers, never the previous call's."""
 
 from __future__ import annotations
 
@@ -145,3 +145,89 @@ def test_reevaluation_leaves_input_result_unchanged(session: _Session) -> None:
     pd.testing.assert_frame_equal(first.trace_dataframe, trace)
     pd.testing.assert_frame_equal(first.dataframe, frame)
     assert [first.outcome(p).advisories for p in (0, 1)] == advisories
+
+
+# Rewrite's own judges: the final judge and the detection-validity judge.
+
+_REWRITE_CASE = replace(next(c for c in CASES if c.name == "rewrite_staged"), drops={}, repairs=None, missed=None)
+_REWRITE_DATA = TextRecordsInput(records=[TextRecord(id=i, text=t) for i, t in RECORDS[:3]])
+_INVALID_ALICE = [{"value": "Alice", "label": "first_name", "reasoning": "r"}]
+
+
+def _rewrite_answers(good: bool) -> dict[str, Any]:
+    """Raw judge answers by column: every check passes, or each one finds a problem in the records it judges."""
+    score = 5 if good else 1
+    final = {name: {"score": score, "reasoning": "r"} for name in ("privacy", "quality", "style")}
+    detection = (
+        {"all_valid": True, "invalid_entities": []}
+        if good
+        else {"all_valid": False, "invalid_entities": _INVALID_ALICE}
+    )
+    miss = {"candidate_entities": [{"value": "works", "label": "occupation", "reasoning": "r"}]}
+    return {
+        "judge_evaluation": lambda text: final,
+        "_detection_judge": lambda text: detection,
+        "_entity_coverage_judge": lambda text: miss if not good and "Alice" in text else {"candidate_entities": []},
+    }
+
+
+@pytest.fixture
+def rewrite_answers(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Raw answers that replace the scripted adapter's canned judge outputs for the columns they name."""
+    answers: dict[str, Any] = {}
+    canned = Script._canned
+
+    def answered(self: Script, workflow: str, rows: list[dict[str, Any]]) -> dict[str, list[Any]]:
+        out = canned(self, workflow, rows)
+        texts = [self._text(row) for row in rows]
+        for column, answer in answers.items():
+            if column in out or (workflow == "rewrite-final-judge" and column == "judge_evaluation"):
+                out[column] = [answer(text) for text in texts]
+        return out
+
+    monkeypatch.setattr(Script, "_canned", answered)
+    return answers
+
+
+def _rewrite_snapshot(result: AnonymizerResult) -> dict[str, list[Any]]:
+    frame = result.dataframe
+    return {
+        "judge_evaluation": [repr(v) for v in frame["judge_evaluation"]],
+        "detection_valid": frame["detection_valid"].tolist(),
+        "advisories": [[(a.check, a.status) for a in result.outcome(p).advisories] for p in range(len(frame))],
+    }
+
+
+def _rewrite_chained_and_fresh(
+    rewrite_answers: dict[str, Any], tmp_path: Path, previous: bool, current: bool
+) -> tuple[AnonymizerResult, AnonymizerResult, AnonymizerResult]:
+    from anonymizer.config.anonymizer_config import EvaluateConfig
+
+    config = EvaluateConfig(compute_detection_validity=True)
+    with scripted(_REWRITE_CASE):
+        sdk = Anonymizer(artifact_path=str(tmp_path))
+        run = sdk.run(config=_CONFIGS["rewrite"](), data=_REWRITE_DATA)
+        rewrite_answers.update(_rewrite_answers(previous))
+        first = sdk.evaluate(run, config=config)
+        rewrite_answers.update(_rewrite_answers(current))
+        return first, sdk.evaluate(first, config=config), sdk.evaluate(run, config=config)
+
+
+@pytest.mark.parametrize(("previous", "current"), [(True, False), (False, True)], ids=["pass-to-fail", "fail-to-pass"])
+def test_rewrite_chained_evaluation_reports_current_judges(
+    rewrite_answers: dict[str, Any], tmp_path: Path, previous: bool, current: bool
+) -> None:
+    first, chained, fresh = _rewrite_chained_and_fresh(rewrite_answers, tmp_path, previous, current)
+    assert _rewrite_snapshot(first) != _rewrite_snapshot(fresh)
+    assert _rewrite_snapshot(chained) == _rewrite_snapshot(fresh)
+
+
+def test_rewrite_same_failing_detection_answer_keeps_its_fraction(
+    rewrite_answers: dict[str, Any], tmp_path: Path
+) -> None:
+    first, chained, fresh = _rewrite_chained_and_fresh(rewrite_answers, tmp_path, False, False)
+    assert first.dataframe["detection_valid"].iloc[0] == 0.5
+    assert chained.dataframe["detection_valid"].iloc[0] == 0.5
+    statuses = {a.check: a.status for a in chained.outcome(0).advisories}
+    assert statuses["detection-validity"] == "failed"
+    assert _rewrite_snapshot(chained) == _rewrite_snapshot(fresh)
