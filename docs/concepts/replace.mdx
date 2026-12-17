@@ -50,9 +50,27 @@ placeholder. With the default `"record"`, different entities of a record can
 still share an ordinary model-generated substitute; with `"session"`, they never
 do, and placeholders are numbered across the Session.
 
+Redact, Hash and Substitute results have a `review_findings` column in `dataframe` and `trace_dataframe`: a list
+of the names of what the row's advisory checks found (see [Findings](#findings)), empty when they ran and found
+nothing. A row without an assessment from a check the run performed reads `could_not_assess`. A Parquet file keeps
+the list; a CSV file writes the names joined by `;`, and an empty cell for none. Annotate runs no advisory check, and
+a custom `replace_runner` carries no outcomes, so their results, and an `evaluate()` of either, have no such column.
+
 Substitute results have a `placeholder_in_text` column. It is `True` when a row's replaced text keeps one of the
 `[SUBSTITUTE_<LABEL>_<n>]` placeholders of that row's own replacement map, so the row needs a reader. It is not a
 failure: the row is released and its outcome stays `met`. Redact, Hash and Annotate results have no such column.
+Substitute rows also carry the advisory `placeholder_in_text`: `failed` when a detected mention of the row was replaced
+with a placeholder that Substitute minted in this call, `passed` otherwise. It reads the placeholders Substitute
+recorded, not the text, so a placeholder-shaped string already in the input, or one the model proposed, does not fail
+it; the column above can still be `True` for such a proposal. A placeholder the model echoes from retry context counts
+as its proposal. Its `cause` is `placeholders:<n>`, the number of mentions so replaced; without Substitute's record it
+reads `could_not_assess`.
+
+The finding `placeholder_in_output` covers only a placeholder Substitute minted in this call. Under a stable Session, a
+value whose first proposal in the Session was refused keeps the placeholder it was given for the life of the Session: in
+later calls the `placeholder_in_text` column stays `True` for its rows, while `review_findings` is empty for them. A
+placeholder minted for a value that already holds a Session substitute stays in that record, and later calls use the
+value's own substitute.
 
 Before discarding a mapping, Substitute can reconcile a copied original that
 differs only in no-break spaces (`U+00A0`), thin spaces (`U+2009`), narrow no-break
@@ -110,6 +128,11 @@ selected_models:
     replacement_generator: your-model-alias
 ```
 </Note>
+
+### Known limits
+
+- Substitute refuses a replacement that holds another record's full name or a direct identifier of four or more characters (see `consistency` above), but not another record's single-word first or last name, or a value under a label such as `city`, `place_name`, `organization_name` or `date`. A first and last name replaced separately are each checked on their own, so two substitutes side by side can still spell another record's full name. In every `consistency` mode, a replacement can still be such a value detected elsewhere in the call, and the row is still released as `met`. If that matters for your data, compare each row's `result.replacement_map(row)` with the originals of the whole dataset.
+- Substitute gives a partial name, a name with a title, and the same value detected under two labels each a substitute of its own, so "Dr. Moreno" and "Moreno" in one record can become two different people.
 
 ---
 
@@ -323,3 +346,19 @@ not flagged.
 when the name "Will" was detected, passes it when the source already held it outside the detected spans, and a
 replacement that equals or contains another detected value is reported. Like every advisory, it never changes the row's
 qualification or release.
+
+### Findings
+
+`result.findings(row)` names what the advisories of a row found, as `ReviewFinding` members (exported from `anonymizer`),
+each once and in this order. The Replace frame's `review_findings` column holds the same names. A finding never changes
+the row's qualification or release.
+
+| Finding | Advisory | Meaning |
+| --- | --- | --- |
+| `detected_value_in_output` | `no_detected_value_added` is `failed` | The replaced text holds a detected value; read the row. |
+| `variant_kept` | `undetected_value_kept` is `failed` | A variant of a detected value outside the spans is kept, as intended. |
+| `placeholder_in_output` | `placeholder_in_text` is `failed` (Substitute only) | Substitute placed a placeholder it minted in this call; nothing leaks, read the row. |
+| `could_not_assess` | any of them is `could_not_assess`, or the row has no assessment from a check the run performed | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
+
+`findings(row)` raises `IndexError` where `outcome(row)` does, and on a result whose run performed no advisory check:
+Annotate, Rewrite, and an `evaluate()` of a result from a custom `replace_runner` or `rewrite_runner`.

@@ -22,6 +22,7 @@ from data_designer.engine.models.clients.types import AssistantMessage, ChatComp
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.replace_strategies import Redact, Substitute
 from anonymizer.engine.detection.repeat_spans import repeat_spans
+from anonymizer.engine.protection_policy import ReviewFinding
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.detector_results import repeat_ledger
@@ -37,7 +38,14 @@ _DETECTED: dict[str, list[tuple[str, str, int]]] = {
     "Alice met Alice.": [("Alice", "first_name", 0)],
     "Alice met alice.": [("Alice", "first_name", 0)],
     "Alice Smith met Alice.": [("Alice Smith", "full_name", 0), ("Alice", "first_name", 16)],
+    # The detector reports only the first "May": nobody judges the lower-case "may".
+    "Ask May if she may stay.": [("May", "first_name", 4)],
+    # The detector reports both, and the validator drops the lower-case "may": that copy is judged and released.
+    "Ask May if she may stay!": [("May", "first_name", 4), ("may", "first_name", 15)],
 }
+# The values the scripted validator drops (every other candidate is kept); a test sets it. The validator's request
+# holds a tagged excerpt, not the row's text, so it cannot be keyed by text as the detector is.
+_SCRIPT: dict[str, frozenset[str]] = {"validator_drops": frozenset()}
 # Each value's substitute, and one for its folded variant: the map offers both, so only spans decide what is edited.
 _SYNTHETIC = {
     "May": ("first_name", "Ruth"),
@@ -70,8 +78,17 @@ def _reply(alias: str, request: ChatCompletionRequest) -> str:
     if "decision" in messages and "keep" in messages:
         # Only the request's own template, never the worked example's ids.
         request_template = messages.rsplit("Template:", 1)[-1]
-        ids = list(dict.fromkeys(re.findall(r'\\"id\\":\s*\\"([^\\"]+)\\"', request_template)))
-        decisions = [{"id": i, "decision": "keep", "proposed_label": "", "reason": ""} for i in ids]
+        # The request template is a Python repr: one entry per candidate, in the order the validator was asked.
+        pairs = re.findall(r"'id': '([^']+)', [^{}]*?'value': '([^']*)'", request_template)
+        decisions = [
+            {
+                "id": i,
+                "decision": "drop" if value in _SCRIPT["validator_drops"] else "keep",
+                "proposed_label": "",
+                "reason": "",
+            }
+            for i, value in pairs
+        ]
         return json.dumps({"decisions": decisions})
     if "context_before" in messages:
         return '{"entities": []}'
@@ -163,6 +180,11 @@ def _advisories(result: Any) -> dict[str, str]:
     return {a.check: a.status for a in result.outcome(0).advisories}
 
 
+def _minted(strategy: str) -> dict[str, str]:
+    """Substitute's extra advisory: no placeholder was minted for these rows."""
+    return {"placeholder_in_text": "passed"} if strategy == "substitute" else {}
+
+
 @pytest.mark.parametrize("strategy", ["redact", "substitute"])
 def test_a_kept_common_word_raises_the_undetected_value_kept_advisory(tmp_path: Path, strategy: str) -> None:
     """ "may" after a detected ``May`` is kept, the row stays met, and the folded count flags it as an advisory."""
@@ -178,7 +200,13 @@ def test_exact_repeats_pass_the_undetected_value_kept_advisory(tmp_path: Path, s
     result = _run(tmp_path, "Alice Smith met Alice.", strategy)
 
     assert "Alice" not in result.dataframe["text_replaced"].iloc[0]
-    assert _advisories(result) == {"no_detected_value_added": "passed", "undetected_value_kept": "passed"}
+    assert _advisories(result) == {
+        "no_detected_value_added": "passed",
+        "undetected_value_kept": "passed",
+        **_minted(strategy),
+    }
+    assert result.findings(0) == ()
+    assert result.dataframe["review_findings"].tolist() == [[]]
 
 
 @pytest.mark.parametrize("strategy", ["redact", "substitute"])
@@ -190,10 +218,66 @@ def test_a_case_variant_is_kept_and_raises_the_advisory(tmp_path: Path, strategy
     assert replaced.endswith(" met alice.")
     assert "Alice" not in replaced
     assert result.outcome(0).qualification == "met"
-    assert _advisories(result) == {"no_detected_value_added": "passed", "undetected_value_kept": "failed"}
+    assert _advisories(result) == {
+        "no_detected_value_added": "passed",
+        "undetected_value_kept": "failed",
+        **_minted(strategy),
+    }
+    assert result.findings(0) == (ReviewFinding.VARIANT_KEPT,)
+    assert result.dataframe["review_findings"].tolist() == [["variant_kept"]]
     [leftover] = result.leftovers(0)
     assert (leftover.value, leftover.in_source, leftover.detected, leftover.in_output) == ("Alice", 2, 1, 1)
     assert leftover.undetected_kept
+
+
+def test_a_kept_copy_nobody_judged_is_reported_as_kept(tmp_path: Path) -> None:
+    """Pins today's meaning of ``undetected_value_kept``: a copy of a detected value that no detector span or validator
+    decision covers, so nobody judged it, is kept and reported. The row stays met."""
+    result = _run(tmp_path, "Ask May if she may stay.", "redact")
+
+    assert result.dataframe["text_replaced"].iloc[0] == "Ask [REDACTED_FIRST_NAME] if she may stay."
+    assert result.outcome(0).qualification == "met"
+    assert _advisories(result)["undetected_value_kept"] == "failed"
+    assert result.findings(0) == (ReviewFinding.VARIANT_KEPT,)
+    assert result.dataframe["review_findings"].tolist() == [["variant_kept"]]
+
+
+def _run_with_a_dropped_lower_case_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The detector reports "May" and the lower-case "may"; the scripted validator drops "may"."""
+    monkeypatch.setitem(_SCRIPT, "validator_drops", frozenset({"may"}))
+    return _run(tmp_path, "Ask May if she may stay!", "redact")
+
+
+def test_a_validator_drop_of_a_lower_case_copy_leaves_it_in_the_text_and_out_of_the_final_entities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The setup of the released-copy control below, held outside its expected failure: a scripted validator that
+    never drops, or answers nothing, accepts "may" and replaces it, so this fails instead of the control going vacuous."""
+    result = _run_with_a_dropped_lower_case_copy(tmp_path, monkeypatch)
+
+    assert result.dataframe["text_replaced"].iloc[0] == "Ask [REDACTED_FIRST_NAME] if she may stay!"
+    assert [e["value"] for e in result.dataframe["final_entities"].iloc[0]["entities"]] == ["May"]
+    assert result.outcome(0).qualification == "met"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "this branch has no way to mark a copy as deliberately released: the validator's drop is not carried to the "
+        "check, which counts every copy outside the accepted mentions as unjudged, so a copy the validator dropped is "
+        "reported like one nobody judged. Flips when the finding excludes released copies."
+    ),
+)
+def test_a_deliberately_released_copy_is_not_reported_as_kept__pending_release_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control for ``test_a_kept_copy_nobody_judged_is_reported_as_kept``: same row, but the validator drops the
+    lower-case "may", so the copy is released on purpose and must not be reported. Its setup is held by
+    ``test_a_validator_drop_of_a_lower_case_copy_leaves_it_in_the_text_and_out_of_the_final_entities``."""
+    result = _run_with_a_dropped_lower_case_copy(tmp_path, monkeypatch)
+
+    assert result.findings(0) == ()
+    assert result.dataframe["review_findings"].tolist() == [[]]
 
 
 def test_a_repeat_span_never_splits_a_letter_from_its_mark() -> None:

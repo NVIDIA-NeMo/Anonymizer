@@ -73,6 +73,9 @@ class LlmReplaceResult:
     source_positions: tuple[int, ...] | None = None
     decisions: tuple[tuple[Decision, ...], ...] = ()  # per returned row, under a stable Session only
     placeholder_counts: dict[str, int] = field(default_factory=dict)  # minted this call, by cause
+    # Per returned row: the placeholders the fold minted that the row's map holds, the row's one placeholder record;
+    # None when the workflow keeps no such record, which the advisory reads as could not assess.
+    placeholders: tuple[tuple[str, ...], ...] | None = None
 
 
 def _pending(missing: Sequence[object], preview_num_records: int | None) -> list[int]:
@@ -249,7 +252,9 @@ class LlmReplaceWorkflow:
         output = source.iloc[kept].drop(columns=[ROW_ORDER_COL]).copy().reset_index(drop=True)
         output[COL_REPLACEMENT_MAP] = pd.Series([accepted[position] for position in kept], dtype=object)
         output[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
-        folded, decisions, placeholder_counts = _fold_frame(output, entities_column, consistency, view, identifiers)
+        folded, decisions, placeholder_counts, placeholders = _fold_frame(
+            output, entities_column, consistency, view, identifiers
+        )
         output[COL_REPLACEMENT_MAP] = pd.Series(
             [_with_case_copies(m, copies[position]) for m, position in zip(folded, kept)], dtype=object
         )
@@ -259,6 +264,7 @@ class LlmReplaceWorkflow:
             source_positions=tuple(kept),
             decisions=decisions,
             placeholder_counts=placeholder_counts,
+            placeholders=placeholders,
         )
 
     def generate_map_only(
@@ -324,7 +330,7 @@ class LlmReplaceWorkflow:
         positions = tuple(sorted((*passthrough_rows[ROW_ORDER_COL], *output_df[ROW_ORDER_COL])))
         combined = merge_and_reorder(output_df, passthrough_rows)
         # Rewrite's map: no call-wide identifier set (the fold refuses only the record's own values here).
-        combined[COL_REPLACEMENT_MAP], _, _ = _fold_frame(combined, entities_column, consistency)
+        combined[COL_REPLACEMENT_MAP], _, _, _ = _fold_frame(combined, entities_column, consistency)
         return LlmReplaceResult(
             dataframe=combined.drop(columns=list(_INTERNAL_COLUMNS), errors="ignore"),
             failed_records=run_result.failed_records,
@@ -428,16 +434,17 @@ def _fold_frame(
     consistency: Literal["record", "run"],
     view: SessionView | None = None,
     identifiers: Sequence[str] = (),
-) -> tuple[list[dict], tuple[tuple[Decision, ...], ...], dict[str, int]]:
+) -> tuple[list[dict], tuple[tuple[Decision, ...], ...], dict[str, int], tuple[tuple[str, ...], ...]]:
     """``_fold_replacement_maps`` over ``frame``'s maps, recorded as the ``LlmReplaceWorkflow.fold`` stage: the maps,
-    each row's decisions under ``view`` and the placeholders minted, by cause. ``identifiers`` is the call's
-    ``_call_identifiers``."""
+    each row's decisions under ``view``, the placeholders minted, by cause, and each row's placed placeholders (its
+    ``placed``). ``identifiers`` is the call's ``_call_identifiers``."""
     requested = [_requested_values(EntitiesByValueSchema.from_raw(v)) for v in frame[entities_column]]
     spans = None
     if view is not None and COL_FINAL_ENTITIES in frame.columns:
         spans = [_first_offsets(raw) for raw in frame[COL_FINAL_ENTITIES]]
     tally: Counter[tuple[str, ...]] = Counter()
     decisions: list[tuple[Decision, ...]] = []
+    placed: list[tuple[str, ...]] = []
     placeholder_counts: Counter[str] = Counter()
     with stage_timer("LlmReplaceWorkflow.fold", consistency=consistency, input_row_count=len(frame)) as fields:
         maps = _fold_replacement_maps(
@@ -449,6 +456,7 @@ def _fold_frame(
             decisions,
             spans,
             FoldedValues(identifiers),
+            placed,
         )
         fields["entry_count"] = sum(len(m.get("replacements", [])) for m in maps)
         fields["records_with_placeholder"] = tally.pop(("records_with_placeholder",), 0)
@@ -458,7 +466,7 @@ def _fold_frame(
             if step.startswith("placeholder_"):
                 placeholder_counts[step.removeprefix("placeholder_")] += n
         fields["fallback_counts"] = fallbacks
-    return maps, tuple(decisions), dict(placeholder_counts)
+    return maps, tuple(decisions), dict(placeholder_counts), tuple(placed)
 
 
 # Labels that follow the name rule in ``_identifying``: a single word under them is often a common word or another
@@ -594,6 +602,7 @@ def _fold_replacement_maps(
     decisions: list[tuple[Decision, ...]] | None = None,
     spans: list[dict[str, int]] | None = None,
     identifiers: FoldedValues | None = None,
+    placed: list[tuple[str, ...]] | None = None,
 ) -> list[dict]:
     """Give entries with the same (label, case- and whitespace-folded value) one substitute, re-cased to each original
     (a placeholder is never re-cased).
@@ -645,6 +654,11 @@ def _fold_replacement_maps(
     as rendered, that holds one of them as a whole word, case and accents folded (``FoldedValues.holds``), collides in
     both modes, and its fallback becomes a placeholder with cause ``protected`` when it holds one too. This keeps a
     record from being given another record's full name or identifier.
+
+    When given, ``placed`` gets one tuple per map: the placeholders this fold minted that the map's entries hold, each
+    once. In ``"run"`` mode (a stable Session's too) that is whichever record minted them; in ``"record"`` mode, where
+    numbering restarts per record, only the record's own, so a later record's equal proposal is not placed. It is the record of where Substitute placed a placeholder; a placeholder-shaped
+    proposal or input value is never in it.
     """
     run_wide: dict[tuple[str, str], tuple[str, str]] = {}
     taken: dict[str, set[tuple[str, str]]] = {}
@@ -720,6 +734,7 @@ def _fold_replacement_maps(
         record: dict[tuple[str, str], tuple[str, str]] = {}
         placeholders: Counter[str] = run_placeholders if consistency == "run" else Counter()
         used = 0
+        row_minted: set[str] = set()  # minted for this record; record mode numbers placeholders per record
         out = []
         for key, entry in keyed:
             own = (entry["original"], entry["synthetic"])
@@ -753,6 +768,7 @@ def _fold_replacement_maps(
                         entry["label"], index=placeholders[entry["label"]], protected_original_values=protected
                     )
                     minted.add(synthetic)
+                    row_minted.add(synthetic)
                     source = (entry["original"], synthetic)
                 if first:
                     record[key] = source
@@ -783,6 +799,9 @@ def _fold_replacement_maps(
                     row.append(Decision((FALLBACK, *local), local[1]))
                     marked.add(local)
             decisions.append(tuple(row))
+        if placed is not None:
+            ours = minted if consistency == "run" else row_minted
+            placed.append(tuple(dict.fromkeys(e["synthetic"] for e in out if e["synthetic"] in ours)))
         folded.append({**raw, "replacements": out})
     return folded
 
