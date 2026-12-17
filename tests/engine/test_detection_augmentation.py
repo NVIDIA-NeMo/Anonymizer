@@ -522,3 +522,52 @@ def test_organization_control_omission_is_distinct_from_reconciliation(omit_orga
     expected = [] if omit_organization else ["Cedar Labs"]
     assert [item.value for item in observations] == expected
     assert [item["value"] for item in row[COL_DETECTED_ENTITIES]["entities"]] == expected
+
+
+@pytest.mark.parametrize(
+    ("label", "mapped"),
+    [
+        ("full_name", "first_name"),
+        ("person_name", "first_name"),
+        ("personal_name", "first_name"),
+        ("korean_name", "first_name"),
+        ("Full Name", "first_name"),
+        ("given_name", "first_name"),
+        ("family_name", "last_name"),
+        ("surname", "last_name"),
+    ],
+)
+def test_a_person_name_variant_label_is_mapped_to_an_allowed_name_class(label: str, mapped: str) -> None:
+    result, _ = _run_configured(Detect(), label, "김민준 씨가 전화했다", "김민준")
+    assert result[COL_AUGMENTED_ENTITIES]["ineligible"] == 0
+    observations = DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations
+    assert [(o.value, o.label) for o in observations] == [("김민준", mapped)]
+
+
+def test_a_configured_person_name_variant_label_is_not_mapped() -> None:
+    result, _ = _run_configured(Detect(entity_labels=["full_name"]), "full_name", "Call Kim Minjun", "Kim Minjun")
+    observations = DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations
+    assert [(o.value, o.label) for o in observations] == [("Kim Minjun", "full_name")]
+
+
+def test_a_person_name_variant_is_not_mapped_to_a_name_class_the_caller_left_out() -> None:
+    result, _ = _run_configured(Detect(entity_labels=["email"]), "full_name", "Call Kim Minjun", "Kim Minjun")
+    assert result[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
+    assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
+
+
+@pytest.mark.parametrize("label", ["full_name", "Full Name", "person"])
+def test_an_excluded_person_name_variant_label_is_not_mapped(label: str) -> None:
+    result, _ = _run_configured(
+        Detect(excluded_entity_labels=["full_name", "person"]), label, "Call Kim Minjun", "Kim Minjun"
+    )
+    assert result[COL_AUGMENTED_ENTITIES]["ineligible"] == 1
+    assert DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations == ()
+
+
+def test_a_configured_person_name_variant_written_with_a_space_is_not_mapped() -> None:
+    result, _ = _run_configured(
+        Detect(entity_labels=["full name", "first_name"]), "full_name", "Call Kim Minjun", "Kim Minjun"
+    )
+    observations = DetectionResult.model_validate(result[COL_AUGMENTATION_DETECTION_RESULT]).observations
+    assert [o.label for o in observations] != ["first_name"]

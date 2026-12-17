@@ -950,6 +950,20 @@ conversations in a row are cut off at `max_tokens`), and then the record fails a
   the validator decide every augmenter value.
 - Changed in: #486.
 
+**A person-name label from the augmenter is mapped to a name class.** An augmenter label outside your labels such
+as `full_name`, `person_name`, `personal_name`, `person`, `korean_name`, `given_name` or `forename` is read as
+`first_name`, and `family_name` or `surname` as `last_name`, before validation. A label you configure, allow or
+exclude, or a regex-only label, is kept as written, and a label is mapped only to a name class in your labels. A whole
+name such as a Korean name written without a space goes to `first_name` because it cannot be split reliably. These
+labels now count as a known class: with `augmenter_values` unset or `"protect"`, such a value found exactly as
+written and context-verified is protected, so a validator drop no longer releases it; with `"validate"` the validator
+still decides, seeing `first_name` or `last_name`. This applies to every script: a two-word Latin name labelled
+`full_name` becomes one `first_name` span, and Redact, Annotate and Hash write its label as `first_name`
+(Redact's default token is `[REDACTED_FIRST_NAME]`).
+- What to do: if you read the label of a full-name span, expect `first_name` rather than `full_name`; to keep a
+  `full_name` label, add it to `entity_labels`, and to drop such values, add the label to `excluded_entity_labels`.
+- Changed in: #486.
+
 **`Detect.augmenter_values` chooses what a validator drop does to an augmenter value.** `augmenter_values` is unset by
 default; with the LLM validator it means `protect`. `"protect"` keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
 validator drops it, provided the context of one of its items is exactly the text right before and after one of its

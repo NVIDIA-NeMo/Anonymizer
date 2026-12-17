@@ -316,6 +316,42 @@ class _Placed:
 _TIER_RANK = {LocateTier.exact: 0, LocateTier.attached: 1, LocateTier.word: 2, LocateTier.narrow: 3}
 _LABEL_SHAPE = regex.compile(r"[\p{L}\p{N}_]+")
 
+# Person-name labels an augmenter writes outside the allowed classes, mapped to the allowed name class before
+# validation so a name is not dropped for its label alone. A whole name (no reliable split, as in a Korean name
+# written without a space) goes to first_name, which the validator keeps as a personal name.
+PERSON_NAME_LABEL_MAP: dict[str, str] = {
+    "full_name": "first_name",
+    "person_name": "first_name",
+    "personal_name": "first_name",
+    "person": "first_name",
+    "korean_name": "first_name",
+    "given_name": "first_name",
+    "forename": "first_name",
+    "family_name": "last_name",
+    "surname": "last_name",
+}
+
+
+def _separator_fold(label: str) -> str:
+    """A label key with runs of spaces and hyphens read as one underscore ("full name" and "full-name" are "full_name")."""
+    return re.sub(r"[\s\-]+", "_", label)
+
+
+def _mapped_label(label: str, *, known: set[str], excluded: set[str]) -> str:
+    """``label``, or its name class when it is a person-name variant (``PERSON_NAME_LABEL_MAP``) and none of these
+    holds: the label is known (configured or allowed) or excluded (excluded or regex-only), compared on the
+    separator-folded key; or the caller knows some labels and the name class is not among them."""
+    key = _separator_fold(label)
+    target = PERSON_NAME_LABEL_MAP.get(key)
+    if target is None:
+        return label
+    known_keys = {_separator_fold(k) for k in known}
+    if key in known_keys or key in {_separator_fold(k) for k in excluded}:
+        return label
+    if known_keys and target not in known_keys:
+        return label
+    return target
+
 
 @dataclass(frozen=True)
 class Proposal:
@@ -360,6 +396,7 @@ def parse_response(
         value, label = item.value.strip(), normalize_entity_label(item.label)
         if not value or not label:
             continue
+        label = _mapped_label(label, known=configured | (allowed or set()), excluded=excluded)
         if (
             (label not in configured and _LABEL_SHAPE.fullmatch(label) is None)
             or is_reserved_entity_label(label)
