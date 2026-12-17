@@ -18,6 +18,7 @@ import secrets
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import islice
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, TypeVar
 
@@ -475,6 +476,20 @@ def _run_target(plan: KPlan, state: KState, index: int, unit: int, review: KRevi
     apply(state, _publish(node, index, [(unit, raw, observed.requests)], review)[unit])
 
 
+def _invocation_entries(raw: Any, expected: int) -> Sequence[Any]:
+    """Validate the phase reply, including errors raised while materializing a custom sequence."""
+    size = len(raw) if hasattr(raw, "__len__") else None
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and size == expected:
+        if type(raw) in (list, tuple):
+            return raw
+        entries = tuple(islice(raw, expected + 1))
+        if len(entries) == expected:
+            return entries
+        size = len(entries)
+    detail = f" of length {size}" if size is not None else ""
+    raise TypeError(f"invocation operation returned {type(raw).__name__}{detail}, expected {expected} entries")
+
+
 def _run_invocation(plan: KPlan, state: KState, index: int, units: list[int], review: KReview | None) -> None:
     """One call over every unit; a returned ``None`` is ``missing_output``, an ``Exception`` instance ``raised``."""
     for unit in units:
@@ -493,15 +508,15 @@ def _run_invocation(plan: KPlan, state: KState, index: int, units: list[int], re
         for unit in units:
             apply(state, KFailed(unit, index, "raised", raised, first.get(unit)))
         return
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or len(raw) != len(units):
-        size = f" of length {len(raw)}" if hasattr(raw, "__len__") else ""
-        error = TypeError(f"invocation operation returned {type(raw).__name__}{size}, expected {len(units)} entries")
+    try:
+        entries = _invocation_entries(raw, len(units))
+    except Exception as exc:
         for unit in units:
-            apply(state, KFailed(unit, index, "invalid_output", error, first.get(unit)))
+            apply(state, KFailed(unit, index, "invalid_output", exc, first.get(unit)))
         return
     events: dict[int, KEvent] = {}
     published: list[tuple[int, Any, int | None]] = []
-    for unit, entry in zip(units, raw):
+    for unit, entry in zip(units, entries):
         count = first.get(unit)
         match entry:
             case None:

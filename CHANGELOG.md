@@ -1007,6 +1007,12 @@ released. A target that is not released stays unavailable, so its source text is
 text the graph was built with (#506).
 - What to do: nothing; pass the target the graph was built with.
 
+**A phase operation's reply that cannot be read fails its targets.** When a phase-scoped operation returned a sequence
+subclass whose iteration raised, or that yielded fewer entries than its length, `protect` raised that error (or a
+`KeyError`) instead of finishing. Every target of that call now fails as `invalid_output`. A plain list or tuple, and
+a sequence subclass that yields the entries its length promises, are read as before.
+- What to do: nothing; a call that raised for such a reply now returns a result with those targets failed.
+
 **A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
 `Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are
 decided again on a later call. A target that passed without a repair round, a workflow without a `Repair`, and a
