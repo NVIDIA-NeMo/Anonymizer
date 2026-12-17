@@ -4636,6 +4636,7 @@ def preview(
             _outcomes=result._outcomes,
             session_changes=result.session_changes,
             _outcome_ids=result._outcome_ids,
+            _advisory_checks=result._advisory_checks,
         )
     except KeyboardInterrupt:
         status = TaskStatusEnum.CANCELED
@@ -4703,11 +4704,11 @@ evaluated = anonymizer.evaluate(loaded)</code></pre>
                 <code>output</code>
             </td>
             <td>
-                  <code><a class="autorefs autorefs-internal" title="              AnonymizerResult(dataframe, trace_dataframe, resolved_text_column, failed_records, replace_method=None, rewrite_config=None, entity_labels=None, data_summary=None, excluded_entity_labels=None, id_column=None, effective_entity_labels=None, detection_scope=None, _outcomes=None, session_changes=None, _outcome_ids=None)
+                  <code><a class="autorefs autorefs-internal" title="              AnonymizerResult(dataframe, trace_dataframe, resolved_text_column, failed_records, replace_method=None, rewrite_config=None, entity_labels=None, data_summary=None, excluded_entity_labels=None, id_column=None, effective_entity_labels=None, detection_scope=None, _outcomes=None, session_changes=None, _outcome_ids=None, _advisory_checks=())
 
   
       dataclass
-   (anonymizer.interface.results.AnonymizerResult)" href="../results/#anonymizer.interface.results.AnonymizerResult">AnonymizerResult</a> | <a class="autorefs autorefs-internal" title="              PreviewResult(dataframe, trace_dataframe, resolved_text_column, failed_records, preview_num_records, replace_method=None, rewrite_config=None, entity_labels=None, data_summary=None, excluded_entity_labels=None, id_column=None, effective_entity_labels=None, detection_scope=None, _outcomes=None, session_changes=None, _outcome_ids=None)
+   (anonymizer.interface.results.AnonymizerResult)" href="../results/#anonymizer.interface.results.AnonymizerResult">AnonymizerResult</a> | <a class="autorefs autorefs-internal" title="              PreviewResult(dataframe, trace_dataframe, resolved_text_column, failed_records, preview_num_records, replace_method=None, rewrite_config=None, entity_labels=None, data_summary=None, excluded_entity_labels=None, id_column=None, effective_entity_labels=None, detection_scope=None, _outcomes=None, session_changes=None, _outcome_ids=None, _advisory_checks=())
 
   
       dataclass
@@ -4997,6 +4998,14 @@ def evaluate(
         getattr(output, "_outcomes", None),  # absent on results pickled before outcomes were kept
         getattr(output, "_outcome_ids", None),
     )
+    # The run's advisory checks carry forward; the judges add none. A result the run gave no outcomes (a custom
+    # runner's), or one pickled before the field existed, has none: no findings column from its judges alone.
+    advisory_checks: tuple[str, ...] = (
+        _recorded_checks(output) if getattr(output, "_outcomes", None) is not None else ()
+    )
+    renamed_trace = _with_review_findings(
+        renamed_trace, resolved_text_column=text_column, outcomes=outcomes, checks=advisory_checks
+    )
     result = AnonymizerResult(
         dataframe=_build_user_dataframe(
             renamed_trace,
@@ -5016,6 +5025,7 @@ def evaluate(
         data_summary=data_summary,
         _outcomes=outcomes,
         _outcome_ids=record_ids(judged_df),
+        _advisory_checks=advisory_checks,
     )
     if result.failed_records:
         logger.debug("%d evaluation failed record(s).", len(result.failed_records))

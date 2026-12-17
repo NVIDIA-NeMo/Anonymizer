@@ -586,6 +586,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Reading each row&#39;s outcome">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#findings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Findings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -3598,6 +3615,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Reading each row&#39;s outcome">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#findings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Findings
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -3734,9 +3768,25 @@ original, ignoring case and whitespace, becomes a <code>[SUBSTITUTE_&lt;LABEL&gt
 placeholder. With the default <code>"record"</code>, different entities of a record can
 still share an ordinary model-generated substitute; with <code>"session"</code>, they never
 do, and placeholders are numbered across the Session.</p>
+<p>Redact, Hash and Substitute results have a <code>review_findings</code> column in <code>dataframe</code> and <code>trace_dataframe</code>: a list
+of the names of what the row's advisory checks found (see <a href="#findings">Findings</a>), empty when they ran and found
+nothing. A row without an assessment from a check the run performed reads <code>could_not_assess</code>. A Parquet file keeps
+the list; a CSV file writes the names joined by <code>;</code>, and an empty cell for none. Annotate runs no advisory check, and
+a custom <code>replace_runner</code> carries no outcomes, so their results, and an <code>evaluate()</code> of either, have no such column.</p>
 <p>Substitute results have a <code>placeholder_in_text</code> column. It is <code>True</code> when a row's replaced text keeps one of the
 <code>[SUBSTITUTE_&lt;LABEL&gt;_&lt;n&gt;]</code> placeholders of that row's own replacement map, so the row needs a reader. It is not a
-failure: the row is released and its outcome stays <code>met</code>. Redact, Hash and Annotate results have no such column.</p>
+failure: the row is released and its outcome stays <code>met</code>. Redact, Hash and Annotate results have no such column.
+Substitute rows also carry the advisory <code>placeholder_in_text</code>: <code>failed</code> when a detected mention of the row was replaced
+with a placeholder that Substitute minted in this call, <code>passed</code> otherwise. It reads the placeholders Substitute
+recorded, not the text, so a placeholder-shaped string already in the input, or one the model proposed, does not fail
+it; the column above can still be <code>True</code> for such a proposal. A placeholder the model echoes from retry context counts
+as its proposal. Its <code>cause</code> is <code>placeholders:&lt;n&gt;</code>, the number of mentions so replaced; without Substitute's record it
+reads <code>could_not_assess</code>.</p>
+<p>The finding <code>placeholder_in_output</code> covers only a placeholder Substitute minted in this call. Under a stable Session, a
+value whose first proposal in the Session was refused keeps the placeholder it was given for the life of the Session: in
+later calls the <code>placeholder_in_text</code> column stays <code>True</code> for its rows, while <code>review_findings</code> is empty for them. A
+placeholder minted for a value that already holds a Session substitute stays in that record, and later calls use the
+value's own substitute.</p>
 <p>Before discarding a mapping, Substitute can reconcile a copied original that
 differs only in no-break spaces (<code>U+00A0</code>), thin spaces (<code>U+2009</code>), narrow no-break
 spaces (<code>U+202F</code>), or ASCII spaces. The label must match exactly and the comparison
@@ -4051,6 +4101,43 @@ not flagged.</p>
 when the name "Will" was detected, passes it when the source already held it outside the detected spans, and a
 replacement that equals or contains another detected value is reported. Like every advisory, it never changes the row's
 qualification or release.</p>
+<h3 id="findings">Findings<a class="headerlink" href="#findings" title="Permanent link">&para;</a></h3>
+<p><code>result.findings(row)</code> names what the advisories of a row found, as <code>ReviewFinding</code> members (exported from <code>anonymizer</code>),
+each once and in this order. The Replace frame's <code>review_findings</code> column holds the same names. A finding never changes
+the row's qualification or release.</p>
+<table>
+<thead>
+<tr>
+<th>Finding</th>
+<th>Advisory</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>detected_value_in_output</code></td>
+<td><code>no_detected_value_added</code> is <code>failed</code></td>
+<td>The replaced text holds a detected value; read the row.</td>
+</tr>
+<tr>
+<td><code>variant_kept</code></td>
+<td><code>undetected_value_kept</code> is <code>failed</code></td>
+<td>A variant of a detected value outside the spans is kept, as intended.</td>
+</tr>
+<tr>
+<td><code>placeholder_in_output</code></td>
+<td><code>placeholder_in_text</code> is <code>failed</code> (Substitute only)</td>
+<td>Substitute placed a placeholder it minted in this call; nothing leaks, read the row.</td>
+</tr>
+<tr>
+<td><code>could_not_assess</code></td>
+<td>any of them is <code>could_not_assess</code>, or the row has no assessment from a check the run performed</td>
+<td>A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification.</td>
+</tr>
+</tbody>
+</table>
+<p><code>findings(row)</code> raises <code>IndexError</code> where <code>outcome(row)</code> does, and on a result whose run performed no advisory check:
+Annotate, Rewrite, and an <code>evaluate()</code> of a result from a custom <code>replace_runner</code> or <code>rewrite_runner</code>.</p>
 
 
 
