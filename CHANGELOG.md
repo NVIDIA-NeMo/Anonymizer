@@ -959,9 +959,11 @@ failed judge, and a stale miss could hide a new pass. For Replace this affected 
 advisories. For Rewrite it affected `judge_evaluation`, `detection_valid` and the `detection-validity` advisory, and
 `needs_human_review` stayed set after an earlier coverage miss. Each active judge's answer now comes from the current
 call only, and a record a judge did not answer reads as could not assess. `needs_human_review` now follows the current
-evaluation's misses while keeping the run's own review flags. A judge that is not active in the later call keeps its
-earlier result.
-- What to do: nothing; evaluating an evaluated result now matches evaluating the original result.
+evaluation's misses while keeping the run's own review flags. A re-evaluation shows only its own
+judges: a judge that is not active in the later call, such as detection validity, leaves no earlier advisory or
+columns.
+- What to do: nothing; evaluating an evaluated result now matches evaluating the original result. A result evaluated
+  by an earlier release keeps the review flags that evaluation set; evaluate the original run result again to clear them.
 - Changed in: this release.
 
 **The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the

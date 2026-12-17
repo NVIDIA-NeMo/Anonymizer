@@ -76,7 +76,7 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectionFrame, render_detector_result, validate_detector_result
-from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
+from anonymizer.engine.evaluation.detection_judge import DETECTION_JUDGE_COLUMNS, DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
@@ -304,14 +304,15 @@ def _reported_outcomes(
             return replace(found, status="scored")
         return found
 
-    judges = {names[i] for i in verifiers}
+    # Every judge's advisory, active in this call or not: a result shows only this evaluation's judges.
+    judges = {"coverage", *(name for name, _ in _ASSESSMENTS.values())}
 
     def reported(p: int | None) -> TargetOutcome:
         if p is None:
             unplaced = (Advisory(names[i], names[i], "could_not_assess", _UNPLACED_CAUSE) for i in verifiers)
             return replace(unassessed, advisories=tuple(unplaced))
         base = by_id.get(source_ids[p], unassessed)
-        kept = (a for a in base.advisories if a.verifier not in judges)  # an earlier evaluation's judges
+        kept = (a for a in base.advisories if a.verifier not in judges)  # any earlier evaluation's judges
         return replace(base, advisories=(*kept, *(advisory(p, i) for i in verifiers)))
 
     return tuple(reported(p) for p in positions)
@@ -828,6 +829,9 @@ class Anonymizer:
         internal_df = from_output_shape(
             _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
         ).reset_index(drop=True)
+        if not evaluate_config.compute_detection_validity:
+            # A judge inactive in this call leaves no columns from an earlier evaluation.
+            internal_df = internal_df.drop(columns=list(DETECTION_JUDGE_COLUMNS), errors="ignore")
 
         if rewrite_config is not None:
 

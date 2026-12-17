@@ -239,3 +239,27 @@ def test_rewrite_review_flag_follows_current_coverage(rewrite_answers: dict[str,
     assert first.dataframe["needs_human_review"].iloc[0]
     assert not fresh.dataframe["needs_human_review"].iloc[0]
     assert chained.dataframe["needs_human_review"].tolist() == fresh.dataframe["needs_human_review"].tolist()
+
+
+def _detection_columns(result: AnonymizerResult) -> set[str]:
+    names = {"_detection_judge", "detection_valid", "detection_invalid_entities"}
+    names |= {"_entities_for_detection_judge", "_entity_examples_for_detection_judge"}
+    return names & (set(result.trace_dataframe.columns) | set(result.dataframe.columns))
+
+
+def test_judge_inactive_in_this_call_leaves_nothing_behind(session: _Session) -> None:
+    from anonymizer.config.anonymizer_config import EvaluateConfig
+
+    first = session.sdk.evaluate(session.run, config=EvaluateConfig(compute_detection_validity=True))
+    assert _detection_columns(first)
+    trace, frame = deepcopy(first.trace_dataframe), deepcopy(first.dataframe)
+    advisories = [first.outcome(p).advisories for p in (0, 1)]
+    chained = session.sdk.evaluate(first)
+    fresh = session.sdk.evaluate(session.run)
+    assert not _detection_columns(chained)
+    assert set(chained.trace_dataframe.columns) == set(fresh.trace_dataframe.columns)
+    assert set(chained.dataframe.columns) == set(fresh.dataframe.columns)
+    _assert_agree(chained, fresh)
+    pd.testing.assert_frame_equal(first.trace_dataframe, trace)
+    pd.testing.assert_frame_equal(first.dataframe, frame)
+    assert [first.outcome(p).advisories for p in (0, 1)] == advisories
