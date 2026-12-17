@@ -12,6 +12,7 @@ exclude = [
     "mise.lock",
     "LICENSE",
     "**/skill.oms.sig",
+    "tools/house_kit/",
     "docs/fern/**/*.markdown",
     "docs/fern/**/*.md",
     "docs/fern/**/*.mdx",

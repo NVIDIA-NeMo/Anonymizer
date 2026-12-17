@@ -5,7 +5,7 @@
 # it with an internal tool, house, which writes this file; contributors never need to run it.
 # source_commit identifies the baseline version applied. Do not edit.
 schema_version = 2
-source_commit = "135d4f06bc094a4a7766ed2739b32aea5201d254" # pragma: allowlist secret
+source_commit = "41a572a18f4300204795b21ad183c07cd434a6c8" # pragma: allowlist secret
 profile = "public"
 # exclusions lists the Ruff exclusions house derived, which it removes once they stop applying.
 exclusions = [
@@ -15,6 +15,7 @@ exclusions = [
     "mise.lock",
     "LICENSE",
     "**/skill.oms.sig",
+    "tools/house_kit/",
     "docs/fern/**/*.markdown",
     "docs/fern/**/*.md",
     "docs/fern/**/*.mdx",

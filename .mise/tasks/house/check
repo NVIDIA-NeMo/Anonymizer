@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Managed by tools/house_kit.
+#MISE description = "Check managed files, version pins, whitespace, and SPDX headers"
+exec python -B -m tools.house_kit check "$@"

@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "generated_by": "tools/house_kit",
+  "source_commit": "git:41a572a18f4300204795b21ad183c07cd434a6c8",
+  "profile": "public",
+  "maintenance": {
+    "extensions": [
+      ".py",
+      ".sh",
+      ".toml",
+      ".yaml",
+      ".yml",
+      ".md",
+      ".mdx",
+      ".markdown",
+      ".rst",
+      ".txt"
+    ],
+    "exclude": [
+      "vendor/**",
+      "third_party/**",
+      "uv.lock",
+      "mise.lock",
+      "LICENSE",
+      "**/skill.oms.sig"
+    ],
+    "copyright": "NVIDIA CORPORATION & AFFILIATES",
+    "license": "Apache-2.0"
+  },
+  "whitespace": {
+    "extensions": [
+      ".py",
+      ".pyi",
+      ".sh",
+      ".toml",
+      ".yaml",
+      ".yml",
+      ".md",
+      ".mdx",
+      ".markdown",
+      ".mdc",
+      ".rst",
+      ".txt",
+      ".json",
+      ".ini",
+      ".in",
+      ".js",
+      ".ts",
+      ".tsx",
+      ".css",
+      ".html",
+      ".j2",
+      ".template"
+    ],
+    "names": [
+      "Makefile",
+      "Dockerfile",
+      "Dockerfile.*",
+      ".gitignore",
+      ".gitattributes",
+      ".dockerignore"
+    ],
+    "exclude": [
+      "*.csv",
+      "*.tsv",
+      "docs/assets/**",
+      "*.lock"
+    ]
+  },
+  "derived_exclusions": [
+    "vendor/**",
+    "third_party/**",
+    "uv.lock",
+    "mise.lock",
+    "LICENSE",
+    "**/skill.oms.sig",
+    "tools/house_kit/",
+    "docs/fern/**/*.markdown",
+    "docs/fern/**/*.md",
+    "docs/fern/**/*.mdx",
+    "docs/**/*.markdown",
+    "docs/**/*.md",
+    "docs/**/*.mdx",
+    "skills/anonymizer/BENCHMARK.md",
+    "skills/anonymizer/skill-card.md"
+  ],
+  "ruff": {
+    "target-version": "py311",
+    "line-length": 120,
+    "force-exclude": true,
+    "lint": {
+      "select": [
+        "E4",
+        "E7",
+        "E9",
+        "F",
+        "I"
+      ]
+    }
+  },
+  "ty": {
+    "rules": {
+      "unused-ignore-comment": "ignore"
+    },
+    "src": {
+      "exclude": [
+        ".uv_cache/"
+      ]
+    }
+  },
+  "mise": {
+    "min_version": "2026.11.3",
+    "tools": {
+      "python": "3.13.17",
+      "uv": "0.13.5",
+      "ruff": "0.17.2",
+      "ty": "0.0.92",
+      "dprint": "0.64.3",
+      "rumdl": "0.3.0",
+      "prek": "0.5.10"
+    },
+    "settings": {
+      "lockfile": true,
+      "lockfile_platforms": [
+        "linux-x64",
+        "linux-arm64",
+        "macos-arm64"
+      ],
+      "minimum_release_age": "7d",
+      "python": {
+        "uv_venv_auto": "source"
+      }
+    }
+  },
+  "project": {
+    "project": {
+      "requires-python": ">=3.11,<3.15"
+    },
+    "tool": {
+      "uv": {
+        "required-version": "0.13.5"
+      }
+    }
+  },
+  "ignore": "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n# SPDX-License-Identifier: Apache-2.0\n# From the shared development baseline (see .house.toml): a baseline upgrade rewrites this\n# block, so keep this repository's own rules outside it.\n.venv/\nvenv/\nnode_modules/\n__pycache__/\n.pytest_cache/\n.ruff_cache/\ndist/\n*.egg-info/\n.cache/\nbuild/\n*.py[cod]\n.coverage\nhtmlcov/\n.mypy_cache/\n.ty_cache/\n# The development Python, which house writes and CI reads, is committed even where an earlier rule ignores it.\n!/.python-version\n",
+  "rumdl": "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n# SPDX-License-Identifier: Apache-2.0\n[global]\nflavor = \"standard\"\n# Named files, as hooks pass them, still honor exclude, which adoption sets to what the baseline's checks skip.\nforce-exclude = true\ndisable = [\"MD013\", \"MD014\", \"MD024\", \"MD025\", \"MD026\", \"MD031\", \"MD033\", \"MD036\", \"MD041\"]\n\n[MD004]\nstyle = \"dash\"\n\n[MD029]\nstyle = \"ordered\"\n",
+  "dprint": {
+    "incremental": false,
+    "includes": [
+      "**/*.toml"
+    ],
+    "toml": {
+      "indentWidth": 4,
+      "lineWidth": 120
+    },
+    "plugins": [
+      "https://plugins.dprint.dev/toml-0.9.0.wasm@776e088ed4255a51a80e3640e5fd20b15661147e86df3e99611aaa37e9c59852"
+    ]
+  },
+  "resolver": "#!/bin/sh\n# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n# SPDX-License-Identifier: Apache-2.0\n# Runs a tool at the version this repository's Mise config pins: sh .house-tool.sh TOOL [ARGUMENTS ...]\n# The pre-commit hooks call it, so a commit from a shell without Mise activated, or from an IDE, runs\n# the pinned tool rather than whatever is on PATH.\n#   HOUSE_TOOLCHAIN=system  the TOOL on PATH, for CI and machines that install the pinned tools themselves\n#   in a Mise task here     the TOOL on PATH, which Mise has already set up for this repository\n#   otherwise               mise exec -- TOOL\n# house writes this file and reports any change to it.\nset -eu\n\nif [ \"$#\" -eq 0 ]; then\n    echo \"usage: sh .house-tool.sh TOOL [ARGUMENTS ...]\" >&2\n    exit 2\nfi\ntool=$1\nroot=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd -P)\n\ncase ${HOUSE_TOOLCHAIN:-} in\nsystem)\n    if ! command -v \"$tool\" >/dev/null 2>&1; then\n        echo \"HOUSE_TOOLCHAIN=system runs $tool from PATH, and PATH has none.\" >&2\n        echo \"Install $tool at the version the Mise config pins, or unset HOUSE_TOOLCHAIN to use Mise.\" >&2\n        exit 127\n    fi\n    exec \"$@\"\n    ;;\n\"\") ;;\n*)\n    echo \"HOUSE_TOOLCHAIN must be system or unset, not $HOUSE_TOOLCHAIN.\" >&2\n    exit 2\n    ;;\nesac\n\nif [ -n \"${MISE_PROJECT_ROOT:-}\" ] && [ \"$(CDPATH= cd -- \"$MISE_PROJECT_ROOT\" 2>/dev/null && pwd -P)\" = \"$root\" ]; then\n    exec \"$@\"\nfi\n\nif ! command -v mise >/dev/null 2>&1; then\n    echo \"Mise runs $tool at the version this repository pins, and PATH has no mise.\" >&2\n    echo \"Install Mise (https://mise.jdx.dev), or set HOUSE_TOOLCHAIN=system to run $tool from PATH.\" >&2\n    exit 127\nfi\nexec mise exec -- \"$@\"\n"
+}
