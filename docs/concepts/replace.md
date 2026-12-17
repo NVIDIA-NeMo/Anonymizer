@@ -314,7 +314,7 @@ In Replace mode, `not_met` means the row's replacements did not all land: its re
 failed, for example because the replacement map omitted a detected entity.
 
 Redact, Hash and Substitute rows (not Annotate) also carry the advisory `no_detected_value_added`. The replaced text
-is scanned whole, replacements included:
+is scanned whole, replacements included, except the label a token spells (see below):
 
 - `failed`: the text holds a detected value more often than the source holds that value outside the detected spans.
 - `passed`: it does not.
@@ -341,9 +341,10 @@ not flagged.
 
 `no_detected_value_added` matches words, not meanings: an ordinary word spelled like a detected value, such as "will"
 when the name "Will" was detected, passes it when the source already held it outside the detected spans, and a
-replacement that equals or contains another detected value is reported. The label a replacement spells, as in a
-Redact or Hash token or a Substitute placeholder, is not counted: `[REDACTED_COURT_NAME]` does not hold a detected
-"Court". A substitute the model wrote, and a Redact or Hash template without the `{label}` field, count in full. A
+replacement that equals or contains another detected value is reported. The label a replacement spells is not counted:
+in a Redact or Hash token, the text the `{label}` field renders; in a Substitute placeholder, the label it names. So
+`[REDACTED_COURT_NAME]` does not hold a detected "Court", while the literal "court_name" in a `{label}-court_name` token
+does. A substitute the model wrote, and a Redact or Hash template without the `{label}` field, count in full. A
 configured label that spells the value is skipped by design: with the label `alice`, `[REDACTED_ALICE]` does not hold a
 detected "Alice". Like every advisory, it never changes the row's qualification or release.
 

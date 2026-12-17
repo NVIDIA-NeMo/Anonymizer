@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from anonymizer.config.replace_strategies import Hash, Redact, ReplaceMethod
+from anonymizer.engine.replace.inserted_labels import label_rule
 from anonymizer.engine.value_matching import format_cause
 from tests.engine import test_replace_session
 from tests.engine.test_replace_session import _protect
@@ -111,3 +112,58 @@ def test_a_label_that_spells_the_value_is_skipped(tmp_path: Path, monkeypatch: p
     assert output["text_replaced"].tolist() == ["[REDACTED_ALICE] ran."]
     assert _advisories(kept[0], 0)["no_detected_value_added"] == ("passed", "")
     assert _agrees(kept[0], 0, "no_detected_value_added") == ""
+
+
+def test_only_the_rendered_label_field_is_skipped(tmp_path: Path) -> None:
+    """The skip covers the text the ``{label}`` field renders, not a literal of the template that spells the label:
+    "court_name" after the field still holds the detected "Court"."""
+    kept: list[Any] = []
+    output = _protect(
+        tmp_path, ["The Court ruled."], {}, strategy=Redact(format_template="{label}-court_name"), kept=kept
+    )
+
+    assert output["text_replaced"].tolist() == ["The COURT_NAME-court_name ruled."]
+    assert _advisories(kept[0], 0)["no_detected_value_added"][0] == "failed"
+    assert _agrees(kept[0], 0, "no_detected_value_added") == "e0:N1,D1,O1"
+
+
+@pytest.mark.parametrize(
+    ("strategy", "replaced"),
+    [
+        pytest.param(Redact(format_template="[{label:.5}]"), "The [COURT] ruled.", id="precision"),
+        pytest.param(Redact(format_template="[{label:>12}]"), "The [  COURT_NAME] ruled.", id="padding"),
+        pytest.param(Redact(format_template="[{label!r}]"), "The ['COURT_NAME'] ruled.", id="repr"),
+        pytest.param(
+            Hash(key="k" * 32, format_template="<H_{label:.5}_{digest}>"),
+            "The <H_COURT_38e54b3d7b25> ruled.",
+            id="hash-precision",
+        ),
+    ],
+)
+def test_a_formatted_label_field_is_skipped(tmp_path: Path, strategy: ReplaceMethod, replaced: str) -> None:
+    """A conversion or format spec changes what the field renders; the rendered text is still the label."""
+    kept: list[Any] = []
+    output = _protect(tmp_path, ["The Court ruled."], {}, strategy=strategy, kept=kept)
+
+    assert output["text_replaced"].tolist() == [replaced]
+    assert _advisories(kept[0], 0)["no_detected_value_added"] == ("passed", "")
+    assert _agrees(kept[0], 0, "no_detected_value_added") == ""
+
+
+def test_a_digit_label_is_found_in_its_field_not_in_the_digest() -> None:
+    """A Hash digest of hex digits can spell a digit label; only the ``{label}`` field between the digests is skipped."""
+    strategy = Hash(key="k" * 32, format_template="{digest}{label}{digest}")
+    rule = label_rule(strategy)
+    assert rule is not None
+    patches = [strategy.replace(f"v{i}", "1") for i in range(50)]
+    assert any("1" in patch[:12] for patch in patches)
+    for patch in patches:
+        assert rule("1", patch) == [(12, 13)]
+
+
+def test_a_patch_that_is_not_the_templates_rendering_skips_nothing() -> None:
+    rule = label_rule(Redact(format_template="[{label}]"))
+    assert rule is not None
+    assert rule("court_name", "[COURT_NAME]") == [(1, 11)]
+    assert rule("court_name", "<COURT_NAME>") == []
+    assert rule("court_name", "[COURT_NAME] x") == []

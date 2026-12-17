@@ -288,7 +288,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("is_placeholder", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
         ("placeholder_in_text", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
     ),
-    "engine/replace/inserted_labels.py": (("label_spans", "occurrences", R.PLAIN, S.INSERTED_LABEL),),
+    "engine/replace/inserted_labels.py": (("_placeholder_spans", "occurrences", R.PLAIN, S.INSERTED_LABEL),),
     "engine/replace/route.py": (("_leftovers", "count_values", R.FOLDED, S.REPLACE_ADVISORY),),
     "engine/rewrite/rewrite_workflow.py": (
         ("rewrite_leftovers", "count_values", R.FOLDED, S.REWRITE_LEFTOVERS),

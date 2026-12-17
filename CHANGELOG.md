@@ -391,7 +391,8 @@ replaced text holds a detected value more often than the source holds it outside
 is counted as whole-word matches, ignoring case and accents (a value of up to three uppercase characters matches with
 its case, and a value of two or more characters in Han, Thai or a similar script matches anywhere), in the source (N),
 inside the detected spans (D) and in the replaced text (O), and the advisory fails when O is greater than N minus D. The
-count covers the whole replaced text, replacements included, so a substitute that brings back another detected value
+count covers the whole replaced text, replacements included, except the label a Redact or Hash token or a Substitute
+placeholder spells, so a substitute that brings back another detected value
 fails it, and a value that the source repeats outside the detected spans may stay. A failing check states
 `e<position>:N<n>,D<d>,O<o>` for each value over the bound in its `cause`: the entity's place among the detected spans
 and the counts, never record text. Annotate keeps the source text and is never marked protected. Rewrite rows carry no
@@ -399,7 +400,7 @@ such advisory. A `not_met` row stays in the output frame. A second advisory, `un
 way and fails when the replaced text keeps a detected value that the source also holds outside the detected spans (a
 case or accent variant such as "may" after a detected `May`); the row stays met.
 - What to do: read `result.outcome(row)` before releasing a row, and `result.leftovers(row)` to see the counted values.
-- Changed in: #319, #424, #426, #451.
+- Changed in: #319, #424, #426, #451., #518
 
 **A custom detector must report a span for every occurrence of a value it reports.** With a custom detector, Redact,
 Hash, Annotate and Substitute fail a row at step `detect` with `unspanned_value` when a value the detector reports, in
@@ -476,10 +477,12 @@ none of these checks, so an Annotate result has no such column; nor does a resul
 `evaluate()` of either. On those, and on a Rewrite result, `findings(row)` raises `IndexError`. Qualification and release
 are unchanged. `no_detected_value_added` and `undetected_value_kept` (and `result.leftovers(row)`) no longer count a
 detected value inside the label a replacement spells (a Redact or Hash token, a Substitute placeholder), so a detected
-"Court" is no longer reported because the output holds `[REDACTED_COURT_NAME]`.
+"Court" is no longer reported because the output holds `[REDACTED_COURT_NAME]`. Under Redact and Hash only the text the
+`{label}` field renders is skipped, with its conversion or format spec, so `[{label:.5}]` is skipped and the literal
+"court_name" in `{label}-court_name` still counts.
 - What to do: drop the column if a consumer expects the earlier column set; read `result.findings(row)` for the same
   names as `ReviewFinding` members.
-- Changed in: #491.
+- Changed in: #491, #518.
 
 **Substitute refuses a substitute that holds another record's full name or identifier.** A substitute that contains, as a whole
 word and ignoring case and accents, a value detected in another record of the same call is replaced by
