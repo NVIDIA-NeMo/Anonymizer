@@ -38,6 +38,7 @@ from anonymizer.engine.detection.views import (
     split_views,
     view_overlap_chars,
 )
+from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.ndd.adapter import NddAdapter
 from tests.conftest import detection_context
 from tests.scripted_models import PROVIDER, model
@@ -320,6 +321,29 @@ def test_a_view_failing_every_attempt_fails_the_record_with_no_text(
     for leak in (marker, "Person030", "scripted failure", text[:40]):
         assert leak not in failed.reason and leak not in failed.step
     assert _found(result, 0) == [("Person001", 0, 9), ("Person002", 19, 28)]
+
+
+def test_a_batch_of_only_long_records_whose_view_fails_every_attempt_returns_failed_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = _long_text()
+    marker = "Line 030:"
+
+    result, _ = _run(tmp_path, monkeypatch, [text], fail={marker: (100, "garbage")})
+
+    assert [(f.record_id, f.step) for f in result.failed_records] == [("r0", "entity-detection")]
+    failed = result.failed_records[0]
+    assert COL_RAW_DETECTED in failed.reason
+    for leak in (marker, "Person030", "scripted failure", text[:40]):
+        assert leak not in failed.reason and leak not in failed.step
+    assert len(result.dataframe) == 0
+
+
+def test_a_provider_error_in_a_view_of_a_batch_of_only_long_records_still_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(AnonymizerWorkflowError):
+        _run(tmp_path, monkeypatch, [_long_text()], fail={"Line 030:": (100, "auth")})
 
 
 def test_a_malformed_reply_on_a_short_record_is_published_and_reads_as_no_entities(

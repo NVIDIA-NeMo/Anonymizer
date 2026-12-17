@@ -30,11 +30,13 @@ from data_designer.config.seed import PartitionBlock, SamplingStrategy
 from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.utils.constants import TRACE_COLUMN_POSTFIX
 from data_designer.config.utils.trace_type import TraceType
+from data_designer.engine.dataset_builders.errors import DatasetGenerationError
 from data_designer.engine.models.errors import ModelGenerationValidationFailureError
 from data_designer.interface.errors import DataDesignerGenerationError
 
 from anonymizer.config.regex import REGEX_WALL_CEILING_FACTOR
 from anonymizer.engine.constants import COL_REGEX_ENTITIES, RECORD_ID_COLUMN
+from anonymizer.engine.detection.view_calls import ViewCallError
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.observe import report_requests
 from anonymizer.engine.ndd._source_frame import WorkflowSourceFrame, designer_hook
@@ -87,6 +89,12 @@ _REGEX_STARVED_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' was starved: 
 _PARSE_FAILURE_CAUSE = re.compile(r"The model output from .+ could not be parsed into the requested format while .+")
 _MAX_TOKENS_SOLUTION = "The response appears to have been cut off because it reached max_tokens"
 _CONTEXT_WINDOW_SOLUTION = "The response appears to have been cut off because the model context window"
+# The trace text of a cell whose view failed every attempt with an unreadable reply (``ViewCallError`` from
+# ``ViewReplyError``): it names the column, step and view only.
+_VIEW_REPLY_FAILURE = re.compile(
+    r"Generator failed for column '[^'\n]+' during cell generation: "
+    r"[^\n]+: view \d+ of \d+ failed after \d+ attempt\(s\) \(ViewReplyError\)"
+)
 _CAUSE_LINE = re.compile(r"^\s*\|\s*Cause:\s*(.+)", re.MULTILINE)
 _SOLUTION_LINE = re.compile(r"^\s*\|\s*Solution:\s*(.+)", re.MULTILINE)
 # Task traces retain only strings. Exception text can impersonate even a complete classified error,
@@ -744,17 +752,19 @@ def _traces_if_every_row_unparsed(
     DataDesigner drops a row whose task fails with a non-retryable error and raises only when no row is left, naming
     the first such error as the cause. That raise is a row-level outcome only when all of these hold:
 
-    - its cause is the builder's first non-retryable error and is a ``ModelGenerationValidationFailureError``: the
-      model answered and the answer was unusable, which is a property of that row's reply;
+    - its cause is the builder's first non-retryable error and is either a ``ModelGenerationValidationFailureError``
+      or a cell error raised by a ``ViewCallError`` (a view of a long record whose reply could not be read on any
+      attempt): the model answered and the answer was unusable, which is a
+      property of that row's reply;
     - the builder wrote no record and did not stop early (an early stop is DataDesigner judging the run unhealthy);
     - the task traces record an unrecovered failure for every requested row, and every such failure is an unparsed
-      model reply.
+      model reply or a view that failed with ``ViewReplyError``.
 
     Anything else raises as before: configuration and build errors, connection and auth errors, rate limits,
     an early shutdown, a mix of causes, or a run without task traces.
     """
     cause = exc.__cause__
-    if builder is None or not isinstance(cause, ModelGenerationValidationFailureError):
+    if builder is None or not (isinstance(cause, ModelGenerationValidationFailureError) or _is_view_failure(cause)):
         return None
     if (
         getattr(builder, "first_non_retryable_error", None) is not cause
@@ -768,10 +778,21 @@ def _traces_if_every_row_unparsed(
         return None
     for by_column in errors.values():
         for trace in by_column.values():
-            cause_line = _CAUSE_LINE.search(str(_trace_attr(trace, "error") or ""))
+            error = str(_trace_attr(trace, "error") or "")
+            if _VIEW_REPLY_FAILURE.fullmatch(error):
+                continue
+            cause_line = _CAUSE_LINE.search(error)
             if cause_line is None or not _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1)):
                 return None
     return task_traces
+
+
+def _is_view_failure(cause: BaseException | None) -> bool:
+    """Whether ``cause`` is DataDesigner's cell error raised by a ``ViewCallError``: a view of a long record that
+    failed every attempt. ``call_per_view`` raises one only for a retried reply error and re-raises a provider error
+    unwrapped, so a provider error never matches. The ``ViewCallError`` is recognised by type because its own cause is
+    cleared when ``call_per_view`` re-raises it out of its task group; the per-row trace check names the reply error."""
+    return isinstance(cause, DatasetGenerationError) and isinstance(cause.__cause__, ViewCallError)
 
 
 def _empty_output(frame: pd.DataFrame, columns: list[ColumnConfigT]) -> pd.DataFrame:

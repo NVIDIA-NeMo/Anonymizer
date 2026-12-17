@@ -1144,8 +1144,8 @@ characters, at least 1000, or `None`) is read by the entity detector in views of
 each, instead of one call over the whole text. Neighbouring views overlap by a tenth of the view size, rounded up, so a
 value shorter than a fifth of the view size is read whole by at least one view; the spans are moved back to record
 offsets and merged into one detector result before validation. With several views, a reply that is not valid detector
-output is asked again once, and the record fails at the detector step if it is invalid again; the failed record holds
-no record text. Model errors (timeouts, rate limits, authentication) are handled as for any detector call, and a retry after one
+output is asked again once, and the record fails at the detector step if it is invalid again, also when every record
+in the run fails this way; the failed record holds no record text. Model errors (timeouts, rate limits, authentication) are handled as for any detector call, and a retry after one
 calls every view of the record again. A record at
 or under the view size makes one detector call, as before, and its failures are handled as before.
 - What to do: nothing. A record of N characters now costs about N / (0.8 x `detector_view_chars`) detector calls.
