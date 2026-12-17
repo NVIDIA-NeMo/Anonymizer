@@ -250,6 +250,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("repeat_spans", "plain_outside", R.PLAIN, S.REPEAT),
         ("repeat_spans", "straddlers", R.GEOMETRY, S.REPEAT),
     ),
+    "engine/detection/views.py": (("merge_view_entities", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),),
     "engine/edits.py": (("Edits.admit", "group_overlapping_spans", R.GEOMETRY, S.EDIT_CONFLICTS),),
     "engine/evaluation/entity_coverage_judge.py": (
         ("<module>", "re.compile", R.WORD_REGEX, S.JUDGE_LITERAL),
