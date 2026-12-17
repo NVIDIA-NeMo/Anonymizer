@@ -4,16 +4,24 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import os
 import socket
 import sys
+import threading
+import types
+import weakref
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request as StarletteRequest
 
 from anonymizer.engine.local_inference.gliner2 import MODEL_ID, MODEL_REVISION, server
 from anonymizer.engine.local_inference.gliner2.backend import LoadedModel
@@ -206,3 +214,269 @@ def test_launch_ownership_is_not_found_without_a_launch_token(monkeypatch: pytes
     client = TestClient(server.app, raise_server_exceptions=False)
     response = client.get(server.LAUNCH_OWNERSHIP_PATH, headers={server.LAUNCH_OWNERSHIP_HEADER: ""})
     assert (response.status_code, response.json()) == (404, {"detail": "not found"})
+
+
+_SECRET_TEXT = "Alice Smith keeps the ledger at 12 Quay Street"
+
+
+class OutOfMemoryError(RuntimeError):
+    """Stands in for torch's out-of-memory error, which the server matches by class name."""
+
+
+class _Activation:
+    """A weakref-able stand-in for the tensors alive in the failing forward pass."""
+
+
+def _split_words(text: str, lower: bool = True) -> Iterator[tuple[str, int, int]]:
+    start = 0
+    for word in text.split():
+        start = text.index(word, start)
+        yield word.lower() if lower else word, start, start + len(word)
+        start += len(word)
+
+
+class _FailingModel:
+    def __init__(self, make_error: Callable[[], Exception]) -> None:
+        self.make_error = make_error
+        self.processor = SimpleNamespace(word_splitter=_split_words)
+        self.activations: list[weakref.ref[_Activation]] = []
+
+    def batch_extract_entities(self, texts: list[str], labels: list[str], **options: object) -> list[object]:
+        activation = _Activation()
+        self.activations.append(weakref.ref(activation))
+        raise self.make_error()  # Not bound to a local: real model code holds no reference to its own error.
+
+
+_ERRORS: list[tuple[str, Callable[[], Exception], int]] = [
+    ("cuda", lambda: OutOfMemoryError("CUDA out of memory. Tried to allocate 2.51 GiB"), 503),
+    (
+        "cpu-allocator",
+        lambda: RuntimeError(
+            "[enforce fail at alloc_cpu.cpp:121] data. DefaultCPUAllocator: can't allocate memory: "
+            "you tried to allocate 2696462336 bytes. Error code 12 (Cannot allocate memory)"
+        ),
+        503,
+    ),
+    ("other", lambda: RuntimeError("boom"), 500),
+    ("invalid", lambda: ValueError("Unexpected GLiNER2 batch result shape."), 422),
+]
+
+
+@pytest.mark.parametrize(
+    ("make_error", "status"), [(make, status) for _, make, status in _ERRORS], ids=[e[0] for e in _ERRORS]
+)
+def test_failed_detection_frees_its_memory_and_answers_without_request_text(
+    monkeypatch: pytest.MonkeyPatch, make_error: Callable[[], Exception], status: int
+) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    model = _FailingModel(make_error)
+    loaded = LoadedModel(model=cast(Any, model), device="cpu", dtype="float32", attention="standard")
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with (
+            patch.object(server, "resolve_device", return_value="cpu"),
+            patch.object(server, "load_model", return_value=loaded),
+            patch.object(server, "_release_device_memory", create=True) as release,
+            patch.object(server, "detector", server.BatchDetector()),
+            TestClient(server.app, raise_server_exceptions=False) as client,
+        ):
+            response = client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": _SECRET_TEXT}], "labels": ["first_name"]},
+            )
+            assert response.status_code == status
+            assert _SECRET_TEXT not in response.text
+            assert "Alice" not in response.text
+            assert len(model.activations) == 1
+            assert model.activations[0]() is None, "the failing frame's activations outlived the request"
+            detail = response.json()["detail"]
+            if status == 503:
+                assert "memory" in detail
+                release.assert_called_once_with("cpu")
+            else:
+                release.assert_not_called()
+            if status == 500:
+                assert "RuntimeError" in detail
+                assert "boom" not in detail
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("make_error", [make for _, make, _ in _ERRORS], ids=[e[0] for e in _ERRORS])
+def test_dispatch_gives_futures_a_fresh_exception_without_a_traceback(make_error: Callable[[], Exception]) -> None:
+    raised: list[Exception] = []
+
+    def make_and_record() -> Exception:
+        error = make_error()
+        raised.append(error)  # Held on purpose, to compare identity; this test does not check memory.
+        return error
+
+    model = _FailingModel(make_and_record)
+
+    async def run_dispatch() -> BaseException | None:
+        detector = server.BatchDetector()
+        future: asyncio.Future[list[GlinerEntity]] = asyncio.get_running_loop().create_future()
+        params = server.DetectParams(
+            labels=("first_name",),
+            threshold=0.3,
+            chunk_length=128,
+            overlap=32,
+            flat_ner=False,
+            inference_batch_size=8,
+        )
+        try:
+            with patch.object(server, "_release_device_memory", create=True):
+                await detector._dispatch(
+                    [server.DetectJob(text=_SECRET_TEXT, params=params, future=future)],
+                    cast(Any, model),
+                )
+        finally:
+            detector._executor.shutdown(wait=True)
+        return future.exception()
+
+    failure = asyncio.run(run_dispatch())
+
+    assert failure is not None
+    assert len(raised) == 1
+    assert failure is not raised[0]
+    assert raised[0].__traceback__ is not None
+    assert failure.__traceback__ is None
+    assert _SECRET_TEXT not in str(failure)
+
+
+class _Panic(BaseException):
+    """Stands in for a model-side panic (such as a Rust panic) that does not derive from Exception."""
+
+
+class _FlakyModel:
+    """Fails on its first call with ``make_error``, then returns empty results."""
+
+    def __init__(self, make_error: Callable[[], BaseException]) -> None:
+        self.make_error = make_error
+        self.processor = SimpleNamespace(word_splitter=_split_words)
+        self.activations: list[weakref.ref[_Activation]] = []
+
+    def batch_extract_entities(self, texts: list[str], labels: list[str], **options: object) -> list[object]:
+        activation = _Activation()
+        self.activations.append(weakref.ref(activation))
+        if len(self.activations) == 1:
+            raise self.make_error()
+        return [{"entities": {}} for _ in texts]
+
+
+@contextmanager
+def _serving(model: object) -> Generator[TestClient]:
+    loaded = LoadedModel(model=cast(Any, model), device="cpu", dtype="float32", attention="standard")
+    with (
+        patch.object(server, "resolve_device", return_value="cpu"),
+        patch.object(server, "load_model", return_value=loaded),
+        patch.object(server, "_release_device_memory", create=True),
+        patch.object(server, "detector", server.BatchDetector()),
+        TestClient(server.app, raise_server_exceptions=False) as client,
+    ):
+        yield client
+
+
+@contextmanager
+def _gc_disabled() -> Generator[None]:
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _post(client: TestClient, text: str, timeout: float = 10.0) -> int:
+    """Post one detection request; fail instead of hanging when the server never answers."""
+    statuses: list[int] = []
+    body = {"messages": [{"role": "user", "content": text}], "labels": ["first_name"]}
+    thread = threading.Thread(
+        target=lambda: statuses.append(client.post("/v1/chat/completions", json=body).status_code), daemon=True
+    )
+    thread.start()
+    thread.join(timeout)
+    assert statuses, "the server did not answer"
+    return statuses[0]
+
+
+def _frames_holding(text: str) -> list[str]:
+    here = sys._getframe()
+    return [
+        obj.f_code.co_name
+        for obj in gc.get_objects()
+        if isinstance(obj, types.FrameType) and obj is not here and text in obj.f_locals.values()
+    ]
+
+
+def test_failed_request_leaves_no_frame_holding_its_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    marker = "Marker Quokka at 7 Lantern Row"
+    model = _FailingModel(lambda: RuntimeError("boom"))
+    with _gc_disabled(), _serving(model) as client:
+        assert _post(client, marker) == 500
+        assert _frames_holding(marker) == []
+        assert not any(isinstance(obj, StarletteRequest) for obj in gc.get_objects())
+
+
+def test_model_panic_answers_500_and_the_worker_keeps_serving(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    model = _FlakyModel(lambda: _Panic("panicked"))
+    with _gc_disabled(), _serving(model) as client:
+        assert _post(client, "Alice Smith") == 500
+        assert model.activations[0]() is None
+        assert _post(client, "Bob Jones") == 200
+
+
+def test_worker_holds_no_job_after_a_successful_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    jobs: list[weakref.ref[server.DetectJob]] = []
+
+    class RecordingJob(server.DetectJob):
+        def __init__(self, **fields: Any) -> None:
+            super().__init__(**fields)
+            jobs.append(weakref.ref(self))
+
+    model = _FlakyModel(lambda: RuntimeError("first call only"))
+    with _gc_disabled(), patch.object(server, "DetectJob", RecordingJob), _serving(model) as client:
+        assert _post(client, "Alice Smith") == 500
+        assert _post(client, "Bob Jones") == 200
+        assert len(jobs) == 2
+        assert [job() for job in jobs] == [None, None]
+
+
+def test_a_failing_memory_release_still_answers_and_keeps_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(server.TOKEN_ENV, raising=False)
+    model = _FlakyModel(lambda: OutOfMemoryError("CUDA out of memory"))
+    with _gc_disabled(), _serving(model) as client:
+        with patch.object(server, "_release_device_memory", side_effect=RuntimeError("sticky device error")):
+            assert _post(client, "Alice Smith") == 503
+        assert _post(client, "Bob Jones") == 200
+
+
+def test_each_waiting_request_gets_its_own_exception_object() -> None:
+    async def run_dispatch() -> list[BaseException | None]:
+        detector = server.BatchDetector()
+        loop = asyncio.get_running_loop()
+        futures = [loop.create_future() for _ in range(3)]
+        params = server.DetectParams(
+            labels=("first_name",),
+            threshold=0.3,
+            chunk_length=384,
+            overlap=128,
+            flat_ner=False,
+            inference_batch_size=8,
+        )
+        jobs = [server.DetectJob(text=f"text {i}", params=params, future=future) for i, future in enumerate(futures)]
+        with patch.object(server, "detect_entities_for_texts", side_effect=RuntimeError("boom")):
+            await detector._dispatch(jobs, cast(Any, object()))
+        detector._executor.shutdown(wait=True)
+        return [future.exception() for future in futures]
+
+    errors = asyncio.run(run_dispatch())
+    assert len({id(error) for error in errors}) == 3
+    assert all(isinstance(error, server.DetectorFailed) for error in errors)
