@@ -183,21 +183,34 @@ def occurrences(text: str, key: str) -> Iterator[int]:
         start = text.find(key, start + 1)
 
 
+# Distinct short keys from which ``exact_spans`` uses one automaton pass instead of one search per key. Measured on 10k
+# to 200k character texts: below 256 keys the per-key search was faster at every length and used less memory.
+_AUTOMATON_MIN_KEYS = 256
+# The longest needle the automaton takes. Its trie holds a node (a dict) per needle character, about 230 bytes each, so
+# this caps the trie at ``_AUTOMATON_MAX_NEEDLE`` nodes per key; a longer key is searched on its own, with no memory
+# that grows with its length.
+_AUTOMATON_MAX_NEEDLE = 64
+
+
 def exact_spans(text: str, values: Iterable[str]) -> dict[MatchKey, Spans]:
     """Each judged ``MatchMode.EXACT`` key of ``values`` and its matches in ``text``: the source spans of
-    ``matcher(MatchMode.EXACT).match(values, text, "")``, found in one automaton pass over ``text`` for all the keys
-    (``Automaton``) instead of one search per key. Keys the matcher does not judge are left out."""
+    ``matcher(MatchMode.EXACT).match(values, text, "")``. A key longer than ``_AUTOMATON_MAX_NEEDLE`` is always searched
+    on its own (``_KeyMatcher.spans``, a C-level ``str.find``), and so is every key when fewer than
+    ``_AUTOMATON_MIN_KEYS`` short keys remain; otherwise one automaton pass over ``text`` finds the short keys
+    (``Automaton``), a Python step per character of ``text`` and a trie node per needle character. Keys the matcher does
+    not judge are left out."""
     pipeline = _PIPELINES[MatchMode.EXACT]
     matchers = list(_matchers({pipeline.key(value) for value in values}, pipeline).items())
-    if not matchers:
-        return {}
     view = _View.identity(text)
-    found: dict[MatchKey, list[Span]] = {key: [] for key, _ in matchers}
-    for start, index in Automaton(m.needle for _, m in matchers).starts(text):
-        key, key_matcher = matchers[index]
+    short = [(key, m) for key, m in matchers if len(m.needle) <= _AUTOMATON_MAX_NEEDLE]
+    if len(short) < _AUTOMATON_MIN_KEYS:
+        short = []
+    found: dict[MatchKey, list[Span]] = {key: [] for key, _ in short}
+    for start, index in Automaton(m.needle for _, m in short).starts(text) if short else ():
+        key, key_matcher = short[index]
         if (span := key_matcher.at(view, _ViewIndex(start))) is not None:
             found[key].append(span)
-    return {key: Spans(spans) for key, spans in found.items()}
+    return {key: Spans(found[key]) if key in found else Spans(m.spans(view)) for key, m in matchers}
 
 
 @dataclass(frozen=True)
