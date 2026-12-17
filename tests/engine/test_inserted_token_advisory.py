@@ -240,3 +240,29 @@ def test_a_template_with_a_width_from_a_value_stays_bounded(template: str, patch
     )
     assert done.returncode == 0, done.stderr[-2000:]
     assert done.stdout.strip() in {"None", "[]"}
+
+
+@pytest.mark.parametrize("template", ["{label:>256}_{digest}", "{label:>100000}_{digest}", "{label:0>100000}{digest}"])
+def test_a_long_token_keeps_its_label_and_stays_bounded(template: str) -> None:
+    """A literal width can make a token of any length; its candidates are the distinct hex runs, so the label is
+    still placed, under a 1 GiB address-space cap and a timeout."""
+    code = textwrap.dedent(
+        f"""
+        import resource
+        from anonymizer.config.replace_strategies import Hash
+        from anonymizer.engine.replace.inserted_labels import label_rule
+        resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+        strategy = Hash(key="k" * 32, format_template={template!r})
+        patch = strategy.replace("Court", "court_name")
+        rule = label_rule(strategy)
+        assert rule is not None
+        start = patch.index("COURT_NAME") + len("COURT_NAME")
+        print(rule("court_name", patch) == [(0, start)])
+        """
+    )
+    env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=10, env=env, check=False
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.strip() == "True"

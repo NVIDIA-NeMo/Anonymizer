@@ -19,8 +19,6 @@ from anonymizer.engine.replace.strategies import _parse_replacements
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import occurrences
 
-_MAX_PATCH = 256
-"""The longest Hash patch whose digest candidates are tried."""
 _MAX_CANDIDATES = 2048
 """The most digest candidates tried for one Hash patch."""
 
@@ -74,10 +72,7 @@ def _hash_label_spans(template: str, label: str, patch: str, length: int, prefix
 def _digests(patch: str, length: int, prefix: bool) -> Iterator[list[str | None]]:
     """The Hash digests that could have rendered ``patch``, longest shown run first: each run of ``length`` hex digits
     in it, then, for a template that shows only a prefix of the digest (``{digest:.4}``, ``{digest:.0}``), each shorter
-    run padded to ``length``; the padding never renders under such a spec. A patch longer than ``_MAX_PATCH`` gives
-    none, so nothing is skipped."""
-    if len(patch) > _MAX_PATCH:
-        return
+    run padded to ``length``; the padding never renders under such a spec."""
     for size in range(length, -1 if prefix else length - 1, -1):
         runs = {patch[at : at + size] for at in range(len(patch) - size + 1)}
         yield [run.ljust(length, "0") for run in sorted(runs) if re.fullmatch("[0-9a-f]*", run)]
