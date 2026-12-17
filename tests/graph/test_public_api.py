@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import subprocess
 import sys
@@ -71,6 +72,27 @@ def test_all_is_exactly_the_public_names() -> None:
     assert set(graph.__all__) == PUBLIC_NAMES
     assert len(graph.__all__) == len(PUBLIC_NAMES)
     assert all(hasattr(graph, name) for name in graph.__all__)
+
+
+def test_prepared_protection_public_fields_are_pinned() -> None:
+    """``PreparedProtection`` is re-exported: its public fields, in order, are its constructor and repr surface.
+    Private fields are internal and may change; each one stays out of repr."""
+    fields = dataclasses.fields(graph.PreparedProtection)
+    assert [f.name for f in fields if not f.name.startswith("_")] == [
+        "graph",
+        "workflow",
+        "limits",
+        "plan",
+        "names",
+        "planned_requests",
+        "covering_verifiers",
+        "capabilities",
+        "final_text",
+        "seal",
+        "session_mode",
+        "partial_release",
+    ]
+    assert all(not f.repr for f in fields if f.name.startswith("_"))
 
 
 def test_import_loads_only_allowed_modules() -> None:
