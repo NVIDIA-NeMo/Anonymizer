@@ -320,6 +320,10 @@ class ReplacementWorkflow:
         # correspondence uses source positions, including when IDs repeat.
         adapter = cast(NddAdapter, self._adapter)
         prepared = adapter._attach_record_ids(prepared)
+        # Each active judge owns its raw answer for this call: an earlier
+        # evaluation's answer must not stand in for a miss, a dropped row or
+        # a failed judge now. Unanswered rows read as unavailable.
+        prepared = prepared.assign(**dict.fromkeys((judge.RAW_COL for judge in active), None))
 
         judged_df = prepared
         # One workflow per judge: DataDesigner drops a row when any of its
@@ -336,11 +340,12 @@ class ReplacementWorkflow:
                     preview_num_records=preview_num_records,
                 )
                 failed_records.extend(run_result.failed_records)
-                new_cols = [c for c in run_result.dataframe.columns if c not in judged_df.columns]
+                outputs = [c for c in run_result.dataframe.columns if c not in judged_df.columns]
+                outputs.append(judge.RAW_COL)
                 judged_df = restore_diagnostic_columns(
                     judged_df,
                     run_result.dataframe,
-                    dict.fromkeys(new_cols),
+                    dict.fromkeys(outputs),
                     source_positions=run_result.source_positions,
                 ).reset_index(drop=True)
             except Exception as exc:
