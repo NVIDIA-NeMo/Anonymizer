@@ -317,6 +317,7 @@ def test_classification_corrects_once_then_succeeds_or_fails(categories: list[st
     model = Mock(spec=ModelFacade)
     model.model_name = "test"
     model.model_provider_name = "test"
+    model._model_config = Mock(api="chat-completions")
     model._get_mcp_facade.return_value = None
     model.completion.side_effect = [
         ChatCompletionResponse(message=AssistantMessage(content=json.dumps(payload)))

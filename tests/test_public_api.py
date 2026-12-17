@@ -62,6 +62,7 @@ PUBLIC_NAMES = {
     "RegexLimits",
     "RegexRule",
     "RegexValidationResult",
+    "ReviewFinding",
     "Rewrite",
     "RiskTolerance",
     "RunConfig",

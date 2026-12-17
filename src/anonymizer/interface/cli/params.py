@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, get_args
+from typing import Annotated, Any, cast, get_args
 
 import cyclopts
 from pydantic import BaseModel, Field, create_model, model_validator
@@ -43,7 +43,7 @@ _INPUT_FIELDS: dict[str, Any] = {
     # A required field (source) defaults to None here; the others keep their defaults, which help shows. A default
     # never replaces a value from the file: only the fields the user gave are laid over it.
     name: (
-        info.annotation | None,
+        cast(Any, info.annotation) | None,  # pydantic 2.14 types ``annotation`` as a TypeForm, which has no ``|``.
         Field(default=None if info.is_required() else info.default, description=info.description),
     )
     for name, info in AnonymizerInput.model_fields.items()

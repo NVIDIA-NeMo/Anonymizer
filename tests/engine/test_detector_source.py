@@ -48,6 +48,7 @@ def detector_generators(
     detector_config = cast(LLMTextColumnConfig, next(c for c in columns if c.name == COL_RAW_DETECTED))
     resources = Mock()
     resources.run_config = RunConfig()
+    resources.template_coercion_warnings = set()
     resources.model_registry.get_model_config.return_value = next(
         model for model in models if model.alias == detector_config.model_alias
     )
