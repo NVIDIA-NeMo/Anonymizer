@@ -1170,7 +1170,12 @@ def test_detection_workflow_plugins_are_discoverable() -> None:
             for plugin in PluginRegistry().get_plugins(PluginType.COLUMN_GENERATOR)
             if plugin.name.startswith("anonymizer-")
         }
-        assert {"anonymizer-detection-transform", "anonymizer-chunked-validation", "anonymizer-augmentation"} <= names
+        assert {
+            "anonymizer-detection-transform",
+            "anonymizer-chunked-validation",
+            "anonymizer-caller-validation",
+            "anonymizer-augmentation",
+        } <= names
     finally:
         PluginRegistry.reset()
 

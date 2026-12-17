@@ -1288,7 +1288,7 @@ class Anonymizer:
             mode="replace" if config.replace is not None else "rewrite",
             strategy=type(config.replace).__name__ if config.replace is not None else "Rewrite",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=detection.validator.max_entities_per_call,
+            validation_max_entities_per_call=getattr(detection.validator, "max_entities_per_call", None),
         )
         return AnonymizerResult(
             dataframe=_build_user_dataframe(

@@ -56,6 +56,10 @@ COL_VALIDATION_CANDIDATES = "_validation_candidates"
 # Step 5: LLM validation
 COL_VALIDATION_SKELETON = "_validation_skeleton"
 COL_VALIDATION_DECISIONS = "_validation_decisions"
+# Fixed failure markers a caller's EntityValidator column raises; the adapter maps each to a fixed reason.
+CALLER_VALIDATOR_RAISED = "anonymizer caller validator: raised"
+CALLER_VALIDATOR_INVALID_RETURN = "anonymizer caller validator: invalid return"
+CALLER_VALIDATOR_DUPLICATE_ANSWERS = "anonymizer caller validator: duplicate answers"
 COL_VALIDATION_INVENTORIES = "_validation_request_inventories"
 COL_ADMISSION_RESULTS = "_admission_results"
 COL_ADMITTED_CANDIDATES = "_admitted_candidates"

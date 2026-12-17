@@ -193,6 +193,30 @@ class ChunkedValidationConfig(SingleColumnConfig):
         return list(self.pool)
 
 
+class CallerValidationConfig(SingleColumnConfig):
+    """A caller's own EntityValidator, carried by an in-process id. It calls no model."""
+
+    column_type: Literal["anonymizer-caller-validation"] = "anonymizer-caller-validation"  # ty: ignore[invalid-mutable-override]
+    validator_id: str
+    allowed_entity_labels: list[str] | None = None
+    excluded_entity_labels: list[str] = Field(default_factory=list)
+
+    @staticmethod
+    def get_column_emoji() -> str:
+        return "A"
+
+    @property
+    def required_columns(self) -> list[str]:
+        return [COL_TEXT, COL_SEED_DETECTION_RESULT, COL_REGEX_DETECTION_RESULTS]
+
+    @property
+    def side_effect_columns(self) -> list[str]:
+        return [COL_VALIDATION_INVENTORIES]
+
+    def get_model_aliases(self) -> list[str]:
+        return []
+
+
 class RegexDetectionConfig(SingleColumnConfig):
     """Serializable local regex-detection column configuration."""
 

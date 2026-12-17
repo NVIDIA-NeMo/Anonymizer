@@ -36,6 +36,7 @@ def _detect_config_metadata(detect: Any | None) -> dict[str, Any]:
         "effective_entity_label_count": len(active_entity_labels),
         "validation_max_entities_per_call": getattr(validator, "max_entities_per_call", None),
         "validation_excerpt_window_chars": getattr(validator, "excerpt_window_chars", None),
+        "validator_kind": getattr(validator, "kind", None),
     }
 
 

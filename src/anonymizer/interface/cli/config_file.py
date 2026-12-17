@@ -28,8 +28,9 @@ from yaml.scanner import ScannerError
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect
 from anonymizer.config.replace_strategies import HASH_KEY_ENV, names_the_key
 from anonymizer.config.validator import (
+    FILE_VALIDATOR_KINDS,
     REMOVED_DETECT_FIELDS,
-    VALIDATOR_KINDS,
+    EntityValidator,
     LLMValidator,
     removed_detect_fields_message,
 )
@@ -62,10 +63,15 @@ def _given(model: BaseModel | None) -> dict[str, Any]:
 
 
 def _model_of(annotation: Any) -> type[BaseModel] | None:
-    """The model a field holds (through ``X | None``), or ``None`` for a plain value, list or mapping."""
+    """The model a field holds (through ``X | None``), or ``None`` for a plain value, list or mapping. A union member
+    with no file form (a caller's ``EntityValidator``) is skipped, so ``Detect.validator`` holds ``LLMValidator``."""
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         return annotation
-    models = [arg for arg in get_args(annotation) if isinstance(arg, type) and issubclass(arg, BaseModel)]
+    models = [
+        arg
+        for arg in get_args(annotation)
+        if isinstance(arg, type) and issubclass(arg, BaseModel) and not issubclass(arg, EntityValidator)
+    ]
     return models[0] if len(models) == 1 else None
 
 
@@ -208,9 +214,15 @@ def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> P
             )
     validator = (data.get("detect") or {}).get("validator") if isinstance(data.get("detect"), dict) else None
     if isinstance(validator, dict) and "kind" in validator:
-        if str(validator["kind"]).lower() not in VALIDATOR_KINDS:
+        kind = str(validator["kind"]).lower()
+        if kind == "custom":
+            # A caller's EntityValidator is a Python object only, so a file cannot select it.
+            raise InvalidConfigError(
+                f"{path}: detect.validator.kind custom has no file form; pass an EntityValidator instance from Python"
+            )
+        if kind not in FILE_VALIDATOR_KINDS:
             # Checked before the flags are merged in; the value is not echoed, as for replace.kind.
-            raise InvalidConfigError(f"{path}: detect.validator.kind is not one of {', '.join(VALIDATOR_KINDS)}")
+            raise InvalidConfigError(f"{path}: detect.validator.kind is not one of {', '.join(FILE_VALIDATOR_KINDS)}")
     targets = {"input": AnonymizerInput, "detect": Detect, section: MODES[mode]}
     for name, model in targets.items():
         if data.get(name) is None:
