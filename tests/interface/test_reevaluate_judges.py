@@ -194,6 +194,7 @@ def _rewrite_snapshot(result: AnonymizerResult) -> dict[str, list[Any]]:
     return {
         "judge_evaluation": [repr(v) for v in frame["judge_evaluation"]],
         "detection_valid": frame["detection_valid"].tolist(),
+        "needs_human_review": frame["needs_human_review"].tolist(),
         "advisories": [[(a.check, a.status) for a in result.outcome(p).advisories] for p in range(len(frame))],
     }
 
@@ -231,3 +232,10 @@ def test_rewrite_same_failing_detection_answer_keeps_its_fraction(
     statuses = {a.check: a.status for a in chained.outcome(0).advisories}
     assert statuses["detection-validity"] == "failed"
     assert _rewrite_snapshot(chained) == _rewrite_snapshot(fresh)
+
+
+def test_rewrite_review_flag_follows_current_coverage(rewrite_answers: dict[str, Any], tmp_path: Path) -> None:
+    first, chained, fresh = _rewrite_chained_and_fresh(rewrite_answers, tmp_path, False, True)
+    assert first.dataframe["needs_human_review"].iloc[0]
+    assert not fresh.dataframe["needs_human_review"].iloc[0]
+    assert chained.dataframe["needs_human_review"].tolist() == fresh.dataframe["needs_human_review"].tolist()

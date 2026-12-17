@@ -956,9 +956,11 @@ These are additions and break nothing.
 **Evaluating an evaluation result reports this evaluation's judges.** Calling `evaluate()` on a result that had
 already been evaluated could keep earlier judge answers. A stale pass could hide a new miss, a skipped record or a
 failed judge, and a stale miss could hide a new pass. For Replace this affected coverage and the Substitute judge
-advisories. For Rewrite it affected `judge_evaluation`, `detection_valid` and the `detection-validity` advisory. Each
-active judge's answer now comes from the current call only, and a record a judge did not answer reads as could not
-assess. A judge that is not active in the later call keeps its earlier result.
+advisories. For Rewrite it affected `judge_evaluation`, `detection_valid` and the `detection-validity` advisory, and
+`needs_human_review` stayed set after an earlier coverage miss. Each active judge's answer now comes from the current
+call only, and a record a judge did not answer reads as could not assess. `needs_human_review` now follows the current
+evaluation's misses while keeping the run's own review flags. A judge that is not active in the later call keeps its
+earlier result.
 - What to do: nothing; evaluating an evaluated result now matches evaluating the original result.
 - Changed in: this release.
 

@@ -175,6 +175,8 @@ COL_LEAKAGE_MASS = "leakage_mass"
 COL_WEIGHTED_LEAKAGE_RATE = "weighted_leakage_rate"
 COL_ANY_HIGH_LEAKED = "any_high_leaked"
 COL_NEEDS_HUMAN_REVIEW = "needs_human_review"
+# The run's own review flag, kept so each evaluation adds only its own judges' misses to it.
+COL_RUN_NEEDS_HUMAN_REVIEW = "_run_needs_human_review"
 
 # Define every ``COL_*`` above this block: the two sets below are built from the names that exist here.
 #

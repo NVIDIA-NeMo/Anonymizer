@@ -65,6 +65,7 @@ from anonymizer.engine.constants import (
     COL_REPLACED_TEXT,
     COL_REVIEW_FINDINGS,
     COL_REWRITTEN_TEXT,
+    COL_RUN_NEEDS_HUMAN_REVIEW,
     COL_TAGGED_TEXT,
     COL_TEXT,
     COL_TYPE_FIDELITY_INVALID_REPLACEMENTS,
@@ -325,13 +326,20 @@ def _judged_by_rewrite_judge(metrics: dict) -> bool:
 
 
 def _flag_missed_entities(df: pd.DataFrame) -> pd.DataFrame:
-    """Set needs_human_review on rows whose coverage judge reported missed entities."""
+    """Set needs_human_review from the run's own flag and this evaluation's missed entities.
+
+    The run's flag is kept in a private column the first time a result is evaluated, so a later evaluation of that
+    result adds only its own coverage misses and never keeps an earlier evaluation's.
+    """
     if COL_NEEDS_HUMAN_REVIEW not in df.columns or COL_MISSED_ENTITIES not in df.columns:
         return df
+    run_flag = (
+        df[COL_RUN_NEEDS_HUMAN_REVIEW] if COL_RUN_NEEDS_HUMAN_REVIEW in df.columns else df[COL_NEEDS_HUMAN_REVIEW]
+    )
     # .str.len() sizes list and array cells and gives NaN for None or NaN; astype(object) keeps .str
     # usable when every cell is NaN.
     missed = df[COL_MISSED_ENTITIES].astype(object).str.len().gt(0)
-    return df.assign(**{COL_NEEDS_HUMAN_REVIEW: df[COL_NEEDS_HUMAN_REVIEW].mask(missed, True)})
+    return df.assign(**{COL_RUN_NEEDS_HUMAN_REVIEW: run_flag, COL_NEEDS_HUMAN_REVIEW: run_flag.mask(missed, True)})
 
 
 def _log_unavailable_scores(
