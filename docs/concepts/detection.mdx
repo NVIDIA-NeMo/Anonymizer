@@ -139,17 +139,19 @@ trace does not record what was proposed and dropped, no copy gets a span. Title 
 in upper case gives no span to a copy in another case. A name that is also an ordinary word, such as Will, May or Hope,
 can still be replaced in all-caps text: if the record keeps "Will" and the detector proposed "WILL" in "THE WILL OF THE
 PEOPLE" and the validator dropped it, that "WILL" is spanned and replaced. In Substitute the copy gets the kept value's
-replacement re-cased to upper case (a placeholder is kept as is), and the model is not asked for the copy, also when its
-case-folded key differs from the kept spelling's ("IŞIK", with a dotless ı, for "Işık"). A custom detector has no
-validator, so it gets no upper-case copies. `final_entities` can therefore hold spans the model did not find (marked
-`"source": "repeat"`, with an `id` like any other span). In Substitute a union is an ordinary detected value, and the
-map step generates its replacement. A custom detector gets no repeat spans, so its straddling repeat still fails the row
-with `unspanned_value`. Any other variant spelling, such as a different case or accent, gets no span and keeps its text:
-with `May` detected, "May said she may come back in May." keeps "may". The row is not failed and stays met, but the
-advisory `undetected_value_kept` fails for it, counted with case and accents folded, and `result.leftovers(row)` shows
-the count. The added span replaces the whole matched word, so text around a detected value, such as `#` in
-`order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span like any other span, and a missed
-repeat that has no span, such as a variant spelling, stays in its replacement view.
+replacement re-cased to upper case, and the model is not asked for the copy, also when its case-folded key differs from
+the kept spelling's ("IŞIK", with a dotless ı, for "Işık"). A placeholder is kept as is, and so is a replacement whose
+upper case is another value once case is folded (only a dotless ı does this, so "Işık" as the replacement for "Dana"
+stays "Işık" for "DANA", because "IŞIK" is another value): the copy then gets the replacement as it is. A custom
+detector has no validator, so it gets no upper-case copies. `final_entities` can therefore hold spans the model did not
+find (marked `"source": "repeat"`, with an `id` like any other span). In Substitute a union is an ordinary detected
+value, and the map step generates its replacement. A custom detector gets no repeat spans, so its straddling repeat
+still fails the row with `unspanned_value`. Any other variant spelling, such as a different case or accent, gets no span
+and keeps its text: with `May` detected, "May said she may come back in May." keeps "may". The row is not failed and
+stays met, but the advisory `undetected_value_kept` fails for it, counted with case and accents folded, and
+`result.leftovers(row)` shows the count. The added span replaces the whole matched word, so text around a detected
+value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span like any
+other span, and a missed repeat that has no span, such as a variant spelling, stays in its replacement view.
 
 Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing seam. A runner that overrides `run()`
 must keep `_anonymizer_record_id` on every row it returns. A row with no id, an id that is not an input id, or an id

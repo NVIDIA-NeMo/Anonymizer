@@ -391,14 +391,23 @@ def _case_copies(entities: EntitiesByValueSchema, final_entities: object) -> dic
 
 def _with_case_copies(replacement_map: dict, copies: dict[tuple[str, str], str]) -> dict:
     """``replacement_map`` with an entry for each copy in ``copies`` (``_case_copies``): the copied value's
-    substitute under the same label, re-cased to the copy (``_recase``; a placeholder is kept as minted)."""
+    substitute under the same label, re-cased to the copy (``_recase``; a placeholder is kept as minted). The fold
+    checked the substitute, not its re-cased form, so the copy takes the re-cased form only when it folds to the same
+    value, as in the fold's own ``render`` under a view; otherwise it takes the substitute as checked."""
     entries = replacement_map.get("replacements", [])
     by_pair = {(e["original"], e["label"]): e["synthetic"] for e in entries}
-    added = [
-        {"original": copy, "label": label, "synthetic": _recase(synthetic, like=copy, source=value)}
-        for (copy, label), value in sorted(copies.items())
-        if (synthetic := by_pair.get((value, label))) is not None
-    ]
+    added = []
+    for (copy, label), value in sorted(copies.items()):
+        if (synthetic := by_pair.get((value, label))) is None:
+            continue
+        recased = _recase(synthetic, like=copy, source=value)
+        added.append(
+            {
+                "original": copy,
+                "label": label,
+                "synthetic": recased if _fold(recased) == _fold(synthetic) else synthetic,
+            }
+        )
     return {**replacement_map, "replacements": [*entries, *added]} if added else replacement_map
 
 

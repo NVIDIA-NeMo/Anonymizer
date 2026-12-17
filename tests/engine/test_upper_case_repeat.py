@@ -565,3 +565,43 @@ def test_a_covered_copy_is_recorded_with_the_outermost_label(
     text: str, kept: list[tuple[str, str]], dropped: list[str], expected: list[tuple[object, ...]]
 ) -> None:
     assert _evidence(text, kept, dropped) == expected
+
+
+@pytest.mark.usefixtures("scripted")
+@pytest.mark.parametrize(
+    ("substitute", "replaced"),
+    [
+        pytest.param("Carol", "Carol met EMRE. Later CAROL.", id="safe-recase"),
+        pytest.param("Işık", "Işık met EMRE. Later Işık.", id="recase-to-another-value"),
+    ],
+)
+def test_a_copy_is_recased_only_when_the_recased_substitute_folds_to_the_checked_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, substitute: str, replaced: str
+) -> None:
+    """The fold checked the kept value's substitute against the record's values. "Işık" passes as the substitute for
+    "Dana" (dotless ı folds apart from "IŞIK"), but its upper case "IŞIK" is another value of the record, so the copy
+    "DANA" keeps the substitute as checked instead of writing that value back."""
+    module = __import__(__name__, fromlist=["_"])
+    monkeypatch.setattr(
+        module, "_E2E_DETECTED", [("Dana", "first_name", 0), ("IŞIK", "first_name", 9), ("DANA", "first_name", 21)]
+    )
+    monkeypatch.setattr(module, "_E2E_KEPT_UPPER", frozenset({"IŞIK"}))
+    reply = module._e2e_reply
+
+    def scripted_map(alias: str, request: ChatCompletionRequest) -> str:
+        out = json.loads(reply(alias, request))
+        for entry in out.get("replacements", []):
+            entry["synthetic"] = {"Dana": substitute, "IŞIK": "EMRE"}.get(entry["original"], entry["synthetic"])
+        return json.dumps(out)
+
+    monkeypatch.setattr(module, "_e2e_reply", scripted_map)
+    source = tmp_path / "in.csv"
+    pd.DataFrame({"text": ["Dana met IŞIK. Later DANA."]}).to_csv(source, index=False)
+    result = Anonymizer(artifact_path=tmp_path / "artifacts").run(
+        config=AnonymizerConfig(replace=Substitute()), data=AnonymizerInput(source=str(source), text_column="text")
+    )
+
+    assert result.failed_records == []
+    assert result.dataframe["text_replaced"].iloc[0] == replaced
+    assert result.outcome(0).qualification == "met"
+    assert {a.check: a.status for a in result.outcome(0).advisories}["no_detected_value_added"] == "passed"
