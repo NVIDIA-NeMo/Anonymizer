@@ -598,10 +598,12 @@ question two or more answers that differ in `answer` or `confidence`, the questi
 question or a null answer: one more request asks it again, and a conflict that remains is scored as leaked with full
 confidence and, in the final round, withholds the row with `privacy_coverage` (cause `privacy_items_omitted`). Before,
 the first answer was kept, so the order of the answers in the response could release or withhold the same text.
-Copies that agree on both fields keep the first copy, as before.
-- Cost: one more privacy request for each evaluation with a contradictory pair.
-- What to do: nothing; the end-of-run coverage warning also counts rows whose conflict remained.
-- Changed in: this change.
+A null in any copy of a question also leaves it unanswered; before, a null in a later copy was dropped and the row
+could be released. Copies that agree on both fields keep the first in canonical order, sorted by `reason` and then by
+`evidence` quote by quote, so the reason and evidence given to repair no longer depend on the order either.
+- Cost: one more privacy request for each evaluation with a contradictory pair or a null copy.
+- What to do: nothing; the end-of-run coverage warning also counts rows whose conflict or null remained.
+- Changed in: #TBD.
 
 **`Rewrite.instructions` reaches the rewrite.** It used to be accepted and never read. It is now given to the rewrite
 and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,

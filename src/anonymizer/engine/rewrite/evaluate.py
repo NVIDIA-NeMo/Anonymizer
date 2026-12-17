@@ -296,8 +296,8 @@ def _make_privacy_answer_parser(
                 "evidence": [],
             },
         )
-        # An explicit null answer leaves the question as unanswered as an omitted id: both count as defaulted. Only the
-        # kept items count: normalization drops ids nobody asked about and every copy of a duplicate id but the first.
+        # An explicit null answer leaves the question as unanswered as an omitted id: both count as defaulted, and so
+        # does a null in any copy of an asked id. Normalization drops ids nobody asked about.
         defaulted = omitted or conflicted or _null_answer(payload["answers"])
         return PrivacyAnswersSchema.model_validate(payload, context={"expected_ids": expected_ids}), defaulted
 
@@ -334,47 +334,56 @@ def _omits(raw_items: Any, expected_ids: list[int]) -> bool:
 
 
 def _resolve_conflicts(raw_items: Any, expected_ids: list[int]) -> bool:
-    """Replace, in place, the answers to an expected id that disagree with one fail-closed unanswered item.
+    """Reduce, in place, the copies of each expected id to one item that does not depend on the reply's order.
 
-    Answers to one id disagree when their ``answer`` or their ``confidence`` differ (a null answer, which the schema
-    has already defaulted, takes no part and keeps its current handling). Either changes the
-    leakage the id scores, so keeping the first would let the reply's order decide qualification. The conflict then
-    counts as unanswered, like an omission, and is asked again. Copies that agree on both are left for
-    ``_normalize_answer_items``, which keeps the first, as for any duplicate. Returns whether any id conflicted.
+    - A null copy (which the schema has already defaulted) leaves the id unanswered: one null item stands for all.
+    - Copies whose ``answer`` or ``confidence`` differ are a conflict: one fail-closed unanswered item stands for all.
+    - Copies that agree on both keep the first in canonical order of ``(reason, evidence)``, so the reason and
+      evidence that reach repair do not depend on the order either.
+
+    The resolved item takes the first copy's place and later copies are dropped. Returns whether any id conflicted.
     """
     if not isinstance(raw_items, list):
         return False
     expected = set(expected_ids)
-    seen: dict[int, set[tuple[Any, Any]]] = {}
+    copies: dict[int, list[dict[str, Any]]] = {}
     for item in raw_items:
-        if not isinstance(item, dict) or item.get("id") not in expected:
+        if isinstance(item, dict) and item.get("id") in expected:
+            copies.setdefault(item["id"], []).append(item)
+    resolved: dict[int, dict[str, Any]] = {}
+    conflicted = False
+    for item_id, items in copies.items():
+        if len(items) < 2:
             continue
-        if item.get("answer") is not None and item.get("reason") != NULL_PRIVACY_ANSWER_REASON:
-            seen.setdefault(item["id"], set()).add((item.get("answer"), item.get("confidence")))
-    conflicting = {item_id for item_id, values in seen.items() if len(values) > 1}
-    if not conflicting:
+        if any(item.get("reason") == NULL_PRIVACY_ANSWER_REASON for item in items):
+            resolved[item_id] = _unanswered_item(item_id, NULL_PRIVACY_ANSWER_REASON)
+        elif len({(item.get("answer"), item.get("confidence")) for item in items}) > 1:
+            resolved[item_id] = _unanswered_item(item_id, _CONFLICTING_PRIVACY_ANSWER_REASON)
+            conflicted = True
+        else:
+            resolved[item_id] = min(items, key=_canonical_copy_order)
+    if not resolved:
         return False
     kept: list[Any] = []
     placed: set[int] = set()
     for item in raw_items:
         item_id = item.get("id") if isinstance(item, dict) else None
-        if item_id not in conflicting:
+        if item_id not in resolved:
             kept.append(item)
-            continue
-        if item_id in placed:
-            continue  # one fail-closed item stands in the first copy's place; later copies are dropped
-        placed.add(item_id)
-        kept.append(
-            {
-                "id": item_id,
-                "answer": "yes",
-                "confidence": 1.0,
-                "reason": _CONFLICTING_PRIVACY_ANSWER_REASON,
-                "evidence": [],
-            }
-        )
+        elif item_id not in placed:
+            placed.add(item_id)
+            kept.append(resolved[item_id])
     raw_items[:] = kept
-    return True
+    return conflicted
+
+
+def _canonical_copy_order(item: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Copies sort by reason, then by evidence compared quote by quote (a prefix first, so no evidence first)."""
+    return str(item.get("reason")), tuple(str(quote) for quote in item.get("evidence") or ())
+
+
+def _unanswered_item(item_id: int, reason: str) -> dict[str, Any]:
+    return {"id": item_id, "answer": "yes", "confidence": 1.0, "reason": reason, "evidence": []}
 
 
 def _null_answer(items: Any) -> bool:

@@ -9,6 +9,7 @@ Only the HTTP client is scripted: DataDesigner builds the facades, runs the colu
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import logging
 from collections import defaultdict
@@ -1372,8 +1373,8 @@ _ANSWER = {"confidence": 0.9, "reason": "R.", "evidence": []}
 @pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
 @pytest.mark.parametrize(
     "extra",
-    [{"id": 3, "answer": None}, {"id": 2, "answer": None}],
-    ids=["null-for-an-id-not-asked", "null-in-a-duplicate"],
+    [{"id": 3, "answer": None}],
+    ids=["null-for-an-id-not-asked"],
 )
 def test_null_answer_outside_the_questions_asked_does_not_withhold_the_row(
     tmp_path: Path,
@@ -1381,8 +1382,8 @@ def test_null_answer_outside_the_questions_asked_does_not_withhold_the_row(
     workflow: type[RewriteWorkflow],
     extra: dict[str, Any],
 ) -> None:
-    """Every question asked was answered: a null for an id nobody asked about, or in a later copy of an answered
-    id, is dropped with that item and leaves the row met."""
+    """Every question asked was answered: a null for an id nobody asked about is dropped with that item and leaves
+    the row met. (A null in a copy of an asked id leaves it unanswered; see the permutation controls.)"""
     script, _ = repairer
     answers = [{"id": 1, "answer": "no", **_ANSWER}, {"id": 2, "answer": "no", **_ANSWER}, {**_ANSWER, **extra}]
     script["privacy"] = [json.dumps({"answers": answers})]
@@ -1398,7 +1399,7 @@ def test_null_answer_outside_the_questions_asked_does_not_withhold_the_row(
     _assert_clean_row_met(result)
 
 
-def _answers_reply(*answers: tuple[int, str, float]) -> str:
+def _answers_reply(*answers: tuple[int, str | None, float]) -> str:
     return json.dumps({"answers": [{**_ANSWER, "id": i, "answer": a, "confidence": c} for i, a, c in answers]})
 
 
@@ -1427,6 +1428,11 @@ _PERMUTATION_CASES = {
     "omitted": ("moderate", ("high",), []),
     "confidence-fixed-0.5": ("minimal", ("medium", "medium"), [(1, "yes", 0.1), (1, "yes", 0.9), (2, "yes", 0.5)]),
     "confidence-fixed-0.9": ("minimal", ("medium", "medium"), [(1, "yes", 0.1), (1, "yes", 0.9), (2, "yes", 0.9)]),
+    "null-no": ("moderate", ("high",), [(1, None, 0.9), (1, "no", 0.9)]),
+    "null-yes": ("moderate", ("high",), [(1, None, 0.9), (1, "yes", 0.9)]),
+    "null-no-no": ("moderate", ("high",), [(1, None, 0.9), (1, "no", 0.9), (1, "no", 0.9)]),
+    "null-no-yes": ("moderate", ("high",), [(1, None, 0.9), (1, "no", 0.9), (1, "yes", 0.9)]),
+    "null-null-no": ("moderate", ("high",), [(1, None, 0.9), (1, None, 0.9), (1, "no", 0.9)]),
 }
 
 
@@ -1440,12 +1446,12 @@ def test_permuting_a_privacy_reply_cannot_change_qualification(
     request_: str,
     case: str,
 ) -> None:
-    """The same answers in reverse order give the same qualification, text, flag and leakage, in both modes, on the
+    """The same answers in every order give the same qualification, text, flag and leakage, in both modes, on the
     first request and on the request that follows an omission; the clean second record stays met."""
     preset, sensitivities, answers = _PERMUTATION_CASES[case]
     script, calls = repairer
     decisions = []
-    for order in (answers, answers[::-1]):
+    for order in dict.fromkeys(itertools.permutations(answers)):
         calls.clear()
         (tmp_path / str(len(decisions))).mkdir()
         reply = _answers_reply(*order)
@@ -1459,7 +1465,7 @@ def test_permuting_a_privacy_reply_cannot_change_qualification(
         )
         _assert_clean_row_met(result)
         decisions.append(_qualification(result))
-    assert decisions[0] == decisions[1]
+    assert len(set(decisions)) == 1
 
 
 @pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
@@ -1514,4 +1520,27 @@ def test_contradictory_privacy_answers_that_remain_count_as_missing(
     assert row[COL_NEEDS_HUMAN_REVIEW]
     assert row[COL_LEAKAGE_MASS] == pytest.approx(1.0)
     assert _trace_answers(result) == [("yes", 1.0)]
+    _assert_clean_row_met(result)
+
+
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+@pytest.mark.parametrize("order", [("no", None), (None, "no")], ids=["no-null", "null-no"])
+def test_a_null_copy_is_asked_again_and_withholds_when_it_remains(
+    tmp_path: Path,
+    repairer: tuple[dict[str, list[str]], dict[str, int]],
+    workflow: type[RewriteWorkflow],
+    order: tuple[str | None, str | None],
+) -> None:
+    """A null in any copy of an asked question leaves it unanswered: it is asked again and, when the null remains,
+    the row is withheld for coverage, whichever copy came first."""
+    script, calls = repairer
+    script["privacy"] = [_answers_reply(*[(1, a, 0.9) for a in order])]
+
+    result = _anonymizer_run(tmp_path, workflow, 0, risk_tolerance="moderate", privacy_qa=_coverage_qa("high"))
+
+    outcome = result.outcome(0)
+    assert calls["privacy"] == 2
+    assert outcome.qualification == "not_met"
+    assert _COVERAGE_REASON in _reasons(outcome)
+    assert result.dataframe.iloc[0]["text_rewritten"] is None
     _assert_clean_row_met(result)
