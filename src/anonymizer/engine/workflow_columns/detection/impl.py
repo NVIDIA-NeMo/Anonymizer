@@ -169,7 +169,7 @@ class ViewDetectionGenerator(ColumnGeneratorWithModelRegistry[ViewDetectionConfi
             return shifted
 
         outcomes = await call_per_view(views, one, step=self.config.name, max_parallel=max_parallel)
-        merged, _duplicates = merge_view_entities([outcome.value for outcome in outcomes])
+        merged, _duplicates = merge_view_entities([outcome.value for outcome in outcomes], text=text)
         data[self.config.name] = json.dumps({"entities": merged}, ensure_ascii=False)
         data[self.config.attempts_column] = [outcome.attempts for outcome in outcomes]
         return data

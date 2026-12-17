@@ -65,6 +65,14 @@ def _entity(text: str, label: str, start: int, score: float = 0.9) -> dict[str, 
     return {"text": text, "label": label, "start": start, "end": start + len(text), "score": score}
 
 
+def _placed(*values: tuple[str, int]) -> str:
+    """A text holding each value at its offset, spaces elsewhere."""
+    chars = [" "] * max(start + len(value) for value, start in values)
+    for value, start in values:
+        chars[start : start + len(value)] = value
+    return "".join(chars)
+
+
 # --- model selection ---------------------------------------------------------------------------------------------------
 
 
@@ -158,6 +166,7 @@ def test_combine_config_survives_export_round_trip() -> None:
 
 def test_combine_maps_native_labels_and_keeps_one_copy_of_an_identical_span() -> None:
     row = {
+        COL_TEXT: _placed(("Jordan", 0), ("Paris", 20)),
         "a": json.dumps({"entities": [_entity("Jordan", "first_name", 0, 0.6), _entity("Paris", "city", 20, 0.5)]}),
         "b": json.dumps(
             {"entities": [_entity("Jordan", "private_person", 0, 0.8), _entity("Jordan", "country", 0, 0.4)]}
@@ -175,6 +184,7 @@ def test_combine_maps_native_labels_and_keeps_one_copy_of_an_identical_span() ->
 
 def test_combine_keeps_unmapped_labels_and_drops_out_of_scope_ones() -> None:
     row = {
+        COL_TEXT: _placed(("a@b.co", 0), ("Ann", 10), ("2020-01-01", 20), ("X-9", 40)),
         "a": json.dumps(
             {
                 "entities": [
@@ -184,7 +194,7 @@ def test_combine_keeps_unmapped_labels_and_drops_out_of_scope_ones() -> None:
                     _entity("X-9", "ticket_id", 40),
                 ]
             }
-        )
+        ),
     }
 
     permissive = combine_detector_outputs(dict(row), detector_raw_columns=["a"], excluded_entity_labels=["date"])
@@ -241,8 +251,48 @@ def test_a_coarse_full_name_with_no_independent_report_is_replaced_by_its_parts(
     assert sorted((e["text"], e["label"]) for e in combined) == [("Jordan", "first_name"), ("Lee", "last_name")]
 
 
+@pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]])
+@pytest.mark.parametrize("blank_score", [0.98, 0.1])
+def test_combine_a_blank_duplicate_never_erases_a_usable_report(order: list[str], blank_score: float) -> None:
+    usable = _entity("Jordan", "first_name", 3, 0.9)
+    replies = {"a": [usable], "b": [{**_entity("Jordan", "first_name", 3, blank_score), "text": ""}]}
+    row = {COL_TEXT: "Hi Jordan Lee.", **{c: json.dumps({"entities": replies[c]}) for c in order}}
+
+    combined = json.loads(combine_detector_outputs(row, detector_raw_columns=order)[COL_RAW_DETECTED])["entities"]
+
+    assert combined == [usable]
+
+
+@pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]])
+def test_combine_two_valid_reports_still_merge_once(order: list[str]) -> None:
+    replies = {"a": [_entity("Jordan", "first_name", 3, 0.9)], "b": [_entity("Jordan", "first_name", 3, 0.98)]}
+    row = {COL_TEXT: "Hi Jordan Lee.", **{c: json.dumps({"entities": replies[c]}) for c in order}}
+
+    combined = json.loads(combine_detector_outputs(row, detector_raw_columns=order)[COL_RAW_DETECTED])["entities"]
+
+    assert [(e["text"], e["score"]) for e in combined] == [("Jordan", 0.98)]
+
+
+@pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]])
+@pytest.mark.parametrize("mismatch_score", [0.98, 0.1])
+def test_combine_a_source_mismatch_raises_whatever_its_score(order: list[str], mismatch_score: float) -> None:
+    replies = {
+        "a": [_entity("Jordan", "first_name", 3, 0.9)],
+        "b": [{**_entity("Jordan", "first_name", 3, mismatch_score), "text": "Dorian"}],
+    }
+    row = {COL_TEXT: "Hi Jordan Lee.", **{c: json.dumps({"entities": replies[c]}) for c in order}}
+
+    with pytest.raises(ValueError, match=r"does not match the source span at offsets \[3, 9\)"):
+        combine_detector_outputs(row, detector_raw_columns=order)
+
+
 def test_combine_tolerates_empty_and_malformed_output() -> None:
-    row = {"a": "", "b": "not json", "c": {"entities": [_entity("Ann", "first_name", 3), {"label": None}]}}
+    row = {
+        COL_TEXT: _placed(("Ann", 3)),
+        "a": "",
+        "b": "not json",
+        "c": {"entities": [_entity("Ann", "first_name", 3), {"label": None}]},
+    }
 
     combined = json.loads(combine_detector_outputs(row, detector_raw_columns=["a", "b", "c"])[COL_RAW_DETECTED])
 

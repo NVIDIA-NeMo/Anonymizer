@@ -209,9 +209,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("names_the_key", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),
     ),
     "engine/detection/augmentation.py": (("_ground_item", "_find_exact_occurrences", R.PLAIN, S.GROUNDING),),
-    "engine/detection/backend.py": (
-        ("_GlinerDetectionBackend.to_detection_result", ".casefold", R.CASEFOLD, S.DETECTOR_ECHO),
-    ),
+    "engine/detection/backend.py": (("screen_raw_entity", ".casefold", R.CASEFOLD, S.DETECTOR_ECHO),),
     "engine/detection/candidates.py": (
         ("reconcile_candidates", "_rank_candidates", R.LONGEST_FIRST, S.OVERLAP_RECONCILE),
         ("reconcile_candidates", ".overlaps", R.GEOMETRY, S.OVERLAP_RECONCILE),

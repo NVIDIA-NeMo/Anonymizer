@@ -46,6 +46,7 @@ from anonymizer.engine.detection.backend import (
     _extract_raw_entities,
     _GlinerDetectionBackend,
     load_seed_detection_results,
+    screen_raw_entity,
 )
 from anonymizer.engine.detection.candidates import (
     coalesce_exact_candidates,
@@ -100,6 +101,9 @@ def combine_detector_outputs(
     report ``private_person`` and the like), then entities outside the label scope (``allowed_entity_labels`` when
     labels are strict, ``excluded_entity_labels`` always) are dropped. Outputs are concatenated in detector order;
     an entity two detectors report at the same offsets with the same label is kept once, with its highest score.
+    Each entity is screened against the Record text by ``screen_raw_entity`` before it is ranked, as the detector
+    backend screens it later: one the backend would skip is dropped here so it cannot outrank a usable report, and
+    one whose text does not match its source span raises whatever its score.
     Overlapping or same-span entities with different labels are all kept: the validator and
     ``reconcile_candidates`` decide between them, as they do for one detector call's overlapping alternatives. The
     required columns are the configured detector columns, so this is not a ``custom_column_generator``;
@@ -122,6 +126,8 @@ def combine_detector_outputs(
             if not in_label_scope(label, excluded=excluded, allowed=allowed):
                 continue
             entity = {**entity, "label": label}
+            if screen_raw_entity(entity, text) is None:
+                continue
             key = (entity.get("start"), entity.get("end"), normalize_entity_label(label))
             if native == FULL_NAME_DETECTOR_LABEL:
                 full_names.add(key)

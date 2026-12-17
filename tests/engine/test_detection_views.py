@@ -168,13 +168,16 @@ def test_a_span_on_a_cut_edge_is_dropped_by_one_view_and_read_whole_by_its_neigh
     assert text[kept_second[0]["start"] : kept_second[0]["end"]] == value
 
 
+def _item(text: str, start: int, end: int, label: str, score: float | None, value: str | None = None) -> dict:
+    item = {"text": text[start:end] if value is None else value, "start": start, "end": end, "label": label}
+    return item if score is None else {**item, "score": score}
+
+
 def test_overlap_duplicates_merge_on_span_and_label_keeping_the_highest_score() -> None:
-    first = [{"start": 5, "end": 9, "label": "Email", "score": 0.4}, {"start": 1, "end": 3, "label": "x"}]
-    second = [
-        {"start": 5, "end": 9, "label": "email", "score": 0.9},
-        {"start": 5, "end": 9, "label": "url", "score": 0.1},
-    ]
-    merged, duplicates = merge_view_entities([first, second])
+    text = "_ab__a@bc_"
+    first = [_item(text, 5, 9, "Email", 0.4), _item(text, 1, 3, "x", None)]
+    second = [_item(text, 5, 9, "email", 0.9), _item(text, 5, 9, "url", 0.1)]
+    merged, duplicates = merge_view_entities([first, second], text=text)
     assert duplicates == 1
     assert [(e["start"], e["end"], e["label"], e.get("score")) for e in merged] == [
         (1, 3, "x", None),
@@ -184,9 +187,7 @@ def test_overlap_duplicates_merge_on_span_and_label_keeping_the_highest_score() 
 
 
 def test_a_lower_score_from_the_later_view_does_not_replace_the_held_one() -> None:
-    merged, duplicates = merge_view_entities(
-        [[{"start": 0, "end": 2, "label": "x", "score": 0.8}], [{"start": 0, "end": 2, "label": "x", "score": 0.2}]]
-    )
+    merged, duplicates = merge_view_entities([[_item("ab", 0, 2, "x", 0.8)], [_item("ab", 0, 2, "x", 0.2)]], text="ab")
     assert duplicates == 1
     assert [e["score"] for e in merged] == [0.8]
 
@@ -194,9 +195,47 @@ def test_a_lower_score_from_the_later_view_does_not_replace_the_held_one() -> No
 def test_equal_scores_keep_the_earlier_view_entry() -> None:
     merged, duplicates = merge_view_entities(
         [
-            [{"start": 0, "end": 2, "label": "x", "score": 0.5, "view": 0}],
-            [{"start": 0, "end": 2, "label": "x", "score": 0.5, "view": 1}],
-        ]
+            [{**_item("ab", 0, 2, "x", 0.5), "view": 0}],
+            [{**_item("ab", 0, 2, "x", 0.5), "view": 1}],
+        ],
+        text="ab",
     )
     assert duplicates == 1
     assert [e["view"] for e in merged] == [0]
+
+
+_DUP_TEXT = "Hi Jordan Lee."
+
+
+@pytest.mark.parametrize("blank_first", [True, False])
+@pytest.mark.parametrize("blank_score", [0.98, 0.1])
+@pytest.mark.parametrize("blank", ["", "   ", None])
+def test_a_blank_duplicate_never_erases_a_usable_mention(blank_first: bool, blank_score: float, blank: object) -> None:
+    usable = _item(_DUP_TEXT, 3, 9, "first_name", 0.9)
+    empty = {**_item(_DUP_TEXT, 3, 9, "first_name", blank_score), "text": blank}
+    views = [[empty], [usable]] if blank_first else [[usable], [empty]]
+
+    merged, _ = merge_view_entities(views, text=_DUP_TEXT)
+
+    assert merged == [usable]
+
+
+@pytest.mark.parametrize("scores", [(0.9, 0.98), (0.98, 0.9)])
+def test_two_valid_duplicates_still_merge_once(scores: tuple[float, float]) -> None:
+    first, second = (_item(_DUP_TEXT, 3, 9, "first_name", s) for s in scores)
+
+    merged, duplicates = merge_view_entities([[first], [second]], text=_DUP_TEXT)
+
+    assert duplicates == 1
+    assert [e["score"] for e in merged] == [0.98]
+
+
+@pytest.mark.parametrize("mismatch_first", [True, False])
+@pytest.mark.parametrize("mismatch_score", [0.98, 0.1])
+def test_a_source_mismatch_raises_whatever_its_score(mismatch_first: bool, mismatch_score: float) -> None:
+    usable = _item(_DUP_TEXT, 3, 9, "first_name", 0.9)
+    mismatch = _item(_DUP_TEXT, 3, 9, "first_name", mismatch_score, value="Dorian")
+    views = [[mismatch], [usable]] if mismatch_first else [[usable], [mismatch]]
+
+    with pytest.raises(ValueError, match=r"does not match the source span at offsets \[3, 9\)"):
+        merge_view_entities(views, text=_DUP_TEXT)

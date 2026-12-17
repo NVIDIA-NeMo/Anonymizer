@@ -18,7 +18,7 @@ The contract:
   when the value is shorter than twice the overlap (a value of twice the overlap or more can be dropped by both views,
   and any value touching a cut is lost with overlap 0).
 - ``merge_view_entities`` joins the per-view lists; the same span with the same label from two views is kept once,
-  with the higher score.
+  with the higher score, among the items the detector backend would accept.
 
 Everything here is pure; no model is called.
 """
@@ -32,6 +32,7 @@ from typing import Any
 
 import regex
 
+from anonymizer.engine.detection.backend import screen_raw_entity
 from anonymizer.folds import label_key
 
 _CUT_SEARCH_FRACTION = 0.2
@@ -151,16 +152,21 @@ def shift_view_entities(
     return shifted, dropped
 
 
-def merge_view_entities(per_view: Sequence[Sequence[dict[str, Any]]]) -> tuple[list[dict[str, Any]], int]:
+def merge_view_entities(per_view: Sequence[Sequence[dict[str, Any]]], *, text: str) -> tuple[list[dict[str, Any]], int]:
     """One list at Record offsets, sorted by span then label, and how many overlap duplicates were folded.
 
-    Two entities are duplicates when they have the same span and the same label (compared case-insensitively); the
-    one with the higher score is kept, the earlier view on a tie. Different labels on one span are both kept.
+    Each entity is first screened against the Record ``text`` by ``screen_raw_entity``, the detector backend's own
+    rule: one the backend would skip (blank text or label) is dropped here, so it cannot outrank a usable duplicate,
+    and one whose text does not match its source span raises whatever its score. Two entities are duplicates when
+    they have the same span and the same label (compared case-insensitively); the one with the higher score is kept,
+    the earlier view on a tie. Different labels on one span are both kept.
     """
     best: dict[tuple[int, int, str], dict[str, Any]] = {}
     duplicates = 0
     for entities in per_view:
         for entity in entities:
+            if screen_raw_entity(entity, text) is None:
+                continue
             key = (entity["start"], entity["end"], label_key(str(entity.get("label", ""))))
             held = best.get(key)
             if held is None:
