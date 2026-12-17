@@ -166,24 +166,27 @@ cannot select it (`detect.validator.kind: custom` is refused), and an exported d
 ```python
 from anonymizer import Detect, EntityDecision, EntityValidator, ValidationCandidate
 
+PRODUCT_NAMES = frozenset({"Aurora", "Jasper"})
 
-class KeepFirstMention(EntityValidator):
-    """Keep only the first mention of each value."""
+
+class AllowProductNames(EntityValidator):
+    """Keep every candidate, except a known product name detected as a person's name."""
 
     def validate_candidates(self, text: str, candidates: tuple[ValidationCandidate, ...]) -> list[EntityDecision]:
-        seen: set[str] = set()
-        decisions = []
-        for candidate in sorted(candidates, key=lambda c: c.start):
-            first = candidate.value not in seen
-            seen.add(candidate.value)
-            decisions.append(EntityDecision(id=candidate.id, decision="keep" if first else "drop"))
-        return decisions
+        return [
+            EntityDecision(
+                id=candidate.id,
+                decision="drop" if candidate.value in PRODUCT_NAMES and candidate.label == "first_name" else "keep",
+            )
+            for candidate in candidates
+        ]
 
 
-detect = Detect(validator=KeepFirstMention())
+detect = Detect(validator=AllowProductNames())
 ```
 
-For "Ana met Ana.", the two candidates have the same value at different offsets, and each gets its own decision.
+Each candidate gets its own decision, even when two candidates share a value. `EntityValidator` is a frozen pydantic
+model, so a validator that keeps state needs a `PrivateAttr` or a mutable object of its own.
 
 The contract, per record:
 
