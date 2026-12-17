@@ -60,7 +60,7 @@ class WorkflowSourceFrame:
             key_column = f"{_COL_SOURCE_PREFIX}{uuid.uuid4().hex}"
         snapshot = dataframe.copy()
         for ordinal, dtype in enumerate(dataframe.dtypes):
-            if dtype == object and dataframe.columns[ordinal] in _SEMANTIC_PAYLOAD_COLUMNS:
+            if pd.api.types.is_object_dtype(dtype) and dataframe.columns[ordinal] in _SEMANTIC_PAYLOAD_COLUMNS:
                 for row in range(len(dataframe)):
                     snapshot.iat[row, ordinal] = deepcopy(dataframe.iat[row, ordinal])
         return cls(snapshot, key_column, tuple(uuid.uuid4().hex for _ in range(len(dataframe))))
@@ -68,7 +68,7 @@ class WorkflowSourceFrame:
     def seed(self) -> pd.DataFrame:
         seed = self.dataframe.copy()
         for ordinal, dtype in enumerate(self.dataframe.dtypes):
-            if dtype == object and seed.columns[ordinal] in _SEMANTIC_PAYLOAD_COLUMNS:
+            if pd.api.types.is_object_dtype(dtype) and seed.columns[ordinal] in _SEMANTIC_PAYLOAD_COLUMNS:
                 for row in range(len(seed)):
                     seed.iat[row, ordinal] = deepcopy(self.dataframe.iat[row, ordinal])
         seed[self.key_column] = self.keys

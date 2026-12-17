@@ -75,6 +75,15 @@ def test_every_config_field_is_a_flag_or_listed(verb: str, mode: str) -> None:
     assert [entry for entry in expected if entry[2] not in flags] == []
 
 
+@pytest.mark.parametrize(
+    ("verb", "extra"), [("run", {"--output"}), ("preview", {"--num-records"}), ("validate", set())]
+)
+def test_run_options_and_verb_flags_survive_command_wrapping(verb: str, extra: set[str]) -> None:
+    flags = _flags(verb, "redact")
+    assert "--config" in flags
+    assert flags & {"--output", "--num-records"} == extra
+
+
 def test_the_walk_reaches_nested_models() -> None:
     flags = {flag for _, _, flag in _expected_flags(Detect)} | {flag for _, _, flag in _expected_flags(Rewrite)}
     assert "--regex-limits.max-matches-per-rule" in flags

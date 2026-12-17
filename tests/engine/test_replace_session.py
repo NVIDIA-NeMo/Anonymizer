@@ -54,11 +54,11 @@ from anonymizer.graph import SessionSnapshot
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import InvalidConfigError, InvalidDetectorResultError
 from anonymizer.interface.results import AnonymizerResult, Replacement, SessionCallChanges
+from tests.detector_results import as_detector_result
 from tests.engine import test_replace_detect_failures as rejected
 
 LABELS = {"Alice": "first_name", "ALICE": "first_name", "Bob": "first_name", "Carol": "first_name"}
 LABELS |= {"Dave": "first_name", "Zed": "first_name", "Paris": "city"}
-from tests.detector_results import as_detector_result
 
 
 class _Detector:

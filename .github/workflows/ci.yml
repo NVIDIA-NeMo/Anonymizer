@@ -13,7 +13,6 @@ on:
 env:
   # Telemetry is opt-out at runtime; in CI we never want to emit.
   NEMO_TELEMETRY_ENABLED: "false"
-  DEFAULT_PYTHON_VERSION: "3.11"
 
 jobs:
   benchmark-task-shell:
@@ -32,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       # Required to use the reusable action
       - name: Checkout repository
@@ -76,22 +75,9 @@ jobs:
         with:
           checkout: "false"
           fetch-depth: "0"
-          python-version: ${{ env.DEFAULT_PYTHON_VERSION }}
 
-      - name: Check formatting
-        run: mise run check:format
+      - name: Check the shared development baseline
+        run: mise run house:check
 
-      - name: Check lint rules
-        run: mise run check:lint
-
-      - name: Run type checks
-        run: mise run check:type
-
-      - name: Check uv.lock is up to date
-        run: mise run check:lock
-
-      - name: Check copyright headers
-        run: mise run check:license:headers
-
-      - name: Check paired MkDocs and Fern pages
-        run: mise run check:docs:pairs
+      - name: Run the repository checks
+        run: mise run check

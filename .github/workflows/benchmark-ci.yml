@@ -69,7 +69,7 @@ jobs:
       - uses: ./.github/actions/setup-python-env
         with:
           checkout: "false"
-          python-version: "3.11"
+          dependency-profile: "dev"
 
       - name: Checkout benchmark target
         uses: actions/checkout@v7

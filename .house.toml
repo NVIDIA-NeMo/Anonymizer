@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Shared development baseline: the tool versions, lint and format settings, and pre-commit
+# hooks this repository keeps in common with other NVIDIA NeMo repositories. Maintainers apply
+# it with an internal tool, house, which writes this file; contributors never need to run it.
+# source_commit identifies the baseline version applied. Do not edit.
+schema_version = 2
+source_commit = "41a572a18f4300204795b21ad183c07cd434a6c8" # pragma: allowlist secret
+profile = "public"
+# exclusions lists the Ruff exclusions house derived, which it removes once they stop applying.
+exclusions = [
+    "vendor/**",
+    "third_party/**",
+    "uv.lock",
+    "mise.lock",
+    "LICENSE",
+    "**/skill.oms.sig",
+    "tools/house_kit/",
+    "docs/fern/**/*.markdown",
+    "docs/fern/**/*.md",
+    "docs/fern/**/*.mdx",
+    "docs/**/*.markdown",
+    "docs/**/*.md",
+    "docs/**/*.mdx",
+    "skills/anonymizer/BENCHMARK.md",
+    "skills/anonymizer/skill-card.md",
+]

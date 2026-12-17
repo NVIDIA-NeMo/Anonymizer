@@ -92,7 +92,7 @@ def _nested_cells(series: pd.Series) -> list[Any] | None:
         if pa.types.is_map(dtype.pyarrow_dtype):  # a map cell arrives as a list of (key, value) pairs
             return [dict(v) if isinstance(v, list) else v for v in series]
         return series.tolist()
-    if dtype == object or any(isinstance(v, (dict, list, tuple)) for v in series):
+    if pd.api.types.is_object_dtype(dtype) or any(isinstance(v, (dict, list, tuple)) for v in series):
         return series.tolist()
     return None
 

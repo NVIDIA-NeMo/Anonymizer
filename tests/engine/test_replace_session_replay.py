@@ -22,9 +22,9 @@ from anonymizer.engine.graph_core.session import Session, SessionSnapshot
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.results import AnonymizerResult, SessionCallChanges
+from tests.detector_results import as_detector_result
 
 Mentions = dict[str, list[tuple[str, str]]]
-from tests.detector_results import as_detector_result
 
 
 class _Detector:

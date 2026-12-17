@@ -67,7 +67,10 @@ def test_target_advances_while_other_waits() -> None:
     after = _node("after", {"text": TEXT}, {"text": TEXT})
     plan = compile_sequence((KBranch(sel, (("fast", ()), ("slow", (slow,))), ("text",)), after), {"text": TEXT})
     state = initial_state(plan, [{"text": "a"}, {"text": "b"}])
-    never = lambda: False
+
+    def never():
+        return False
+
     assert step(plan, state, [(0, 0), (1, 0)], never)
     assert (0, 2) in ready(plan, state)  # A may run "after"; B's "slow" has not run
     assert (1, 2) not in ready(plan, state)
@@ -124,7 +127,10 @@ def test_unselected_arm_not_failed() -> None:
 def test_no_eligible_path() -> None:
     rec = Recorder()
     g, (a, b) = graph("one", "two")
-    choose = lambda t: "keep" if t == "one" else "elsewhere"
+
+    def choose(t):
+        return "keep" if t == "one" else "elsewhere"
+
     result = protect(prepare(g, Workflow("w", (_branch(rec, choose),))))
     assert result.outcome(a).terminal == "success"
     assert result.outcome(b).terminal == "failed"

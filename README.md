@@ -52,6 +52,7 @@ export OPENROUTER_API_KEY="your-openrouter-api-key"
 ### 3. Anonymize text
 
 #### CLI
+
 > Tip: All examples below use `uv run` to invoke commands. If you prefer, activate the venv with `source .venv/bin/activate` and run commands directly.
 ```bash
 DATA_URL="https://raw.githubusercontent.com/NVIDIA-NeMo/Anonymizer/refs/heads/main/docs/data/NVIDIA_synthetic_biographies.csv"
@@ -75,6 +76,7 @@ Errors print one `Error: ...` line. The exit code is 2 for a usage or config err
 
 ```python
 from anonymizer import Anonymizer, AnonymizerConfig, AnonymizerInput, Redact
+
 DATA_URL = "https://raw.githubusercontent.com/NVIDIA-NeMo/Anonymizer/refs/heads/main/docs/data/NVIDIA_synthetic_biographies.csv"
 
 # Uses Anonymizer's bundled model providers (see src/anonymizer/config/default_model_configs/providers.yaml)
@@ -183,8 +185,8 @@ After installation, invoke it with `/anonymizer` in an agent that supports slash
 ## Development
 
 ```bash
-make setup                  # Install pinned tools, dev dependencies, and hooks
-mise run setup all          # Install every locked dependency group
+make setup                  # Install pinned tools, every dependency group and extra, and hooks
+mise run deps:sync          # Sync only the default dev dependencies
 mise run test               # Run tests
 mise run test:all           # Run unit and end-to-end tests
 mise run test:coverage      # Run with coverage report

@@ -44,7 +44,7 @@ Public-API changes (re-exports, signatures, kwargs, default values) may require 
 
 ### Replace mode — `AnonymizerConfig(replace=...)`
 
-```
+```text
 input_df
   → one graph invocation: run_replace_pipeline()   # engine/replace/route.py
       detect (phase-scoped step)              → mentions per row
@@ -64,7 +64,7 @@ Validation runs before augmentation, not after: GLiNER is high-recall/low-precis
 
 ### Rewrite mode — `AnonymizerConfig(rewrite=...)`
 
-```
+```text
 input_df
   → one graph invocation: RewriteWorkflow.run_with_detection()   # engine/rewrite/rewrite_workflow.py
       detect (phase-scoped step)          # engine/detection/detect_step.py; EntityDetectionWorkflow.run(),
@@ -128,11 +128,11 @@ repository Markdown does not need an MDX counterpart. `mise run check:docs:pairs
 [migration status](docs/fern/FERN_MIGRATION.md) for temporary requirements.
 
 ```bash
-mise run setup         # install pinned tools, dev dependencies, and hooks
-mise run setup all     # install pinned tools, every dependency group, and hooks
+mise run setup         # install pinned tools, every dependency group and extra, and hooks
+mise run deps:sync docs # sync one dependency profile: dev (default), all, ci, runtime, or docs
 mise run test          # run all unit tests
 mise run test:all      # run unit and opt-in end-to-end tests
-mise run format        # format and safely fix Python files and notebooks
+mise run format        # format and safely fix Python, notebooks, Markdown, and TOML
 mise run check         # run all read-only static checks
 mise run check ::: test # run static checks and unit tests before opening a PR
 mise run docs:serve    # local MkDocs server at http://127.0.0.1:8000

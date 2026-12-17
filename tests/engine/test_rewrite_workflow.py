@@ -1450,14 +1450,17 @@ def test_rewrite_pipeline_rows_join_by_declared_correspondence(
     replace_df = dataframe.assign(_replacement_map=[{"replacements": []}] * 2)
     with patch(_REPLACE_PATCH) as mock_replace_cls:
         _mock_replace(mock_replace_cls, replace_df)
-        run = lambda: RewriteWorkflow(adapter=adapter).run(
-            dataframe,
-            model_configs=stub_model_configs,
-            selected_models=stub_rewrite_model_selection,
-            replace_model_selection=stub_replace_model_selection,
-            privacy_goal=_PRIVACY_GOAL,
-            evaluation=_EVALUATION,
-        )
+
+        def run():
+            return RewriteWorkflow(adapter=adapter).run(
+                dataframe,
+                model_configs=stub_model_configs,
+                selected_models=stub_rewrite_model_selection,
+                replace_model_selection=stub_replace_model_selection,
+                privacy_goal=_PRIVACY_GOAL,
+                evaluation=_EVALUATION,
+            )
+
         if positions is None:
             with pytest.raises(AnonymizerWorkflowError, match="uncorrelated_output"):
                 run()

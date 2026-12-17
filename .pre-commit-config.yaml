@@ -2,31 +2,55 @@
 # SPDX-License-Identifier: Apache-2.0
 
 default_install_hook_types: [pre-commit, commit-msg]
+# The signed skill changes only through re-signing, so no hook may touch it or its signature.
+exclude: '^skills/anonymizer/|(^|/)skill\.oms\.sig$'
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: v6.0.0
     hooks:
-      - id: trailing-whitespace
-      - id: end-of-file-fixer
       - id: check-yaml
         args: [--unsafe]  # MkDocs uses custom !ENV and Python-name tags.
       - id: check-added-large-files
       - id: check-json
       - id: check-toml
       - id: check-merge-conflict
+        args: [--assume-in-merge]
       - id: debug-statements
       - id: detect-private-key
-      - id: mixed-line-ending
 
   - repo: local
     hooks:
-      - id: format
-        name: Format
+      - id: house-whitespace
+        name: Normalize whitespace in the staged files
+        entry: sh .house-tool.sh python -B -m tools.house_kit whitespace --
         language: system
-        entry: uv run --locked tools/codestyle/format.sh
-        types: [python]
-        pass_filenames: true
+        types: [text]
+
+      - id: ruff-check
+        name: Ruff lint and import sorting
+        entry: sh .house-tool.sh ruff check --fix --force-exclude
+        language: system
+        types_or: [python, pyi, jupyter]
+
+      - id: ruff-format
+        name: Ruff format, and the Python in Markdown
+        entry: sh .house-tool.sh ruff format --force-exclude
+        language: system
+        types_or: [python, pyi, jupyter, markdown]
+        exclude: '\.(mdx|markdown)$'
+
+      - id: rumdl
+        name: Format and lint Markdown with rumdl
+        entry: sh .house-tool.sh rumdl check --fix
+        language: system
+        files: '\.(md|mdx|markdown)$'
+
+      - id: dprint
+        name: Format TOML with dprint
+        entry: sh .house-tool.sh dprint fmt --allow-no-files
+        language: system
+        files: '\.toml$'
 
       - id: copyright-fix
         name: Copyright Fix

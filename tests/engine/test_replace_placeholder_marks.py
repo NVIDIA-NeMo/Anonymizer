@@ -23,9 +23,9 @@ from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import _collision_safe_synthetic, _is_placeholder
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import InvalidConfigError
+from tests.detector_results import as_detector_result
 
 TEXT = "Bob met Jon and jon."
-from tests.detector_results import as_detector_result
 
 
 def _entities(label: str) -> dict[str, Any]:
