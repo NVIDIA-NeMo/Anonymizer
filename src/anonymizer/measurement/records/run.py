@@ -23,6 +23,7 @@ def _detect_config_metadata(detect: Any | None) -> dict[str, Any]:
         entity_label_count = len(entity_labels)
         configured_labels = list(entity_labels)
     excluded_entity_labels = getattr(detect, "excluded_entity_labels", None)
+    validator = getattr(detect, "validator", None)
     excluded = set(excluded_entity_labels or [])
     active_entity_labels = [label for label in configured_labels if label not in excluded]
     return {
@@ -33,8 +34,8 @@ def _detect_config_metadata(detect: Any | None) -> dict[str, Any]:
         "excluded_entity_labels": list(excluded_entity_labels) if excluded_entity_labels is not None else None,
         "effective_entity_labels": active_entity_labels,
         "effective_entity_label_count": len(active_entity_labels),
-        "validation_max_entities_per_call": getattr(detect, "validation_max_entities_per_call", None),
-        "validation_excerpt_window_chars": getattr(detect, "validation_excerpt_window_chars", None),
+        "validation_max_entities_per_call": getattr(validator, "max_entities_per_call", None),
+        "validation_excerpt_window_chars": getattr(validator, "excerpt_window_chars", None),
         "detector_view_chars": getattr(detect, "detector_view_chars", None),
     }
 

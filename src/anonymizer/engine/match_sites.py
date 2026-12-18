@@ -88,7 +88,7 @@ CHECKS: dict[MatchSite, Check] = {
             ),
         ),
     ),
-    S.REPEAT_LABEL: Check(frozenset({R.FOLDED})),
+    S.REPEAT_LABEL: Check(frozenset({R.VALUE_KEY, R.LABEL_KEY})),
     S.UNSPANNED: Check(
         frozenset({R.EXACT}), (("`unspanned_value`", "detection (Replace)", "exact", "fails the row at `detect`"),)
     ),
@@ -237,14 +237,19 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_validate_email", "unicodedata.normalize", R.NFC, S.NOT_A_VALUE_MATCH),
         ("_validate_url", "unicodedata.normalize", R.NFC, S.NOT_A_VALUE_MATCH),
     ),
+    "engine/detection/ledger.py": (
+        ("_position", "label_key", R.LABEL_KEY, S.REPEAT_LABEL),
+        ("build_ledger", "first_label", R.LABEL_KEY, S.REPEAT_LABEL),
+        ("build_ledger", "value_key", R.VALUE_KEY, S.REPEAT_LABEL),
+    ),
     "engine/detection/repeat_spans.py": (
         ("_cover_labels", "relation", R.GEOMETRY, S.REPEAT),
-        ("first_labels", "normalized", R.FOLDED, S.REPEAT_LABEL),
         ("repeat_spans", ".crossing", R.GEOMETRY, S.REPEAT),
-        ("repeat_spans", "count_values", R.EXACT, S.REPEAT),
+        ("repeat_spans", ".uncovered", R.GEOMETRY, S.REPEAT),
         ("repeat_spans", "entity_spans", R.SLICE, S.REPEAT),
+        ("repeat_spans", "exact_spans", R.EXACT, S.REPEAT),
         ("repeat_spans", "matcher", R.EXACT, S.REPEAT),
-        ("repeat_spans", "normalized", R.FOLDED, S.REPEAT_LABEL),
+        ("repeat_spans", "value_key", R.VALUE_KEY, S.REPEAT_LABEL),
         ("repeat_spans", "plain_outside", R.PLAIN, S.REPEAT),
         ("repeat_spans", "straddlers", R.GEOMETRY, S.REPEAT),
     ),

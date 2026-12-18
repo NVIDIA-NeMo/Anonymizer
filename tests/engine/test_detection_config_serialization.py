@@ -25,6 +25,7 @@ from anonymizer.config.anonymizer_config import Detect
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.regex import BuiltinRegex, RegexCandidate, RegexLimits, RegexRule
 from anonymizer.config.replace_strategies import Redact
+from anonymizer.config.validator import LLMValidator
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
@@ -157,8 +158,7 @@ def test_detection_builder_round_trips_through_native_data_designer_config(tmp_p
                 "first_name": ["Alicia"],
                 "email": ["configured@example.test"],
             },
-            validation_max_entities_per_call=7,
-            validation_excerpt_window_chars=321,
+            validator=LLMValidator(max_entities_per_call=7, excerpt_window_chars=321),
         ).resolve(),
         context=detection_context(
             parsed_models.model_configs,

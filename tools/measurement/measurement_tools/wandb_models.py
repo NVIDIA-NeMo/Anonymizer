@@ -234,9 +234,12 @@ WandbTag = Annotated[StrictStr, Field(min_length=1, max_length=WANDB_TAG_MAX_LEN
 _NUMERIC_SWEEP_PARAMETER_TAILS = frozenset(
     {
         "detect_gliner_threshold",
+        # Runs recorded before the validator settings moved onto Detect.validator keep the old names.
         "detect_validation_excerpt_window_chars",
         "detect_detector_view_chars",
         "detect_validation_max_entities_per_call",
+        "detect_validator_excerpt_window_chars",
+        "detect_validator_max_entities_per_call",
         "replace_digest_length",
         "rewrite_max_repair_iterations",
     }
