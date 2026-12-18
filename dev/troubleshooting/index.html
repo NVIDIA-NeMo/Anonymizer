@@ -1862,6 +1862,8 @@
       
         
       
+        
+      
     
     
     
@@ -2113,6 +2115,34 @@
     
   
     rewrite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/anonymizer/config/validator/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    validator
   
 
     
@@ -3986,7 +4016,7 @@ GLiNER candidate set → chunked into validator calls → each call dispatched t
 <p>Fix in this order:</p>
 <ol>
 <li><strong>If failures are at <code>step="entity-detection"</code>, add aliases to the validator pool</strong> in <code>models.yaml</code>. The validator is the only role that supports a pool — set <code>entity_validator</code> to a list of aliases and chunked validation will round-robin across them, giving you failover when one provider rate-limits. Every other role (detector, augmenter, rewriter, evaluator, etc.) is a single alias.</li>
-<li><strong>Lower <code>validation_max_entities_per_call</code></strong> (default <code>100</code>) on <code>Detect</code> if individual validator requests exceed a context or per-request token limit. This is a batching target: an overlapping group larger than the target stays intact in one request and emits a warning. Smaller batches create more calls, each repeating the full resolved label/example section, so they can increase total tokens and may not help with a tokens-per-minute limit.</li>
+<li><strong>Lower <code>validator.max_entities_per_call</code></strong> (default <code>100</code>) on <code>Detect</code> if individual validator requests exceed a context or per-request token limit. This is a batching target: an overlapping group larger than the target stays intact in one request and emits a warning. Smaller batches create more calls, each repeating the full resolved label/example section, so they can increase total tokens and may not help with a tokens-per-minute limit.</li>
 <li><strong>Switch the heavy alias to a different <code>provider</code></strong> in <code>providers.yaml</code>. If you're hammering one tenant's quota, moving to a second deployment of the same model helps more than tuning batch sizes. This is the only lever for non-validator stages (rewrite, evaluate, etc.) since they don't have pools.</li>
 <li><strong>Re-run on just the failed records</strong> — filter the input dataframe to those <code>record_id</code>s and call <code>anonymizer.run</code> again. Failures are usually transient.</li>
 </ol>
@@ -4085,7 +4115,7 @@ detect = Detect(
 <li><strong>Use <code>Detect.excluded_entity_labels</code></strong> if a whole label type is systematically noisy for your data (e.g. <code>occupation</code> tagging generic job words, <code>age</code> tagging durations). This is the cleanest fix — excluded labels are removed before GLiNER runs and never appear in results.
    <pre class="highlight"><code class="language-python">Detect(excluded_entity_labels=["occupation", "age"])</code></pre></li>
 <li><strong>Raise <code>gliner_threshold</code></strong> to <code>0.5</code>. This can reduce false positives but also remove real detections; the augmenter may recover misses, but recovery is not guaranteed. Compare annotated previews before and after the change.</li>
-<li><strong>Lower <code>validation_excerpt_window_chars</code></strong> (default <code>500</code>) if context-driven validation is being misled by far-away sentences. Smaller per-chunk prompts trade context for precision.</li>
+<li><strong>Lower <code>validator.excerpt_window_chars</code></strong> (default <code>500</code>) if context-driven validation is being misled by far-away sentences. Smaller per-chunk prompts trade context for precision.</li>
 <li><strong>Sanity-check the validator with an <code>Annotate</code> preview.</strong> A flaky validator (or a misconfigured alias) returns "keep" on almost everything, which presents as recall going way up — easiest spotted by eyeballing the entity list on a handful of rows.</li>
 </ol>
 <h3 id="a-new-domain-isnt-being-detected-well">A new domain isn't being detected well<a class="headerlink" href="#a-new-domain-isnt-being-detected-well" title="Permanent link">&para;</a></h3>

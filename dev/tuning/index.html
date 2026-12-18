@@ -1729,6 +1729,8 @@
       
         
       
+        
+      
     
     
     
@@ -1980,6 +1982,34 @@
     
   
     rewrite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/anonymizer/config/validator/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    validator
   
 
     
@@ -3775,12 +3805,12 @@ evaluated = anonymizer.evaluate(
 <td>Labels, validator settings, and models</td>
 </tr>
 <tr>
-<td><code>validation_max_entities_per_call</code></td>
+<td><code>validator.max_entities_per_call</code></td>
 <td>Does validator chunk size affect accuracy or failures on dense records?</td>
 <td>Threshold, excerpt size, and validator models</td>
 </tr>
 <tr>
-<td><code>validation_excerpt_window_chars</code></td>
+<td><code>validator.excerpt_window_chars</code></td>
 <td>Does more or less surrounding context improve disambiguation on rows split across multiple validation chunks?</td>
 <td>Threshold, chunk size, and validator models</td>
 </tr>
@@ -3791,7 +3821,7 @@ evaluated = anonymizer.evaluate(
 </tr>
 </tbody>
 </table>
-<p>Under standard execution, single-chunk rows receive the full tagged document, so changing <code>validation_excerpt_window_chars</code> does not change their context. Include rows that span multiple chunks when testing this control.</p>
+<p>Under standard execution, single-chunk rows receive the full tagged document, so changing <code>validator.excerpt_window_chars</code> does not change their context. Include rows that span multiple chunks when testing this control.</p>
 <p>After each change, inspect the retained output and rerun the acceptance checks. Reject changes that improve averages while failing a required label or edge case.</p>
 <h3 id="record-the-freeze-point">Record the freeze point<a class="headerlink" href="#record-the-freeze-point" title="Permanent link">&para;</a></h3>
 <p>Before performance testing, record:</p>
@@ -3861,7 +3891,7 @@ anonymizer = Anonymizer(
 </tr>
 <tr>
 <td>Validator chunking</td>
-<td>Vary <code>validation_max_entities_per_call</code></td>
+<td>Vary <code>validator.max_entities_per_call</code></td>
 <td>Half, current, and twice the accepted size; for example, <code>50</code>, <code>100</code>, <code>200</code> when the accepted size is <code>100</code></td>
 <td>Validator model, excerpt size, and total client-side admission</td>
 </tr>

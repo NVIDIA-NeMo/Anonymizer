@@ -1803,6 +1803,8 @@
       
         
       
+        
+      
     
     
     
@@ -2054,6 +2056,34 @@
     
   
     rewrite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/anonymizer/config/validator/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    validator
   
 
     
@@ -3921,7 +3951,7 @@ strict_detect = Detect(
     },
 )</code></pre>
 <p>For a default label, configured examples are added to its built-in examples rather than replacing them. A non-default label has no built-in examples and must appear in an explicit <code>entity_labels</code> set. Examples are positive guidance, not format allowlists: an <code>api_key</code> in a different format may still be detected.</p>
-<p>Keep configured lists short and use synthetic values because they are sent to model providers. The validator receives the full resolved examples in each validation chunk; lowering <code>validation_max_entities_per_call</code> creates more chunks and repeats that complete example section more often, potentially increasing total input tokens and cost. The augmenter receives only configured examples.</p>
+<p>Keep configured lists short and use synthetic values because they are sent to model providers. The validator receives the full resolved examples in each validation chunk; lowering <code>validator.max_entities_per_call</code> creates more chunks and repeats that complete example section more often, potentially increasing total input tokens and cost. The augmenter receives only configured examples.</p>
 <h3 id="excluded_entity_labels"><code>excluded_entity_labels</code><a class="headerlink" href="#excluded_entity_labels" title="Permanent link">&para;</a></h3>
 <p>Use when you want to <strong>exclude</strong> specific label types from detection without enumerating the entire label set. Excluded labels are removed from the active scope before GLiNER runs and filtered from final results if a model emits them anyway. The evaluation judges also ignore excluded label types so they don't lower your coverage score.</p>
 <pre class="highlight"><code class="language-python"># Never detect occupation or gender, keep everything else
@@ -3956,7 +3986,7 @@ Detect(entity_labels=["first_name", "email", "city"], excluded_entity_labels=["c
 </tr>
 </tbody>
 </table>
-<p>The trade-off is symmetric. <strong>Lowering</strong> the threshold doesn't hurt accuracy — the validator runs in batches of <code>validation_max_entities_per_call</code> (default <code>100</code>, tunable on <code>Detect</code>), so a long candidate list becomes more validator calls but not a worse validator. The cost of <code>gliner_threshold=0.2</code> is latency and tokens, not precision. <strong>Raising</strong> the threshold trades that cost for <em>recall risk</em>: GLiNER stops surfacing borderline candidates and you're relying on the augmenter LLM alone to fill the gap. Default <code>0.3</code> errs low; raise only when validator cost is hurting you, and verify with an <code>Annotate</code> preview before trusting a high-threshold setup.</p>
+<p>The trade-off is symmetric. <strong>Lowering</strong> the threshold doesn't hurt accuracy — the validator runs in batches of <code>validator.max_entities_per_call</code> (default <code>100</code>, tunable on <code>Detect</code>), so a long candidate list becomes more validator calls but not a worse validator. The cost of <code>gliner_threshold=0.2</code> is latency and tokens, not precision. <strong>Raising</strong> the threshold trades that cost for <em>recall risk</em>: GLiNER stops surfacing borderline candidates and you're relying on the augmenter LLM alone to fill the gap. Default <code>0.3</code> errs low; raise only when validator cost is hurting you, and verify with an <code>Annotate</code> preview before trusting a high-threshold setup.</p>
 <hr />
 <h2 id="3-replace-vs-rewrite">3. Replace vs Rewrite<a class="headerlink" href="#3-replace-vs-rewrite" title="Permanent link">&para;</a></h2>
 <p>Both modes start from the same <a href="../detection/">detection</a> pipeline. The difference is what happens after entities are detected.</p>

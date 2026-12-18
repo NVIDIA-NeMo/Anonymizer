@@ -1920,6 +1920,8 @@
       
         
       
+        
+      
     
     
     
@@ -2171,6 +2173,34 @@
     
   
     rewrite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/anonymizer/config/validator/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    validator
   
 
     
@@ -4397,14 +4427,9 @@ records use the same caller-provided IDs in <code>result.failed_records</code>. 
 <td>Custom <code>RegexRule</code> patterns and per-label <code>BuiltinRegex</code> settings.</td>
 </tr>
 <tr>
-<td><code>validation_max_entities_per_call</code></td>
-<td><code>100</code></td>
-<td>Number of detected entities to validate per LLM call. This limit may be exceeded to keep detections covering the same text together. See <a href="#chunked-validation">Chunked validation</a>.</td>
-</tr>
-<tr>
-<td><code>validation_excerpt_window_chars</code></td>
-<td><code>500</code></td>
-<td>Characters of context included before and after a chunk's entity spans in the validator prompt. Bounds per-chunk prompt size; not the model's context-window limit.</td>
+<td><code>validator</code></td>
+<td><code>LLMValidator()</code></td>
+<td>The validator that judges each detected candidate, chosen by its <code>kind</code>. <code>LLMValidator</code> (<code>kind: llm</code>, the only kind) has <code>max_entities_per_call</code> (default <code>100</code>): the number of detected entities to validate per LLM call, which may be exceeded to keep detections covering the same text together (see <a href="#chunked-validation">Chunked validation</a>); and <code>excerpt_window_chars</code> (default <code>500</code>): characters of context included before and after a chunk's entity spans in the validator prompt, which bounds per-chunk prompt size and is not the model's context-window limit. In YAML, <code>detect: {validator: {max_entities_per_call: 50}}</code>; on the CLI, <code>--validator.max-entities-per-call 50</code>.</td>
 </tr>
 </tbody>
 </table>
@@ -4565,16 +4590,16 @@ is consumed across bounded matching batches; Python validation callbacks and tim
 between batches do not consume it. This is not a sandbox or execution timeout for
 validator code.</p>
 <h2 id="chunked-validation">Chunked validation<a class="headerlink" href="#chunked-validation" title="Permanent link">&para;</a></h2>
-<p>When a row has many detected entities, Anonymizer splits validation across LLM calls using <code>validation_max_entities_per_call</code>. Detections that cover some of the same text stay together so the validator can compare them—for example, <code>San Diego</code> detected as a city and <code>Diego</code> detected as a first name. If keeping related detections together requires exceeding the limit, Anonymizer sends them in a separate call and logs a warning. The call must still fit the model's context window.</p>
-<p>Each response is bound to its request inventory. Multi-chunk requests receive a source excerpt with <code>validation_excerpt_window_chars</code> before and after the assigned spans. Only candidates assigned to that request are tagged; neighboring detections remain plain text. Single-chunk requests receive the full text supplied to detection by default (currently the whole document).</p>
+<p>When a row has many detected entities, Anonymizer splits validation across LLM calls using <code>validator.max_entities_per_call</code>. Detections that cover some of the same text stay together so the validator can compare them—for example, <code>San Diego</code> detected as a city and <code>Diego</code> detected as a first name. If keeping related detections together requires exceeding the limit, Anonymizer sends them in a separate call and logs a warning. The call must still fit the model's context window.</p>
+<p>Each response is bound to its request inventory. Multi-chunk requests receive a source excerpt with <code>validator.excerpt_window_chars</code> before and after the assigned spans. Only candidates assigned to that request are tagged; neighboring detections remain plain text. Single-chunk requests receive the full text supplied to detection by default (currently the whole document).</p>
 <p>The chunked path is always on; if a row has fewer candidates than the limit, it runs as a single call and is exactly equivalent to the unchunked behavior. Tuning guidance:</p>
 <ul>
-<li><strong>Raise <code>validation_max_entities_per_call</code></strong> if your validator has a large context window and you want fewer, larger calls.</li>
+<li><strong>Raise <code>validator.max_entities_per_call</code></strong> if your validator has a large context window and you want fewer, larger calls.</li>
 <li><strong>Lower it</strong> if you hit provider rate limits or want more uniform per-call latency.</li>
-<li><strong>Raise <code>validation_excerpt_window_chars</code></strong> when short windows hide the context needed to disambiguate entities (e.g., <code>"John"</code> as first name vs. last name depends on surrounding text).</li>
+<li><strong>Raise <code>validator.excerpt_window_chars</code></strong> when short windows hide the context needed to disambiguate entities (e.g., <code>"John"</code> as first name vs. last name depends on surrounding text).</li>
 <li><strong>Lower it</strong> to reduce per-chunk prompt tokens, at the risk of lower validation quality on context-sensitive labels.</li>
 </ul>
-<p>Each validator call includes the full resolved label/example pairs. Lowering <code>validation_max_entities_per_call</code> reduces the candidates in each call, but repeats that complete label/example section across more calls, which can increase total input tokens and cost—especially when many examples are configured.</p>
+<p>Each validator call includes the full resolved label/example pairs. Lowering <code>validator.max_entities_per_call</code> reduces the candidates in each call, but repeats that complete label/example section across more calls, which can increase total input tokens and cost—especially when many examples are configured.</p>
 <h3 id="validator-pools">Validator pools<a class="headerlink" href="#validator-pools" title="Permanent link">&para;</a></h3>
 <p><code>entity_validator</code> can be a single alias (the default) or a list of aliases — a <strong>pool</strong>. When multiple aliases are configured, each chunk in a row is dispatched to the next alias in round-robin order, which lets you work around per-alias rate limits by spreading requests across equivalent endpoints.</p>
 <p>Pools also act as <strong>failover</strong>. If a chunk's assigned alias can't complete the call (an unrecoverable rate limit, a 5xx that didn't clear on retry, a malformed response), the same chunk is automatically retried against the other aliases in your pool before the row is given up on. A chunk only fails once every alias in the pool has failed for it. This is a cheap way to harden validation against any one endpoint having a bad day, on top of the load-spreading role.</p>

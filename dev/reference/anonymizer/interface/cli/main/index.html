@@ -1573,6 +1573,8 @@
       
         
       
+        
+      
     
     
     
@@ -1824,6 +1826,34 @@
     
   
     rewrite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../config/validator/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    validator
   
 
     
@@ -3640,7 +3670,11 @@ config models: <code>params</code> (modes, flag models, help panels), <code>comm
               <pre class="highlight"><code class="language-python">def main() -&gt; None:
     """Entry point for the anonymizer CLI. Errors are printed by ``errors._format_error`` and
     ``errors._cli_error_handler``."""
-    app(sys.argv[1:])</code></pre>
+    tokens = sys.argv[1:]
+    if (message := _validator_json_kind_error(tokens)) is not None:
+        print(f"Error: {message}", file=sys.stderr)
+        raise SystemExit(EXIT_USAGE)
+    app(tokens)</code></pre>
             </details>
     </div>
 

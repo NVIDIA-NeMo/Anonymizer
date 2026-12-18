@@ -1575,6 +1575,8 @@
       
         
       
+        
+      
     
     
     
@@ -1957,21 +1959,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#anonymizer.config.anonymizer_config.Detect.validation_max_entities_per_call" class="md-nav__link">
+  <a href="#anonymizer.config.anonymizer_config.Detect.validator" class="md-nav__link">
     <span class="md-ellipsis">
       
-        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;validation_max_entities_per_call
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#anonymizer.config.anonymizer_config.Detect.validation_excerpt_window_chars" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;validation_excerpt_window_chars
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;validator
       
     </span>
   </a>
@@ -2462,6 +2453,34 @@
     
   
     rewrite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../validator/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    validator
   
 
     
@@ -4259,21 +4278,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#anonymizer.config.anonymizer_config.Detect.validation_max_entities_per_call" class="md-nav__link">
+  <a href="#anonymizer.config.anonymizer_config.Detect.validator" class="md-nav__link">
     <span class="md-ellipsis">
       
-        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;validation_max_entities_per_call
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#anonymizer.config.anonymizer_config.Detect.validation_excerpt_window_chars" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;validation_excerpt_window_chars
+        <code class="doc-symbol doc-symbol-toc doc-symbol-attribute"></code>&nbsp;validator
       
     </span>
   </a>
@@ -5333,12 +5341,6 @@
         <p>The detection scope a run used. Finding no entities describes the result under this scope only.</p>
 
     
-      <p>Config:</p>
-      <ul>
-          <li><code>frozen</code>: <code class="highlight language-python">True</code></li>
-          <li><code>extra</code>: <code class="highlight language-python">forbid</code></li>
-          <li><code>hide_input_in_errors</code>: <code class="highlight language-python">True</code></li>
-      </ul>
 
         <p>Fields:</p>
         <ul>
@@ -5584,20 +5586,12 @@ def of(cls, options: DetectionOptions) -&gt; DetectionScope:
                 (<code><span title="float">float</span></code>)
             </li>
             <li>
-              <code><a class="autorefs autorefs-internal" title="            validation_max_entities_per_call = 100
+              <code><a class="autorefs autorefs-internal" title="            validator
 
   
       pydantic-field
-   (anonymizer.config.anonymizer_config.Detect.validation_max_entities_per_call)" href="#anonymizer.config.anonymizer_config.Detect.validation_max_entities_per_call">validation_max_entities_per_call</a></code>
-                (<code><span title="int">int</span></code>)
-            </li>
-            <li>
-              <code><a class="autorefs autorefs-internal" title="            validation_excerpt_window_chars = 500
-
-  
-      pydantic-field
-   (anonymizer.config.anonymizer_config.Detect.validation_excerpt_window_chars)" href="#anonymizer.config.anonymizer_config.Detect.validation_excerpt_window_chars">validation_excerpt_window_chars</a></code>
-                (<code><span title="int">int</span></code>)
+   (anonymizer.config.anonymizer_config.Detect.validator)" href="#anonymizer.config.anonymizer_config.Detect.validator">validator</a></code>
+                (<code><span title="anonymizer.config.validator.Validator">Validator</span></code>)
             </li>
             <li>
               <code><a class="autorefs autorefs-internal" title="            builtin_regexes = True
@@ -5642,42 +5636,6 @@ def of(cls, options: DetectionOptions) -&gt; DetectionScope:
 
         <p>Validators:</p>
         <ul>
-            <li>
-              <code><span title="anonymizer.config.anonymizer_config.Detect.validate_entity_labels">validate_entity_labels</span></code>
-                &rarr;
-                  <code><a class="autorefs autorefs-internal" title="            entity_labels = None
-
-  
-      pydantic-field
-   (anonymizer.config.anonymizer_config.Detect.entity_labels)" href="#anonymizer.config.anonymizer_config.Detect.entity_labels">entity_labels</a></code>            </li>
-            <li>
-              <code><span title="anonymizer.config.anonymizer_config.Detect.validate_excluded_entity_labels">validate_excluded_entity_labels</span></code>
-                &rarr;
-                  <code><a class="autorefs autorefs-internal" title="            excluded_entity_labels = None
-
-  
-      pydantic-field
-   (anonymizer.config.anonymizer_config.Detect.excluded_entity_labels)" href="#anonymizer.config.anonymizer_config.Detect.excluded_entity_labels">excluded_entity_labels</a></code>            </li>
-            <li>
-              <code><a class="autorefs autorefs-internal" title="            decode_regex_rules(value)
-
-  
-      pydantic-validator
-   (anonymizer.config.anonymizer_config.Detect.decode_regex_rules)" href="#anonymizer.config.anonymizer_config.Detect.decode_regex_rules">decode_regex_rules</a></code>
-                &rarr;
-                  <code><a class="autorefs autorefs-internal" title="            regex_rules
-
-  
-      pydantic-field
-   (anonymizer.config.anonymizer_config.Detect.regex_rules)" href="#anonymizer.config.anonymizer_config.Detect.regex_rules">regex_rules</a></code>            </li>
-            <li>
-              <code><span title="anonymizer.config.anonymizer_config.Detect.validate_entity_label_examples">validate_entity_label_examples</span></code>
-                &rarr;
-                  <code><a class="autorefs autorefs-internal" title="            entity_label_examples
-
-  
-      pydantic-field
-   (anonymizer.config.anonymizer_config.Detect.entity_label_examples)" href="#anonymizer.config.anonymizer_config.Detect.entity_label_examples">entity_label_examples</a></code>            </li>
             <li>
               <code><span title="anonymizer.config.anonymizer_config.Detect.validate_entity_label_overlap">validate_entity_label_overlap</span></code>
             </li>
@@ -5788,41 +5746,19 @@ def of(cls, options: DetectionOptions) -&gt; DetectionScope:
 
 
 
-<h4 id="anonymizer.config.anonymizer_config.Detect.validation_max_entities_per_call" class="doc doc-heading">
-<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <code class="highlight language-python">validation_max_entities_per_call = 100</code>
+<h4 id="anonymizer.config.anonymizer_config.Detect.validator" class="doc doc-heading">
+<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <code class="highlight language-python">validator</code>
 
   <span class="doc doc-labels">
       <small class="doc doc-label doc-label-pydantic-field"><code>pydantic-field</code></small>
   </span>
 
-<a href="#anonymizer.config.anonymizer_config.Detect.validation_max_entities_per_call" class="headerlink" title="Permanent link">&para;</a></h4>
+<a href="#anonymizer.config.anonymizer_config.Detect.validator" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
 
-        <p>Target maximum number of candidate entities per validator LLM call. Overlapping alternatives stay in one chunk; a group larger than this target is sent alone with a warning. Chunks are dispatched round-robin across the validator pool.</p>
-
-    </div>
-
-</div>
-
-<div class="doc doc-object doc-attribute">
-
-
-
-<h4 id="anonymizer.config.anonymizer_config.Detect.validation_excerpt_window_chars" class="doc doc-heading">
-<code class="doc-symbol doc-symbol-heading doc-symbol-attribute"></code>            <code class="highlight language-python">validation_excerpt_window_chars = 500</code>
-
-  <span class="doc doc-labels">
-      <small class="doc doc-label doc-label-pydantic-field"><code>pydantic-field</code></small>
-  </span>
-
-<a href="#anonymizer.config.anonymizer_config.Detect.validation_excerpt_window_chars" class="headerlink" title="Permanent link">&para;</a></h4>
-
-
-    <div class="doc doc-contents ">
-
-        <p>Number of characters to include before and after a chunk's entity span when building the text excerpt sent to the validator. Bounds the prompt context the validator sees per chunk; it is NOT the LLM's context window limit.</p>
+        <p>The validator that judges each detection candidate. One kind today: LLMValidator.</p>
 
     </div>
 
@@ -5939,8 +5875,7 @@ construction (for example, excluded every label).</p>
         validator_examples=MappingProxyType(validator_examples),
         augmenter_examples=MappingProxyType(augmenter_examples),
         gliner_threshold=detect.gliner_threshold,
-        validation_max_entities_per_call=detect.validation_max_entities_per_call,
-        validation_excerpt_window_chars=detect.validation_excerpt_window_chars,
+        validator=detect.validator,
         builtin_regexes=detect.builtin_regexes,
         regex_rules=tuple(detect.regex_rules),
         regex_limits=detect.regex_limits,
@@ -5957,7 +5892,7 @@ construction (for example, excluded every label).</p>
 <code class="doc-symbol doc-symbol-heading doc-symbol-method"></code>            <code class="highlight language-python">decode_regex_rules(value)</code>
 
   <span class="doc doc-labels">
-      <small class="doc doc-label doc-label-pydantic-validator"><code>pydantic-validator</code></small>
+      <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
   </span>
 
 <a href="#anonymizer.config.anonymizer_config.Detect.decode_regex_rules" class="headerlink" title="Permanent link">&para;</a></h4>

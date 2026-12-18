@@ -1573,6 +1573,8 @@
       
         
       
+        
+      
     
     
     
@@ -1824,6 +1826,34 @@
     
   
     rewrite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/anonymizer/config/validator/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    validator
   
 
     
@@ -3867,9 +3897,9 @@ revision <code>bd23e8ef4425fd04e34c5204ab49ffaa706eae79</code>; a newer snapshot
 <h2 id="run-anonymizer-against-localhost">Run Anonymizer Against Localhost<a class="headerlink" href="#run-anonymizer-against-localhost" title="Permanent link">&para;</a></h2>
 <p>Once the local GLiNER and Qwen endpoints were live, Anonymizer was configured for <a href="../../concepts/replace/">Replace</a> mode. Self-hosting changes where the model requests go, not which Replace pipeline runs. The provider and model configuration below is complete: the only external services it references are the two localhost endpoints started above.</p>
 <p>Validation used two Anonymizer model aliases, <code>qwen-detect-1</code> and <code>qwen-detect-2</code>, both pointed at the same local <code>qwen-prod</code> endpoint, so one vLLM process could receive up to 64 validation requests in flight.</p>
-<p>Separately, <code>validation_max_entities_per_call=12</code> kept each validation response small. That knob limits the number of candidates in one structured-output request; it does not cap concurrency.</p>
+<p>Separately, <code>LLMValidator(max_entities_per_call=12)</code> kept each validation response small. That knob limits the number of candidates in one structured-output request; it does not cap concurrency.</p>
 <p>The snippet keeps the provider and model configuration inline so the example is self-contained. In an application, the same YAML can live in files and be passed by path.</p>
-<pre class="highlight"><code class="language-python">from anonymizer import Anonymizer, AnonymizerConfig, AnonymizerInput, Detect, RunConfig, Substitute
+<pre class="highlight"><code class="language-python">from anonymizer import Anonymizer, AnonymizerConfig, AnonymizerInput, Detect, LLMValidator, RunConfig, Substitute
 
 model_providers = """
 providers:
@@ -3947,8 +3977,7 @@ anonymizer = Anonymizer(
 config = AnonymizerConfig(
     detect=Detect(
         gliner_threshold=0.3,
-        validation_max_entities_per_call=12,
-        validation_excerpt_window_chars=200,
+        validator=LLMValidator(max_entities_per_call=12, excerpt_window_chars=200),
     ),
     replace=Substitute(
         instructions=(
