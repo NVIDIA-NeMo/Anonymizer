@@ -23,12 +23,17 @@ import pandas as pd
 
 from anonymizer.engine.cells import to_python
 from anonymizer.engine.constants import (
+    COL_ADMITTED_CANDIDATES,
+    COL_AUGMENTED_CANDIDATES,
+    COL_DETECTED_CLAIMS,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
+    COL_RECONCILED_CANDIDATES,
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
+from anonymizer.engine.detection.candidates import coalesce_exact_candidates
 from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
@@ -47,7 +52,14 @@ from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
-from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, LatentEntitiesSchema, LatentEntitySchema
+from anonymizer.engine.schemas import (
+    AdmittedCandidate,
+    AdmittedCandidates,
+    EntitiesByValueSchema,
+    EntitiesSchema,
+    LatentEntitiesSchema,
+    LatentEntitySchema,
+)
 from anonymizer.engine.spans import Spans
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, plain_outside
 
@@ -278,6 +290,9 @@ def detect_step(
         frame = result.dataframe
         if rebuilt or COL_ENTITIES_BY_VALUE not in frame.columns:
             frame = _with_entities(frame, rebuilt, extras=extras)
+        # Written for every returned row, rebuilt or not: the claims the collapse and the view drop still restrict
+        # Substitute's identifiers.
+        frame = frame.assign(**{COL_DETECTED_CLAIMS: _claims(result.dataframe)})
         # Every returned row carries the input record id at its resolved position: later stages name it by that id.
         if RECORD_ID_COLUMN not in frame.columns:
             frame = frame.assign(**{RECORD_ID_COLUMN: pd.Series(record_ids, index=frame.index, dtype=object)})
@@ -486,6 +501,129 @@ def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[s
         elif leftover is None and plain_outside(value, text, detected):
             outside.add(value)
     return outside
+
+
+def _claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
+    """Each row's claims as the detector returned them, before any span is dropped (``COL_DETECTED_CLAIMS``): its
+    spans' value, label and offsets, and its by-value pairs. A malformed entities cell has no spans. On the built-in
+    detector, the admitted candidates that reconciling overlaps discarded (``_discarded``) go under ``"discarded"`` as
+    by-value pairs, only when there are any: they are not spans the detector returned, and add no composed name."""
+    n = len(frame)
+    cells = zip(frame.get(COL_FINAL_ENTITIES, repeat({}, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
+    claims: list[dict[str, list[dict[str, object]]]] = []
+    for (raw, listed), discarded in zip(cells, _discarded(frame)):
+        cell: dict[str, list[dict[str, object]]] = {
+            "entities": [
+                {"value": e.value, "label": e.label, "start_position": e.start_position, "end_position": e.end_position}
+                for e in _parsed_entities(raw)
+            ],
+            "entities_by_value": [{"value": value, "labels": labels} for value, labels in _listed_pairs(listed)],
+        }
+        if discarded:
+            cell["discarded"] = discarded
+        claims.append(cell)
+    return claims
+
+
+def _discarded(frame: pd.DataFrame) -> list[list[dict[str, object]]]:
+    """Per row, the built-in detector's admitted candidates (seed and augmented, coalesced as the merge coalesces them)
+    that reconciling overlaps discarded, as by-value pairs. Read from the columns the detection frame already carries;
+    a row without them, or with one that does not parse, has none. A candidate the validator dropped was never
+    admitted, so it is not here."""
+    n = len(frame)
+    if not all(c in frame.columns for c in (COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES)):
+        return [[] for _ in range(n)]
+    if COL_RECONCILED_CANDIDATES not in frame.columns:
+        return [[] for _ in range(n)]
+    out: list[list[dict[str, object]]] = []
+    for seed, augmented, reconciled in zip(
+        frame[COL_ADMITTED_CANDIDATES], frame[COL_AUGMENTED_CANDIDATES], frame[COL_RECONCILED_CANDIDATES]
+    ):
+        admitted, kept = _candidates(seed) + _candidates(augmented), _candidates(reconciled)
+        try:
+            coalesced = coalesce_exact_candidates(admitted)
+        except ValueError:
+            coalesced = ()
+        held = {_candidate_key(c) for c in kept}
+        pairs = {(c.value, c.label): None for c in coalesced if _candidate_key(c) not in held}
+        out.append([{"value": value, "labels": [label]} for value, label in pairs])
+    return out
+
+
+def _candidates(cell: object) -> tuple[AdmittedCandidate, ...]:
+    if _absent(cell):
+        return ()
+    try:
+        return AdmittedCandidates.model_validate(
+            to_python(json.loads(cell) if isinstance(cell, str) else cell)
+        ).candidates
+    except (ValueError, TypeError):
+        return ()
+
+
+def _candidate_key(candidate: AdmittedCandidate) -> tuple[str, str, int, int]:
+    return (candidate.value, candidate.label, candidate.start_position, candidate.end_position)
+
+
+def dropped_claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
+    """The claims (``COL_DETECTED_CLAIMS``) of returned rows dropped before the detect step, one per row of ``frame``:
+    rows whose entity payload is malformed or whose spans are unsound. Each entry of the entities and by-value cells is
+    read on its own, so one unusable entry does not hide the rest. An entry with a string value and a usable label (a
+    non-empty string) is a by-value pair under that label; one whose own label is unusable (None, missing or ``""``)
+    goes under ``"unlabelled"``, where it counts when its value has two or more words or an ID-like token. The cells'
+    offsets are not trusted, so the row has no spans: it adds no composed name. The raw cells are never passed on."""
+    n = len(frame)
+    cells = zip(frame.get(COL_FINAL_ENTITIES, repeat(None, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
+    claims: list[dict[str, list[dict[str, object]]]] = []
+    for raw, listed in cells:
+        pairs: list[dict[str, object]] = []
+        unlabelled: list[dict[str, object]] = []
+        for entry in _entries(raw, "entities"):
+            value, label = entry.get("value"), entry.get("label")
+            if isinstance(value, str) and value:
+                if isinstance(label, str) and label:
+                    pairs.append({"value": value, "labels": [label]})
+                else:
+                    unlabelled.append({"value": value})
+        for entry in _entries(listed, "entities_by_value", "entities"):
+            value, labels = entry.get("value"), entry.get("labels")
+            if isinstance(value, str) and value:
+                usable = [lab for lab in labels if isinstance(lab, str) and lab] if isinstance(labels, list) else []
+                if usable:
+                    pairs.append({"value": value, "labels": usable})
+                else:
+                    unlabelled.append({"value": value})
+        cell: dict[str, list[dict[str, object]]] = {"entities": [], "entities_by_value": pairs}
+        if unlabelled:
+            cell["unlabelled"] = unlabelled
+        claims.append(cell)
+    return claims
+
+
+def _entries(cell: object, key: str, fallback: str | None = None) -> list[dict[str, Any]]:
+    """The dict entries of ``cell``'s list under ``key`` (or ``fallback``), whatever else the cell holds; none for a
+    cell that is not such a payload."""
+    if _absent(cell):
+        return []
+    try:
+        payload = to_python(json.loads(cell) if isinstance(cell, str) else cell)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    items = payload.get(key)
+    if items is None and fallback is not None:
+        items = payload.get(fallback)
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _parsed_entities(raw: object) -> list[Any]:
+    if _absent(raw):
+        return []
+    try:
+        return list(EntitiesSchema.from_raw(raw).entities)
+    except ValueError:
+        return []
 
 
 def _listed_pairs(listed: object) -> list[tuple[str, list[str]]]:

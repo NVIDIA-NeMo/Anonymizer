@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from anonymizer.config.models import ReplaceModelSelection
 from anonymizer.engine.cells import normalize_payload
 from anonymizer.engine.constants import (
+    COL_DETECTED_CLAIMS,
     COL_ENTITIES_BY_VALUE,
     COL_ENTITIES_FOR_REPLACE,
     COL_ENTITIES_FOR_REPLACE_JSON,
@@ -109,6 +110,7 @@ class LlmReplaceWorkflow:
         preview_num_records: int | None = None,
         consistency: Literal["record", "run"] = "record",
         session: SessionView | None = None,
+        identifiers: Sequence[str] | None = None,
     ) -> LlmReplaceResult:
         """Generate complete Substitute maps, retrying missing pairs once.
 
@@ -125,6 +127,10 @@ class LlmReplaceWorkflow:
         any other ``session`` is ignored. A requested pair the Session already
         holds counts as covered when the model omits it: it takes the Session's
         substitute, is not retried and cannot fail its record.
+
+        ``identifiers`` are the values no substitute of the call may hold, used as given: the replace route builds
+        them with ``_call_identifiers`` over every row detection returned, rows withheld before this step included.
+        Without them the same builder runs over ``dataframe``. They reach the fold and its checks, never a request.
         """
         view = session if session is not None and session.mode.stable_replacements else None
         if view is not None:
@@ -134,7 +140,8 @@ class LlmReplaceWorkflow:
         if RECORD_ID_COLUMN not in source and not source.empty:
             raise AnonymizerWorkflowError(f"The Substitute map step's input has no {RECORD_ID_COLUMN} column")
         expected = [EntitiesByValueSchema.from_raw(raw) for raw in source[entities_column]]
-        identifiers = _call_identifiers(source, expected)
+        if identifiers is None:
+            identifiers = _call_identifiers(source, expected)
         missing = [entity_pairs(entities) for entities in expected]
         accepted: list[dict[str, list[dict[str, str]]]] = [{"replacements": []} for _ in expected]
         pending = _pending(missing, preview_num_records)
@@ -489,20 +496,62 @@ def _identifying(value: str, label: str) -> bool:
 
 def _call_identifiers(frame: pd.DataFrame, entities: Sequence[EntitiesByValueSchema]) -> tuple[str, ...]:
     """The values no substitute of the call may hold (``FoldedValues``), in first-seen order: every record's detected
-    values that are ``_identifying`` (``entities``, one per row of ``frame``), and each composed full name, the source
-    text of a ``first_name`` mention followed by a ``last_name`` mention with only whitespace between
-    (``COL_FINAL_ENTITIES`` offsets in ``COL_TEXT``). Plain values, so the same set can go to
-    ``count_values(..., values=...)``."""
+    values that are ``_identifying`` (``entities``, one per row of ``frame`` or none, and the claims in
+    ``COL_DETECTED_CLAIMS``, so a value the detector reported only inside a longer kept span counts too, as does a
+    built-in candidate reconciling discarded, under ``"discarded"``; a dropped Record's value with no usable label,
+    under ``"unlabelled"``, counts when it has two or more words or an ID-like token), row by row in
+    ``frame``'s order, and each composed full name, the source text of a ``first_name`` mention followed by a
+    ``last_name`` mention with only whitespace between (``COL_FINAL_ENTITIES`` and the claimed spans' offsets in
+    ``COL_TEXT``). Plain values, so the same set can go to ``count_values(..., values=...)``. It is the one builder of
+    the set: the replace route calls it over every row detection returned (``route._call_inventory``), and
+    ``generate_validated_maps`` over its own frame when given none."""
     values: dict[str, None] = {}
-    for parsed in entities:
-        for entity in parsed.entities_by_value:
-            if entity.value and any(_identifying(entity.value, label) for label in entity.labels):
-                values.setdefault(entity.value)
-    if COL_TEXT in frame.columns and COL_FINAL_ENTITIES in frame.columns:
-        for text, raw in zip(frame[COL_TEXT], frame[COL_FINAL_ENTITIES]):
-            for name in _composed_names(str(text), raw):
-                values.setdefault(name)
+    claims = list(frame[COL_DETECTED_CLAIMS]) if COL_DETECTED_CLAIMS in frame.columns else [None] * len(frame)
+    pairs: list[tuple[str, Sequence[str] | None]] = []  # ``None``: a dropped Record's value with no usable label
+    for row, cell in enumerate(claims):  # row by row, so the values keep the frame's order
+        if row < len(entities):
+            pairs.extend((e.value, e.labels) for e in entities[row].entities_by_value)
+        pairs.extend((e.value, e.labels) for e in EntitiesByValueSchema.from_raw(cell).entities_by_value)
+        pairs.extend((e.value, [e.label]) for e in EntitiesSchema.from_raw(cell).entities)
+        pairs.extend(
+            (e.value, e.labels)
+            for e in EntitiesByValueSchema.from_raw(
+                {"entities_by_value": _claim_part(cell, "discarded")}
+            ).entities_by_value
+        )
+        pairs.extend(
+            (e.value, None)
+            for e in EntitiesByValueSchema.from_raw(
+                {"entities_by_value": _claim_part(cell, "unlabelled")}
+            ).entities_by_value
+        )
+    for value, labels in pairs:
+        if not value:
+            continue
+        if labels is None:
+            counts = word_runs(value) >= 2 or _has_id_token(value)
+        else:
+            counts = any(_identifying(value, label) for label in labels)
+        if counts:
+            values.setdefault(value)
+    if COL_TEXT in frame.columns:
+        cells = [frame[c] for c in (COL_FINAL_ENTITIES, COL_DETECTED_CLAIMS) if c in frame.columns]
+        for text, *raws in zip(frame[COL_TEXT], *cells):
+            for raw in raws:
+                for name in _composed_names(str(text), raw):
+                    values.setdefault(name)
     return tuple(values)
+
+
+def _claim_part(cell: object, key: str) -> list[object]:
+    """The list under ``key`` in a ``COL_DETECTED_CLAIMS`` cell, the cell a dict or its JSON text; none otherwise."""
+    if isinstance(cell, str):
+        try:
+            cell = json.loads(cell)
+        except ValueError:
+            return []
+    part = cell.get(key) if isinstance(cell, dict) else None
+    return part if isinstance(part, list) else []
 
 
 def _composed_names(text: str, raw: object) -> list[str]:

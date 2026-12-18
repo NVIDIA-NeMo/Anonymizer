@@ -528,6 +528,26 @@ and last name is not matched as a full name, so a later call can still use that 
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
 - Changed in: #503.
 
+**Substitute also refuses an identifier reported only inside a longer span.** When a detector reports an identifier or
+a name only inside a longer kept span (an account number listed by value with an address, or as its own span nested in
+the address), or as a second label of the same span, the value now counts as detected for the refusal above. Before,
+the detect step dropped it from what the refusal reads, so another record's substitute equal to it was released with
+every check passing. One more effect: a record's own substitute that holds its own inner value (an address replaced by
+text that keeps its account number) is refused. The restriction holds for the call that sees that record and nothing
+is added to the Session, so a substitute an earlier call stored is still reused after a restore. A record withheld at
+the detect step (for example with `unspanned_value`) still restricts the call: its detected values count, though no
+substitute is requested for it. So does a record whose entity payload is malformed, which fails at `replace`: its payload
+is read entry by entry, and each value counts under its own label as for any other record or, where that label is
+missing, empty or not text, when the value has two or more words or a space-separated part of four or more characters
+holding a digit; before, such a record restricted nothing. On the built-in
+detector, an admitted candidate discarded for overlapping a longer one (an account number nested in an address) counts
+too; a candidate the validator dropped does not. The trace carries the detector's spans and by-value pairs before the
+collapse, and the built-in detector's discarded candidates, in a new private column, `_detected_claims`. Known limits:
+a replace runner that overrides `ReplacementWorkflow.run()` skips the detect step, so the fix does not apply there; and
+a map workflow that overrides `generate_validated_maps()` does not get the withheld records, so they do not restrict
+its call.
+- What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
+
 ### Rewrite
 
 **The review flag follows the final checks.** `needs_human_review` is set when a required check on the final text

@@ -24,7 +24,7 @@ import dataclasses
 import logging
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from itertools import repeat
 from typing import Any
 
@@ -32,6 +32,8 @@ import pandas as pd
 
 from anonymizer.config.replace_strategies import Annotate, LocalReplaceMethod, Substitute
 from anonymizer.engine.constants import (
+    COL_DETECTED_CLAIMS,
+    COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_PLACEHOLDER_IN_TEXT,
     COL_REPLACED_TEXT,
@@ -41,9 +43,16 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
+from anonymizer.engine.detection.detect_step import (
+    DetectState,
+    accepted_mentions,
+    detect_step,
+    dropped_claims,
+    missing,
+)
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.edits import Edit, Edits
+from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
     ASSESSOR,
     DATUM,
@@ -75,6 +84,7 @@ from anonymizer.engine.replace.llm_replace_workflow import (
     REPLACEMENT_MAP_SOURCE_LLM,
     LlmReplaceResult,
     LlmReplaceWorkflow,
+    _call_identifiers,
     answered_positions,
     placeholder_in_text,
 )
@@ -85,7 +95,7 @@ from anonymizer.engine.replace.strategies import (
     apply_replacements_to_spans,
 )
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
-from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
+from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntitySchema
 from anonymizer.engine.spans import Span
 from anonymizer.engine.value_matching import MatchMode, count_values, format_cause
 from anonymizer.logging import ProgressTracker
@@ -134,12 +144,25 @@ def run_substitute_route(
     replace_method: Substitute,
     map_arguments: dict[str, Any],
     session: Session | None = None,
+    positions: Sequence[int] | None = None,
+    dropped: Sequence[DroppedRow] = (),
 ) -> ReplacementResult:
-    """Run Substitute as one invocation: the whole-frame LLM map step, then ``replace`` and the verifier per row."""
+    """Run Substitute as one invocation: the whole-frame LLM map step, then ``replace`` and the verifier per row.
+
+    ``positions`` are ``dataframe``'s rows' input positions (its order by default) and ``dropped`` the rows dropped
+    from the input before it (``dropped_rows``): they are never offered but restrict the call's substitutes."""
     failures: list[FailedRecord] = []
     placeholders: Counter[str] = Counter()
+    at = list(range(len(dataframe))) if positions is None else list(positions)
+    every = [True] * len(dataframe)
     map_step = _substitute_map_step(
-        llm_workflow, replace_method, map_arguments, failures, lambda target: (dataframe, target), placeholders
+        llm_workflow,
+        replace_method,
+        map_arguments,
+        failures,
+        lambda target: (dataframe, target),
+        placeholders,
+        lambda target: _call_inventory(dataframe, at, every, dropped),
     )
     graph = _lower(dataframe, COL_TEXT, COL_FINAL_ENTITIES)
     result = _protect_rows(graph, "substitute", None, False, map_step, session=session)
@@ -206,11 +229,14 @@ def _substitute_map_step(
     failures: list[FailedRecord],
     frame: Callable[[tuple[Datum, ...]], tuple[pd.DataFrame, Sequence[Datum]]],
     placeholders: Counter[str],
+    inventory: Callable[[tuple[Datum, ...]], tuple[str, ...]] | None = None,
 ) -> Operation:
     """One ``generate_validated_maps`` call over ``frame(target)``'s frame and the target each of its rows belongs to.
 
-    Under a stable Session, each row's decisions go out on its target's ``decisions`` output. Each row's placed
-    placeholders (``LlmReplaceResult.placeholders``) go out on its ``placeholders`` output."""
+    ``inventory(target)`` is the call's identifiers (``_call_inventory``): rows withheld or dropped before this step
+    are never offered, but they still restrict the call's substitutes. Under a stable Session, each row's decisions go
+    out on its target's ``decisions`` output. Each row's placed placeholders (``LlmReplaceResult.placeholders``) go out
+    on its ``placeholders`` output."""
 
     def generate_maps(target: tuple[Datum, ...], session: tuple[SessionView, ...]) -> list[dict[str, Any] | None]:
         source, owners = frame(target)
@@ -224,6 +250,8 @@ def _substitute_map_step(
         # exactly as before. ``consistency="session"`` arrives as that view, which the Anonymizer resolves in
         # preflight, so the fold reads no public consistency value.
         stable: dict[str, Any] = {"session": session[0]} if session and session[0].mode.stable_replacements else {}
+        if inventory is not None and _stock_maps(llm_workflow):  # an override keeps its old call
+            stable["identifiers"] = inventory(target)
         # The map workflow gets a copy: rows are placed by id against ``source``, which it cannot reorder or drop.
         result = llm_workflow.generate_validated_maps(
             source.copy(),
@@ -281,19 +309,24 @@ def run_replace_pipeline(
     state = DetectState()
     failures, elapsed = state.failures, state.elapsed
     malformed: list[FailedRecord] = []
+    dropped: list[DroppedRow] = []
     placeholders: Counter[str] = Counter()
 
     def detect_replaceable(frame: pd.DataFrame) -> DetectionFrame:
-        """``detect``, less the rows whose entity payload is malformed; those fail at ``replace``."""
+        """``detect``, less the rows whose entity payload is malformed; those fail at ``replace`` and their claims are
+        kept in ``dropped``."""
         result = detect(frame)
-        kept, failed = _drop_malformed_entities(result.dataframe.reset_index(drop=True))
+        returned = result.dataframe.reset_index(drop=True)
+        kept, failed = _drop_malformed_entities(returned)
         if not failed:
             return result
         malformed.extend(failed)
+        dropped.extend(dropped_rows(frame, returned, result.source_positions or None, kept.index))
         positions = result.source_positions and tuple(result.source_positions[i] for i in kept.index)
         return dataclasses.replace(result, dataframe=kept.reset_index(drop=True), source_positions=positions)
 
     detect_op = detect_step(dataframe, detect_replaceable, state, repeats=missed_repeat("replace"))
+    position_of = {datum: position for position, datum in enumerate(graph.targets)}
     tracker = ProgressTracker(total=len(graph.targets), label="Replacement")
     map_step = build_map = None
     if isinstance(replace_method, Substitute):
@@ -306,6 +339,12 @@ def run_replace_pipeline(
             failures,
             lambda target: _ready_rows(state.detection.frame.dataframe, state.detection.owners, target),
             placeholders,
+            lambda target: _call_inventory(
+                state.detection.frame.dataframe,
+                [position_of[owner] for owner in state.detection.owners],
+                _ready_mask(state.detection.owners, target),
+                dropped,
+            ),
         )
     else:
 
@@ -376,6 +415,76 @@ def _ready_rows(
     ready = set(target)
     rows = [row for row, owner in enumerate(owners) if owner in ready]
     return frame.iloc[rows], [owners[row] for row in rows]
+
+
+def _stock_maps(llm_workflow: LlmReplaceWorkflow) -> bool:
+    """Whether ``llm_workflow.generate_validated_maps`` is the stock method bound to ``llm_workflow``: only that one is
+    known to take ``identifiers``. An override written before it existed is called as before."""
+    method = llm_workflow.generate_validated_maps
+    return (
+        getattr(method, "__func__", None) is LlmReplaceWorkflow.generate_validated_maps
+        and getattr(method, "__self__", None) is llm_workflow
+    )
+
+
+# A row dropped from the input before the detect step: its input position, its text and its claims (``dropped_claims``).
+DroppedRow = tuple[int, object, dict[str, list[dict[str, object]]]]
+
+
+def dropped_rows(
+    source: pd.DataFrame, returned: pd.DataFrame, positions: tuple[int, ...] | None, kept: Iterable[object]
+) -> list[DroppedRow]:
+    """The rows of ``returned`` (detection's output for ``source``) outside ``kept`` (index labels), each with its input
+    position, text and claims. A result that cannot be placed puts them after every input row: the detect step then
+    fails the call anyway."""
+    returned = returned.reset_index(drop=True)
+    keep = set(kept)
+    gone = [row for row in range(len(returned)) if row not in keep]
+    if not gone:
+        return []
+    try:
+        placed: Sequence[int] = resolve_source_positions(source, returned, positions)
+    except AnonymizerWorkflowError:
+        placed = range(len(source), len(source) + len(returned))
+    rows = returned.iloc[gone]
+    texts = list(rows[COL_TEXT]) if COL_TEXT in rows.columns else [source[COL_TEXT].iloc[placed[row]] for row in gone]
+    return [(placed[row], text, claims) for row, text, claims in zip(gone, texts, dropped_claims(rows))]
+
+
+def _ready_mask(owners: Sequence[Datum], target: tuple[Datum, ...]) -> list[bool]:
+    """Whether each of ``owners`` is in ``target``, with ``target``'s set built once: linear in the call's Records."""
+    ready = set(target)
+    return [owner in ready for owner in owners]
+
+
+def _call_inventory(
+    frame: pd.DataFrame, positions: Sequence[int], ready: Sequence[bool], dropped: Sequence[DroppedRow]
+) -> tuple[str, ...]:
+    """The call's identifiers, built once by ``_call_identifiers`` over every row detection returned, in input order:
+    ``frame``'s rows at ``positions`` and the ``dropped`` rows. A ``ready`` row adds its by-value view, its claims
+    (``COL_DETECTED_CLAIMS``) and composed names; a row withheld before the map step adds its claims and composed names;
+    a dropped row its claims only, never its raw cells. A record absent from the detector's output contributes nothing.
+    """
+    n = len(frame)
+    texts = frame[COL_TEXT] if COL_TEXT in frame.columns else repeat("", n)
+    finals = frame[COL_FINAL_ENTITIES] if COL_FINAL_ENTITIES in frame.columns else repeat(None, n)
+    claims = frame[COL_DETECTED_CLAIMS] if COL_DETECTED_CLAIMS in frame.columns else repeat(None, n)
+    views = frame[COL_ENTITIES_BY_VALUE] if COL_ENTITIES_BY_VALUE in frame.columns else repeat(None, n)
+    rows = [
+        (position, text, final, claim, view if is_ready else None)
+        for position, text, final, claim, view, is_ready in zip(positions, texts, finals, claims, views, ready)
+    ]
+    rows += [(position, text, None, claim, None) for position, text, claim in dropped]
+    rows.sort(key=lambda row: row[0])
+    inventory = pd.DataFrame(
+        {
+            COL_TEXT: [row[1] for row in rows],
+            COL_FINAL_ENTITIES: [row[2] for row in rows],
+            COL_DETECTED_CLAIMS: [row[3] for row in rows],
+        },
+        dtype=object,
+    )
+    return _call_identifiers(inventory, [EntitiesByValueSchema.from_raw(row[4]) for row in rows])
 
 
 def _lower(dataframe: pd.DataFrame, text_column: str, entities_column: str) -> ProtectionGraph:

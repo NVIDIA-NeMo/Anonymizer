@@ -81,6 +81,11 @@ carries latent entities for Rewrite. The engine renders `final_entities`, `_enti
 them; a detector no longer returns those columns. Every detector returns a `DetectorResult`: the built-in
 `EntityDetectionWorkflow` and its subclasses too.
 
+The trace also carries `_detected_claims`, which holds each row's spans (value, label and offsets) and its by-value
+pairs as the detector returned them, before a span inside a longer kept span is dropped, and, on the built-in detector,
+the admitted candidates that reconciling overlaps discarded. Substitute reads it to refuse a substitute holding an
+identifier reported only inside a longer span.
+
 In Rewrite, a row with latent entries and no spans is rewritten under the privacy goal. `latent=()` means the detector
 found no latent entity, so a row with no spans, no extra values and `latent=()` passes through unchanged.
 

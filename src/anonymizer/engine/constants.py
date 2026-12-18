@@ -64,6 +64,9 @@ COL_ADMITTED_CANDIDATES = "_admitted_candidates"
 COL_DETECTED_ENTITIES = "_detected_entities"
 COL_TAGGED_TEXT = "tagged_text"
 COL_ENTITIES_BY_VALUE = "_entities_by_value"
+# Every claim the detector returned for a row before the detect step dropped spans another kept span covers: the spans
+# (value, label, offsets) and its by-value pairs. Substitute's refusal of identifiers reads it.
+COL_DETECTED_CLAIMS = "_detected_claims"
 COL_REPLACED_TEXT = "__nemo_anonymizer_text_output__"
 # Replace (Substitute): the replaced text keeps a placeholder substitute of the row's own replacement map.
 COL_PLACEHOLDER_IN_TEXT = "placeholder_in_text"
