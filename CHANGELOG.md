@@ -601,9 +601,10 @@ the first answer was kept, so the order of the answers in the response could rel
 A null in any copy of a question also leaves it unanswered; before, a null in a later copy was dropped and the row
 could be released. Copies that agree on both fields keep the first in canonical order, sorted by `reason` and then by
 `evidence` quote by quote, so the reason and evidence given to repair no longer depend on the order either.
-- Cost: one more privacy request for each evaluation with a contradictory pair or a null copy.
+- Cost: one more privacy request for each evaluation in which a question gets contradictory answers or a null in a later
+  copy, unless that evaluation was already asking again.
 - What to do: nothing; the end-of-run coverage warning also counts rows whose conflict or null remained.
-- Changed in: #TBD.
+- Changed in: #527.
 
 **`Rewrite.instructions` reaches the rewrite.** It used to be accepted and never read. It is now given to the rewrite
 and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,
