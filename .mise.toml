@@ -7,8 +7,8 @@ min_version = "2026.10.15"
 
 [tools]
 uv = "0.13.4"
-ruff = "0.17.1"
-ty = "0.0.90"
+ruff = "0.17.6"
+ty = "1.2.0"
 # Fern documentation tooling. jq and yq are dependencies of docs:fern:check.
 jq = "1.8.1"
 yq = "4.44.1"

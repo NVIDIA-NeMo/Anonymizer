@@ -20,7 +20,7 @@ class GraphRejection(ValueError):
     """
 
     def __new__(cls, code: str, *args: Any, **kwargs: Any) -> Self:
-        return super().__new__(_TypeRejection if cls is GraphRejection and code in _TYPE_ERROR_CODES else cls)  # ty: ignore[invalid-return-type]
+        return super().__new__(_TypeRejection if cls is GraphRejection and code in _TYPE_ERROR_CODES else cls)  # ty: ignore[invalid-explicit-return]
 
     def __init__(self, code: str, detail: str = "") -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
