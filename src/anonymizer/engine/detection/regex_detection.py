@@ -22,6 +22,7 @@ from weakref import WeakValueDictionary
 
 import regex
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.config.regex import (
@@ -75,7 +76,7 @@ class ResolvedRegexRule(BaseModel):
     label: str
     pattern: str
     validator_id: str | None = None
-    local_validator: RegexValidatorCallable | None = Field(default=None, exclude=True, repr=False)
+    local_validator: SkipJsonSchema[RegexValidatorCallable | None] = Field(default=None, exclude=True, repr=False)
     validate_matches_with_llm: bool = True
     detect_additional_matches: bool = True
     source: str
