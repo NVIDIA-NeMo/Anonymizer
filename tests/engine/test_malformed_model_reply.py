@@ -697,6 +697,8 @@ class _RepairClient(_EvaluatorClient):
         if self._alias != _REPAIRER:
             return super()._response(request)
         responses = self._script["repair"]
+        parts = [m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}] for m in request.messages]
+        self._script.setdefault("repair-prompts", []).append("\n".join(p["text"] for ps in parts for p in ps))
         index = self._calls["repair"]
         self._calls["repair"] += 1
         return ChatCompletionResponse(message=AssistantMessage(content=responses[min(index, len(responses) - 1)]))
@@ -805,8 +807,10 @@ def _seeded_rows(
     )
 
 
-def _repair_run(tmp_path: Path, workflow: type[RewriteWorkflow], max_repair_iterations: int) -> Any:
-    frame = _seeded_rows()
+def _repair_run(
+    tmp_path: Path, workflow: type[RewriteWorkflow], max_repair_iterations: int, frame: pd.DataFrame | None = None
+) -> Any:
+    frame = _seeded_rows() if frame is None else frame
     detected = DetectionFrame(dataframe=frame, failed_records=[], source_positions=(0, 1))
     return workflow(adapter=_adapter(tmp_path)).run_with_detection(
         _ids(frame[[COL_TEXT]]),
@@ -857,6 +861,25 @@ def _anonymizer_run(
         config=AnonymizerConfig(rewrite=rewrite, emit_telemetry=False),
         data=AnonymizerInput(source=str(csv_path), text_column="text"),
     )
+
+
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+def test_repair_prompt_gives_the_source_text_when_replacement_was_not_ready(
+    tmp_path: Path, repairer: tuple[dict[str, list[str]], dict[str, int]], workflow: type[RewriteWorkflow]
+) -> None:
+    """A record whose replacement was not ready has no baseline: the repair prompt's original text is the source
+    text in both modes, never ``nan``. Staged mode reaches repair with a frame missing value, combined with None."""
+    script, calls = repairer
+    script["repair"] = [json.dumps({"rewritten_text": _REPAIRED_TEXT})]
+    frame = _seeded_rows().assign(
+        **{COL_REWRITE_BASELINE_TEXT: [None, OTHER_TEXT], COL_REWRITE_REPLACEMENT_READY: [False, True]}
+    )
+
+    _repair_run(tmp_path, workflow, max_repair_iterations=1, frame=frame)
+
+    assert calls["repair"] == 1
+    assert len(script["repair-prompts"]) == 1
+    assert f"<original_text>\n{_TEXT}\n</original_text>" in script["repair-prompts"][0]
 
 
 @pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
