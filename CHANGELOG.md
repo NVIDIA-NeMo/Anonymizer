@@ -537,11 +537,13 @@ text that keeps its account number) is refused. The restriction holds for the ca
 is added to the Session, so a substitute an earlier call stored is still reused after a restore. A record withheld at
 the detect step (for example with `unspanned_value`) still restricts the call: its detected values count, though no
 substitute is requested for it. So does a record whose entity payload is malformed, which fails at `replace`: each value
-its payload still names counts, read entry by entry; before, such a record restricted nothing. The trace carries the detector's spans and by-value pairs before the collapse in a new
-private column, `_detected_claims`. Known limits: the built-in detector drops a nested span while it reconciles
-candidates, before it reports, so that case is not covered; and a replace runner that overrides
-`ReplacementWorkflow.run()` skips the detect step, so the fix does not apply there; and a map workflow that overrides
-`generate_validated_maps()` does not get the withheld records, so they do not restrict its call.
+its payload still names counts, read entry by entry; before, such a record restricted nothing. On the built-in
+detector, an admitted candidate discarded for overlapping a longer one (an account number nested in an address) counts
+too; a candidate the validator dropped does not. The trace carries the detector's spans and by-value pairs before the
+collapse, and the built-in detector's discarded candidates, in a new private column, `_detected_claims`. Known limits:
+a replace runner that overrides `ReplacementWorkflow.run()` skips the detect step, so the fix does not apply there; and
+a map workflow that overrides `generate_validated_maps()` does not get the withheld records, so they do not restrict
+its call.
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
 
 ### Rewrite

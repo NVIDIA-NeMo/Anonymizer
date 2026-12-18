@@ -497,7 +497,8 @@ def _identifying(value: str, label: str) -> bool:
 def _call_identifiers(frame: pd.DataFrame, entities: Sequence[EntitiesByValueSchema]) -> tuple[str, ...]:
     """The values no substitute of the call may hold (``FoldedValues``), in first-seen order: every record's detected
     values that are ``_identifying`` (``entities``, one per row of ``frame`` or none, and the claims in
-    ``COL_DETECTED_CLAIMS``, so a value the detector reported only inside a longer kept span counts too), row by row in
+    ``COL_DETECTED_CLAIMS``, so a value the detector reported only inside a longer kept span counts too, as does a
+    built-in candidate reconciling discarded, under ``"discarded"``), row by row in
     ``frame``'s order, and each composed full name, the source text of a ``first_name`` mention followed by a
     ``last_name`` mention with only whitespace between (``COL_FINAL_ENTITIES`` and the claimed spans' offsets in
     ``COL_TEXT``). Plain values, so the same set can go to ``count_values(..., values=...)``. It is the one builder of
@@ -511,6 +512,11 @@ def _call_identifiers(frame: pd.DataFrame, entities: Sequence[EntitiesByValueSch
             pairs.extend((e.value, e.labels) for e in entities[row].entities_by_value)
         pairs.extend((e.value, e.labels) for e in EntitiesByValueSchema.from_raw(cell).entities_by_value)
         pairs.extend((e.value, [e.label]) for e in EntitiesSchema.from_raw(cell).entities)
+        discarded = cell.get("discarded") if isinstance(cell, dict) else None
+        pairs.extend(
+            (e.value, e.labels)
+            for e in EntitiesByValueSchema.from_raw({"entities_by_value": discarded or []}).entities_by_value
+        )
     for value, labels in pairs:
         if value and any(_identifying(value, label) for label in labels):
             values.setdefault(value)

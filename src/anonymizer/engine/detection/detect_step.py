@@ -23,13 +23,17 @@ import pandas as pd
 
 from anonymizer.engine.cells import to_python
 from anonymizer.engine.constants import (
+    COL_ADMITTED_CANDIDATES,
+    COL_AUGMENTED_CANDIDATES,
     COL_DETECTED_CLAIMS,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
+    COL_RECONCILED_CANDIDATES,
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
+from anonymizer.engine.detection.candidates import coalesce_exact_candidates
 from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
@@ -48,7 +52,14 @@ from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
-from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, LatentEntitiesSchema, LatentEntitySchema
+from anonymizer.engine.schemas import (
+    AdmittedCandidate,
+    AdmittedCandidates,
+    EntitiesByValueSchema,
+    EntitiesSchema,
+    LatentEntitiesSchema,
+    LatentEntitySchema,
+)
 from anonymizer.engine.spans import Spans
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, plain_outside
 
@@ -494,19 +505,64 @@ def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[s
 
 def _claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
     """Each row's claims as the detector returned them, before any span is dropped (``COL_DETECTED_CLAIMS``): its
-    spans' value, label and offsets, and its by-value pairs. A malformed entities cell has no spans."""
+    spans' value, label and offsets, and its by-value pairs. A malformed entities cell has no spans. On the built-in
+    detector, the admitted candidates that reconciling overlaps discarded (``_discarded``) go under ``"discarded"`` as
+    by-value pairs, only when there are any: they are not spans the detector returned, and add no composed name."""
     n = len(frame)
     cells = zip(frame.get(COL_FINAL_ENTITIES, repeat({}, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
-    return [
-        {
+    claims: list[dict[str, list[dict[str, object]]]] = []
+    for (raw, listed), discarded in zip(cells, _discarded(frame)):
+        cell: dict[str, list[dict[str, object]]] = {
             "entities": [
                 {"value": e.value, "label": e.label, "start_position": e.start_position, "end_position": e.end_position}
                 for e in _parsed_entities(raw)
             ],
             "entities_by_value": [{"value": value, "labels": labels} for value, labels in _listed_pairs(listed)],
         }
-        for raw, listed in cells
-    ]
+        if discarded:
+            cell["discarded"] = discarded
+        claims.append(cell)
+    return claims
+
+
+def _discarded(frame: pd.DataFrame) -> list[list[dict[str, object]]]:
+    """Per row, the built-in detector's admitted candidates (seed and augmented, coalesced as the merge coalesces them)
+    that reconciling overlaps discarded, as by-value pairs. Read from the columns the detection frame already carries;
+    a row without them, or with one that does not parse, has none. A candidate the validator dropped was never
+    admitted, so it is not here."""
+    n = len(frame)
+    if not all(c in frame.columns for c in (COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES)):
+        return [[] for _ in range(n)]
+    if COL_RECONCILED_CANDIDATES not in frame.columns:
+        return [[] for _ in range(n)]
+    out: list[list[dict[str, object]]] = []
+    for seed, augmented, reconciled in zip(
+        frame[COL_ADMITTED_CANDIDATES], frame[COL_AUGMENTED_CANDIDATES], frame[COL_RECONCILED_CANDIDATES]
+    ):
+        admitted, kept = _candidates(seed) + _candidates(augmented), _candidates(reconciled)
+        try:
+            coalesced = coalesce_exact_candidates(admitted)
+        except ValueError:
+            coalesced = ()
+        held = {_candidate_key(c) for c in kept}
+        pairs = {(c.value, c.label): None for c in coalesced if _candidate_key(c) not in held}
+        out.append([{"value": value, "labels": [label]} for value, label in pairs])
+    return out
+
+
+def _candidates(cell: object) -> tuple[AdmittedCandidate, ...]:
+    if _absent(cell):
+        return ()
+    try:
+        return AdmittedCandidates.model_validate(
+            to_python(json.loads(cell) if isinstance(cell, str) else cell)
+        ).candidates
+    except (ValueError, TypeError):
+        return ()
+
+
+def _candidate_key(candidate: AdmittedCandidate) -> tuple[str, str, int, int]:
+    return (candidate.value, candidate.label, candidate.start_position, candidate.end_position)
 
 
 def dropped_claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
