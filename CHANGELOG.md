@@ -178,6 +178,19 @@ comparisons, `repr()` and serialized output are unchanged.
 - What to do: nothing, unless you pin this package yourself.
 - Changed in: #453.
 
+**The validator settings move to `Detect.validator`.** `Detect.validation_max_entities_per_call` and
+`Detect.validation_excerpt_window_chars` are removed. `Detect.validator` takes an `LLMValidator`, selected by its
+`kind` tag (`llm`, the only kind, and the default), with `max_entities_per_call` (default `100`) and
+`excerpt_window_chars` (default `500`). Passing either old name, in Python, in a YAML or JSON config or in a
+`--config` file, raises an error that names `validator=LLMValidator(...)`. `DetectionOptions` has `validator` in place
+of the two fields, for custom detection workflows. Run metadata keeps its flat `validation_max_entities_per_call` and
+`validation_excerpt_window_chars` keys. A `--config` file whose `detect.validator.kind` is not `llm` is refused,
+with or without a `--validator.*` flag; a flag never replaces the file's `kind`.
+- What to do: write `Detect(validator=LLMValidator(max_entities_per_call=50))`; in YAML,
+  `detect: {validator: {max_entities_per_call: 50}}` (`kind` may be omitted); on the CLI,
+  `--validator.max-entities-per-call 50` and `--validator.excerpt-window-chars 200`. A custom workflow reads
+  `options.validator.max_entities_per_call`.
+
 ### Detection
 
 **The augmenter asks for schema-constrained output.** On OpenAI-compatible providers, augmenter requests send the
@@ -271,6 +284,12 @@ matched exactly.
 - What to do: nothing. Expect a different label on a repeat only in a row that detected two such spellings of one
   value under different labels.
 - Changed in: #512.
+
+**A validator decision can carry a score.** A validator response may give each decision a `score` between 0 and 1,
+which is recorded on that observation's admission result, in the `_admission_results` trace column only. No candidate,
+entity or output carries it, and nothing reads it. The prompt does not ask for it: the response schema is unchanged. A
+score that is not a finite number in [0, 1] is recorded as none rather than failing the decision.
+- What to do: nothing.
 
 ### Detection contract
 
@@ -952,6 +971,7 @@ These are additions and break nothing.
   separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and
   is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
   keyword, so the field's position (third, after `value`) breaks no caller (#478).
+- `LLMValidator`, the config of `Detect.validator`, exported from `anonymizer`.
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
@@ -975,6 +995,18 @@ answers 503 with a message that says it ran out of memory; only requests batched
 detection failures answer 500 naming only the error class; invalid input still answers 422.
 - What to do: nothing; retry the request, or lower `batch_size`.
 - Changed in: #501.
+
+**The local GLiNER2 server keeps each batch within the device's free memory.** It groups text windows by length in model
+tokens so each batch fits the memory free when it starts, and splits a window of more than 1024 model tokens of text
+into overlapping parts. Text with many model tokens per word (long URLs, identifiers, encoded data) is much less likely
+to run out of memory. `batch_size` is now an upper bound. Prose windows stay under the limit and give the same entities,
+with scores equal to within rounding. Entities in split windows can differ: on synthetic machine text (hashes,
+identifiers, long URLs, with names and emails mixed in) about the same names and every email were found, but about 25%
+more low-confidence entities came back on the machine strings themselves, some under different labels, and scores
+changed by up to 0.6. `ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT` caps the memory the server plans for.
+The local server now requires disentangled-flash 1.1.2 or later, so cached server environments rebuild (#441).
+- What to do: nothing; on a shared device, set the variable to leave room for other processes.
+- Changed in: #505.
 
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
@@ -1004,6 +1036,12 @@ path outputs `text` (a verifier-only workflow, or an empty `Branch` arm), `prote
 and `content()` gave `None`. Such a target is now available, and every read returns its source text, once it is
 released. A target that is not released stays unavailable, so its source text is never returned (#477).
 - What to do: nothing; reads that raised `unavailable_input` for these released targets now succeed.
+
+**Composing a copy of a graph target returns the graph's own text.** When no operation on a target's path outputs
+`text`, `compose`, `reconstruct` and `assemble_regions` given a copy of the target with changed text (for example
+`dataclasses.replace(target, text=...)`) returned the copy's text, which no verifier checked. They now return the
+text the graph was built with (#506).
+- What to do: nothing; pass the target the graph was built with.
 
 **A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
 `Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are

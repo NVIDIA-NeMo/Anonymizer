@@ -158,12 +158,12 @@ Once the local GLiNER and Qwen endpoints were live, Anonymizer was configured fo
 
 Validation used two Anonymizer model aliases, `qwen-detect-1` and `qwen-detect-2`, both pointed at the same local `qwen-prod` endpoint, so one vLLM process could receive up to 64 validation requests in flight.
 
-Separately, `validation_max_entities_per_call=12` kept each validation response small. That knob limits the number of candidates in one structured-output request; it does not cap concurrency.
+Separately, `LLMValidator(max_entities_per_call=12)` kept each validation response small. That knob limits the number of candidates in one structured-output request; it does not cap concurrency.
 
 The snippet keeps the provider and model configuration inline so the example is self-contained. In an application, the same YAML can live in files and be passed by path.
 
 ```python
-from anonymizer import Anonymizer, AnonymizerConfig, AnonymizerInput, Detect, RunConfig, Substitute
+from anonymizer import Anonymizer, AnonymizerConfig, AnonymizerInput, Detect, LLMValidator, RunConfig, Substitute
 
 model_providers = """
 providers:
@@ -241,8 +241,7 @@ anonymizer = Anonymizer(
 config = AnonymizerConfig(
     detect=Detect(
         gliner_threshold=0.3,
-        validation_max_entities_per_call=12,
-        validation_excerpt_window_chars=200,
+        validator=LLMValidator(max_entities_per_call=12, excerpt_window_chars=200),
     ),
     replace=Substitute(
         instructions=(

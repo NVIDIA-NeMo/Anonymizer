@@ -487,8 +487,8 @@ def _detection_columns(
             ChunkedValidationConfig(
                 name=COL_VALIDATION_DECISIONS,
                 pool=list(aliases.validators),
-                max_entities_per_call=options.validation_max_entities_per_call,
-                excerpt_window_chars=options.validation_excerpt_window_chars,
+                max_entities_per_call=options.validator.max_entities_per_call,
+                excerpt_window_chars=options.validator.excerpt_window_chars,
                 allowed_entity_labels=scope.allowed,
                 excluded_entity_labels=scope.excluded,
                 prompt_template=_get_validation_prompt(
