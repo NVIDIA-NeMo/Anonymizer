@@ -225,7 +225,10 @@ class Detect(FrozenConfig):
     )
     validator: Validator = Field(
         default_factory=LLMValidator,
-        description="The validator that judges each detection candidate. One kind today: LLMValidator.",
+        description=(
+            "The validator that judges each detection candidate: LLMValidator, or an instance of a caller's "
+            "EntityValidator subclass (Python only)."
+        ),
     )
     builtin_regexes: bool = Field(
         default=True,

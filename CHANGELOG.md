@@ -972,6 +972,12 @@ These are additions and break nothing.
   is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
   keyword, so the field's position (third, after `value`) breaks no caller (#478).
 - `LLMValidator`, the config of `Detect.validator`, exported from `anonymizer`.
+- `EntityValidator`, `ValidationCandidate` and `EntityDecision`, exported from `anonymizer`, for a caller's own
+  validator: `Detect(validator=MyValidator())` with a subclass of `EntityValidator` judges each detected candidate in
+  place of the LLM validator. It is a Python object only; a config file, the CLI and an exported workflow refuse it.
+  An omitted or foreign answer keeps the candidate protected; duplicate answers, an exception or a wrong return type
+  fail the record. Run metadata gains `detect.validator_kind` (`llm` or `custom`). See "Your own validator" in the
+  detection docs (#528).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).

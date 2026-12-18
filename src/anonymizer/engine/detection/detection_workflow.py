@@ -22,6 +22,7 @@ from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.options import DetectionOptions, RunContext
 from anonymizer.config.rewrite import PrivacyGoal
+from anonymizer.config.validator import EntityValidator
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_AUGMENTED_ENTITIES,
@@ -42,6 +43,7 @@ from anonymizer.engine.constants import (
     SEED_DETECTION_RESULT_ID,
     _jinja,
 )
+from anonymizer.engine.detection.caller_validation import register_caller_validator
 from anonymizer.engine.detection.detection_prompts import (
     _get_augment_prompt,
     _get_latent_prompt,
@@ -76,6 +78,7 @@ from anonymizer.engine.schemas import (
 )
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
+    CallerValidationConfig,
     ChunkedValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
@@ -168,7 +171,7 @@ class EntityDetectionWorkflow:
         as :meth:`detect_and_validate_entities` (culminating in final entities); the
         external runtime supplies the model providers and the seed dataset.
         """
-        validate_exportable_regex_rules(list(options.regex_rules), active_labels=list(options.ordered_labels))
+        _validate_exportable(options)
         workflow_model_configs, columns = self._build_detection_spec(options=options, context=context)
         return self._adapter.build_config(
             dataframe,
@@ -194,7 +197,7 @@ class EntityDetectionWorkflow:
         orchestrator), the plugin column configs remain serializable and the model aliases
         are resolved by the runtime's providers.
         """
-        validate_exportable_regex_rules(list(options.regex_rules), active_labels=list(options.ordered_labels))
+        _validate_exportable(options)
         workflow_model_configs, columns = self._build_detection_spec(options=options, context=context)
         return self._adapter.build_config_for_seed(
             model_configs=workflow_model_configs,
@@ -408,6 +411,16 @@ class _DetectionLabelScope:
         )
 
 
+def _validate_exportable(options: DetectionOptions) -> None:
+    """Refuse what an exported workflow cannot carry: a regex validator callable, or a caller's EntityValidator."""
+    validate_exportable_regex_rules(list(options.regex_rules), active_labels=list(options.ordered_labels))
+    if isinstance(options.validator, EntityValidator):
+        raise ValueError(
+            "Exported detection workflows cannot carry a caller's EntityValidator, which is a Python object only; "
+            "use LLMValidator."
+        )
+
+
 @dataclass(frozen=True)
 class _DetectionAliases:
     detector: str
@@ -439,6 +452,41 @@ class _DetectionAliases:
             validators=validator_aliases,
             augmenter=resolve_model_alias("entity_augmenter", selected_models),
         )
+
+
+def _validation_column(
+    *,
+    options: DetectionOptions,
+    context: RunContext,
+    scope: _DetectionLabelScope,
+    aliases: _DetectionAliases,
+) -> ChunkedValidationConfig | CallerValidationConfig:
+    """The validation column: the LLM validator's, or a caller's EntityValidator's. Both write the same columns."""
+    validator = options.validator
+    if isinstance(validator, EntityValidator):
+        return CallerValidationConfig(
+            name=COL_VALIDATION_DECISIONS,
+            validator_id=register_caller_validator(validator),
+            allowed_entity_labels=scope.allowed,
+            excluded_entity_labels=scope.excluded,
+            drop=True,
+        )
+    return ChunkedValidationConfig(
+        name=COL_VALIDATION_DECISIONS,
+        pool=list(aliases.validators),
+        max_entities_per_call=validator.max_entities_per_call,
+        excerpt_window_chars=validator.excerpt_window_chars,
+        allowed_entity_labels=scope.allowed,
+        excluded_entity_labels=scope.excluded,
+        prompt_template=_get_validation_prompt(
+            data_summary=context.data_summary,
+            labels=scope.labels,
+            examples_by_label=options.validator_examples,
+            configured_examples=options.augmenter_examples,
+            excluded_entity_labels=scope.excluded,
+        ),
+        drop=True,
+    )
 
 
 def _detection_columns(
@@ -484,22 +532,7 @@ def _detection_columns(
                 name=COL_SEED_VALIDATION_CANDIDATES,
                 operation=DetectionTransformOperation.PREPARE_VALIDATION_INPUTS,
             ),
-            ChunkedValidationConfig(
-                name=COL_VALIDATION_DECISIONS,
-                pool=list(aliases.validators),
-                max_entities_per_call=options.validator.max_entities_per_call,
-                excerpt_window_chars=options.validator.excerpt_window_chars,
-                allowed_entity_labels=scope.allowed,
-                excluded_entity_labels=scope.excluded,
-                prompt_template=_get_validation_prompt(
-                    data_summary=context.data_summary,
-                    labels=scope.labels,
-                    examples_by_label=options.validator_examples,
-                    configured_examples=options.augmenter_examples,
-                    excluded_entity_labels=scope.excluded,
-                ),
-                drop=True,
-            ),
+            _validation_column(options=options, context=context, scope=scope, aliases=aliases),
             DetectionTransformConfig(
                 name=COL_ADMISSION_RESULTS,
                 operation=DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS,

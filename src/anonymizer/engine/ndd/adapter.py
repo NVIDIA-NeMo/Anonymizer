@@ -34,7 +34,14 @@ from data_designer.engine.models.errors import ModelGenerationValidationFailureE
 from data_designer.interface.errors import DataDesignerGenerationError
 
 from anonymizer.config.regex import REGEX_WALL_CEILING_FACTOR
-from anonymizer.engine.constants import COL_REGEX_ENTITIES, RECORD_ID_COLUMN
+from anonymizer.engine.constants import (
+    CALLER_VALIDATOR_DUPLICATE_ANSWERS,
+    CALLER_VALIDATOR_INVALID_RETURN,
+    CALLER_VALIDATOR_RAISED,
+    COL_REGEX_ENTITIES,
+    COL_VALIDATION_DECISIONS,
+    RECORD_ID_COLUMN,
+)
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.observe import report_requests
 from anonymizer.engine.ndd._source_frame import WorkflowSourceFrame, designer_hook
@@ -967,6 +974,13 @@ def _unrecovered_errors(
     return {position: by_column for position, by_column in errors.items() if by_column and position < record_count}
 
 
+_CALLER_VALIDATOR_FAILURES: dict[str, str] = {
+    CALLER_VALIDATOR_RAISED: "The caller's EntityValidator raised an exception.",
+    CALLER_VALIDATOR_INVALID_RETURN: "The caller's EntityValidator did not return a sequence of EntityDecision.",
+    CALLER_VALIDATOR_DUPLICATE_ANSWERS: "The caller's EntityValidator answered one candidate id more than once.",
+}
+
+
 def _failure_reason(trace: _TaskTrace, *, column_models: Mapping[str, _ColumnModel] | None = None) -> str:
     """Classify untrusted trace text into fixed diagnostics, never echoing the underlying exception message.
 
@@ -997,6 +1011,10 @@ def _failure_reason(trace: _TaskTrace, *, column_models: Mapping[str, _ColumnMod
             "No partial regex result was returned."
         )
     error = str(_trace_attr(trace, "error") or "")
+    if _trace_attr(trace, "column") == COL_VALIDATION_DECISIONS:
+        for marker, summary in _CALLER_VALIDATOR_FAILURES.items():
+            if marker in error:
+                return f"{prefix}{summary} No text from this record was released."
     cause_match = _CAUSE_LINE.search(error)
     if cause_match is None:
         known = _KNOWN_FAILURE.search(error)

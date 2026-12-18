@@ -235,6 +235,33 @@ def chunk_validation_conflict_groups(
     return chunks
 
 
+def build_inventory_entries(
+    chunk: Sequence[tuple[Observation, ...]],
+) -> tuple[list[str | None], list[ValidationInventoryEntry]]:
+    """One request's inventory entries, with request-local aliases ``c1..``, and each group's conflict group ID
+    (None for a group of one). Shared by the LLM validator and a caller's validator."""
+    aliases = (f"c{n}" for n in count(1))
+    group_ids = conflict_group_ids()
+    conflict_ids: list[str | None] = []
+    entries: list[ValidationInventoryEntry] = []
+    for group in chunk:
+        conflict_group_id = next(group_ids) if len(group) > 1 else None
+        conflict_ids.append(conflict_group_id)
+        entries.extend(
+            ValidationInventoryEntry(
+                alias=next(aliases),
+                conflict_group_id=conflict_group_id,
+                observation_ref=observation.ref,
+                value=observation.value,
+                label=observation.label,
+                start_position=observation.start_position,
+                end_position=observation.end_position,
+            )
+            for observation in group
+        )
+    return conflict_ids, entries
+
+
 def prepare_validation_requests(
     *,
     detection_result: DetectionResult | DetectionResultBatch,
@@ -267,12 +294,9 @@ def prepare_validation_requests(
                 min(view.end, covered.end + excerpt_window_chars),
             )
 
-        entries: list[ValidationInventoryEntry] = []
+        conflict_ids, entries = build_inventory_entries(chunk)
         prompt_markers: list[EntitySpan] = []
-        aliases = (f"c{n}" for n in count(1))
-        group_ids = conflict_group_ids()
-        for group in chunk:
-            conflict_group_id = next(group_ids) if len(group) > 1 else None
+        for group, conflict_group_id in zip(chunk, conflict_ids, strict=True):
             if conflict_group_id is None:
                 observation = group[0]
                 marker = observation.span.shifted(-context.start)
@@ -294,18 +318,6 @@ def prepare_validation_requests(
                         conflict_group_id, canonical_text, spans, source="validation_prompt", offset=context.start
                     )
                 )
-            entries.extend(
-                ValidationInventoryEntry(
-                    alias=next(aliases),
-                    conflict_group_id=conflict_group_id,
-                    observation_ref=observation.ref,
-                    value=observation.value,
-                    label=observation.label,
-                    start_position=observation.start_position,
-                    end_position=observation.end_position,
-                )
-                for observation in group
-            )
 
         context_view = SourceView(
             source_text_ref=detection_result.source_view.source_text_ref,
