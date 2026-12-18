@@ -970,6 +970,7 @@ These are additions and break nothing.
 record, the repair prompt gave the model the text `nan` as the original instead of the source text. It now gives the
 source text, as intended.
 - What to do: nothing.
+- Changed in: #527.
 
 **The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the
 server holding that memory, and later requests could fail until a restart. The server now releases the memory and
