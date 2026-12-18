@@ -12,26 +12,15 @@ a custom detector gets no repeat spans, so its straddling repeat still fails the
 from __future__ import annotations
 
 from bisect import insort
+from collections.abc import Mapping
 from operator import attrgetter
 
+from anonymizer.engine.detection.ledger import LedgerEntry, SpreadPolicy, spreads
 from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.engine.schemas.detection import EntitySchema
 from anonymizer.engine.spans import Span, Spans, relation, straddlers
-from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, normalized, plain_outside
-
-
-def first_labels(returned: list[EntitySchema], pairs: list[tuple[str, list[str]]]) -> dict[str, str]:
-    """Each reported value's label for an added span, by normalized key: the first returned span's (in detector
-    order, before the collapse), else the value's first by-value label."""
-    labels: dict[str, str] = {}
-    for entity in returned:
-        if entity.label:
-            labels.setdefault(normalized(entity.value), entity.label)
-    for value, listed in pairs:
-        if listed:
-            labels.setdefault(normalized(value), listed[0])
-    return labels
-
+from anonymizer.engine.value_matching import MatchMode, entity_spans, exact_spans, matcher, plain_outside
+from anonymizer.folds import value_key
 
 _Part = tuple[int, int, str]
 _BY_START = attrgetter("start", "end")
@@ -80,32 +69,39 @@ def _cover_labels(originals: list[_Part]) -> dict[tuple[int, int], str]:
     return {extent: _union_label(group) for extent, group in members.items()}
 
 
-def repeat_spans(text: str, kept: EntitiesSchema, values: list[str], labels: dict[str, str]) -> list[EntitySchema]:
-    """A labelled span (``source="repeat"``) at each occurrence of a reported value outside every kept span.
+def repeat_spans(
+    text: str, kept: EntitiesSchema, ledger: Mapping[str, LedgerEntry], policy: SpreadPolicy = spreads
+) -> list[EntitySchema]:
+    """A labelled span (``source="repeat"``) at each occurrence of a ledger spelling outside every kept span.
 
-    Occurrences are ``count_values``' undetected spans in ``MatchMode.EXACT`` (the reported spelling, so "may" gains
-    no span from a reported ``May``), and for a value it cannot match (a one-character key in an unspaced script)
-    each plain match outside the kept spans. An occurrence that contains, or lies inside, a kept or an earlier added
-    span is added, and the collapse keeps the outer span. An occurrence that straddles one is added as their union:
-    the cover of the occurrence and every span it straddles, widened until no kept or added span straddles the
-    cover. The union takes the label of its longest original part (an occurrence or a kept span, never an earlier
-    union; between parts of equal length, the smaller label key), counted over the whole connected set of parts and
-    shared by every union with the same cover (``_cover_labels``), so the same text gets the same label whichever
-    part comes first. The collapse then drops the parts, and the detect step keeps their values in the by-value view.
-    ``labels`` stay keyed by the folded ``normalized`` value (``first_labels``), so an exact repeat can take the label
-    of a case or accent variant the detector returned first."""
-    distinct = [v for v in dict.fromkeys(values) if v]
+    Every spelling of every ledger entry is searched in ``MatchMode.EXACT`` (``exact_spans``: the spelling as given,
+    so "may" gains no span from a reported ``May``), and a spelling the matcher cannot judge (a one-character key in
+    an unspaced script) by each plain match outside the kept spans. An occurrence is added when ``policy`` allows it
+    for its entry, labelled with the entry's ``label``: spellings with one ``value_key`` (case and whitespace
+    variants) share that label, and a spelling that differs otherwise (an accent, a normalization form) has its own.
+    An occurrence that contains, or lies inside, a kept or an earlier added span is added, and the collapse keeps the
+    outer span. An occurrence that straddles one is added as their union: the cover of the occurrence and every span
+    it straddles, widened until no kept or added span straddles the cover. The union takes the label of its longest
+    original part (an occurrence or a kept span, never an earlier union; between parts of equal length, the smaller
+    label key), counted over the whole connected set of parts and shared by every union with the same cover
+    (``_cover_labels``), so the same text gets the same label whichever part comes first. The collapse then drops the
+    parts, and the detect step keeps their values in the by-value view."""
     spans = entity_spans(text, kept.entities)
     detected = Spans(span for span, _ in spans if span is not None)
     kept_parts: list[_Part] = [(span.start, span.end, label) for span, label in spans if span is not None]
-    found: list[tuple[int, int, str]] = []
-    for leftover in count_values(text, spans, "", distinct, mode=MatchMode.EXACT):
-        found.extend((u.start, u.end, leftover.value) for u in leftover.undetected_spans)
+    spellings = list(dict.fromkeys(s for entry in ledger.values() for s in entry.spellings if s))
+    found: set[tuple[int, int, str]] = set()
+    for key, matches in exact_spans(text, spellings).items():
+        found.update((u.start, u.end, key) for u in detected.uncovered(matches))
     rule = matcher(MatchMode.EXACT)
-    for value in distinct:
-        if not rule.judges(value):
-            found.extend((u.start, u.end, value) for u in plain_outside(value, text, detected))
-    occurrences = [(s, e, labels[normalized(v)]) for s, e, v in sorted(set(found)) if labels.get(normalized(v))]
+    for spelling in spellings:
+        if not rule.judges(spelling):
+            found.update((u.start, u.end, spelling) for u in plain_outside(spelling, text, detected))
+    occurrences: list[_Part] = []
+    for start, end, spelling in sorted(found):
+        entry = ledger[value_key(spelling)]
+        if policy(entry, Span(start, end)) and entry.label:
+            occurrences.append((start, end, entry.label))
     if not occurrences:
         return []
     cover_labels = _cover_labels(kept_parts + occurrences)

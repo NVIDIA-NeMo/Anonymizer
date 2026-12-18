@@ -269,6 +269,22 @@ listed pair loses the labels it has only for values inside kept spans, and label
 `['city', 'first_name']` becomes `['first_name']`). That view is the one the built-in Rewrite route already reads.
 - What to do: nothing.
 
+**Spellings of a value share a repeat label by its case-folded key.** When the built-in detector spans a missed repeat,
+it labels the repeat like the first detected span, by position, of any spelling with the same key. That key now folds
+case (with `casefold`) and collapses whitespace, and folds nothing else. So spellings that differ only by case now
+share a label: with "ALICE" detected as `last_name` first and "Alice" as `first_name`, a repeat of "Alice" is labelled
+`last_name`, and "STRAUSS" and "Strauß" share one the same way. Two spellings share a label exactly when their
+`value_key` is equal. Some spellings that shared one before no longer do, such as an accent ("José" and "Jose") or a
+compatibility form (fullwidth "Ａlice" and "Alice"): with "José" detected as `last_name` first and "Jose" as
+`first_name`, a repeat of "Jose" is now labelled `first_name`, where before it took `last_name`. Spellings that
+`casefold` makes equal still share one, such as the ligature "ﬂora" and "flora", or "İpek" in NFC and in NFD. Thai
+tone marks kept spellings apart before and still do ("บ้าน" and "บาน"). Spellings that differ only by whitespace ("Mary Jane" and "Mary Jane" split across two
+lines) shared a label before and still do. Which occurrences get a repeat span is unchanged: each spelling is still
+matched exactly.
+- What to do: nothing. Expect a different label on a repeat only in a row that detected two such spellings of one
+  value under different labels.
+- Changed in: #512.
+
 **A validator decision can carry a score.** A validator response may give each decision a `score` between 0 and 1,
 which is recorded on that observation's admission result, in the `_admission_results` trace column only. No candidate,
 entity or output carries it, and nothing reads it. The prompt does not ask for it: the response schema is unchanged. A
