@@ -320,7 +320,7 @@ for production publishing and instance setup.
 
 Tutorial Python sources and their generated `.ipynb` files keep the existing
 workflow described under [Notebooks](#notebooks).
-`mise run docs:fern_notebooks` generates .mdx files beside the notebooks and writes any extracted images to `docs/fern/assets/notebooks/`.
+`mise run docs:fern:notebooks` generates .mdx files beside the notebooks and writes any extracted images to `docs/fern/assets/notebooks/`.
 These are not checked in and are included in the upload to the final fern site.
 Edit the Jupytext `.py` source to make changes to the associated `.mdx` file or rendered docs page.
 Use `mise run docs:fern:notebooks -- --check` to compare the existing `.mdx` files against a fresh export.

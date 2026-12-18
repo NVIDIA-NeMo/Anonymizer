@@ -35,41 +35,39 @@ CODE_FENCE_TEMPLATE = """{% extends 'markdown/index.md.j2' %}
 """
 
 
+def escape_mdx_part(part: str, *, in_table: bool) -> str:
+    """Preserve inline code and escape literal text for MDX."""
+    if part.startswith("`"):
+        # Markdown does not decode HTML entities inside inline code.
+        part = html.unescape(part)
+        return part.replace("|", r"\|") if in_table else part
+
+    # Saved dictionaries and <entity, label> annotations are plain text.
+    part = part.replace(r"\_", "&#95;").replace("{", "&#123;").replace("}", "&#125;")
+    # Preserve Markdown autolinks before escaping other angle brackets.
+    part = re.sub(r"<(https?://[^>]+)>", r"[\1](\1)", part)
+    return part.replace("<", "&lt;")
+
+
+def escape_mdx_line(line: str) -> str:
+    """Drop legacy Sphinx role markers and escape prose and inline code."""
+    line = re.sub(r":(?:meth|class|func|attr|mod):(?=`)", "", line)
+    parts = re.split(r"(`+[^`]*`+)", line)
+    in_table = line.lstrip().startswith("|")
+    return "".join(escape_mdx_part(part, in_table=in_table) for part in parts)
+
+
 def make_mdx_safe(text: str) -> str:
-    """Escape prose expressions while leaving code fences intact."""
+    """Escape Markdown for MDX while preserving fenced code verbatim."""
     lines = []
     fence = ""
     for line in text.splitlines():
-        # Keep fenced notebook code verbatim, including braces and angle brackets.
         marker = re.match(r"^\s*(`{3,}|~{3,})", line)
-        if marker:
-            token = marker[1]
-            if not fence:
-                fence = token
-            elif token.startswith(fence) and not line[marker.end() :].strip():
-                fence = ""
-            lines.append(line)
-            continue
-        if not fence:
-            # Drop legacy Sphinx role markers while keeping the inline code they introduce.
-            line = re.sub(r":(?:meth|class|func|attr|mod):(?=`)", "", line)
-            parts = re.split(r"(`+[^`]*`+)", line)
-            for index, part in enumerate(parts):
-                if part.startswith("`"):
-                    # Entities display literally in inline code. A pipe still needs an escape in a table.
-                    part = html.unescape(part)
-                    if line.lstrip().startswith("|"):
-                        part = part.replace("|", r"\|")
-                else:
-                    # Saved outputs can contain dictionary literals and <entity, label>
-                    # annotations. Escape them so MDX doesn't read them as JavaScript or JSX.
-                    part = part.replace(r"\_", "&#95;").replace("{", "&#123;").replace("}", "&#125;")
-                    # Preserve Markdown autolinks before escaping other angle brackets.
-                    part = re.sub(r"<(https?://[^>]+)>", r"[\1](\1)", part)
-                    part = part.replace("<", "&lt;")
-                parts[index] = part
-            line = "".join(parts)
-        lines.append(line)
+        if marker and not fence:
+            fence = marker[1]
+        elif marker and marker[1].startswith(fence) and not line[marker.end() :].strip():
+            fence = ""
+        lines.append(line if marker or fence else escape_mdx_line(line))
     return "\n".join(lines)
 
 
@@ -98,14 +96,15 @@ def rewrite_link(match: re.Match[str], notebook: Path, aliases: Mapping[str, str
 
 def prepare_outputs(notebook: nbformat.NotebookNode) -> None:
     """Convert saved HTML outputs to static Markdown."""
-    for cell in notebook.cells:
-        for output in cell.get("outputs", []):
-            data = output.get("data", {})
-            if "text/html" in data:
-                soup = BeautifulSoup(data.pop("text/html"), "html.parser")
-                for tag in soup.select("style, script"):
-                    tag.decompose()
-                data["text/markdown"] = markdownify(str(soup), heading_style="ATX")
+    outputs = (output for cell in notebook.cells for output in cell.get("outputs", []))
+    for output in outputs:
+        data = output.get("data", {})
+        if "text/html" not in data:
+            continue
+        soup = BeautifulSoup(data.pop("text/html"), "html.parser")
+        for tag in soup.select("style, script"):
+            tag.decompose()
+        data["text/markdown"] = markdownify(str(soup), heading_style="ATX")
 
 
 def render_notebook(
@@ -160,6 +159,29 @@ def link_alias(value: str) -> tuple[str, str]:
     return source, route
 
 
+def update_generated_files(files: Mapping[Path, bytes], *, check: bool) -> list[Path]:
+    """Write changed files or return paths that differ from the expected output."""
+    stale = []
+    for path, data in files.items():
+        if path.is_file() and path.read_bytes() == data:
+            continue
+        if check:
+            stale.append(path)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+    return stale
+
+
+def report_files(message: str, paths: list[Path], guidance: str) -> None:
+    """List generated files that need attention and how to fix them."""
+    print(message, file=sys.stderr)
+    for path in paths:
+        display_path = path.relative_to(Path.cwd()) if path.is_relative_to(Path.cwd()) else path
+        print(f"  {display_path}", file=sys.stderr)
+    print(guidance, file=sys.stderr)
+
+
 def main() -> int:
     """Write Fern companions or compare generated files without writing."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -173,12 +195,14 @@ def main() -> int:
     args = parser.parse_args()
     directory = args.notebook_dir.resolve()
     aliases = dict(args.link_alias)
+    assets_dir = args.assets_dir.resolve()
     notebooks = sorted(directory.glob("*.ipynb"))
     if not notebooks:
         print(f"No notebooks found in {directory}.", file=sys.stderr)
         return 1
 
     stale = []
+    expected_assets: set[Path] = set()
     for notebook in notebooks:
         notebook_url = f"{args.notebook_url_prefix.rstrip('/')}/{notebook.name}"
         intro = f"[Open the runnable notebook on GitHub]({notebook_url})."
@@ -186,21 +210,23 @@ def main() -> int:
             intro += f" {args.intro}"
         content, images = render_notebook(notebook, aliases=aliases, intro=intro, include_outputs=args.include_outputs)
         files = {notebook.with_suffix(".mdx"): content.encode("utf-8")}
-        files.update({args.assets_dir / notebook.stem / Path(name).name: data for name, data in images.items()})
-        for path, data in files.items():
-            if path.is_file() and path.read_bytes() == data:
-                continue
-            if args.check:
-                stale.append(path.relative_to(Path.cwd()) if path.is_relative_to(Path.cwd()) else path)
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
+        assets = {assets_dir / notebook.stem / Path(name).name: data for name, data in images.items()}
+        files.update(assets)
+        expected_assets.update(assets)
+        stale.extend(update_generated_files(files, check=args.check))
+
+    obsolete = []
+    if args.check and args.include_outputs:
+        obsolete = sorted(path for path in assets_dir.rglob("*") if path.is_file() and path not in expected_assets)
     if stale:
-        print("Missing or stale Fern notebook companions or assets:", file=sys.stderr)
-        for path in stale:
-            print(f"  {path}", file=sys.stderr)
-        print("Regenerate with mise run docs:fern:notebooks.", file=sys.stderr)
-    return int(bool(stale))
+        report_files(
+            "Missing or stale Fern notebook companions or assets:",
+            stale,
+            "Regenerate with mise run docs:fern:notebooks.",
+        )
+    if obsolete:
+        report_files("Obsolete Fern notebook assets:", obsolete, "Remove these generated assets and rerun the check.")
+    return int(bool(stale or obsolete))
 
 
 if __name__ == "__main__":
