@@ -19,6 +19,7 @@ from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.interface.anonymizer import Anonymizer, AnonymizerResult
 from tests.detector_results import as_detector_result, input_record_ids
+from tests.engine.slot_answers import by_id
 
 REJECTED = "Alice Smith lives in Paris."  # straddling spans: fails at detect
 VALID = "Bob lives in Paris."  # shares (city, Paris) with the rejected row
@@ -78,7 +79,7 @@ def _run(tmp_path: Path, consistency: Literal["record", "session"]) -> tuple[lis
             }
             for text in texts
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _OverlappingDetector()))
     with patch.object(NddAdapter, "run_workflow", run_workflow):

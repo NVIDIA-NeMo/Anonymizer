@@ -48,13 +48,14 @@ from anonymizer.engine.ndd import backend
 from anonymizer.engine.ndd.adapter import FailedRecord, WorkflowRunResult
 from anonymizer.engine.protection_policy import ReviewFinding
 from anonymizer.engine.replace import route
-from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult, LlmReplaceWorkflow
+from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import format_cause
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.detector_results import as_detector_result, returns_detector_result
+from tests.engine.slot_answers import SlotAnswers, by_id
 
 
 def _ids(frame: pd.DataFrame) -> pd.DataFrame:
@@ -122,7 +123,7 @@ def test_substitute_shares_values_across_records_only_under_a_stable_session(
             {"replacements": [{"original": "Alice", "label": "first_name", "synthetic": name}]}
             for name in ["Maya", "Nora"]
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=(0, 1))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=(0, 1))
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -151,34 +152,18 @@ def test_substitute_runner_applies_generated_map(
     stub_replace_model_selection: ReplaceModelSelection,
     stub_entities: list[dict],
 ) -> None:
-    llm_workflow = Mock()
-    llm_workflow.generate_validated_maps.return_value = LlmReplaceResult(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice works at Acme"],
-                COL_FINAL_ENTITIES: [{"entities": stub_entities}],
-                COL_REPLACEMENT_MAP: [
-                    {
-                        "replacements": [
-                            {"original": "Alice", "label": "first_name", "synthetic": "Maya"},
-                            {"original": "Acme", "label": "organization", "synthetic": "NovaCorp"},
-                        ]
-                    }
-                ],
-            }
-        ),
-        failed_records=[FailedRecord(record_id="r1", step="replace-map-generation", reason="none")],
-        placeholders=((),),
-        source_positions=(0,),
+    llm_workflow = SlotAnswers(
+        {"Alice": "Maya", "Acme": "NovaCorp"},
+        failed=[FailedRecord(record_id="r1", step="replace-map-generation", reason="none")],
     )
     runner = ReplacementWorkflow(llm_workflow=llm_workflow)
     result = runner.run(
-        pd.DataFrame({COL_TEXT: ["Alice works at Acme"], COL_FINAL_ENTITIES: [{"entities": stub_entities}]}),
+        _ids(pd.DataFrame({COL_TEXT: ["Alice works at Acme"], COL_FINAL_ENTITIES: [{"entities": stub_entities}]})),
         replace_method=Substitute(),
         model_configs=stub_model_configs,
         selected_models=stub_replace_model_selection,
     )
-    assert llm_workflow.generate_validated_maps.call_count == 1
+    assert len(llm_workflow.calls) == 1
     assert result.dataframe[COL_REPLACED_TEXT].iloc[0] == "Maya works at NovaCorp"
     assert len(result.failed_records) == 1
     assert result.dataframe[COL_REPLACEMENT_APPLICATION].iloc[0] == {
@@ -202,16 +187,7 @@ def test_malformed_entities_row_fails_while_others_are_replaced(
     stub_replace_model_selection: ReplaceModelSelection,
     stub_entities: list[dict],
 ) -> None:
-    def _generate_validated_maps(dataframe: pd.DataFrame, **_: object) -> LlmReplaceResult:
-        replacements = [{"original": "Alice", "label": "first_name", "synthetic": "Maya"}]
-        return LlmReplaceResult(
-            dataframe=dataframe.assign(**{COL_REPLACEMENT_MAP: [{"replacements": replacements}] * len(dataframe)}),
-            failed_records=[],
-            placeholders=((),) * len(dataframe),
-        )
-
-    llm_workflow = Mock()
-    llm_workflow.generate_validated_maps.side_effect = _generate_validated_maps
+    llm_workflow = SlotAnswers({"Alice": "Maya"})
     dataframe = pd.DataFrame({COL_TEXT: ["Alice works at Acme", "Bob works at Acme"], RECORD_ID_COLUMN: ["r0", "r1"]})
     detected = dataframe.assign(**{COL_FINAL_ENTITIES: [{"entities": stub_entities[:1]}, malformed]})
     result = ReplacementWorkflow(llm_workflow=llm_workflow).run_with_detection(
@@ -293,7 +269,7 @@ def test_evaluate_runs_one_dd_workflow_per_judge(
         out = df.copy()
         for column in columns:
             out[column.name] = [judge_defaults[column.name]] * len(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[])
 
     def fake_attach_ids(df: pd.DataFrame) -> pd.DataFrame:
         if RECORD_ID_COLUMN in df.columns:
@@ -368,7 +344,7 @@ def test_evaluate_threads_detection_context_into_coverage_prompt(
         out = df.copy()
         for column in columns:
             out[column.name] = [{"candidate_entities": []}] * len(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[])
 
     def fake_attach_ids(df: pd.DataFrame) -> pd.DataFrame:
         out = df.copy()
@@ -469,7 +445,7 @@ def test_evaluate_preserves_all_rows_when_llm_drops_some(
         for column in columns:
             kept[column.name] = [judge_payload[column.name]] * len(kept)
         dropped = FailedRecord(record_id="id-1", step="replace-judges", reason="parse error")
-        return WorkflowRunResult(dataframe=kept, failed_records=[dropped])
+        return WorkflowRunResult(dataframe=by_id(kept), failed_records=[dropped])
 
     adapter = Mock()
     adapter._attach_record_ids.side_effect = fake_attach_ids
@@ -514,26 +490,7 @@ def test_runner_does_not_invoke_judges(
 
     The judges live behind a separate ``evaluate()`` call.
     """
-    llm_workflow = Mock()
-    llm_workflow.generate_validated_maps.return_value = LlmReplaceResult(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice works at Acme"],
-                COL_FINAL_ENTITIES: [{"entities": stub_entities}],
-                COL_REPLACEMENT_MAP: [
-                    {
-                        "replacements": [
-                            {"original": "Alice", "label": "first_name", "synthetic": "Maya"},
-                            {"original": "Acme", "label": "organization", "synthetic": "NovaCorp"},
-                        ]
-                    }
-                ],
-            }
-        ),
-        failed_records=[],
-        placeholders=((),),
-        source_positions=(0,),
-    )
+    llm_workflow = SlotAnswers({"Alice": "Maya", "Acme": "NovaCorp"})
     detection_judge = Mock()
     type_fidelity_judge = Mock()
     relational_judge = Mock()
@@ -549,7 +506,7 @@ def test_runner_does_not_invoke_judges(
     )
 
     result = runner.run(
-        pd.DataFrame({COL_TEXT: ["Alice works at Acme"], COL_FINAL_ENTITIES: [{"entities": stub_entities}]}),
+        _ids(pd.DataFrame({COL_TEXT: ["Alice works at Acme"], COL_FINAL_ENTITIES: [{"entities": stub_entities}]})),
         replace_method=Substitute(),
         model_configs=stub_model_configs,
         selected_models=stub_replace_model_selection,
@@ -730,26 +687,26 @@ def test_detection_output_with_numpy_entities_flows_through_redact(
 
 
 @pytest.mark.parametrize("omit_bob", [True, False], ids=["map-omits-bob", "map-complete"])
-def test_run_reports_each_rows_protection_outcome(omit_bob: bool, tmp_path: Path, stub_entities: list[dict]) -> None:
+def test_run_reports_each_rows_protection_outcome(
+    omit_bob: bool, tmp_path: Path, stub_entities: list[dict], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A Substitute map that omits a detected entity leaves its row ``not_met``; the frame is unchanged."""
-    replacements = [
-        {"original": "Alice", "label": "first_name", "synthetic": "Maya"},
-        {"original": "Acme", "label": "organization", "synthetic": "NovaCorp"},
-        *([] if omit_bob else [{"original": "Bob", "label": "first_name", "synthetic": "Ravi"}]),
-    ]
+    llm_workflow = SlotAnswers({"Alice": "Maya", "Acme": "NovaCorp", "Bob": "Ravi"})
+    if omit_bob:
+        # The per-slot request fails a record whose answer stays missing, so a map step that leaves Bob without a use
+        # is forged after planning: the verifier must still refuse the row.
+        planned = route._record_outputs
 
-    def _generate_validated_maps(dataframe: pd.DataFrame, **_: object) -> LlmReplaceResult:
-        maps = [{"replacements": replacements}] * len(dataframe)
-        frame = dataframe.assign(**{COL_REPLACEMENT_MAP: maps})
-        return LlmReplaceResult(
-            dataframe=frame,
-            failed_records=[],
-            source_positions=tuple(range(len(frame))),
-            placeholders=((),) * len(frame),
-        )
+        def omitting(mentions: Any, *args: Any) -> Any:
+            out = planned(mentions, *args)
+            assert isinstance(out, dict)
+            out["uses"]["uses"] = [u for u in out["uses"]["uses"] if u["value"] != "Ravi"]
+            out["replacement_map"]["replacements"] = [
+                e for e in out["replacement_map"]["replacements"] if e["synthetic"] != "Ravi"
+            ]
+            return out
 
-    llm_workflow = Mock()
-    llm_workflow.generate_validated_maps.side_effect = _generate_validated_maps
+        monkeypatch.setattr(route, "_record_outputs", omitting)
     texts = ["Alice works at Acme", "Bob works at Acme"]
     bob = [{"value": "Bob", "label": "first_name", "start_position": 0, "end_position": 3}, dict(stub_entities[1])]
     bob[1].update(start_position=13, end_position=17)
@@ -956,13 +913,7 @@ def test_leftovers_explain_a_substitute_that_brings_a_value_back(tmp_path: Path)
         {"original": "Alice", "label": "first_name", "synthetic": "Jose Ruiz"},
         {"original": "José", "label": "first_name", "synthetic": "Tom"},
     ]
-    llm_workflow = Mock()
-    llm_workflow.generate_validated_maps.side_effect = lambda frame, **_: LlmReplaceResult(
-        dataframe=frame.assign(**{COL_REPLACEMENT_MAP: [{"replacements": replacements}]}),
-        failed_records=[],
-        placeholders=((),),
-        source_positions=(0,),
-    )
+    llm_workflow = SlotAnswers({e["original"]: e["synthetic"] for e in replacements})
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
     detector.run.side_effect = lambda frame, **_: as_detector_result(
         frame,

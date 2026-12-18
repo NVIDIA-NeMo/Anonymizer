@@ -28,13 +28,17 @@ from data_designer.interface.errors import DataDesignerGenerationError
 
 from anonymizer.config.anonymizer_config import Detect
 from anonymizer.config.models import DetectionModelSelection, ReplaceModelSelection
+from anonymizer.config.replace_strategies import Substitute
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
+    COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
+    COL_REPLACED_TEXT,
     COL_REPLACEMENT_APPLICATION,
     COL_REPLACEMENT_MAP,
     COL_SEED_ENTITIES,
+    COL_SLOTS_FOR_REPLACE,
     COL_TAG_NOTATION,
     COL_TAGGED_TEXT,
     COL_TEXT,
@@ -46,7 +50,9 @@ from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkfl
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.storage import prepare_json_storage_column, prepare_json_storage_seed
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
+from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.schemas import EntitiesSchema
+from anonymizer.graph import GraphScope, Mention
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from tests.conftest import detection_context
 
@@ -373,6 +379,138 @@ def test_actual_workflow_handoff_from_batch_loaded_detection(
         for entities in entity_spans
     ] == [[], [], [("Ada", "first_name", 0, 3)], [("Ada", "first_name", 0, 3)]]
     assert result.dataframe[COL_VALIDATION_DECISIONS].tolist() == detected.dataframe[COL_VALIDATION_DECISIONS].tolist()
+
+
+_SLOT_LINES = [
+    {"id": "c1", "value": "Ada", "labels_str": "first_name"},
+    {"id": "c2", "value": "Grace", "labels_str": "x"},
+]
+
+
+@pytest.mark.parametrize(
+    "values", [[_SLOT_LINES, _SLOT_LINES[:1]], [_SLOT_LINES[:1], []]], ids=["two-requests", "with-empty"]
+)
+def test_slot_request_seed_roundtrip_is_exact(tmp_path: Path, values: list[Any]) -> None:
+    """The per-slot request column is stored as JSON, as the echo request column is."""
+    original = pd.DataFrame({COL_SLOTS_FOR_REPLACE: values})
+    source = LocalFileSeedSource.from_dataframe(prepare_json_storage_seed(original), str(tmp_path / "seed.parquet"))
+    restored = read_parquet_dataset(Path(source.path))
+
+    assert restored[COL_SLOTS_FOR_REPLACE].tolist() == values
+    assert read_storage_plan(pq.read_schema(source.path)).columns == {COL_SLOTS_FOR_REPLACE: [[]]}
+
+
+async def _stub_slot_generation(
+    self: ModelFacade, *, parser: Callable[[str], Any], purpose: str, **kwargs: Any
+) -> tuple[Any, list[Any]]:
+    if COL_REPLACEMENT_MAP in purpose:
+        return parser('{"replacements":[{"id":"c1","synthetic":"Eve"}]}'), []
+    raise AssertionError(f"Unexpected model boundary: {purpose}")
+
+
+def test_slot_request_handoff_from_batch_loaded_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``generate_slot_assignments`` through a real DataDesigner run over a batch-loaded frame; only the model and
+    readiness boundaries are replaced."""
+    monkeypatch.setattr(ModelFacade, "agenerate", _stub_slot_generation)
+    monkeypatch.setattr("data_designer.engine.dataset_builders.dataset_builder.run_readiness_check", Mock())
+    designer = DataDesigner(
+        artifact_path=tmp_path,
+        model_providers=[ModelProvider(name="synthetic", endpoint="http://127.0.0.1:9/v1")],
+        auto_configure_logging=False,
+    )
+    designer.set_run_config(RunConfig(buffer_size=2))
+    adapter = NddAdapter(designer)
+
+    texts = ["No names one", "No names two", "Ada one", "Ada two"]
+    detected = adapter.run_workflow(
+        pd.DataFrame({COL_TEXT: texts, COL_TAGGED_TEXT: texts, COL_TAG_NOTATION: ["sentinel"] * len(texts)}),
+        model_configs=[],
+        columns=[
+            CustomColumnConfig(name=COL_VALIDATION_DECISIONS, generator_function=_generate_seed_entities_side_effect)
+        ],
+        workflow_name="synthetic-detection-batch",
+    )
+    scope = GraphScope()
+    targets = tuple(scope.datum(text) for text in detected.dataframe[COL_TEXT])
+    mentions = [Mention(datum, 0, 3, "first_name") for datum in targets if datum.text.startswith("Ada")]
+    # Record the storage plan of every seed DataDesigner writes for the slot request.
+    from_dataframe = LocalFileSeedSource.from_dataframe
+    plans: list[dict[str, Any]] = []
+
+    def recording(df: pd.DataFrame, path: str) -> LocalFileSeedSource:
+        source = from_dataframe(df, path)
+        if COL_SLOTS_FOR_REPLACE in df.columns:
+            plans.append(read_storage_plan(pq.read_schema(source.path)).columns)
+        return source
+
+    monkeypatch.setattr(LocalFileSeedSource, "from_dataframe", recording)
+    result = LlmReplaceWorkflow(adapter).generate_slot_assignments(
+        detected.dataframe,
+        targets=targets,
+        mentions=mentions,
+        model_configs=[ModelConfig(alias="synthetic", model="synthetic-model", provider="synthetic")],
+        selected_models=ReplaceModelSelection(replacement_generator="synthetic"),
+    )
+
+    assert detected.failed_records == []
+    assert result.failed_records == []
+    assert result.source_positions == (0, 1, 2, 3)
+    assert [dict(answers) for _, answers in result.answered] == [{}, {}, {"c1": "Eve"}, {"c1": "Eve"}]
+    assert result.dataframe[COL_TEXT].tolist() == texts
+    # The one seed written for the request stores the alias lines as JSON, as the echo request column is stored.
+    assert len(plans) == 1 and plans[0].get(COL_SLOTS_FOR_REPLACE) == [[]]
+
+
+def test_record_mode_substitute_route_through_the_real_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record-mode Substitute end to end through a real DataDesigner run over a batch-loaded frame: the map step's
+    alias request, the model's id-only answer, the planned uses, ``replace`` and the slot verifier. Only the model and
+    readiness boundaries are replaced."""
+    monkeypatch.setattr(ModelFacade, "agenerate", _stub_slot_generation)
+    monkeypatch.setattr("data_designer.engine.dataset_builders.dataset_builder.run_readiness_check", Mock())
+    designer = DataDesigner(
+        artifact_path=tmp_path,
+        model_providers=[ModelProvider(name="synthetic", endpoint="http://127.0.0.1:9/v1")],
+        auto_configure_logging=False,
+    )
+    designer.set_run_config(RunConfig(buffer_size=2))
+    adapter = NddAdapter(designer)
+    texts = ["No names one", "No names two", "Ada one", "Ada met ADA"]
+    detected = adapter.run_workflow(
+        pd.DataFrame({COL_TEXT: texts, COL_TAGGED_TEXT: texts, COL_TAG_NOTATION: ["sentinel"] * len(texts)}),
+        model_configs=[],
+        columns=[
+            CustomColumnConfig(name=COL_VALIDATION_DECISIONS, generator_function=_generate_seed_entities_side_effect)
+        ],
+        workflow_name="synthetic-detection-batch",
+    )
+
+    def ada(text: str) -> dict[str, Any]:
+        starts = [i for i in range(len(text)) if text[i : i + 3].casefold() == "ada"]
+        return {
+            "entities": [
+                {"value": text[i : i + 3], "label": "first_name", "start_position": i, "end_position": i + 3}
+                for i in starts
+            ]
+        }
+
+    frame = detected.dataframe.assign(**{COL_FINAL_ENTITIES: [ada(text) for text in detected.dataframe[COL_TEXT]]})
+    result = ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter)).run(
+        frame,
+        replace_method=Substitute(),
+        model_configs=[ModelConfig(alias="synthetic", model="synthetic-model", provider="synthetic")],
+        selected_models=ReplaceModelSelection(replacement_generator="synthetic"),
+    )
+
+    assert detected.failed_records == []
+    assert result.failed_records == []
+    # One request line per slot: "Ada" and "ADA" are one value, answered once, and recased per mention.
+    assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["No names one", "No names two", "Eve one", "Eve met EVE"]
+    assert result.dataframe[COL_REPLACEMENT_MAP].tolist()[3] == {
+        "replacements": [
+            {"original": "Ada", "label": "first_name", "synthetic": "Eve"},
+            {"original": "ADA", "label": "first_name", "synthetic": "EVE"},
+        ]
+    }
 
 
 def test_side_effect_storage_is_not_implied_by_producer() -> None:

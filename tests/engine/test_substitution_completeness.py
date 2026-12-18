@@ -29,6 +29,7 @@ from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, FailedRecord, Workfl
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.row_partitioning import ROW_ORDER_COL
+from tests.engine.slot_answers import by_id
 
 _ALICE = {"original": "Alice", "label": "first_name", "synthetic": "Maya"}
 _BOB = {"original": "Bob", "label": "first_name", "synthetic": "Noah"}
@@ -101,7 +102,7 @@ def test_incomplete_maps_retry_missing_pairs_and_preserve_accepted_mappings(
             output[COL_REPLACEMENT_MAP] = [
                 {"replacements": [_BOB, {**_ALICE, "synthetic": "Changed"}]} for _ in range(len(output))
             ]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -110,7 +111,9 @@ def test_incomplete_maps_retry_missing_pairs_and_preserve_accepted_mappings(
     with caplog.at_level(logging.WARNING, logger="anonymizer"):
         result = ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter=adapter)).run(
             source,
-            replace_method=Substitute(),
+            # The pair request now serves only consistency="session"; record mode asks once per value, by id.
+            replace_method=Substitute(consistency="session"),
+            session=Session(stable_replacements=True),
             model_configs=stub_model_configs,
             selected_models=stub_replace_model_selection,
         )
@@ -152,7 +155,7 @@ def test_second_unsuccessful_attempt_fails_only_the_incomplete_record(
             {"replacements": []} if record_id == "partial" else {"replacements": [_BOB]}
             for record_id in frame[RECORD_ID_COLUMN]
         ]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -195,7 +198,7 @@ def test_unlisted_unicode_space_mutation_does_not_count_as_the_requested_origina
                 ]
             }
         ]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -220,7 +223,7 @@ def test_completeness_compares_against_the_original_pre_call_inventory(
         output = frame.copy()
         output[COL_ENTITIES_BY_VALUE] = [{"entities_by_value": [{"value": "Alice", "labels": ["first_name"]}]}]
         output[COL_REPLACEMENT_MAP] = [{"replacements": [_ALICE] if len(calls) == 1 else [_BOB]}]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -264,7 +267,7 @@ def test_missing_label_for_a_shared_value_still_requires_its_own_mapping(
                 ]
             }
         ]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -292,7 +295,7 @@ def test_complete_maps_and_no_entity_records_do_not_retry(
     def generate(frame: pd.DataFrame, **_: object) -> WorkflowRunResult:
         output = frame.copy()
         output[COL_REPLACEMENT_MAP] = [{"replacements": [_BOB]} for _ in range(len(output))]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -342,7 +345,7 @@ def test_retry_keeps_record_positions_when_ids_repeat_and_output_is_reordered(
             for position in output[ROW_ORDER_COL]
         ]
         positions = tuple(reversed(range(len(frame))))
-        return WorkflowRunResult(dataframe=output, failed_records=[], source_positions=positions)
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[], source_positions=positions)
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -367,7 +370,7 @@ def test_preview_retries_only_records_in_the_requested_entity_sample(
         calls.append(frame.copy())
         output = frame.iloc[:1].copy()
         output[COL_REPLACEMENT_MAP] = [{"replacements": [_ALICE] if len(calls) == 1 else [_BOB]}]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -463,7 +466,7 @@ def test_retry_collision_fallbacks_avoid_occupied_values_and_preserve_accepted_m
                 ]
             }
         ]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -513,7 +516,7 @@ def test_retry_preserves_shared_non_original_substitutions(
                 ]
             }
         ]
-        return WorkflowRunResult(dataframe=output, failed_records=[])
+        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -568,7 +571,7 @@ def _scripted_adapter(rounds: list[dict[str, list[tuple[str, str]]]]) -> Mock:
             {"replacements": [{"original": o, "label": "city", "synthetic": s} for o, s in answers.get(rid, [])]}
             for rid in output[RECORD_ID_COLUMN]
         ]
-        return WorkflowRunResult(output, [], tuple(range(len(output))))
+        return WorkflowRunResult(by_id(output), [], tuple(range(len(output))))
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate

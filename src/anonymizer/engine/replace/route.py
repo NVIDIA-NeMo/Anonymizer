@@ -13,9 +13,15 @@ The legacy DataFrame projection derives from the
 canonical result without rerunning work; Annotate output is an annotation result and is never Protected.
 
 Substitute runs as one invocation. Its phase-scoped ``substitute-map`` step makes one ``LlmReplaceWorkflow`` call
-over the whole frame (DataDesigner batches it) and returns each row's replacement map; a row DataDesigner dropped gets
-no map and fails at that step. ``replace`` then reads the map from its ``replacement_map`` input, and the patch verifier
-runs per row.
+over the whole frame (DataDesigner batches it); a row DataDesigner dropped gets no output and fails at that step.
+
+- Record mode (no stable Session): the step reads each row's mentions, asks once per slot by alias
+  (``generate_slot_assignments``), plans each mention's use (``occurrence_plan``) and emits the ``uses`` with their
+  projection as the row's ``replacement_map``. A refused proposal gets a placeholder. ``replace`` applies the uses per
+  mention, and ``verify-patches`` checks them with ``occurrence_plan.check`` and ``check_answers``.
+- Under a stable Session (``consistency="session"`` included): the step returns each row's folded pair map from
+  ``generate_validated_maps``, ``replace`` reads it from its ``replacement_map`` input, and the patch verifier reads
+  that map, as for the local strategies.
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ import dataclasses
 import logging
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import repeat
 from typing import Any
 
@@ -32,6 +38,7 @@ import pandas as pd
 
 from anonymizer.config.replace_strategies import Annotate, LocalReplaceMethod, Substitute
 from anonymizer.engine.constants import (
+    COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_PLACEHOLDER_IN_TEXT,
     COL_REPLACED_TEXT,
@@ -42,8 +49,9 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
-from anonymizer.engine.detection.result import DetectionFrame
+from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.edits import Edit, Edits
+from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
     ASSESSOR,
     DATUM,
@@ -62,7 +70,8 @@ from anonymizer.engine.graph_core.authoring import (
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult
 from anonymizer.engine.graph_core.public_kernel import register_kind
-from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Decision, Session, SessionView
+from anonymizer.engine.graph_core.session import BY_VALUE, DECISIONS, SESSION_VIEW, Decision, Session, SessionView, Slot
+from anonymizer.engine.graph_core.session import normalize as _fold
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import (
     call_on_empty_input,
@@ -75,26 +84,60 @@ from anonymizer.engine.replace.llm_replace_workflow import (
     REPLACEMENT_MAP_SOURCE_LLM,
     LlmReplaceResult,
     LlmReplaceWorkflow,
+    _AssignedElsewhere,
+    _call_identifiers,
+    _collision_safe_synthetic,
+    _requested_values,
     answered_positions,
+    is_placeholder,
     placeholder_in_text,
+)
+from anonymizer.engine.replace.occurrence_plan import (
+    Basis,
+    Binding,
+    ProposalRequest,
+    Use,
+    adjacent_refusals,
+    bind,
+    check,
+    check_answers,
+    first_label,
+    identifier_hits,
+    mention_text,
+    plan_uses,
+    slot_of,
+    values_in,
 )
 from anonymizer.engine.replace.replace_runner import ReplacementResult, _drop_malformed_entities
 from anonymizer.engine.replace.strategies import (
+    ReplacementApplication,
     _build_local_replacement_map,
     _parse_replacements,
     apply_replacements_to_spans,
 )
+from anonymizer.engine.replace.substitute_text import _recase
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
-from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
+from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntitySchema
 from anonymizer.engine.spans import Span
-from anonymizer.engine.value_matching import MatchMode, count_values, format_cause
+from anonymizer.engine.value_matching import FoldedValues, MatchMode, count_values, format_cause
 from anonymizer.logging import ProgressTracker
-from anonymizer.measurement import record_stage
+from anonymizer.measurement import record_stage, stage_timer
 
 logger = logging.getLogger("anonymizer")
 
 REPLACEMENT_MAP = register_plain_kind("replacement-map")
 REPLACEMENT_APPLICATION = register_plain_kind("replacement-application")
+SLOT_USES = register_plain_kind("slot-uses")
+
+# What record mode does with a refused proposal: a placeholder, counted under the cause the pair fold (``_fold_replacement_maps``) uses.
+_PLACEHOLDER_CAUSES = {
+    "original_value": "protected",
+    "foreign_identifier": "protected",
+    "substitute_taken": "taken",
+    "held_elsewhere": "session",
+    "adjacent_identifier": "composed",
+}
+_RECORD_BASES: frozenset[str] = frozenset({"proposal", "placeholder"})  # the only bases record mode makes
 # The placeholders the Substitute map step placed in a row's map: the one record ``placeholder_in_text`` reads.
 # None when the map workflow kept no such record: the advisory then could not assess.
 PLACEHOLDERS = register_kind(
@@ -138,11 +181,18 @@ def run_substitute_route(
     """Run Substitute as one invocation: the whole-frame LLM map step, then ``replace`` and the verifier per row."""
     failures: list[FailedRecord] = []
     placeholders: Counter[str] = Counter()
-    map_step = _substitute_map_step(
-        llm_workflow, replace_method, map_arguments, failures, lambda target: (dataframe, target), placeholders
+    inventory: list[FoldedValues] = []
+    map_step = _map_step(session)(
+        llm_workflow,
+        replace_method,
+        map_arguments,
+        failures,
+        lambda target: (dataframe, target),
+        placeholders,
+        inventory,
     )
     graph = _lower(dataframe, COL_TEXT, COL_FINAL_ENTITIES)
-    result = _protect_rows(graph, "substitute", None, False, map_step, session=session)
+    result = _protect_rows(graph, "substitute", None, False, map_step, session=session, inventory=inventory)
     kept = [position for position, target in enumerate(graph.targets) if result.outcome(target).available]
     output_df = dataframe.iloc[kept].reset_index(drop=True)
     targets = [graph.targets[position] for position in kept]
@@ -199,6 +249,308 @@ def _unanswered(
     ]
 
 
+def _map_step(session: Session | None) -> Callable[..., Operation]:
+    """The Substitute map step for ``session``: the pair map under a stable Session, else record mode's slot step."""
+    return _substitute_map_step if session is not None and session.mode.stable_replacements else _slot_map_step
+
+
+def _slot_map_step(
+    llm_workflow: LlmReplaceWorkflow,
+    replace_method: Substitute,
+    map_arguments: dict[str, Any],
+    failures: list[FailedRecord],
+    frame: Callable[[tuple[Datum, ...]], tuple[pd.DataFrame, Sequence[Datum]]],
+    placeholders: Counter[str],
+    inventory: list[FoldedValues] | None = None,
+) -> Operation:
+    """Record mode's map step: one ``generate_slot_assignments`` call over ``frame(target)``'s rows, with each row's
+    mentions bound to no identity (record scope), then ``plan_uses`` over the rows it answered, under the call's
+    identifier set (``_call_identifiers`` over every row of the frame, as the pair fold builds it). Each answered row's
+    outputs are its ``uses`` and their projection as its ``replacement_map``; a row it did not answer gets none. The
+    identifier set is appended to ``inventory``, which the patch verifier reads in the host."""
+
+    def generate_uses(target: tuple[Datum, ...], mentions: tuple[tuple[Mention, ...], ...]) -> list[Any]:
+        source, owners = frame(target)
+        by_datum = dict(zip(target, mentions))
+        result = llm_workflow.generate_slot_assignments(
+            source.copy(),
+            targets=owners,
+            mentions=[m for owner in owners for m in by_datum.get(owner, ())],
+            instructions=replace_method.instructions,
+            **map_arguments,
+        )
+        failures.extend(result.failed_records)
+        by_value = _entities_by_value(source)
+        identifiers = FoldedValues(_call_identifiers(source, by_value))
+        if inventory is not None:
+            inventory.append(identifiers)
+        # Each Record's values as the pair fold reads them (``_requested_values``), mentioned or not.
+        listed = {owner: _requested_values(cell) for owner, cell in zip(owners, by_value)}
+        kept = [owners[position] for position in result.source_positions]
+        planned = [m for datum in kept for m in by_datum.get(datum, ())]
+        bindings = bind(planned, (), "record")
+        uses, unresolved, _ = plan_uses(
+            kept, planned, bindings, result.answered, call_identifiers=identifiers, listed=listed
+        )
+        tally: Counter[tuple[str, str]] = Counter()
+        with stage_timer("LlmReplaceWorkflow.fold", consistency="record", input_row_count=len(kept)) as fields:
+            outputs = {
+                datum: _record_outputs(
+                    by_datum.get(datum, ()), bindings, uses, unresolved, answered, tally, identifiers, listed[datum]
+                )
+                for datum, answered in zip(kept, result.answered)
+            }
+            fields["entry_count"] = sum(
+                len(o["replacement_map"]["replacements"]) for o in outputs.values() if isinstance(o, dict)
+            )
+            fields["records_with_placeholder"] = sum(
+                any(u["basis"] == "placeholder" for u in o["uses"]["uses"])
+                for o in outputs.values()
+                if isinstance(o, dict)
+            )
+            fallbacks: dict[str, dict[str, int]] = {}
+            for (label, step), n in sorted(tally.items()):
+                fallbacks.setdefault(label, {})[step] = n
+                placeholders[step.removeprefix("placeholder_")] += n
+            fields["fallback_counts"] = fallbacks
+        return [outputs.get(datum) for datum in target]
+
+    return Operation.phase_scoped(
+        "substitute-map",
+        generate_uses,
+        {"target": DATUM, "mentions": MENTIONS},
+        {"replacement_map": REPLACEMENT_MAP, "uses": SLOT_USES, "placeholders": PLACEHOLDERS},
+        Requests.opaque(),
+    )
+
+
+def _adjacent_placeholders(
+    replacement_map: dict[str, Any], mentions: Sequence[Mention], identifiers: FoldedValues, view: SessionView | None
+) -> tuple[str, ...]:
+    """Under a stable Session, give a row's map entry a placeholder when its substitute, beside another substitute or
+    kept text, spells a call identifier (``adjacent_refusals``, keyed by the entry's original and label). The entry is
+    changed in ``replacement_map`` only: the row's decisions keep the Session's assignment, so the refusal stays local
+    to this Record. Returns the placeholders minted, one per refused entry, counted under the cause ``composed``."""
+    entries = replacement_map.get("replacements", [])
+    # A key is the entry's value as the Session folds it and its label, so every spelling of a refused value takes the
+    # one placeholder (a map keeps one entry per spelling, each with the value's substitute recased).
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for e in entries:
+        by_key.setdefault((_fold(e["original"]), e["label"]), []).append(e)
+    by_text = {_fold(e["original"]): (_fold(e["original"]), e["label"]) for e in entries}
+    ordered = sorted(mentions, key=lambda m: m.start)
+    values: dict[Mention, str] = {}
+    keys: dict[Mention, tuple[str, str]] = {}
+    for m in ordered:
+        key = (_fold(mention_text(m)), m.label)
+        key = key if key in by_key else by_text.get(key[0])
+        if key is not None:
+            original = mention_text(m)
+            group = by_key[key]
+            entry = next((e for e in group if e["original"] == original), group[0])
+            values[m], keys[m] = entry["synthetic"], key
+    fixed = {key for key, group in by_key.items() if any(is_placeholder(key[1], e["synthetic"]) for e in group)}
+    protected: set[str] = {_fold(e["original"]) for e in entries} | {_fold(e["synthetic"]) for e in entries}
+
+    def mint(key: tuple[str, str]) -> str:
+        label = key[1]
+        index = 1 + len(
+            {e["synthetic"] for e in entries if e["label"] == label and is_placeholder(label, e["synthetic"])}
+        )
+        guards: tuple[Any, ...] = (protected,)
+        if view is not None:
+            guards = (*guards, _AssignedElsewhere(view, (BY_VALUE, label, key[0])))
+        token = _collision_safe_synthetic(label, index=index, protected_original_values=guards)
+        protected.add(_fold(token))
+        for entry in by_key[key]:
+            entry["synthetic"] = token
+        return token
+
+    source = ordered[0].datum.text if ordered else ""
+    minted: list[str] = []
+
+    def mint_and_record(key: tuple[str, str]) -> str:
+        minted.append(mint(key))
+        return minted[-1]
+
+    adjacent_refusals(source, ordered, values, keys, identifiers, mint_and_record, fixed)
+    return tuple(minted)
+
+
+def _record_outputs(
+    mentions: Sequence[Mention],
+    bindings: Mapping[Mention, Binding],
+    uses: Mapping[Mention, Use],
+    unresolved: Mapping[Mention, str],
+    answered: tuple[ProposalRequest, Mapping[str, str]],
+    tally: Counter[tuple[str, str]],
+    identifiers: FoldedValues,
+    listed: Iterable[str],
+) -> dict[str, Any] | Exception:
+    """One answered Record's map-step outputs. Every slot with a refused use gets one placeholder for all its mentions,
+    labelled by the slot's ``first_label`` and minted as the pair fold mints one: numbered per label within the Record and
+    never equal, folded, to a value of the Record or a use. ``tally`` counts each as ``(label, step)``.
+
+    The verifier re-checks two rules from what the Record's answers spell, each answer as given or rendered in a
+    mention's case (as ``plan_uses`` and ``check_answers`` judge it): ``uses["identifiers"]`` holds each stretch of
+    such a form that matches a call identifier (``identifiers``), and ``uses["listed"]`` each form that folds to one
+    of the Record's ``listed`` values. Both are the answer's own spelling, never the inventory's, so the payload
+    holds no text the model did not write for this Record; the verifier's fold matches them as it would the
+    originals.
+
+    A third rule is decided here and re-checked there: when the Record's substitutes side by side, or a substitute
+    beside kept text, spell a call identifier, the last slot under the match takes a placeholder, and the Record is
+    rendered again until no match is left (``adjacent_refusals``). Every mention of that slot takes the placeholder.
+    The refusal is local to this Record and is recorded nowhere else: the verifier finds it again from the call's
+    identifier set, which stays in the host."""
+    ordered = sorted(mentions, key=lambda m: m.start)
+    if any(unresolved[m] not in _PLACEHOLDER_CAUSES for m in ordered if m in unresolved):
+        # A kept Record has every slot answered, so only a refusal can leave a mention without a use.
+        return AnonymizerWorkflowError("A Record the map step answered has a mention without a use")
+    request, answers = answered
+    forms = _answer_forms(request, answers)
+    listed_folds = {_fold(value) for value in listed}
+    record: dict[Mention, Use] = {m: uses[m] for m in ordered if m in uses}
+    slot_mentions: dict[Slot, list[Mention]] = {}
+    for m in ordered:
+        slot = slot_of(m, bindings[m])
+        if slot is None:
+            # The map step binds every mention to no identity, so each has a by-value slot; this fails the target.
+            return AnonymizerWorkflowError("A Record the map step answered has a mention without a slot")
+        slot_mentions.setdefault(slot, []).append(m)
+    refused = {slot: unresolved[m] for slot, ms in slot_mentions.items() for m in ms if m in unresolved}
+    # Clear of the Record's values and uses, so the token is never refused as an original or a taken substitute;
+    # a placeholder is exempt from the call-identifier rule.
+    protected = {_fold(mention_text(m)) for m in ordered} | {_fold(use[1]) for use in record.values()}
+    protected |= {_fold(value) for value in listed}
+    numbers: Counter[str] = Counter()
+
+    def mint(slot: Slot, reason: str) -> str:
+        label = first_label(slot_mentions[slot])
+        numbers[label] += 1
+        token = _collision_safe_synthetic(label, index=numbers[label], protected_original_values=(protected,))
+        protected.add(_fold(token))
+        tally[(label, f"placeholder_{_PLACEHOLDER_CAUSES[reason]}")] += 1
+        record.update({m: (slot, token, "placeholder") for m in slot_mentions[slot]})
+        return token
+
+    for slot, reason in refused.items():
+        mint(slot, reason)
+    # Substitutes side by side, or beside kept text, may together spell another Record's identifier: the last slot
+    # under such a match takes a placeholder too, for this Record only, until none is left.
+    adjacent_refusals(
+        ordered[0].datum.text if ordered else "",
+        ordered,
+        {m: record[m][1] for m in ordered},
+        {m: record[m][0] for m in ordered},
+        identifiers,
+        lambda slot: mint(slot, "adjacent_identifier"),
+        refused.keys(),
+    )
+    return {
+        "replacement_map": _projection(ordered, record),
+        "uses": {
+            "uses": [
+                {
+                    "start": m.start,
+                    "end": m.end,
+                    "label": m.label,
+                    "slot": record[m][0][2],
+                    "value": record[m][1],
+                    "basis": record[m][2],
+                }
+                for m in ordered
+            ],
+            "answers": [
+                {"id": alias, "slot": slot[2], "shown": shown, "answer": answers[alias]}
+                for alias, (slot, _, shown) in request.entries.items()
+                if alias in answers
+            ],
+            "identifiers": _answer_identifiers(forms, identifiers),
+            "listed": [form for form in forms if _fold(form) in listed_folds],
+        },
+        # Every placeholder placed in this Record, refused or adjacent: the record ``placeholder_in_text`` reads.
+        "placeholders": tuple(dict.fromkeys(record[m][1] for m in ordered if record[m][2] == "placeholder")),
+    }
+
+
+def _answer_forms(request: ProposalRequest, answers: Mapping[str, str]) -> list[str]:
+    """Each rendered form of the Record's answers, in request order: the answer as given and recased to each of its
+    slot's mentions."""
+    return list(
+        dict.fromkeys(
+            form
+            for alias, (_, ms, shown) in request.entries.items()
+            if alias in answers
+            for form in (answers[alias], *(_recase(answers[alias], like=mention_text(m), source=shown) for m in ms))
+        )
+    )
+
+
+def _answer_identifiers(forms: Sequence[str], identifiers: FoldedValues) -> list[str]:
+    """The stretches of ``forms`` that match a value of ``identifiers``, as spelled in the form. ``identifiers.held``
+    finds the values each form holds in one pass; only those are matched for their spans."""
+    found: dict[str, None] = {}
+    for form in forms:
+        values = identifiers.held(form)
+        if not values:
+            continue
+        for leftover in count_values("", (), form, values=values, mode=MatchMode.FOLDED):
+            found.update(dict.fromkeys(form[span.slice] for span in leftover.output_spans))
+    return list(found)
+
+
+def _entities_by_value(frame: pd.DataFrame) -> list[EntitiesByValueSchema]:
+    """Each row's by-value view: ``COL_ENTITIES_BY_VALUE``, or, on a frame without it, the view
+    ``_build_entities_by_value`` derives from ``COL_FINAL_ENTITIES``, as detection does. It never reads a row as
+    holding no values."""
+    if COL_ENTITIES_BY_VALUE in frame.columns:
+        raws = frame[COL_ENTITIES_BY_VALUE]
+    else:
+        raws = frame[COL_FINAL_ENTITIES].map(_build_entities_by_value)
+    return [EntitiesByValueSchema.from_raw(raw) for raw in raws]
+
+
+def _projection(mentions: Sequence[Mention], uses: Mapping[Mention, Use]) -> dict[str, list[dict[str, str]]]:
+    """The replacement map the uses project to: one entry per distinct (mention text, label, substitute), in mention
+    order. It is what ``result.replacement_map(row)``, the placeholder flag, measurement and the judges read."""
+    entries = dict.fromkeys((mention_text(m), m.label, uses[m][1]) for m in mentions if m in uses)
+    return {"replacements": [{"original": o, "label": label, "synthetic": s} for o, label, s in entries]}
+
+
+def _record_plan(
+    mentions: Sequence[Mention], payload: object
+) -> tuple[dict[Mention, Use], dict[Slot, tuple[str, str]]]:
+    """A Record's uses and answers as the map step emitted them, keyed by mention and by slot. A use naming no mention,
+    or with a basis record mode does not make, is left out; its mention then has no use. ``_record_identifiers``
+    reads the payload's call identifiers."""
+    raw = payload if isinstance(payload, Mapping) else {}
+    by_span = {(m.start, m.end, m.label): m for m in mentions}
+    uses: dict[Mention, Use] = {}
+    for u in raw.get("uses", ()):
+        m = by_span.get((u.get("start"), u.get("end"), u.get("label")))
+        if m is not None and u.get("basis") in _RECORD_BASES:
+            basis: Basis = u["basis"]
+            uses[m] = ((BY_VALUE, "", str(u.get("slot"))), str(u.get("value")), basis)
+    answers = {
+        (BY_VALUE, "", str(a.get("slot"))): (str(a.get("answer")), str(a.get("shown"))) for a in raw.get("answers", ())
+    }
+    return uses, answers
+
+
+def _record_identifiers(payload: object) -> FoldedValues:
+    """The call identifiers the map step recorded for a Record's answers, as the answers spell them
+    (``_record_outputs``)."""
+    raw = payload.get("identifiers", ()) if isinstance(payload, Mapping) else ()
+    return FoldedValues(str(value) for value in raw)
+
+
+def _record_listed(payload: object) -> list[str]:
+    """The answer forms the map step recorded as folding to a value listed for the Record (``_record_outputs``)."""
+    raw = payload.get("listed", ()) if isinstance(payload, Mapping) else ()
+    return [str(value) for value in raw]
+
+
 def _substitute_map_step(
     llm_workflow: LlmReplaceWorkflow,
     replace_method: Substitute,
@@ -206,13 +558,16 @@ def _substitute_map_step(
     failures: list[FailedRecord],
     frame: Callable[[tuple[Datum, ...]], tuple[pd.DataFrame, Sequence[Datum]]],
     placeholders: Counter[str],
+    inventory: list[FoldedValues] | None = None,
 ) -> Operation:
     """One ``generate_validated_maps`` call over ``frame(target)``'s frame and the target each of its rows belongs to.
 
     Under a stable Session, each row's decisions go out on its target's ``decisions`` output. Each row's placed
     placeholders (``LlmReplaceResult.placeholders``) go out on its ``placeholders`` output."""
 
-    def generate_maps(target: tuple[Datum, ...], session: tuple[SessionView, ...]) -> list[dict[str, Any] | None]:
+    def generate_maps(
+        target: tuple[Datum, ...], session: tuple[SessionView, ...], mentions: tuple[tuple[Mention, ...], ...]
+    ) -> list[dict[str, Any] | None]:
         source, owners = frame(target)
         if session and session[0].mode.stable_replacements:
             # The fold reads rows in order and the first spelling of a value fixes its casing, so a stable Session
@@ -241,7 +596,7 @@ def _substitute_map_step(
         decisions = decisions or repeat((), len(positions))
         # Without a record of one per returned row, no row's advisory can be assessed.
         placed = placed if placed is not None and len(placed) == len(positions) else [None] * len(positions)
-        entries = [
+        entries: list[dict[str, Any]] = [
             {
                 "replacement_map": {"replacements": [dict(vars(r)) for r in _parse_replacements(rmap)]},
                 "decisions": d,
@@ -250,12 +605,25 @@ def _substitute_map_step(
             for rmap, d, p in zip(maps, decisions, placed)
         ]
         by_owner = dict(zip(owners, per_target(entries, positions, len(owners))))
+        identifiers = FoldedValues(_call_identifiers(source, _entities_by_value(source)))
+        if inventory is not None:
+            inventory.append(identifiers)
+        view = session[0] if session and session[0].mode.stable_replacements else None
+        by_datum = dict(zip(target, mentions))
+        for datum, entry in by_owner.items():
+            if isinstance(entry, dict):
+                minted = _adjacent_placeholders(entry["replacement_map"], by_datum.get(datum, ()), identifiers, view)
+                if minted:
+                    placeholders["composed"] += len(minted)
+                if minted and entry["placeholders"] is not None:
+                    # The row's record of placed placeholders holds these too, so ``placeholder_in_text`` sees them.
+                    entry["placeholders"] = tuple(dict.fromkeys((*entry["placeholders"], *minted)))
         return [by_owner.get(datum) for datum in target]
 
     return Operation.phase_scoped(
         "substitute-map",
         generate_maps,
-        {"target": DATUM, "session": SESSION_VIEW},
+        {"target": DATUM, "session": SESSION_VIEW, "mentions": MENTIONS},
         {"replacement_map": REPLACEMENT_MAP, "decisions": DECISIONS, "placeholders": PLACEHOLDERS},
         Requests.opaque(),
     )
@@ -282,6 +650,7 @@ def run_replace_pipeline(
     failures, elapsed = state.failures, state.elapsed
     malformed: list[FailedRecord] = []
     placeholders: Counter[str] = Counter()
+    inventory: list[FoldedValues] = []
 
     def detect_replaceable(frame: pd.DataFrame) -> DetectionFrame:
         """``detect``, less the rows whose entity payload is malformed; those fail at ``replace``."""
@@ -299,13 +668,14 @@ def run_replace_pipeline(
     if isinstance(replace_method, Substitute):
         if llm_workflow is None:
             raise ValueError("Substitute requires an llm_workflow, but none was provided.")
-        map_step = _substitute_map_step(
+        map_step = _map_step(session)(
             llm_workflow,
             replace_method,
             map_arguments,
             failures,
             lambda target: _ready_rows(state.detection.frame.dataframe, state.detection.owners, target),
             placeholders,
+            inventory,
         )
     else:
 
@@ -322,6 +692,7 @@ def run_replace_pipeline(
         map_step,
         detect_op,
         session,
+        inventory,
     )
     replace_elapsed = time.perf_counter() - started - sum(elapsed)  # detection records its own stage
     failures.extend(malformed)
@@ -400,16 +771,36 @@ def _protect_rows(
     map_step: Operation | None = None,
     detect_op: Operation | None = None,
     session: Session | None = None,
+    inventory: Sequence[FoldedValues] = (),
 ) -> ProtectionResult:
     """Run ``replace`` then the patch verifier over every lowered row.
 
     ``replace`` applies the row's accepted ``mentions``. Each row's map comes from ``map_step``'s
     ``replacement_map`` input when there is one, else from ``build_map`` over those mentions; ``detect_op``, when
-    given, runs first and supplies the mentions the graph does not declare. ``session`` goes to ``prepare`` and
-    ``protect``; under a stable one, a local ``build_map`` decides nothing, so ``replace`` returns no decisions.
+    given, runs first and supplies the mentions the graph does not declare. ``inventory`` holds the call identifier
+    sets record mode's map step built; the patch verifier reads them in the host, and no row's outputs carry them.
+    ``session`` goes to ``prepare`` and ``protect``; under a stable one, a local ``build_map`` decides nothing, so
+    ``replace`` returns no decisions.
     """
     positions = {target: position for position, target in enumerate(graph.targets)}
     local_under_session = map_step is None and session is not None and session.mode.stable_replacements
+    by_uses = map_step is not None and "uses" in map_step.outputs  # record-mode Substitute
+
+    def replace_uses(
+        text: str, target: Datum, mentions: tuple[Mention, ...], replacement_map: dict[str, Any], uses: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Apply each mention's use: one edit per mention, on its own span."""
+        plan, _ = _record_plan(mentions, uses)
+        edits = [Edit(Span(m.start, m.end), plan[m][1], m.label) for m in mentions if m in plan]
+        skipped = Counter(m.label or "unknown" for m in mentions if m not in plan)
+        application = ReplacementApplication(
+            len(mentions), len(edits), sum(skipped.values()), dict(sorted(skipped.items()))
+        )
+        return {
+            "text": Edits(text, edits).apply(),
+            "replacement_map": replacement_map,
+            "application": application.to_metrics(),
+        }
 
     def replace(
         text: str, target: Datum, mentions: tuple[Mention, ...], replacement_map: dict[str, Any] | None = None
@@ -431,30 +822,58 @@ def _protect_rows(
         out = {"text": replaced, "replacement_map": rmap, "application": application.to_metrics()}
         return {**out, "decisions": ()} if local_under_session else out
 
+    def verify_patches(
+        text: str,
+        source: str,
+        mentions: tuple[Mention, ...],
+        replacement_map: dict,
+        application: dict,
+        assess: Assessor,
+    ) -> Assessment:
+        return _verify_patches(text, source, mentions, replacement_map, application, assess, merged_inventory())
+
+    def verify_slot_uses(
+        text: str,
+        source: str,
+        mentions: tuple[Mention, ...],
+        replacement_map: dict,
+        uses: dict,
+        application: dict,
+        assess: Assessor,
+    ) -> Assessment:
+        return _verify_slot_uses(text, source, mentions, replacement_map, uses, application, assess, merged_inventory())
+
+    merged: dict[int, FoldedValues] = {}  # keyed by how many sets the map step had added
+
+    def merged_inventory() -> FoldedValues:
+        """Every identifier set the map step built, as one; rebuilt only when the map step adds one."""
+        if len(inventory) not in merged:
+            merged.clear()
+            merged[len(inventory)] = FoldedValues(v for identifiers in inventory for v in identifiers.values)
+        return merged[len(inventory)]
+
     replace_outputs = {"text": TEXT, "replacement_map": REPLACEMENT_MAP, "application": REPLACEMENT_APPLICATION}
     if local_under_session:
         replace_outputs["decisions"] = DECISIONS
     replace_inputs = {"text": TEXT, "target": DATUM, "mentions": MENTIONS}
     if map_step is not None:
         replace_inputs["replacement_map"] = REPLACEMENT_MAP
+    verify_inputs = {
+        "text": TEXT,
+        "source": TEXT,
+        "mentions": MENTIONS,
+        "replacement_map": REPLACEMENT_MAP,
+        "application": REPLACEMENT_APPLICATION,
+        "assess": ASSESSOR,
+    }
+    if by_uses:
+        replace_inputs["uses"] = verify_inputs["uses"] = SLOT_USES
     operations = (
-        Operation(
-            "replace",
-            replace,
-            replace_inputs,
-            replace_outputs,
-        ),
+        Operation("replace", replace_uses if by_uses else replace, replace_inputs, replace_outputs),
         Operation.verifier(
             "verify-patches",
-            _verify_patches,
-            {
-                "text": TEXT,
-                "source": TEXT,
-                "mentions": MENTIONS,
-                "replacement_map": REPLACEMENT_MAP,
-                "application": REPLACEMENT_APPLICATION,
-                "assess": ASSESSOR,
-            },
+            verify_slot_uses if by_uses else verify_patches,
+            verify_inputs,
             checks=("replacements_applied",),
             subject=("text",),
         ),
@@ -511,15 +930,73 @@ def _verify_patches(
     replacement_map: dict,
     application: dict,
     assess: Assessor,
+    inventory: FoldedValues = FoldedValues(()),
 ) -> Assessment:
-    """Reconstruct source-plus-patches, one patch per accepted mention, and compare with the candidate."""
+    """Reconstruct source-plus-patches, one patch per accepted mention, and compare with the candidate. With
+    ``inventory`` (a Substitute call's identifier set, held in the host), the candidate must not spell one of its
+    values across a placed edit (``identifier_in_output``)."""
     patches = _patches(source, mentions, replacement_map)
     if any(synthetic is None for synthetic in patches):
         return assess(False, "unpatched_mention")
     # The kernel admits only in-range mentions that do not overlap, so these edits always stand together.
     edits = Edits(source, (Edit(Span(m.start, m.end), p, m.label) for m, p in zip(mentions, patches) if p is not None))
     satisfied = edits.apply() == text and application.get("skipped_span_count") == 0
+    if satisfied and _spells_identifier(source, mentions, edits, text, inventory):
+        return assess(False, "identifier_in_output")
     return assess(satisfied, "" if satisfied else "reconstruction_mismatch")
+
+
+def _spells_identifier(
+    source: str, mentions: Sequence[Mention], edits: Edits, text: str, inventory: FoldedValues
+) -> bool:
+    """Whether ``text`` spells a value of ``inventory`` across one of ``edits`` as placed (the adjacent-identifier
+    rule of ``occurrence_plan.check``)."""
+    near = values_in(inventory, text)
+    if not near:
+        return False
+    ordered = sorted(mentions, key=lambda m: m.start)
+    by_span = {Span(m.start, m.end): m for m in ordered}
+    placed = {by_span[edit.span]: moved for edit, moved in zip(edits, edits.applied()) if edit.span in by_span}
+    return bool(identifier_hits(source, ordered, text, placed, near, None))
+
+
+def _verify_slot_uses(
+    text: str,
+    source: str,
+    mentions: tuple[Mention, ...],
+    replacement_map: dict,
+    uses: dict,
+    application: dict,
+    assess: Assessor,
+    inventory: FoldedValues = FoldedValues(()),
+) -> Assessment:
+    """Record-mode Substitute's ``replacements_applied``, the sibling of ``_verify_patches``: every mention has a
+    use (``unpatched_mention``), the uses pass ``occurrence_plan.check`` (coverage, slots, refusals, reconstruction)
+    and ``check_answers`` (each proposal is its slot's answer; each placeholder replaces a refused answer and
+    carries the slot's first label), both under the call identifiers the map step recorded for the Record's answers,
+    and ``replacement_map`` is their projection (``projection_mismatch``). ``inventory`` is the call's identifier
+    set, handed over in the host and never part of a row's outputs: ``check`` reads it as its identifiers, so final
+    text that spells one across a placed edit is ``identifier_in_output`` whether or not the map step saw it, and
+    ``check_answers`` re-renders the answers under it and must find the same slots refused. When no editable slot is
+    left under such a match, the finding stands and the row fails ``replacements_applied``. The reason names the
+    first finding, never record text."""
+    plan, answers = _record_plan(mentions, uses)
+    if len(plan) != len(mentions):
+        return assess(False, "unpatched_mention")
+    ordered = sorted(mentions, key=lambda m: m.start)
+    bindings = bind(ordered, (), "record")
+    edits = {m: Edit(Span(m.start, m.end), plan[m][1], m.label) for m in ordered}
+    identifiers, listed = _record_identifiers(uses), _record_listed(uses)
+    near = values_in(inventory, text)
+    findings = check(source, ordered, bindings, plan, edits, text, near, call_identifiers=identifiers, listed=listed)
+    findings += check_answers(
+        ordered, bindings, plan, answers, call_identifiers=identifiers, listed=listed, identifiers=inventory
+    )
+    if replacement_map != _projection(ordered, plan):
+        findings.append(("projection_mismatch", None))
+    if application.get("skipped_span_count") != 0:
+        findings.append(("reconstruction_mismatch", None))
+    return assess(not findings, findings[0][0] if findings else "")
 
 
 def _patches(source: str, mentions: tuple[Mention, ...], replacement_map: dict) -> list[str | None]:

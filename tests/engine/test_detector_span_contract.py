@@ -52,6 +52,7 @@ from anonymizer.engine.value_matching import MatchMode, count_values, entity_spa
 from anonymizer.interface import anonymizer as facade
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.detector_results import as_detector_result, builtin_stub, input_record_ids
+from tests.engine.slot_answers import by_id
 
 TEXT = "Alice Smith lives in Paris."  # Alice 0-5, Smith 6-11, Alice Smith 0-11, Paris 21-26
 CONTROL = "Bob Jones lives in Rome."
@@ -259,7 +260,7 @@ def test_accepted_shapes_are_protected_and_collapsed_in_the_output(shape: str, s
         out = df.copy().reset_index(drop=True)
         requested.extend(map(_requested_pairs, out[COL_ENTITIES_BY_VALUE]))
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     method = {"redact": Redact(), "hash": Hash(key="s3cr3t"), "substitute": Substitute()}[strategy]
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _Detector(SHAPES[shape][0])))
@@ -411,7 +412,7 @@ def test_an_unlabelled_span_fails_its_record_under_substitute(tmp_path: Path) ->
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _Detector(SHAPES["unlabelled"][0])))
     with patch.object(NddAdapter, "run_workflow", run_workflow):
@@ -473,7 +474,7 @@ def test_a_detector_without_a_by_value_column_gets_its_substitute_map(tmp_path: 
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     detector = _NoByValueDetector([NAME, CITY], drop_column=True)
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, detector))
@@ -535,7 +536,7 @@ def test_an_empty_or_stale_by_value_cell_is_rebuilt(cell: str, mode: str, tmp_pa
         out = df.copy().reset_index(drop=True)
         frames.append(out.copy())
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     anonymizer = Anonymizer(
         detection_workflow=cast(EntityDetectionWorkflow, _StaleByValueDetector(STALE_CELLS[cell])),
@@ -755,7 +756,7 @@ def test_a_detector_without_a_by_value_column_completes_whatever_its_rows(
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     anonymizer = Anonymizer(
         detection_workflow=_as_builtin(_ShapeWithoutByValueDetector(shape)),
@@ -835,7 +836,7 @@ def test_the_trace_of_a_rebuilt_by_value_cell_writes_to_parquet(mode: str, tmp_p
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     anonymizer = Anonymizer(
         detection_workflow=_as_builtin(_MixedByValueDetector(0)),
@@ -948,7 +949,7 @@ def test_replace_fails_a_row_whose_reported_value_has_no_span(shape: str, strate
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     replace = {"redact": Redact(), "hash": Hash(key="s3cr3t"), "substitute": Substitute()}[strategy]
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _UnspannedDetector(shape)))
@@ -988,7 +989,7 @@ def _one_row_run(
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     frames: list[pd.DataFrame] = []
     anonymizer = Anonymizer(
