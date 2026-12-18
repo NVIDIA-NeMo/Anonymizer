@@ -61,10 +61,6 @@ REPLACEMENT_MAP_SOURCE_LLM = "llm"
 # dtypes that would break trace_dataframe.to_parquet round-trip.
 _INTERNAL_COLUMNS = (COL_ENTITY_EXAMPLES, COL_ENTITIES_FOR_REPLACE, COL_ENTITIES_FOR_REPLACE_JSON)
 
-# Compare known space variants without folding other characters, changing
-# whitespace counts, or admitting tabs and line breaks.
-_UNICODE_SPACE_TRANSLATION = str.maketrans({"\u00a0": " ", "\u2009": " ", "\u202f": " "})
-
 
 @dataclass(frozen=True)
 class LlmReplaceResult:
@@ -194,7 +190,7 @@ class LlmReplaceWorkflow:
                 filtered = _filter_replacement_map_to_input_entities(
                     raw_map=row.get(COL_REPLACEMENT_MAP),
                     parsed_entities=expected[position],
-                    reconcile_unicode_whitespace=True,
+                    retry_unfilled=True,
                 )
                 additions = [
                     entry
@@ -786,17 +782,22 @@ def _filter_replacement_map_to_input_entities(
     *,
     raw_map: object,
     parsed_entities: EntitiesByValueSchema,
-    reconcile_unicode_whitespace: bool = False,
+    retry_unfilled: bool = False,
 ) -> dict[str, list[dict[str, str]]]:
-    """Keep requested entries, optionally reconciling unambiguous Unicode spaces.
+    """Keep the returned entries that answer a requested pair, each under the requested original.
 
-    Exact entries take precedence. Reconciliation compares the original under
-    the same exact label against the full requested inventory, then restores
-    the trusted original. Ambiguous or otherwise changed originals are dropped.
-    Collisions between a substitute and a value are left to
-    ``_fold_replacement_maps``. Without reconciliation (the Rewrite path), an
-    unfilled pair takes the same value's substitute under another label, else
-    an entry with the exact same original; Substitute retries it instead.
+    A returned entry answers a requested pair when its label is the same and its original is the same value under
+    ``_fold`` (``anonymizer.folds.value_key``): the fold ``_fold_replacement_maps`` uses to give spellings of a value
+    one substitute, so a model that writes a requested line break, tab or run of spaces as one space, or changes its
+    letter case, still answers it. The emitted entry holds the requested spelling, so Replace finds the span. An
+    entry whose original is the requested spelling exactly answers that pair before any folded one; otherwise the
+    first returned entry for the folded value answers it. Requested values that differ only under the fold are one
+    value: one returned entry answers each of them, and ``_fold_replacement_maps`` gives them one substitute anyway.
+    Collisions between a substitute and a value are left to ``_fold_replacement_maps``.
+
+    With ``retry_unfilled`` (Substitute), an unfilled pair is left for the caller's retry. Without it (the Rewrite
+    path), an unfilled pair takes the same value's substitute under another label, else an entry with the exact same
+    original under any label.
     """
     if isinstance(raw_map, BaseModel):
         raw_map = raw_map.model_dump(mode="python")
@@ -809,33 +810,25 @@ def _filter_replacement_map_to_input_entities(
     parsed_map = EntityReplacementMapSchema.model_validate(raw_map)
 
     allowed_pairs = entity_pairs(parsed_entities)
-    exact_pairs = {(entry.original, entry.label) for entry in parsed_map.replacements} & allowed_pairs
-    equivalent_pairs: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    if reconcile_unicode_whitespace:
-        for value, label in allowed_pairs:
-            key = (value.translate(_UNICODE_SPACE_TRANSLATION), label)
-            equivalent_pairs.setdefault(key, set()).add((value, label))
+    answered_exactly = {(entry.original, entry.label) for entry in parsed_map.replacements} & allowed_pairs
+    by_folded: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for value, label in sorted(allowed_pairs):
+        by_folded.setdefault((_fold(value), label), []).append((value, label))
     filtered: list[dict[str, str]] = []
     filled: dict[tuple[str, str], str] = {}
     reconciled = 0
     for replacement in parsed_map.replacements:
-        key = (replacement.original, replacement.label)
-        if key not in allowed_pairs:
-            normalized_key = (replacement.original.translate(_UNICODE_SPACE_TRANSLATION), replacement.label)
-            candidates = equivalent_pairs.get(normalized_key, set())
-            if len(candidates) != 1:
+        own = (replacement.original, replacement.label)
+        siblings = by_folded.get((_fold(replacement.original), replacement.label), ())
+        keys = [own] if own in allowed_pairs else []
+        keys += [key for key in siblings if key not in answered_exactly]
+        for key in keys:
+            if key in filled:
                 continue
-            key = next(iter(candidates))
-            if key in exact_pairs:
-                continue
-        if key in filled:
-            continue
-        if replacement.original != key[0]:
-            replacement = replacement.model_copy(update={"original": key[0]})
-            reconciled += 1
-        filled[key] = replacement.synthetic
-        filtered.append(replacement.model_dump())
-    if not reconcile_unicode_whitespace:
+            reconciled += key != own
+            filled[key] = replacement.synthetic
+            filtered.append({"original": key[0], "label": key[1], "synthetic": replacement.synthetic})
+    if not retry_unfilled:
         # Rewrite path only; Substitute retries an unfilled pair instead. An unfilled pair (the model echoed joined
         # labels, or returned one entry for a value detected under several labels) takes the substitute of the same
         # value under another label, else the first entry with the exact same original under any label. It keeps the
@@ -857,7 +850,7 @@ def _filter_replacement_map_to_input_entities(
 
     if reconciled:
         # Count only: with entity_labels unset, a label may be model-written text.
-        logger.debug("Replacement map reconciled Unicode whitespace; reconciled=%d", reconciled)
+        logger.debug("Replacement map matched folded originals; reconciled=%d", reconciled)
     if logger.isEnabledFor(logging.DEBUG):
         raw_pairs = {(r.original, r.label) for r in parsed_map.replacements}
         filtered_pairs = {(f["original"], f["label"]) for f in filtered}

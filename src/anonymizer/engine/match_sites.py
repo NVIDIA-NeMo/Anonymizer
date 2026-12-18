@@ -282,6 +282,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_fold_replacement_maps", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_fold_replacement_maps.collides_in_view", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_fold_replacement_maps.render", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_filter_replacement_map_to_input_entities", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_has_id_token", "normalized", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_label_kind", "label_key", R.LABEL_KEY, S.SUBSTITUTE_IDENTIFIERS),
         ("_long_enough_to_refuse", "normalized", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),

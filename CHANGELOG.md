@@ -1008,6 +1008,16 @@ The local server now requires disentangled-flash 1.1.2 or later, so cached serve
 - What to do: nothing; on a shared device, set the variable to leave room for other processes.
 - Changed in: #505.
 
+**Substitute no longer withholds a record whose value the model writes with different white space or case.** A
+detected value that contains a line break, tab or run of spaces (common in hard-wrapped text), or that the model
+wrote with different letter case, came back from the replacement model with one space or another case, did not count
+as answering the requested value, and after one retry the record failed at `replace-map-generation` with "Replacement
+map incomplete after one retry". The model's original now answers a requested value when the two are the same under
+the fold that already gives case and white-space variants of a value one substitute; the map keeps the requested
+spelling, so the span is still found. One entry answers every requested spelling of that value. Rewrite's replacement
+map matches the same way under the same label.
+- What to do: nothing; rerun records withheld this way.
+
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
 name. `dataframe` and `trace_dataframe` now keep the input's index labels and name,

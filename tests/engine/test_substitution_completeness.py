@@ -75,7 +75,6 @@ def _input_frame() -> pd.DataFrame:
         pytest.param(None, id="omitted"),
         pytest.param(dict(_ALICE), id="duplicate-entry"),
         pytest.param({**_BOB, "original": "Unrequested"}, id="unrequested-original"),
-        pytest.param({**_BOB, "original": "bob"}, id="original-case"),
         pytest.param({**_BOB, "label": "name"}, id="wrong-label"),
     ],
 )
@@ -173,7 +172,7 @@ def test_second_unsuccessful_attempt_fails_only_the_incomplete_record(
         assert value not in caplog.text
 
 
-def test_unlisted_unicode_space_mutation_does_not_count_as_the_requested_original(
+def test_any_unicode_space_counts_as_the_requested_original(
     stub_model_configs: list[ModelConfig],
     stub_replace_model_selection: ReplaceModelSelection,
 ) -> None:
@@ -188,7 +187,7 @@ def test_unlisted_unicode_space_mutation_does_not_count_as_the_requested_origina
             {
                 "replacements": [
                     {
-                        "original": "Bob\u2003Jones" if len(calls) == 1 else "Bob\u202fJones",
+                        "original": "Bob\u2003Jones",
                         "label": "full_name",
                         "synthetic": "Noah Smith",
                     }
@@ -204,7 +203,7 @@ def test_unlisted_unicode_space_mutation_does_not_count_as_the_requested_origina
         model_configs=stub_model_configs,
         selected_models=stub_replace_model_selection,
     )
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert result.failed_records == []
     assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0]["replacements"][0]["original"] == "Bob\u202fJones"
 

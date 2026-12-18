@@ -72,17 +72,6 @@ def _run(tmp_path: Path, dataframe: pd.DataFrame, script: Script, preview_num_re
         )
 
 
-def _requested_inventory(prompt: str) -> str:
-    messages = json.loads(prompt)
-    text = "\n".join(
-        message["content"]
-        if isinstance(message["content"], str)
-        else "\n".join(part.get("text", "") for part in message["content"])
-        for message in messages
-    )
-    return text.split("Entities to replace:", 1)[1].split("Examples:", 1)[0]
-
-
 @pytest.mark.parametrize("preview_num_records", [None, 1], ids=["run", "preview"])
 def test_real_adapter_recovers_unicode_original_without_retry_or_source_changes(
     tmp_path: Path, preview_num_records: int | None
@@ -120,41 +109,24 @@ def test_real_adapter_recovers_unicode_original_without_retry_or_source_changes(
 
 
 @pytest.mark.parametrize("preview_num_records", [None, 1], ids=["run", "preview"])
-@pytest.mark.parametrize("recover_on_retry", [True, False], ids=["exact-retry", "still-ambiguous"])
-def test_real_adapter_does_not_guess_between_unicode_equivalent_requested_originals(
-    tmp_path: Path, preview_num_records: int | None, recover_on_retry: bool
+def test_real_adapter_fills_every_whitespace_variant_of_a_value_from_one_entry(
+    tmp_path: Path, preview_num_records: int | None
 ) -> None:
     prompts: list[str] = []
     dataframe = _input([_NARROW, _PLAIN])
-    ambiguous = {"original": _THIN, "label": "company_name", "synthetic": "Unassigned Company"}
-    exact = [
-        {"original": _NARROW, "label": "company_name", "synthetic": "Nova Labs"},
-        {"original": _PLAIN, "label": "company_name", "synthetic": "Summit Press"},
-    ]
+    entry = {"original": _THIN, "label": "company_name", "synthetic": "Nova Labs"}
 
     def reply(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
         prompts.append(prompt)
-        entries = exact if len(prompts) == 2 and recover_on_retry else [ambiguous]
-        return 200, json.dumps({"replacements": entries}), "stop"
+        return 200, json.dumps({"replacements": [entry]}), "stop"
 
     result = _run(tmp_path, dataframe, reply, preview_num_records)
 
-    assert len(prompts) == 2
-    assert _NARROW in _requested_inventory(prompts[1])
-    assert _PLAIN in _requested_inventory(prompts[1])
+    # Both originals are whitespace variants of one value: one entry answers each, and the fold gives them one
+    # substitute, each entry under its requested spelling.
+    assert len(prompts) == 1
+    assert result.failed_records == []
     assert dataframe[COL_TEXT].iloc[0] == f"{_NARROW} | {_PLAIN}"
-    if recover_on_retry:
-        assert result.failed_records == []
-        # Both originals are whitespace variants of one value, so the fold gives them one substitute.
-        assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["Nova Labs | Nova Labs"]
-        assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0] == {
-            "replacements": [{**entry, "synthetic": "Nova Labs"} for entry in exact]
-        }
-    else:
-        assert result.dataframe.empty
-        assert len(result.failed_records) == 1
-        failure = result.failed_records[0]
-        assert failure.record_id == "unicode-record"
-        assert failure.step == "replace-map-generation"
-        for value in [_NARROW, _PLAIN, _THIN, "Unassigned Company"]:
-            assert value not in failure.reason
+    assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["Nova Labs | Nova Labs"]
+    originals = [e["original"] for e in result.dataframe[COL_REPLACEMENT_MAP].iloc[0]["replacements"]]
+    assert sorted(originals) == sorted([_NARROW, _PLAIN])
