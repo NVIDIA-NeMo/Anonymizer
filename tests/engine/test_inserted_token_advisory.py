@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from anonymizer.config.replace_strategies import Hash, Redact, ReplaceMethod
 from anonymizer.engine.replace.inserted_labels import label_rule
@@ -188,8 +189,8 @@ def test_a_patch_that_is_not_the_templates_rendering_skips_nothing() -> None:
 def test_a_label_field_is_skipped_whatever_the_template_renders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str, label: str, strategy: ReplaceMethod, replaced: str
 ) -> None:
-    """The template is rendered with the placed label and digest, so an empty digest field and a nested spec still
-    place the ``{label}`` field."""
+    """The template is rendered with the placed label and digest, so an empty digest field still places the
+    ``{label}`` field."""
     monkeypatch.setitem(test_replace_session.LABELS, value, label)
     kept: list[Any] = []
     output = _protect(tmp_path, [f"The {value} ruled."], {}, strategy=strategy, kept=kept)
@@ -204,9 +205,12 @@ def test_a_label_field_is_skipped_whatever_the_template_renders(
     "template", ["[{label:>{label}}]", "{label:>{digest}}dead{digest:.3}", "{digest!r:>{digest}}{label}"]
 )
 def test_a_nested_spec_skips_nothing(template: str) -> None:
-    """A nested spec takes a width or precision from a value, so the template is never rendered for a candidate."""
+    """A nested spec takes a width or precision from a value, so the template is never rendered for a candidate.
+    The config refuses such a template; an unvalidated copy is built here to reach the guard."""
     strategy = (
-        Hash(key="k" * 32, format_template=template) if "digest" in template else Redact(format_template=template)
+        Hash.model_construct(key=SecretStr("k" * 32), format_template=template)
+        if "digest" in template
+        else Redact.model_construct(format_template=template)
     )
     assert label_rule(strategy) is None
 
@@ -223,14 +227,15 @@ def test_a_nested_spec_skips_nothing(template: str) -> None:
 )
 def test_a_template_with_a_width_from_a_value_stays_bounded(template: str, patch: str) -> None:
     """Rendering a width taken from a candidate digest once allocated hundreds of gigabytes. Under a 1 GiB
-    address-space cap and a timeout, the rule is absent (nothing is skipped) and the call returns at once."""
+    address-space cap and a timeout, the rule is absent (nothing is skipped) and the call returns at once. The config
+    refuses such a template; an unvalidated copy is built here to reach the guard."""
     code = textwrap.dedent(
         f"""
         import resource
         from anonymizer.config.replace_strategies import Hash
         from anonymizer.engine.replace.inserted_labels import label_rule
         resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
-        rule = label_rule(Hash(key="k" * 32, digest_length=12, format_template={template!r}))
+        rule = label_rule(Hash.model_construct(digest_length=12, format_template={template!r}))
         print(None if rule is None else rule("court_name", {patch!r}))
         """
     )

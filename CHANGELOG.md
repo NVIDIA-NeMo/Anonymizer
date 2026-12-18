@@ -34,6 +34,15 @@ validation error when the strategy is built. v0.6.0 accepted it and left the ori
 - What to do: give a template that renders to at least one character.
 - Changed in: #319.
 
+**A placeholder inside a format spec is refused.** A Redact, Annotate or Hash `format_template` that takes a width or
+precision from a replaced value, such as `{label:>{digest}}`, `{label:{text}}` or `<{text}, {label:>{text}}>`, raises a
+validation error when the strategy is built. Before, such a template was accepted (Redact checked only its fixed
+renders), and the value placed inside the spec was read as format instructions: an invalid spec failed at replacement,
+and an excessive width, such as a numeric span or a digest of digits, could exhaust memory. Fixed widths and
+precisions, such as `{label:>12}` or `{digest:.8}`, are unchanged.
+- What to do: use a fixed width or precision.
+- Changed in: #518.
+
 **`Hash` requires a secret key.** The digest is HMAC-SHA256 of the entity text with `Hash.key`, after casefolding and
 collapsing runs of whitespace (the fold Substitute uses to match variants of a value). v0.6.0 hashed the exact text with
 an unkeyed digest, which could be reversed for low-entropy values, such as dates of birth or ZIP codes, by hashing

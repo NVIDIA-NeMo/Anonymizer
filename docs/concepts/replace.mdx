@@ -21,6 +21,8 @@ Replace mode replaces each [detected entity](/concepts/detection) with an altern
 | **Annotate** | `<Alice, first_name>` | Yes | No |
 | **Hash** | `<HASH_FIRST_NAME_3bc51062973c>` | Yes | No |
 
+A Redact, Annotate or Hash `format_template` that puts a placeholder inside a format spec, such as `{label:>{digest}}` or `{label:{text}}`, is refused when the strategy is built; use a fixed width or precision, such as `{label:>12}`.
+
 ---
 
 ## Substitute

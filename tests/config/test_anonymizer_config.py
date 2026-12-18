@@ -285,12 +285,10 @@ def test_redact_preserves_nonempty_constant_and_padded_render(template: str, exp
     assert Redact(format_template=template).replace(text="Alice", label="first_name") == expected
 
 
-def test_redact_checks_label_dependent_render_without_restricting_valid_labels() -> None:
-    strategy = Redact(format_template="{label:.{label}}")
-    assert strategy.replace(text="Alice", label="1") == "1"
-    with pytest.raises(ValueError, match="must produce a nonempty replacement"):
-        strategy.replace(text="Alice", label="0")
-    assert Redact(format_template="{label:{label}}", normalize_label=False).replace(text="Alice", label="3") == "3  "
+def test_redact_refuses_a_label_dependent_spec_and_checks_an_empty_label_render() -> None:
+    for template in ("{label:.{label}}", "{label:{label}}"):
+        with pytest.raises(ValueError, match="must not put a placeholder inside a format spec"):
+            Redact(format_template=template)
     with pytest.raises(ValueError, match="must produce a nonempty replacement"):
         Redact(format_template="{label}", normalize_label=False).replace(text="Alice", label="")
 

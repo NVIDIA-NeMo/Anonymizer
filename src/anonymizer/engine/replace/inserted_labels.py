@@ -41,7 +41,8 @@ def label_rule(strategy: object) -> LabelRule | None:
         except ValueError:
             return None
         # A nested spec takes a width or precision from a value (``{label:>{digest}}``); rendering it per candidate
-        # digest can allocate without bound, so such a template skips nothing.
+        # digest can allocate without bound, so such a template skips nothing. The config refuses it; this guards an
+        # unvalidated copy.
         if not any(field == "label" for _, field, _, _ in parts) or any(
             spec and "{" in spec for _, _, spec, _ in parts
         ):
