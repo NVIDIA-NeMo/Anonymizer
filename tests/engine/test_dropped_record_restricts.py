@@ -242,3 +242,57 @@ def test_the_fold_gets_one_inventory_of_ready_withheld_and_dropped_claims_in_inp
     )
     assert sorted((f.record_id, f.step) for f in result.failed_records) == [("R2", "replace"), ("R3", "detect")]
     assert seen == [("ID1111", "ID2222", "ID3333", "ID4444")]
+
+
+NAME_ENTRY = {"value": "Alice Stone", "start_position": 0, "end_position": 11}
+
+
+@pytest.mark.parametrize(
+    ("entry", "refused"),
+    [
+        ({**NAME_ENTRY, "label": None}, True),
+        (NAME_ENTRY, True),  # no label key
+        ({**NAME_ENTRY, "label": ""}, True),
+        ({**NAME_ENTRY, "label": "first_name"}, True),  # control: a usable label
+        ({"value": "Alice", "label": None, "start_position": 0, "end_position": 5}, False),  # one word, no ID token
+    ],
+    ids=["label None", "label missing", "label empty", "control first_name", "one word"],
+)
+@pytest.mark.parametrize("stable", [False, True], ids=["record", "stable"])
+def test_a_dropped_value_without_a_usable_label_counts_with_two_words_or_an_id_token(
+    entry: dict[str, object], refused: bool, stable: bool, models: tuple[list[ModelConfig], ReplaceModelSelection]
+) -> None:
+    """A dropped Record's entry whose own label is unusable counts when its value has two or more words or an ID-like
+    token; under a usable label the label's rule applies, as for any Record."""
+    value = str(entry["value"])
+    malformed = {"entities": [entry, {"value": 5}]}  # the second entry fails the strict parse
+    backend = _Backend({"QR3344": value})
+    session = Session(stable_replacements=True) if stable else None
+    frame = _frame(malformed, None)
+    frame.loc[0, COL_TEXT] = "Alice Stone"
+    result = _in_graph(frame, backend, session, models)
+    assert [(f.record_id, f.step) for f in result.failed_records] == [("A", "replace")]
+    out = _outputs(result)["B"]
+    assert out.startswith("[SUBSTITUTE_ACCOUNT_NUMBER") if refused else out == value
+
+
+def test_a_typed_detector_cannot_hand_over_a_malformed_span(
+    models: tuple[list[ModelConfig], ReplaceModelSelection],
+) -> None:
+    """Through the public ``Anonymizer.run``, a typed custom detector cannot produce a dropped Record: a span with an
+    unusable label fails the whole detector result, so no Record of the call is released unrestricted."""
+    from anonymizer.config.anonymizer_config import AnonymizerConfig, TextRecord, TextRecordsInput
+    from anonymizer.engine.detection.result import DetectedSpan
+    from anonymizer.interface.anonymizer import Anonymizer
+    from anonymizer.interface.errors import InvalidDetectorResultError
+    from tests.engine.test_inner_identifier_refusal import _Detector
+
+    bad = DetectedSpan(5, 11, cast(Any, None), "ZX9917")
+    detector = _Detector({A_TEXT: (bad,), B_TEXT: (DetectedSpan(0, 6, "account_number", "QR3344"),)}, {})
+    anonymizer = Anonymizer(detection_workflow=detector)
+    backend = _Backend(REPLIES)
+    cast(Any, anonymizer._replace_runner)._llm_workflow._backend = backend
+    data = TextRecordsInput(records=[TextRecord(id="A", text=A_TEXT), TextRecord(id="B", text=B_TEXT)])
+    with pytest.raises(InvalidDetectorResultError, match="malformed span 0: label is NoneType"):
+        anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=data)
+    assert backend.offered == []

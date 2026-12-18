@@ -163,3 +163,18 @@ def test_a_nested_built_in_identifier_reaches_no_session_snapshot(tmp_path: Path
     out = _run(tmp_path, SHORT_A, session)
     assert "ZX9917" not in out["B"]
     assert b"ZX9917" not in session.snapshot().to_bytes()
+
+
+@pytest.mark.parametrize("encoded", [False, True], ids=["dict cell", "JSON string cell"])
+def test_a_claims_cell_is_read_whole_as_a_dict_or_a_json_string(encoded: bool) -> None:
+    """Every key of a ``_detected_claims`` cell counts whether the cell is a dict or its JSON text."""
+    from anonymizer.engine.constants import COL_DETECTED_CLAIMS, COL_TEXT
+    from anonymizer.engine.replace.llm_replace_workflow import _call_identifiers
+
+    cell: dict[str, object] = {
+        "entities": [{"value": "Apt ZX9917", "label": "street_address", "start_position": 0, "end_position": 10}],
+        "entities_by_value": [],
+        "discarded": [{"value": "ZX9917", "labels": ["account_number"]}],
+    }
+    frame = pd.DataFrame({COL_TEXT: [SHORT_A], COL_DETECTED_CLAIMS: [json.dumps(cell) if encoded else cell]})
+    assert _call_identifiers(frame, []) == ("Apt ZX9917", "ZX9917")
