@@ -977,7 +977,7 @@ These are additions and break nothing.
   place of the LLM validator. It is a Python object only; a config file, the CLI and an exported workflow refuse it.
   An omitted or foreign answer keeps the candidate protected; duplicate answers, an exception or a wrong return type
   fail the record. Run metadata gains `detect.validator_kind` (`llm` or `custom`). See "Your own validator" in the
-  detection docs (#TBD).
+  detection docs (#528).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
