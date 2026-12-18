@@ -375,9 +375,8 @@ class _RaisingSequence(Sequence[EntityDecision]):
 
 def _constructed(candidate_id: str, **fields: Any) -> EntityDecision:
     """An EntityDecision built without validation, so it passes isinstance but holds an invalid field."""
-    return EntityDecision.model_construct(
-        **{"id": candidate_id, "decision": "keep", "label": None, "score": None, **fields}
-    )
+    values: dict[str, Any] = {"id": candidate_id, "decision": "keep", "label": None, "score": None, **fields}
+    return EntityDecision.model_construct(None, **values)
 
 
 @pytest.mark.parametrize(
