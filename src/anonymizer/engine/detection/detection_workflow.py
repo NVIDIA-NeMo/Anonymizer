@@ -12,8 +12,7 @@ from pathlib import Path
 from typing import cast
 
 import pandas as pd
-from data_designer.config.base import SkipConfig
-from data_designer.config.column_configs import LLMStructuredColumnConfig, LLMTextColumnConfig
+from data_designer.config.column_configs import LLMStructuredColumnConfig
 from data_designer.config.column_types import ColumnConfigT
 from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.models import ModelConfig
@@ -40,7 +39,6 @@ from anonymizer.engine.constants import (
     COL_VALIDATION_DECISIONS,
     RECORD_ID_COLUMN,
     SEED_DETECTION_RESULT_ID,
-    _jinja,
 )
 from anonymizer.engine.detection.detection_prompts import (
     _get_augment_prompt,
@@ -78,6 +76,7 @@ from anonymizer.engine.workflow_columns.detection.config import (
     ChunkedValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
+    DetectorCallConfig,
     RegexDetectionConfig,
 )
 from anonymizer.measurement import stage_timer
@@ -458,18 +457,16 @@ def _detection_columns(
                 timeout_seconds_per_million_characters=options.regex_limits.timeout_seconds_per_million_characters,
                 max_matches_per_rule=options.regex_limits.max_matches_per_rule,
             ),
+            # Kept for the view detector column; nothing on this path reads it.
             DetectionTransformConfig(
                 name=COL_DETECTOR_SOURCE,
                 operation=DetectionTransformOperation.PREPARE_DETECTOR_SOURCE,
                 drop=True,
             ),
-            LLMTextColumnConfig(
+            DetectorCallConfig(
                 name=COL_RAW_DETECTED,
-                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
                 model_alias=aliases.detector,
-                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value="")
-                if not scope.model_labels
-                else None,
+                enabled=bool(scope.model_labels),
             ),
             DetectionTransformConfig(
                 name=COL_SEED_ENTITIES,

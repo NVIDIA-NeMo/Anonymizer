@@ -145,6 +145,7 @@ _SAFE_FAILURE_SUMMARIES = {
 _KNOWN_FAILURE = re.compile(
     r"Detector entity text does not match the source span at offsets \[\d+, \d+\)"
     r"|Detector entity span \[[0-9]+, [0-9]+\) ends past the source text of length [0-9]+(?![0-9])"
+    r"|the detector reply did not parse after [0-9]+ attempt\(s\)"
 )
 
 _TRACEABLE_LLM_COLUMN_TYPES = (LLMTextColumnConfig, LLMStructuredColumnConfig)
