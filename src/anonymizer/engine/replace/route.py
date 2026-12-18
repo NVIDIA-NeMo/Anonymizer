@@ -342,7 +342,7 @@ def run_replace_pipeline(
             lambda target: _call_inventory(
                 state.detection.frame.dataframe,
                 [position_of[owner] for owner in state.detection.owners],
-                [owner in set(target) for owner in state.detection.owners],
+                _ready_mask(state.detection.owners, target),
                 dropped,
             ),
         )
@@ -449,6 +449,12 @@ def dropped_rows(
     rows = returned.iloc[gone]
     texts = list(rows[COL_TEXT]) if COL_TEXT in rows.columns else [source[COL_TEXT].iloc[placed[row]] for row in gone]
     return [(placed[row], text, claims) for row, text, claims in zip(gone, texts, dropped_claims(rows))]
+
+
+def _ready_mask(owners: Sequence[Datum], target: tuple[Datum, ...]) -> list[bool]:
+    """Whether each of ``owners`` is in ``target``, with ``target``'s set built once: linear in the call's Records."""
+    ready = set(target)
+    return [owner in ready for owner in owners]
 
 
 def _call_inventory(
