@@ -251,3 +251,15 @@ def test_model_descriptions_do_not_mention_the_cli() -> None:
             description = info.description or ""
             assert "On the CLI" not in description and " --" not in description, (model.__name__, name)
             assert "command line" not in description, (model.__name__, name)
+
+
+@pytest.mark.parametrize("value", ["protect", "validate"])
+def test_augmenter_values_flag_reaches_detect(csv_file: Path, value: str) -> None:
+    code, config, _ = _validate(["redact", "--source", str(csv_file), "--augmenter-values", value])
+    assert code == 0 and config is not None
+    assert config.detect.augmenter_values == value
+
+
+def test_augmenter_values_flag_rejects_an_unknown_value(csv_file: Path) -> None:
+    code, config, _ = _validate(["redact", "--source", str(csv_file), "--augmenter-values", "keep"])
+    assert code != 0 and config is None

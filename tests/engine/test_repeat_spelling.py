@@ -90,7 +90,7 @@ def _reply(alias: str, request: ChatCompletionRequest) -> str:
             for i, value in pairs
         ]
         return json.dumps({"decisions": decisions})
-    if "context_before" in messages:
+    if "Find sensitive entities in text" in messages:
         return '{"entities": []}'
     replacements = []
     for value, (label, synthetic) in _SYNTHETIC.items():

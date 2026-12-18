@@ -23,6 +23,7 @@ from anonymizer.config.models import EvaluateModelSelection, ReplaceModelSelecti
 from anonymizer.config.rewrite import EvaluationCriteria, PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
+    COL_AUGMENTED_ENTITIES,
     COL_DETECTION_INVALID_ENTITIES,
     COL_DETECTION_JUDGE,
     COL_DETECTION_VALID,
@@ -66,6 +67,7 @@ from anonymizer.engine.replace.llm_replace_workflow import placeholder_in_text a
 from anonymizer.engine.rewrite.repair import RepairWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import (
     RewriteWorkflow,
+    _apply_passthrough_defaults,
     _detection_valid_fraction,
     _join_new_columns,
     _leftover_metrics,
@@ -1935,20 +1937,32 @@ def _span(text: str, value: str, start: int = 0, label: str = "first_name") -> d
 
 
 def _run_result(
-    adapter: _ScriptedAdapter, tmp_path: Path, text: str = "Alice works at Acme", spans: list[dict] | None = None
+    adapter: _ScriptedAdapter,
+    tmp_path: Path,
+    text: str = "Alice works at Acme",
+    spans: list[dict] | None = None,
+    augmented: object = None,
+    passthrough: bool = False,
 ) -> Any:
     """Run one row through ``Anonymizer.run()`` with ``adapter``; ``spans`` default to ``Alice`` at the start, and an
     empty list leaves ``final_entities`` out."""
     spans = [_span(text, "Alice")] if spans is None else spans
     values = sorted({span["value"] for span in spans} or {"Alice"})
-    entities = {"entities_by_value": [{"value": value, "labels": ["first_name"]} for value in values]}
+    entities = {"entities_by_value": [] if passthrough else [{"value": v, "labels": ["first_name"]} for v in values]}
     columns: dict[str, list[object]] = {RECORD_ID_COLUMN: ["rec"], COL_ENTITIES_BY_VALUE: [entities]}
     if spans:
         columns[COL_FINAL_ENTITIES] = [{"entities": spans}]
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
-    detector.run.side_effect = lambda frame, **_: as_detector_result(
-        frame, DetectionFrame(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
-    )
+
+    def run(frame: pd.DataFrame, **_: Any) -> Any:
+        found = as_detector_result(
+            frame, DetectionFrame(dataframe=frame.assign(**columns), failed_records=[], source_positions=(0,))
+        )
+        if augmented is not None:  # the built-in detector's trace column, joined back by the render
+            object.__setattr__(found, "_diagnostics", frame.assign(**{COL_AUGMENTED_ENTITIES: [augmented]}))
+        return found
+
+    detector.run.side_effect = run
     csv_path = tmp_path / "input.csv"
     pd.DataFrame({"text": [text]}).to_csv(csv_path, index=False)
     anonymizer = Anonymizer(detection_workflow=detector, rewrite_runner=RewriteWorkflow(adapter=Mock(wraps=adapter)))
@@ -2653,3 +2667,50 @@ def test_replaced_name_with_an_accent_then_a_joiner_is_not_released(
     outcome = result.outcome(0)
     assert not outcome.protected
     assert "replacements_applied" in {reason.check for reason in outcome.reasons}
+
+
+# --- The unlocated flag (spec L13) -------------------------------------------------------------------------------------
+
+_UNLOCATED = {"entities": [{"value": "Zed", "label": "first_name", "placement": "unlocated"}], "items": 1}
+
+
+def test_a_row_with_an_unlocated_augmenter_value_is_met_flagged_and_advised(tmp_path: Path) -> None:
+    adapter = _ScriptedAdapter({"rec": 0})
+    result = _run_result(adapter, tmp_path, augmented=_UNLOCATED)
+    outcome = result.outcome(0)
+    assert outcome.qualification == "met"
+    assert result.dataframe["needs_human_review"].tolist() == [True]
+    assert [(a.status, a.cause) for a in outcome.advisories if a.check == "augmenter_unlocated"] == [
+        ("failed", "1 augmenter value(s) not found in the text; labels: first_name")
+    ]
+
+
+def test_a_row_without_unlocated_values_is_not_flagged_by_the_augmenter(tmp_path: Path) -> None:
+    adapter = _ScriptedAdapter({"rec": 0})
+    result = _run_result(adapter, tmp_path, augmented={"entities": [], "items": 0})
+    plain = _run_result(_ScriptedAdapter({"rec": 0}), tmp_path)
+    assert result.dataframe["needs_human_review"].tolist() == [False]
+    assert not [a for a in result.outcome(0).advisories if a.check == "augmenter_unlocated"]
+    assert result.outcome(0).qualification == plain.outcome(0).qualification == "met"
+
+
+def test_a_passthrough_row_with_an_unlocated_augmenter_value_is_flagged_and_advised(tmp_path: Path) -> None:
+    """A row whose only proposals were unlocated has no entities and passes through the facade: it is flagged for
+    review and its outcome carries the advisory, with its qualification unchanged."""
+    text = "Nothing to see"
+    flagged = _run_result(_ScriptedAdapter({}), tmp_path, text, [], augmented=_UNLOCATED, passthrough=True)
+    plain = _run_result(_ScriptedAdapter({}), tmp_path, text, [], passthrough=True)
+    assert flagged.dataframe["needs_human_review"].tolist() == [True]
+    assert plain.dataframe["needs_human_review"].tolist() == [False]
+    assert [(a.status, a.cause) for a in flagged.outcome(0).advisories if a.check == "augmenter_unlocated"] == [
+        ("failed", "1 augmenter value(s) not found in the text; labels: first_name")
+    ]
+    assert not [a for a in plain.outcome(0).advisories if a.check == "augmenter_unlocated"]
+    assert flagged.outcome(0).qualification == plain.outcome(0).qualification
+
+
+def test_a_passthrough_row_with_an_unlocated_augmenter_value_needs_review() -> None:
+    """A row whose only proposals were unlocated has no entities and passes through; it is still flagged."""
+    frame = pd.DataFrame({COL_TEXT: ["a", "b"], COL_AUGMENTED_ENTITIES: [_UNLOCATED, None]})
+    out = _apply_passthrough_defaults(frame)
+    assert out[COL_NEEDS_HUMAN_REVIEW].tolist() == [True, False]

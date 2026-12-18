@@ -205,12 +205,28 @@ def test_route_logs_carry_no_sentinel(
 # --- a reply that cannot be parsed, through the real DataDesigner run ------------------------------------------------
 
 _DETECTOR, _VALIDATOR, _AUGMENTER = "scripted-detector", "scripted-validator", "scripted-augmenter"
-_UNPARSEABLE = (
+# An entities field that is not a list, so the augmenter's reply model cannot be built from it.
+_UNPARSEABLE = f'```json\n{{"entities": "{VALUE}one works as {LABEL}person"}}\n```'
+# The #483 fixture: JSON broken at context_after. Repair turns it into an item with a blank label, which makes the
+# whole reply malformed.
+_BROKEN_AT_CONTEXT_AFTER = (
     f'```json\n{{"entities": [{{"value": "{VALUE}one", "context_before": "", '
     f'"context_after". works", "label": "{LABEL}person"}}]}}\n```'
 )
+# One good item and one with a blank label: the whole reply is malformed and the good item is not kept.
+_GOOD_AND_BLANK_LABEL = (
+    f'{{"entities": [{{"value": "{VALUE}one", "label": "first_name"}}, {{"value": "{VALUE}two", "label": " "}}]}}'
+)
 
 
+@pytest.mark.parametrize(
+    ("reply", "echoes_input"),
+    [
+        pytest.param(_UNPARSEABLE, True, id="entities-not-a-list"),
+        pytest.param(_BROKEN_AT_CONTEXT_AFTER, False, id="broken-at-context-after"),
+        pytest.param(_GOOD_AND_BLANK_LABEL, False, id="good-item-and-blank-label"),
+    ],
+)
 @pytest.mark.parametrize(
     "loggers",
     [
@@ -219,9 +235,18 @@ _UNPARSEABLE = (
     ],
 )
 def test_unparseable_reply_logs_carry_no_sentinel(
-    loggers: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured: pytest.LogCaptureFixture
+    loggers: tuple[str, ...],
+    reply: str,
+    echoes_input: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    captured: pytest.LogCaptureFixture,
 ) -> None:
-    script: dict[str, list[str]] = {_DETECTOR: ['{"entities": []}'], _AUGMENTER: [_UNPARSEABLE]}
+    script: dict[str, list[str]] = {
+        _DETECTOR: ['{"entities": []}'],
+        _AUGMENTER: [reply],
+        _VALIDATOR: ['{"decisions": []}'],
+    }
     calls: dict[str, int] = defaultdict(int)
 
     def create_model_client(model_config: ModelConfig, *args: Any, **kwargs: Any) -> ScriptedClient:
@@ -243,12 +268,18 @@ def test_unparseable_reply_logs_carry_no_sentinel(
     )
 
     assert [r.step for r in result.failed_records] == ["entity-detection"]
+    # The augmenter's reply is malformed: one conversation and the default RunConfig's 5 restarts, then the record fails
+    # at the augmentation column, and the reason echoes no input.
+    assert calls[_AUGMENTER] == 6
+    reason = str(result.failed_records[0].reason)
+    assert "_augmented_entities" in reason and VALUE not in reason and LABEL not in reason
     _assert_logs_clean(captured, loggers=loggers)
-    # DataDesigner's warning is kept, with the echoed input replaced by a fixed marker.
+    # DataDesigner's warning for a reply model that cannot be built is kept, with the echoed input replaced by a fixed
+    # marker; a blank-label reply fails with a message that echoes nothing.
     marked = [
         r for r in captured.records if r.name.startswith("data_designer") and "input_value=<omitted>" in r.getMessage()
     ]
-    assert len(marked) == 1 and marked[0].levelno == logging.WARNING
+    assert len(marked) == int(echoes_input) and all(r.levelno == logging.WARNING for r in marked)
 
 
 # --- a detector result the seam rejects --------------------------------------------------------------------------------

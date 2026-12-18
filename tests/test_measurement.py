@@ -613,6 +613,24 @@ def test_detect_config_metadata_exclusions_none_when_not_set() -> None:
     assert metadata["excluded_entity_labels"] is None
 
 
+@pytest.mark.parametrize(
+    ("detect", "recorded"),
+    [
+        (Detect(), "protect"),
+        (Detect(augmenter_values="protect"), "protect"),
+        (Detect(augmenter_values="validate"), "validate"),
+        (None, None),
+    ],
+    ids=["unset", "protect", "validate", "no-detect"],
+)
+def test_detect_config_metadata_records_the_resolved_augmenter_values(
+    detect: Detect | None, recorded: str | None
+) -> None:
+    from anonymizer.measurement.records.run import _detect_config_metadata
+
+    assert _detect_config_metadata(detect)["augmenter_values"] == recorded
+
+
 def test_detect_config_metadata_omits_entity_label_example_values() -> None:
     from anonymizer.measurement.records.run import _detect_config_metadata
 
@@ -1195,25 +1213,17 @@ class _PluginTraceDataDesigner(_CustomTraceDataDesigner):
 
 
 @pytest.mark.parametrize("trace_mode", ["none", "last_message", "all_messages"])
-@pytest.mark.parametrize("scenario", ["success", "correction", "transport_error", "parse_error"])
+@pytest.mark.parametrize("scenario", ["success", "transport_error", "parse_error"])
 def test_ndd_adapter_traces_augmentation_plugin_calls(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     trace_mode: str,
     scenario: str,
 ) -> None:
-    good = {
-        "value": "Alice",
-        "context_before": "",
-        "context_after": " works at Acme",
-        "label": "first_name",
-        "reason": "name",
-    }
+    good = {"value": "Alice", "label": "first_name"}
     valid_reply = json.dumps({"entities": [good]})
-    correction_reply = json.dumps({"entities": [{**good, "context_before": "wrong private context"}]})
     scenario_replies: dict[str, list[str | Exception]] = {
         "success": [valid_reply],
-        "correction": [correction_reply, valid_reply],
         "transport_error": [RuntimeError("private transport detail")],
         "parse_error": ["invalid private response"],
     }
@@ -1266,14 +1276,12 @@ def test_ndd_adapter_traces_augmentation_plugin_calls(
     else:
         traces = [json.loads(line) for line in trace_path.read_text().splitlines()]
         augmentation = [x for x in traces if x["column_name"] == COL_AUGMENTED_ENTITIES]
-        assert len(augmentation) == (2 if scenario == "correction" else 1)
+        assert len(augmentation) == 1
         assert len(traces) == len(augmentation) + (0 if failing else 1)
         assert all(x["trace_source"] == "anonymizer_private_model_facade" for x in augmentation)
         assert all(x["is_async"] for x in augmentation)
         assert augmentation[0]["status"] == ("error" if scenario == "transport_error" else "completed")
         assert "private prompt" in json.dumps(augmentation[0]["messages"])
-        if scenario == "correction":
-            assert "wrong private context" in json.dumps(augmentation[1]["messages"])
         if scenario == "parse_error":
             assert augmentation[0]["response"]["content"] == "invalid private response"
 

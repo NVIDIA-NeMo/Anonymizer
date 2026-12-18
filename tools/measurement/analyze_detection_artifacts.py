@@ -38,7 +38,7 @@ from anonymizer.engine.constants import (
     COL_VALIDATION_CANDIDATES,
 )
 from anonymizer.engine.schemas import (
-    AugmentedEntitiesSchema,
+    AugmenterResponse,
     EntitiesSchema,
     EntitySchema,
     ValidationCandidatesSchema,
@@ -211,7 +211,7 @@ def _parse_entities(raw: object) -> list[EntitySchema]:
 
 def _parse_augmented_entities(raw: object) -> list[EntitySchema]:
     values = _extract_payload_list(raw, key="entities")
-    parsed = AugmentedEntitiesSchema.model_validate({"entities": values})
+    parsed = AugmenterResponse.model_validate({"entities": values})
     return [
         EntitySchema(value=entity.value, label=entity.label, source="augmenter")
         for entity in parsed.entities

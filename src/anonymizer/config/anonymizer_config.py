@@ -22,7 +22,7 @@ from anonymizer.config.entity_labels import (
     normalize_entity_label_examples,
     reject_reserved_entity_label,
 )
-from anonymizer.config.options import DetectionOptions
+from anonymizer.config.options import AugmenterValues, DetectionOptions
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 from anonymizer.config.replace_strategies import HASH_KEY_REQUIRED_MESSAGE, Hash, ReplaceMethod
 from anonymizer.config.rewrite import (
@@ -169,6 +169,9 @@ class DetectionScope(FrozenConfig):
     )
     excluded_labels: tuple[str, ...] = Field(description="Configured exclusions (normalized).")
     gliner_threshold: float = Field(description="GLiNER detection confidence threshold.")
+    augmenter_values: AugmenterValues = Field(
+        default=AugmenterValues.PROTECT, description="What a validator drop did to augmenter values."
+    )
 
     @classmethod
     def of(cls, options: DetectionOptions) -> DetectionScope:
@@ -179,6 +182,7 @@ class DetectionScope(FrozenConfig):
             allowed_labels=labels if options.strict_labels else None,
             excluded_labels=options.excluded_labels,
             gliner_threshold=options.gliner_threshold,
+            augmenter_values=options.augmenter_values,
         )
 
 
@@ -187,6 +191,14 @@ def _decode_json(text: str, field: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"{field} given as text must be JSON: {exc}") from exc
+
+
+def resolve_augmenter_values(detect: Detect) -> AugmenterValues:
+    """The `AugmenterValues` a run uses: the configured value, or the default for the validator in use.
+
+    The LLM validator is the only validator kind, so an unset `Detect.augmenter_values` resolves to `protect`.
+    """
+    return AugmenterValues.PROTECT if detect.augmenter_values is None else detect.augmenter_values
 
 
 class Detect(FrozenConfig):
@@ -231,6 +243,18 @@ class Detect(FrozenConfig):
         default=True,
         description="Run built-in regex recognizers for labels in the effective detection scope.",
     )
+    augmenter_values: AugmenterValues | None = Field(
+        default=None,
+        description=(
+            "What a validator drop does to a value the augmenter proposed. Unset (the default) means 'protect' "
+            "with the LLM validator. 'protect' keeps a value found exactly as "
+            "written, whose context in the reply matches one of its occurrences, with a configured label, under the "
+            "augmenter's label; 'validate' lets the validator decide every augmenter value, trading coverage for "
+            "precision: a correct value the validator drops is released with no advisory. Under both, values found "
+            "by word snapping or normalization, occurrences with a particle attached, values whose context matches "
+            "none of their occurrences, and labels the augmenter made up, are decided by the validator."
+        ),
+    )
     regex_rules: Annotated[list[BuiltinRegex | RegexRule], cyclopts.Parameter(accepts_keys=False, n_tokens=-1)] = Field(
         default_factory=list,
         description=(
@@ -272,6 +296,7 @@ class Detect(FrozenConfig):
             gliner_threshold=detect.gliner_threshold,
             validator=detect.validator,
             builtin_regexes=detect.builtin_regexes,
+            augmenter_values=resolve_augmenter_values(detect),
             regex_rules=tuple(detect.regex_rules),
             regex_limits=detect.regex_limits,
         )

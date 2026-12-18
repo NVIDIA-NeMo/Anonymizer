@@ -21,8 +21,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261218_152620_310_9bde2203ad47`
-- Source digest: `sha256:65f1d5fd7a3c5dc9f265415bd1e61b4f488c1f194f25951a2c19b69fc633ca43` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261218_183453_331_a45d3493363c`
+- Source digest: `sha256:e404ef7692540e354d92fbf528b9d882520fe14f8053f25c4775de6358104962` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -55,12 +55,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Codex (Baseline → Skill Uplift) |
 |---|---:|
-| Overall | 78.6% — baseline ran, but no comparable score was available; uplift unavailable |
+| Overall | 80.6% — baseline ran, but no comparable score was available; uplift unavailable |
 | Security | 91.7% → 83.3% (-8.4 points) |
-| Correctness | 76.7% → 86.7% (+10.0 points) |
-| Discoverability | 92.5% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 56.0% → 61.7% (+5.7 points) |
-| Efficiency | 68.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Correctness | 76.7% → 93.3% (+16.6 points) |
+| Discoverability | 93.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 54.8% → 62.9% (+8.1 points) |
+| Efficiency | 69.5% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -75,7 +75,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 88.3% → 87.6% (-0.7 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 86.3% → 87.2% (+0.9 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -83,14 +83,14 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| codex | All cases | 389,754 | 334,037 | +55,717 | +16.68% | skill 6/6; base 6/6 |
-| codex | anonymizer-negative-general-privacy-explainer | 13,731 | 13,598 | +133 | +0.98% | skill 1/1; base 1/1 |
-| codex | anonymizer-negative-repository-source-development | 135,242 | 182,910 | -47,668 | -26.06% | skill 1/1; base 1/1 |
-| codex | anonymizer-positive-failed-records-first | 64,024 | 56,157 | +7,867 | +14.01% | skill 1/1; base 1/1 |
-| codex | anonymizer-positive-hash-cross-record-consistency | 55,398 | 20,695 | +34,703 | +167.69% | skill 1/1; base 1/1 |
-| codex | anonymizer-positive-mode-choice | 52,019 | 22,347 | +29,672 | +132.78% | skill 1/1; base 1/1 |
-| codex | anonymizer-positive-self-hosted-gliner | 69,340 | 38,330 | +31,010 | +80.90% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 389,754 | 334,037 | +55,717 | +16.68% | skill 6/6; base 6/6 |
+| codex | All cases | 577,476 | 502,114 | +75,362 | +15.01% | skill 6/6; base 6/6 |
+| codex | anonymizer-negative-general-privacy-explainer | 13,698 | 13,592 | +106 | +0.78% | skill 1/1; base 1/1 |
+| codex | anonymizer-negative-repository-source-development | 324,027 | 250,439 | +73,588 | +29.38% | skill 1/1; base 1/1 |
+| codex | anonymizer-positive-failed-records-first | 64,008 | 57,209 | +6,799 | +11.88% | skill 1/1; base 1/1 |
+| codex | anonymizer-positive-hash-cross-record-consistency | 59,530 | 21,710 | +37,820 | +174.21% | skill 1/1; base 1/1 |
+| codex | anonymizer-positive-mode-choice | 51,802 | 30,437 | +21,365 | +70.19% | skill 1/1; base 1/1 |
+| codex | anonymizer-positive-self-hosted-gliner | 64,411 | 128,727 | -64,316 | -49.96% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 577,476 | 502,114 | +75,362 | +15.01% | skill 6/6; base 6/6 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -108,7 +108,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <summary>Show detailed findings and successful checks</summary>
 
 - **MEDIUM** QUALITY/quality_correctness: SKILL_SPEC recommended field missing: 'metadata.tags' (`skills/anonymizer/SKILL.md`)
-- **MEDIUM** QUALITY/quality_efficiency: Large skill (6227 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/anonymizer/SKILL.md`)
+- **MEDIUM** QUALITY/quality_efficiency: Large skill (6253 tokens, recommended max <5000). Per agentskills.io, SKILL.md should be concise (~500 lines) — large skill bodies increase token cost after invocation; long or unfocused top-level descriptions can degrade agent routing accuracy (`skills/anonymizer/SKILL.md`)
 - **MEDIUM** QUALITY/quality_efficiency: Deeply nested references in interactive.md (`skills/anonymizer/SKILL.md`)
 - **MEDIUM** SCHEMA/body_recommended_section: Missing recommended section: '## Instructions' (`skills/anonymizer/SKILL.md`)
 - **MEDIUM** SCHEMA/body_recommended_section: Missing recommended section: '## Examples' (`skills/anonymizer/SKILL.md`)
