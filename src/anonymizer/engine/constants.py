@@ -23,6 +23,10 @@ RECORD_ID_COLUMN = "_anonymizer_record_id"
 # Step 1: GLiNER detection
 COL_DETECTOR_SOURCE = "_detector_source"
 COL_RAW_DETECTED = "_raw_detected_entities"
+# Per-view attempt counts of the detector column (one int per view, in view order); private trace.
+COL_DETECTOR_VIEW_ATTEMPTS = "_detector_view_attempts"
+# With additional entity detectors: each detector's raw output, before they are combined into COL_RAW_DETECTED.
+COL_RAW_DETECTED_BY_DETECTOR_PREFIX = "_raw_detected_entities__"
 
 # Step 2: parse_detected_entities
 COL_SEED_ENTITIES = "_seed_entities"
@@ -302,6 +306,20 @@ ENTITY_LABEL_EXAMPLES: dict[str, list[str]] = {
 }
 
 DEFAULT_ENTITY_LABELS: list[str] = list(ENTITY_LABEL_EXAMPLES.keys())
+
+# Labels of fixed-taxonomy detectors (OpenAI Privacy Filter, perplexity-ai/PII-Tracer) mapped to Anonymizer labels.
+# Applied when additional entity detectors' outputs are combined; a label not listed is kept as reported. A full
+# person name maps to first_name: Anonymizer has no full-name label, and the validator may reclassify the span.
+DETECTOR_LABEL_MAP: dict[str, str] = {
+    "private_person": "first_name",
+    "private_email": "email",
+    "private_phone": "phone_number",
+    "private_address": "street_address",
+    "private_url": "url",
+    "private_date": "date",
+    "secret": "password",
+    "other_pii": "unique_id",
+}
 
 
 # ---------------------------------------------------------------------------

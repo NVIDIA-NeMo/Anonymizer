@@ -1214,7 +1214,7 @@ def test_detection_workflow_uses_plugin_transform_columns(
     assert source_column.required_columns == [COL_TEXT]
     assert source_column.drop is True
     detector_column = _find_column(columns, COL_RAW_DETECTED)
-    assert detector_column.required_columns == [COL_DETECTOR_SOURCE]
+    assert detector_column.required_columns == [COL_TEXT]
     assert isinstance(parse_column, DetectionTransformConfig)
     assert parse_column.detection_result_id == "r1"
     assert parse_column.source_instance == stub_detection_model_selection.entity_detector

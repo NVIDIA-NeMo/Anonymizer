@@ -25,6 +25,26 @@ class DetectionModelSelection(BaseModel):
     entity_validator: list[str]
     entity_augmenter: str
     latent_detector: str
+    additional_entity_detectors: list[str] = Field(default_factory=list)
+    """Further detector aliases, each called once per record next to ``entity_detector``. Their candidates are
+    combined with the main detector's before the one validation pass. Each must answer the GLiNER chat contract
+    (``{"entities": [{text, label, start, end, score}]}``); labels outside Anonymizer's set are mapped by
+    ``DETECTOR_LABEL_MAP``. Empty (the default) runs ``entity_detector`` alone."""
+
+    @field_validator("additional_entity_detectors", mode="before")
+    @classmethod
+    def normalize_additional_entity_detectors(cls, value: Any) -> list[str]:
+        """Accept None, a scalar alias or a list; return a deduplicated list (order kept)."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(
+                f"additional_entity_detectors must be a string or list of strings, got {type(value).__name__}"
+            )
+        cleaned = [str(alias).strip() for alias in value if str(alias).strip()]
+        return list(dict.fromkeys(cleaned))
 
     @field_validator("entity_validator", mode="before")
     @classmethod

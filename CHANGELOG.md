@@ -891,10 +891,22 @@ down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. Da
 stops a run once ten tasks have finished and at least half of the last ten failed. It counts tasks, not records, so
 the size depends on the workflow: for entity detection at default settings it is up to four records. With
 `disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any
-other failure of every record, such as an invalid API key, an unknown model, an unreachable endpoint or a mix of
-causes, still raises.
+other failure of every record, such as an invalid API key, an unknown model or an unreachable endpoint, still raises;
+so does a mix of causes, except the mix the next entry describes.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
 - Changed in: #465.
+
+**Every record failing on an input over the model's context width is no longer a workflow error, in a small
+batch.** When the model refuses every record's request because its input exceeds the context width, each record is
+listed in `failed_records` with the reason a partly failed batch gives ("The input data exceeds the model's supported
+context width"), and one warning says that all of them failed this way. A run of one long Record whose augmenter
+request does not fit the model therefore returns a failed record and no longer raises. The early-shutdown limit of
+the entry above applies. When some records fail this way and the rest because their replies could not be parsed,
+or could not be read for a view of a long record, each is listed with its own reason and the warning names the
+causes. An invalid API key, an unknown model, an unreachable endpoint, or any of these causes mixed with one of
+those, still raises.
+- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
+- Changed in: #520.
 
 **Measurement records gain graph stages.** With a measurement session active, each run also records the stages
 `graph_prepare`, `graph_protect` and `graph_reconcile`, and the Replace stages `ReplacementWorkflow.run` and
@@ -1196,3 +1208,17 @@ and a stopped step does not refuse it.
 `rewrite_unavailable` or `repair_unavailable` instead of `raised`. An exception your own step returns still gives
 `raised`.
 - What to do: code that matched `raised` for these rows matches the three codes instead.
+
+**The detector reads a long record in views.** A record longer than `Detect.detector_view_chars` (new, default 8000
+characters, at least 1000, or `None`) is read by the entity detector in views of at most that size, one detector call
+each, instead of one call over the whole text. Neighbouring views overlap by a tenth of the view size, rounded up, so a
+value shorter than a fifth of the view size is read whole by at least one view; the spans are moved back to record
+offsets and merged into one detector result before validation. With several views, a reply that is not valid detector
+output is asked again once, and the record fails at the detector step if it is invalid again, also when every record
+in the run fails this way; the failed record holds no record text. Model errors (timeouts, rate limits, authentication) are handled as for any detector call, and a retry after one
+calls every view of the record again. A record at
+or under the view size makes one detector call, as before, and its failures are handled as before.
+- What to do: nothing. A record of N characters now costs about N / (0.8 x `detector_view_chars`) detector calls.
+  Raise `detector_view_chars` for a detector that reads longer text well, or set it to `None` to send every record
+  whole, in which case the detector's own input limits apply.
+- Changed in: #520.
