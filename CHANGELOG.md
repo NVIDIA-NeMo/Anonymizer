@@ -902,8 +902,9 @@ listed in `failed_records` with the reason a partly failed batch gives ("The inp
 context width"), and one warning says that all of them failed this way. A run of one long Record whose augmenter
 request does not fit the model therefore returns a failed record and no longer raises. The early-shutdown limit of
 the entry above applies. When some records fail this way and the rest because their replies could not be parsed,
-each is listed with its own reason and the warning names both causes. An invalid API key, an unknown model, an
-unreachable endpoint, or either cause mixed with one of those, still raises.
+or could not be read for a view of a long record, each is listed with its own reason and the warning names the
+causes. An invalid API key, an unknown model, an unreachable endpoint, or any of these causes mixed with one of
+those, still raises.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
 - Changed in: #520.
 

@@ -816,6 +816,48 @@ _UNPARSED_TRACE_ERROR = (
     "while running generation.\n  | Solution: The response appears to have been cut off because it reached "
     "max_tokens.\n  |----------"
 )
+
+
+_WIDTH_TRACE_ERROR = (
+    "Error\n  | Cause: The input data for model m was found to exceed its supported context width while running "
+    "generation for column 'c'.\n"
+)
+_VIEW_TRACE_ERROR = (
+    "Generator failed for column 'aug' during cell generation: augment: view 1 of 2 failed after 3 attempt(s) "
+    "(ViewReplyError)"
+)
+_TIMEOUT_TRACE_ERROR = "Error\n  | Cause: The request to model m timed out while running generation for column 'c'.\n"
+
+
+def _row_trace(row: int, column: str, status: str, error: str | None = None) -> Any:
+    return {"column": column, "row_group": 0, "row_index": row, "status": status, "error": error}
+
+
+def test_the_warning_counts_a_failed_view_beside_a_context_width_row_as_a_mix() -> None:
+    """A failed view has no cause line; it still dropped its row for another cause, so the warning must not say
+    every record exceeded the context width."""
+    traces = [_row_trace(0, "aug", "error", _WIDTH_TRACE_ERROR), _row_trace(1, "aug", "error", _VIEW_TRACE_ERROR)]
+    assert adapter._VIEW_REPLY_FAILURE.fullmatch(_VIEW_TRACE_ERROR)
+
+    assert adapter._context_width_failure_counts(traces, record_count=2, buffer_size=2) == (1, 2)
+
+
+@pytest.mark.parametrize("recovered", [_TIMEOUT_TRACE_ERROR, _UNPARSED_TRACE_ERROR], ids=["timeout", "unparsed"])
+def test_the_warning_ignores_an_error_that_recovered_before_every_row_exceeded_the_context_width(
+    recovered: str,
+) -> None:
+    """An error on another column that later succeeded dropped no row, so every record still failed for the
+    context width alone."""
+    traces = [
+        _row_trace(0, "det", "error", recovered),
+        _row_trace(0, "det", "ok"),
+        _row_trace(0, "aug", "error", _WIDTH_TRACE_ERROR),
+        _row_trace(1, "aug", "error", _WIDTH_TRACE_ERROR),
+    ]
+
+    assert adapter._context_width_failure_counts(traces, record_count=2, buffer_size=2) == (2, 2)
+
+
 _AUTH_TRACE_ERROR = (
     "  |----------\n  | Cause: The API key provided for model 'stub-model' was found to be invalid or expired "
     "while running generation.\n  |----------"

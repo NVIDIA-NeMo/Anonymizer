@@ -628,19 +628,24 @@ class NddAdapter:
                     else:
                         output_df = preview_results.dataset
             except DataDesignerGenerationError as exc:
+                buffer_size = (
+                    record_count
+                    if preview_num_records is not None
+                    else _run_buffer_size(self._data_designer) or record_count
+                )
                 traces = _traces_if_every_row_unparsed(
                     exc,
                     builders[-1] if len(builders) == 1 else None,
                     record_count=record_count,
-                    buffer_size=record_count
-                    if preview_num_records is not None
-                    else _run_buffer_size(self._data_designer) or record_count,
+                    buffer_size=buffer_size,
                 )
                 if traces is None:
                     raise
                 # Every row was dropped for a cause of its own (an unparsed reply, or an input over the context width).
-                over_width = _context_width_trace_count(traces)
-                if over_width and over_width == _cause_trace_count(traces):
+                over_width, failed = _context_width_failure_counts(
+                    traces, record_count=record_count, buffer_size=buffer_size
+                )
+                if over_width and over_width == failed:
                     message = (
                         "All %d record(s) in '%s' failed because their inputs exceeded the model's context width; "
                         "each is listed as a failed record."
@@ -648,8 +653,8 @@ class NddAdapter:
                 elif over_width:
                     message = (
                         "All %d record(s) in '%s' failed, each for a cause of its own: an input that exceeded the "
-                        "model's context width, or a model reply that could not be parsed into the requested format; "
-                        "each is listed as a failed record."
+                        "model's context width, or a model reply that could not be parsed into the requested format "
+                        "or could not be read for a view; each is listed as a failed record."
                     )
                 else:
                     message = (
@@ -811,24 +816,22 @@ def _traces_if_every_row_unparsed(
     return task_traces
 
 
-def _trace_cause_lines(task_traces: list[_TaskTrace]) -> list[str]:
-    """The ``Cause:`` line of every failed task trace that carries one."""
-    lines = []
-    for trace in task_traces:
-        cause_line = _CAUSE_LINE.search(str(_trace_attr(trace, "error") or ""))
-        if cause_line is not None:
-            lines.append(cause_line.group(1))
-    return lines
-
-
-def _cause_trace_count(task_traces: list[_TaskTrace]) -> int:
-    return len(_trace_cause_lines(task_traces))
-
-
-def _context_width_trace_count(task_traces: list[_TaskTrace]) -> int:
-    """How many failed task traces name the context-width cause; the warning for a run in which every row was
-    dropped names that cause for all rows only when every such trace does."""
-    return sum(1 for line in _trace_cause_lines(task_traces) if _CONTEXT_WIDTH_CAUSE.fullmatch(line))
+def _context_width_failure_counts(
+    task_traces: list[_TaskTrace], *, record_count: int, buffer_size: int
+) -> tuple[int, int]:
+    """How many of the failures that dropped a row name the context-width cause, and how many failures dropped a row
+    in all. Counted over the failures ``_traces_if_every_row_unparsed`` checks: a column that later recovered is left
+    out, and a failed view, whose trace has no ``Cause:`` line, counts as a failure of another cause. The warning for
+    a run in which every row was dropped names the context width for all rows only when the two counts are equal."""
+    errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
+    over_width = failed = 0
+    for by_column in errors.values():
+        for trace in by_column.values():
+            failed += 1
+            cause_line = _CAUSE_LINE.search(str(_trace_attr(trace, "error") or ""))
+            if cause_line is not None and _CONTEXT_WIDTH_CAUSE.fullmatch(cause_line.group(1)):
+                over_width += 1
+    return over_width, failed
 
 
 def _is_context_width_failure(cause: BaseException | None) -> bool:
