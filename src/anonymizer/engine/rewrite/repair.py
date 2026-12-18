@@ -171,7 +171,7 @@ Provide ONLY the rewritten text.
 </task>
 """
     baseline = row.get(COL_REWRITE_BASELINE_TEXT)
-    if baseline is None:
+    if no_response(baseline):
         baseline = row.get(COL_TEXT, "")
     utility = row.get(COL_UTILITY_SCORE, 0.0)
     replacements = {
