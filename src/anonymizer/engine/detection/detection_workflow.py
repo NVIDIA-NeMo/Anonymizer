@@ -47,13 +47,14 @@ from anonymizer.engine.detection.detection_prompts import (
     _get_latent_prompt,
     _get_validation_prompt,
 )
+from anonymizer.engine.detection.ledger import build_ledger
 from anonymizer.engine.detection.regex_detection import (
     ResolvedRegexRule,
     resolve_regex_constrained_labels,
     resolve_regex_rules,
     validate_exportable_regex_rules,
 )
-from anonymizer.engine.detection.repeat_spans import first_labels, repeat_spans
+from anonymizer.engine.detection.repeat_spans import repeat_spans
 from anonymizer.engine.detection.result import (
     DetectedSpan,
     DetectionFrame,
@@ -628,8 +629,7 @@ def _builtin_row(record_id: str, cells: pd.Series, text: str) -> DetectorRow:
         for item in (EntitiesByValueSchema.from_raw(listed).entities_by_value if _present(listed) else [])
         if item.value
     ]
-    values = [e.value for e in entities] + [value for value, _ in pairs]
-    added = repeat_spans(text, EntitiesSchema(entities=entities), values, first_labels(entities, pairs))
+    added = repeat_spans(text, EntitiesSchema(entities=entities), build_ledger(entities, pairs))
     spans = tuple(
         DetectedSpan(
             start=e.start_position, end=e.end_position, label=e.label, value=e.value, score=e.score, source=e.source
