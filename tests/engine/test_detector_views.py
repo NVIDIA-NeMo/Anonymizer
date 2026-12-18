@@ -180,7 +180,7 @@ class _Client:
     """The detector spans every PersonNNN in the text it is sent; ``fail`` maps a marker to (times, kind): each
     distinct prompt holding the marker gets that failure ``times`` times before it is answered. Kind "garbage"
     answers non-JSON; "timeout" and "auth" raise the provider error. The validator keeps every candidate; the augmenter adds
-    none."""
+    none, or is refused for context width on every call when ``fail`` has the key "augmenter"."""
 
     def __init__(self, alias: str, log: dict[str, list[str]], fail: dict[str, tuple[int, str]]) -> None:
         self._alias = alias
@@ -210,6 +210,8 @@ class _Client:
             return json.dumps(
                 {"decisions": [{"id": i, "decision": "keep", "proposed_label": None, "reason": "t"} for i in ids]}
             )
+        if "augmenter" in self._fail:
+            raise ProviderError(ProviderErrorKind.CONTEXT_WINDOW_EXCEEDED, "scripted failure in the augmenter")
         return '```json\n{"entities": []}\n```'
 
     def completion(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
@@ -335,6 +337,23 @@ def test_a_batch_of_only_long_records_whose_view_fails_every_attempt_returns_fai
     failed = result.failed_records[0]
     assert COL_RAW_DETECTED in failed.reason
     for leak in (marker, "Person030", "scripted failure", text[:40]):
+        assert leak not in failed.reason and leak not in failed.step
+    assert len(result.dataframe) == 0
+
+
+def test_an_augmenter_request_over_the_context_width_fails_a_lone_record_instead_of_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The augmenter still sends a long record whole. When the model refuses that request for context width and the
+    record is the only one in the run, the record fails; the run does not raise."""
+    text = _long_text()
+
+    result, _ = _run(tmp_path, monkeypatch, [text], fail={"augmenter": (100, "context")})
+
+    assert [(f.record_id, f.step) for f in result.failed_records] == [("r0", "entity-detection")]
+    failed = result.failed_records[0]
+    assert "context width" in failed.reason
+    for leak in ("Person030", "scripted failure", text[:40]):
         assert leak not in failed.reason and leak not in failed.step
     assert len(result.dataframe) == 0
 

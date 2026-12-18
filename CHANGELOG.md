@@ -896,6 +896,16 @@ causes, still raises.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
 - Changed in: #465.
 
+**Every record failing on an input over the model's context width is no longer a workflow error, in a small
+batch.** When the model refuses every record's request because its input exceeds the context width, each record is
+listed in `failed_records` with the reason a partly failed batch gives ("The input data exceeds the model's supported
+context width"), and one warning says that all of them failed this way. A run of one long Record whose augmenter
+request does not fit the model therefore returns a failed record and no longer raises. The early-shutdown limit of
+the entry above applies. An invalid API key, an unknown model, an unreachable endpoint or a mix of causes still
+raises.
+- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
+- Changed in: #520.
+
 **Measurement records gain graph stages.** With a measurement session active, each run also records the stages
 `graph_prepare`, `graph_protect` and `graph_reconcile`, and the Replace stages `ReplacementWorkflow.run` and
 `LlmReplaceWorkflow.fold`. These records carry counts and timings only.

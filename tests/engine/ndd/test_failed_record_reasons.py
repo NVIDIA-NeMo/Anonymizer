@@ -728,6 +728,50 @@ def test_cut_off_on_every_row_fails_each_row_instead_of_the_workflow(tmp_path: P
     assert result.source_positions == ()
 
 
+def _context_window_when_failing(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
+    if "FAILS" in prompt:
+        return 400, "This model's maximum context length is 10 tokens.", ""
+    return COMPLETE
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["create", "preview"])
+@pytest.mark.parametrize("count", [1, 3])
+def test_context_window_error_on_every_row_fails_each_row_instead_of_the_workflow(
+    tmp_path: Path, count: int, preview: bool
+) -> None:
+    """A batch whose every request exceeds the model's context width, a single-record batch included, fails its rows
+    as a partial batch does: the error is a property of each row's input."""
+    df = _inputs(count, bad=set(range(count)))
+
+    tagged, result = _run(
+        tmp_path, _context_window_when_failing, df, preview_num_records=count if preview else None, health_check=False
+    )
+
+    reasons = _reasons_by_position(tagged, result)
+    assert sorted(reasons) == list(range(count))
+    for reason in reasons.values():
+        assert reason.startswith(f"{_PREFIX}: {_COLUMN}: ")
+        assert "context width" in reason
+    _assert_quotes_no_input(list(reasons.values()), df)
+    assert result.dataframe.empty
+    assert _COLUMN in result.dataframe.columns
+    assert result.source_positions == ()
+
+
+def test_context_window_error_mixed_with_a_provider_refusal_still_fails_the_workflow(tmp_path: Path) -> None:
+    """One row exceeds the context width and the other is refused by the provider: whichever fails first, the run
+    raises."""
+    df = _inputs(2, bad={0})
+
+    def script(model: str, prompt: str, earlier: int) -> tuple[int, str, str]:
+        return (
+            _context_window_when_failing(model, prompt, earlier) if "FAILS" in prompt else (401, "invalid api key", "")
+        )
+
+    with pytest.raises(AnonymizerWorkflowError, match="context width|invalid or expired"):
+        _run(tmp_path, script, df, run_config=RunConfig(disable_early_shutdown=True), health_check=False)
+
+
 def test_cut_off_on_every_row_mixed_with_another_cause_still_fails_the_workflow(tmp_path: Path) -> None:
     """One row is cut off and the other is refused by the provider: whichever fails first, the run raises."""
     df = _inputs(2, bad={0})

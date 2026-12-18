@@ -31,7 +31,7 @@ from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.utils.constants import TRACE_COLUMN_POSTFIX
 from data_designer.config.utils.trace_type import TraceType
 from data_designer.engine.dataset_builders.errors import DatasetGenerationError
-from data_designer.engine.models.errors import ModelGenerationValidationFailureError
+from data_designer.engine.models.errors import ModelContextWindowExceededError, ModelGenerationValidationFailureError
 from data_designer.interface.errors import DataDesignerGenerationError
 
 from anonymizer.config.regex import REGEX_WALL_CEILING_FACTOR
@@ -87,6 +87,10 @@ _MAX_REASON_CHARS = 500
 _REGEX_CPU_BUDGET_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' timed out after \S+ CPU seconds? ")
 _REGEX_STARVED_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' was starved: ")
 _PARSE_FAILURE_CAUSE = re.compile(r"The model output from .+ could not be parsed into the requested format while .+")
+# A request refused because the row's input does not fit the model's context width: a property of that row's input.
+_CONTEXT_WIDTH_CAUSE = re.compile(
+    r"The input data for model .+ was found to exceed its supported context width while .+"
+)
 _MAX_TOKENS_SOLUTION = "The response appears to have been cut off because it reached max_tokens"
 _CONTEXT_WINDOW_SOLUTION = "The response appears to have been cut off because the model context window"
 # The trace text of a cell whose view failed every attempt with an unreadable reply (``ViewCallError`` from
@@ -634,9 +638,12 @@ class NddAdapter:
                 )
                 if traces is None:
                     raise
-                # Every row was dropped because its model reply could not be parsed: each row fails on its own.
+                # Every row was dropped for a cause of its own (an unparsed reply, or an input over the context width).
                 logger.warning(
-                    "All %d record(s) in '%s' failed because their model replies could not be parsed into the "
+                    "All %d record(s) in '%s' failed because their inputs exceeded the model's context width; each "
+                    "is listed as a failed record."
+                    if _is_context_width_failure(exc.__cause__)
+                    else "All %d record(s) in '%s' failed because their model replies could not be parsed into the "
                     "requested format; each is listed as a failed record.",
                     record_count,
                     workflow_name,
@@ -745,26 +752,31 @@ def _captured_builders(data_designer: Any, builders: list[Any]) -> Generator[Non
 def _traces_if_every_row_unparsed(
     exc: DataDesignerGenerationError, builder: Any | None, *, record_count: int, buffer_size: int
 ) -> list[_TaskTrace] | None:
-    """The run's task traces when ``exc`` reports a run whose every row was dropped because a model reply could not be
-    parsed into the requested format (for example a reply cut off at max_tokens); otherwise None, and ``exc`` stands
-    as a failure of the whole workflow.
+    """The run's task traces when ``exc`` reports a run whose every row was dropped for a cause that belongs to the
+    row: a model reply that could not be parsed into the requested format (for example a reply cut off at
+    max_tokens), or a request the model refused because the row's input exceeds its context width; otherwise None,
+    and ``exc`` stands as a failure of the whole workflow.
 
     DataDesigner drops a row whose task fails with a non-retryable error and raises only when no row is left, naming
     the first such error as the cause. That raise is a row-level outcome only when all of these hold:
 
-    - its cause is the builder's first non-retryable error and is either a ``ModelGenerationValidationFailureError``
-      or a cell error raised by a ``ViewCallError`` (a view of a long record whose reply could not be read on any
-      attempt): the model answered and the answer was unusable, which is a
-      property of that row's reply;
+    - its cause is the builder's first non-retryable error and is a ``ModelGenerationValidationFailureError``, a cell
+      error raised by a ``ViewCallError`` (a view of a long record whose reply could not be read on any attempt), or
+      a ``ModelContextWindowExceededError`` (raised directly or as the cause of a cell error): the answer was
+      unusable or the input was too long, which is a property of that row;
     - the builder wrote no record and did not stop early (an early stop is DataDesigner judging the run unhealthy);
     - the task traces record an unrecovered failure for every requested row, and every such failure is an unparsed
-      model reply or a view that failed with ``ViewReplyError``.
+      model reply, a view that failed with ``ViewReplyError``, or an input over the model's context width.
 
     Anything else raises as before: configuration and build errors, connection and auth errors, rate limits,
     an early shutdown, a mix of causes, or a run without task traces.
     """
     cause = exc.__cause__
-    if builder is None or not (isinstance(cause, ModelGenerationValidationFailureError) or _is_view_failure(cause)):
+    if builder is None or not (
+        isinstance(cause, ModelGenerationValidationFailureError)
+        or _is_view_failure(cause)
+        or _is_context_width_failure(cause)
+    ):
         return None
     if (
         getattr(builder, "first_non_retryable_error", None) is not cause
@@ -782,9 +794,21 @@ def _traces_if_every_row_unparsed(
             if _VIEW_REPLY_FAILURE.fullmatch(error):
                 continue
             cause_line = _CAUSE_LINE.search(error)
-            if cause_line is None or not _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1)):
+            if cause_line is None or not (
+                _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1))
+                or _CONTEXT_WIDTH_CAUSE.fullmatch(cause_line.group(1))
+            ):
                 return None
     return task_traces
+
+
+def _is_context_width_failure(cause: BaseException | None) -> bool:
+    """Whether ``cause`` is the model refusing a request because its input exceeds the context width, raised by a
+    model column directly or as the cause of a custom column's cell error (the augmenter). Other provider errors
+    (authentication, a missing model, rate limits, timeouts) say nothing about one row and never match."""
+    if isinstance(cause, DatasetGenerationError):
+        cause = cause.__cause__
+    return isinstance(cause, ModelContextWindowExceededError)
 
 
 def _is_view_failure(cause: BaseException | None) -> bool:
