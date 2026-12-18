@@ -280,6 +280,19 @@ CONTENT_ORDER = Order(("start", "end", "label", "position"))
 """Earlier, then shorter, then by label key: identical spans come out in one order whatever order they came in."""
 
 
+def first_label(
+    items: Iterable[_ItemT], *, span: Callable[[_ItemT], Span], label: Callable[[_ItemT], str]
+) -> str | None:
+    """The label of the first item with a non-empty label, by ``(start, end, label key, label)``, or ``None``: the
+    same answer in any input order, and an identical span decided by its label key, then the label as given."""
+    keyed = ((span(item), label(item)) for item in items)
+    first = min(
+        ((s.start, s.end, normalize_entity_label(text), text) for s, text in keyed if text),
+        default=None,
+    )
+    return None if first is None else first[3]
+
+
 def group_overlapping_spans(
     ordered_items: Iterable[_ItemT],
     *,

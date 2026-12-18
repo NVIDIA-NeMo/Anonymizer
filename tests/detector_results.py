@@ -20,6 +20,7 @@ import pandas as pd
 
 from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_LATENT_ENTITIES, COL_TEXT
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.detection.ledger import LedgerEntry, build_ledger
 from anonymizer.engine.detection.result import DetectedSpan, DetectionFrame, DetectorResult, DetectorRow
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, FailedRecord
 from anonymizer.engine.schemas import EntitiesByValueSchema, LatentEntitiesSchema
@@ -158,3 +159,9 @@ def builtin_stub(run: object) -> EntityDetectionWorkflow:
     detector = EntityDetectionWorkflow(adapter=Mock())
     detector.detect_frame = Mock(side_effect=frame_result)
     return detector
+
+
+def repeat_ledger(labels: dict[str, str]) -> dict[str, LedgerEntry]:
+    """A repeat ledger from a value to label map: each value a listed-only entry written with its label, as the
+    repeat step's tests give it."""
+    return build_ledger((), [(value, [label]) for value, label in labels.items()])

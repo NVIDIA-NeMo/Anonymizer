@@ -661,6 +661,17 @@ def test_a_built_in_repeat_takes_the_first_returned_label_when_labels_conflict()
     assert [(e["start_position"], e["label"]) for e in added] == [(10, "first_name")]
 
 
+def test_a_built_in_repeat_takes_the_first_label_by_position_whatever_the_return_order() -> None:
+    """The detector returns the "Paris" at 19 (city) before the one at 0 (first_name): the repeat still takes the
+    label of the first kept span by position."""
+    data = TextRecordsInput(records=[TextRecord(id="r", text="Paris met Paris in Paris.")])
+    detector = _builtin_spans(("Paris", "city", 2), ("Paris", "first_name", 0))
+    result = Anonymizer(detection_workflow=detector).run(config=AnonymizerConfig(replace=Redact()), data=data)
+    assert result.failed_records == []
+    added = [e for e in result.dataframe["final_entities"].iloc[0]["entities"] if e["source"] == "repeat"]
+    assert [(e["start_position"], e["label"]) for e in added] == [(10, "first_name")]
+
+
 def test_a_built_in_case_variant_gains_no_repeat_span() -> None:
     """A repeat span needs the detected spelling: "alice" after a detected "Alice" keeps its text, though the map
     offers it a substitute."""

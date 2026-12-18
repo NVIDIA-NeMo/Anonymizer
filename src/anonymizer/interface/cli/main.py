@@ -17,9 +17,15 @@ import sys
 os.environ.setdefault("NEMO_DEPLOYMENT_TYPE", "cli")
 
 from anonymizer.interface.cli.app import app
+from anonymizer.interface.cli.errors import _validator_json_kind_error
+from anonymizer.interface.cli.params import EXIT_USAGE
 
 
 def main() -> None:
     """Entry point for the anonymizer CLI. Errors are printed by ``errors._format_error`` and
     ``errors._cli_error_handler``."""
-    app(sys.argv[1:])
+    tokens = sys.argv[1:]
+    if (message := _validator_json_kind_error(tokens)) is not None:
+        print(f"Error: {message}", file=sys.stderr)
+        raise SystemExit(EXIT_USAGE)
+    app(tokens)

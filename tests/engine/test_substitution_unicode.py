@@ -15,11 +15,14 @@ from anonymizer.config.models import ReplaceModelSelection
 from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
-    COL_ENTITIES_FOR_REPLACE,
     COL_FINAL_ENTITIES,
     COL_REPLACED_TEXT,
     COL_REPLACEMENT_APPLICATION,
     COL_REPLACEMENT_MAP,
+    COL_REWRITE_BASELINE_TEXT,
+    COL_REWRITE_DISPOSITION_BLOCK,
+    COL_REWRITE_REPLACEMENT_READY,
+    COL_TAG_NOTATION,
     COL_TAGGED_TEXT,
     COL_TEXT,
 )
@@ -29,6 +32,7 @@ from anonymizer.engine.replace.llm_replace_workflow import (
     _filter_replacement_map_to_input_entities,
 )
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
+from anonymizer.engine.rewrite.rewrite_generation import _prepare_rewrite_tagged_text
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntityReplacementMapSchema
 
 _LABEL = "company_name"
@@ -136,7 +140,7 @@ def test_reconciliation_uses_label_when_other_values_share_the_comparison_key() 
     result = _filter_replacement_map_to_input_entities(
         raw_map=raw,
         parsed_entities=_entities([(_NARROW, _LABEL), (_THIN, "organization")]),
-        reconcile_unicode_whitespace=True,
+        retry_unfilled=True,
     )
     assert result == {"replacements": [{"original": _NARROW, "label": _LABEL, "synthetic": "Nova Labs"}]}
 
@@ -148,9 +152,7 @@ def test_reconciliation_does_not_mutate_raw_response_or_requested_inventory(mode
     requested = _entities([(_NARROW, _LABEL)])
     before_payload = copy.deepcopy(payload)
     before_requested = requested.model_dump()
-    result = _filter_replacement_map_to_input_entities(
-        raw_map=raw, parsed_entities=requested, reconcile_unicode_whitespace=True
-    )
+    result = _filter_replacement_map_to_input_entities(raw_map=raw, parsed_entities=requested, retry_unfilled=True)
     assert result["replacements"][0]["original"] == _NARROW
     assert payload == before_payload
     if isinstance(raw, EntityReplacementMapSchema):
@@ -165,7 +167,7 @@ def test_exact_mapping_takes_precedence_over_reconciled_mapping(exact_first: boo
     result = _filter_replacement_map_to_input_entities(
         raw_map={"replacements": [exact, approximate] if exact_first else [approximate, exact]},
         parsed_entities=_entities([(_NARROW, _LABEL)]),
-        reconcile_unicode_whitespace=True,
+        retry_unfilled=True,
     )
     assert result == {"replacements": [exact]}
 
@@ -175,21 +177,14 @@ def test_exact_match_survives_ambiguous_whitespace_comparison_key() -> None:
     result = _filter_replacement_map_to_input_entities(
         raw_map={"replacements": [entry]},
         parsed_entities=_entities([(_NARROW, _LABEL), (_THIN, _LABEL)]),
-        reconcile_unicode_whitespace=True,
+        retry_unfilled=True,
     )
-    assert result == {"replacements": [entry]}
+    assert result == {"replacements": [entry, {**entry, "original": _THIN}]}
 
 
 @pytest.mark.parametrize(
     ("echoed", "label"),
     [
-        pytest.param("acme\u2009Corp", _LABEL, id="case"),
-        pytest.param("Acme\u2009\u2009Corp", _LABEL, id="space-count"),
-        pytest.param(" Acme\u2009Corp", _LABEL, id="leading-space"),
-        pytest.param("Acme\u2009Corp ", _LABEL, id="trailing-space"),
-        pytest.param("Acme\tCorp", _LABEL, id="tab"),
-        pytest.param("Acme\nCorp", _LABEL, id="newline"),
-        pytest.param("Acme\u2003Corp", _LABEL, id="unlisted-em-space"),
         pytest.param("Acme\u200bCorp", _LABEL, id="zero-width-space"),
         pytest.param("\uff21cme\u2009Corp", _LABEL, id="compatibility-character"),
         pytest.param("AcmeCorp", _LABEL, id="deleted-space"),
@@ -197,51 +192,13 @@ def test_exact_match_survives_ambiguous_whitespace_comparison_key() -> None:
         pytest.param(_THIN, "Company_Name", id="label-case"),
     ],
 )
-def test_reconciliation_does_not_accept_differences_outside_allowlisted_space_variants(echoed: str, label: str) -> None:
+def test_reconciliation_does_not_accept_differences_outside_the_value_fold(echoed: str, label: str) -> None:
     result = _filter_replacement_map_to_input_entities(
         raw_map={"replacements": [{"original": echoed, "label": label, "synthetic": "Nova Labs"}]},
         parsed_entities=_entities([(_NARROW, _LABEL)]),
-        reconcile_unicode_whitespace=True,
+        retry_unfilled=True,
     )
     assert result == {"replacements": []}
-
-
-def test_ambiguous_whitespace_mapping_retries_once_then_fails(
-    stub_model_configs: list[ModelConfig],
-    stub_replace_model_selection: ReplaceModelSelection,
-) -> None:
-    result, calls = _run(
-        _source([(_NARROW, _LABEL), (_THIN, _LABEL)]),
-        [[{"original": "Acme Corp", "label": _LABEL, "synthetic": "Nova Labs"}]],
-        stub_model_configs,
-        stub_replace_model_selection,
-    )
-    assert len(calls) == 2
-    assert all(len(frame[COL_ENTITIES_FOR_REPLACE].iloc[0]) == 2 for frame in calls)
-    assert result.dataframe.empty
-    assert [failure.record_id for failure in result.failed_records] == ["unicode-row"]
-    assert "2 requested pair(s)" in result.failed_records[0].reason
-    assert "Acme" not in result.failed_records[0].reason
-
-
-def test_retry_reconciliation_checks_full_original_inventory_not_only_missing_pairs(
-    stub_model_configs: list[ModelConfig],
-    stub_replace_model_selection: ReplaceModelSelection,
-) -> None:
-    result, calls = _run(
-        _source([(_NARROW, _LABEL), (_THIN, _LABEL)]),
-        [
-            [{"original": _NARROW, "label": _LABEL, "synthetic": "Nova Labs"}],
-            [{"original": "Acme Corp", "label": _LABEL, "synthetic": "Orion Media"}],
-        ],
-        stub_model_configs,
-        stub_replace_model_selection,
-    )
-    assert len(calls) == 2
-    assert calls[1][COL_ENTITIES_FOR_REPLACE].iloc[0] == [{"value": _THIN, "labels": [_LABEL], "labels_str": _LABEL}]
-    assert result.dataframe.empty
-    assert len(result.failed_records) == 1
-    assert "1 requested pair(s)" in result.failed_records[0].reason
 
 
 def test_whitespace_reconciliation_can_complete_the_retry(
@@ -260,7 +217,7 @@ def test_whitespace_reconciliation_can_complete_the_retry(
     assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0]["replacements"][0]["original"] == _NARROW
 
 
-def test_rewrite_map_generation_keeps_existing_exact_match_behavior(
+def test_rewrite_map_generation_matches_under_the_value_fold(
     stub_model_configs: list[ModelConfig],
     stub_replace_model_selection: ReplaceModelSelection,
 ) -> None:
@@ -279,12 +236,108 @@ def test_rewrite_map_generation_keeps_existing_exact_match_behavior(
         selected_models=stub_replace_model_selection,
     )
     adapter.run_workflow.assert_called_once()
-    assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0] == {"replacements": []}
+    assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0] == {
+        "replacements": [{"original": _NARROW, "label": _LABEL, "synthetic": "Nova Labs"}]
+    }
 
 
-def test_default_filter_does_not_enable_unicode_reconciliation() -> None:
-    result = _filter_replacement_map_to_input_entities(
-        raw_map={"replacements": [{"original": _THIN, "label": _LABEL, "synthetic": "Nova Labs"}]},
-        parsed_entities=_entities([(_NARROW, _LABEL)]),
+def test_rewrite_pre_replaces_a_hard_wrapped_value_the_map_model_returns_on_one_line(
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+) -> None:
+    """A detected person written across a line break comes back from the map model with one space. Its entry keeps
+    the requested spelling, so Rewrite applies the substitute before the model sees the text and the row is ready."""
+    wrapped = "Jordan\nLee"
+
+    def generate(frame: pd.DataFrame, **_: object) -> WorkflowRunResult:
+        output = frame.copy()
+        output[COL_REPLACEMENT_MAP] = [
+            {"replacements": [{"original": "Jordan Lee", "label": "person", "synthetic": "Sam Ortiz"}]}
+        ]
+        return WorkflowRunResult(dataframe=output, failed_records=[])
+
+    adapter = Mock()
+    adapter.run_workflow.side_effect = generate
+    source = _source([(wrapped, "person")])
+    mapped = LlmReplaceWorkflow(adapter=adapter).generate_map_only(
+        source,
+        model_configs=stub_model_configs,
+        selected_models=stub_replace_model_selection,
     )
-    assert result == {"replacements": []}
+    row = mapped.dataframe.iloc[0].to_dict()
+    row[COL_REWRITE_DISPOSITION_BLOCK] = [
+        {"entity_value": wrapped, "entity_label": "person", "protection_method_suggestion": "replace"}
+    ]
+    row[COL_TAG_NOTATION] = "bracket"
+    result = _prepare_rewrite_tagged_text(row)
+    assert result[COL_REWRITE_REPLACEMENT_READY] is True
+    assert result[COL_REWRITE_BASELINE_TEXT] == "Sam Ortiz."
+    assert result[COL_REPLACEMENT_APPLICATION]["applied_span_count"] == 1
+
+
+# A returned original matches the requested value under the value fold (``anonymizer.folds.value_key``).
+
+
+@pytest.mark.parametrize(
+    ("requested", "echoed"),
+    [
+        pytest.param("Acme\nCorp", "Acme Corp", id="line-break"),
+        pytest.param("Acme\tCorp", "Acme Corp", id="tab"),
+        pytest.param("Acme\r\nCorp", "Acme Corp", id="crlf"),
+        pytest.param("Acme   Corp", "Acme Corp", id="run-of-spaces"),
+        pytest.param("Acme Corp", " Acme Corp\n", id="edge-whitespace-returned"),
+        pytest.param(" Acme Corp", "Acme Corp", id="edge-whitespace-requested"),
+        pytest.param("Acme Corp", "acme corp", id="case"),
+        pytest.param("Acme Corp", "Acme Corp", id="no-break-space-control"),
+    ],
+)
+def test_folded_original_fills_the_requested_pair_without_retry(
+    requested: str,
+    echoed: str,
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+) -> None:
+    result, calls = _run(
+        _source([(requested, _LABEL)]),
+        [[{"original": echoed, "label": _LABEL, "synthetic": "Nova Labs"}]],
+        stub_model_configs,
+        stub_replace_model_selection,
+    )
+    assert len(calls) == 1
+    assert result.failed_records == []
+    assert result.dataframe[COL_REPLACEMENT_MAP].iloc[0] == {
+        "replacements": [{"original": requested, "label": _LABEL, "synthetic": "Nova Labs"}]
+    }
+    assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["Nova Labs."]
+
+
+def test_one_returned_entry_fills_every_requested_spelling_of_the_value(
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+) -> None:
+    result, calls = _run(
+        _source([("Acme Corp", _LABEL), ("Acme\nCorp", _LABEL)]),
+        [[{"original": "Acme Corp", "label": _LABEL, "synthetic": "Nova Labs"}]],
+        stub_model_configs,
+        stub_replace_model_selection,
+    )
+    assert len(calls) == 1
+    assert result.failed_records == []
+    entries = result.dataframe[COL_REPLACEMENT_MAP].iloc[0]["replacements"]
+    assert sorted(entry["original"] for entry in entries) == ["Acme\nCorp", "Acme Corp"]
+    assert {entry["synthetic"] for entry in entries} == {"Nova Labs"}
+    assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["Nova Labs | Nova Labs."]
+
+
+def test_exact_spelling_answers_its_pair_before_a_folded_entry() -> None:
+    result = _filter_replacement_map_to_input_entities(
+        raw_map={
+            "replacements": [
+                {"original": "Acme Corp", "label": _LABEL, "synthetic": "Folded Labs"},
+                {"original": "Acme\nCorp", "label": _LABEL, "synthetic": "Exact Labs"},
+            ]
+        },
+        parsed_entities=_entities([("Acme\nCorp", _LABEL)]),
+        retry_unfilled=True,
+    )
+    assert result == {"replacements": [{"original": "Acme\nCorp", "label": _LABEL, "synthetic": "Exact Labs"}]}
