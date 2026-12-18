@@ -536,7 +536,8 @@ every check passing. One more effect: a record's own substitute that holds its o
 text that keeps its account number) is refused. The restriction holds for the call that sees that record and nothing
 is added to the Session, so a substitute an earlier call stored is still reused after a restore. A record withheld at
 the detect step (for example with `unspanned_value`) still restricts the call: its detected values count, though no
-substitute is requested for it. The trace carries the detector's spans and by-value pairs before the collapse in a new
+substitute is requested for it. So does a record whose entity payload is malformed, which fails at `replace`: each value
+its payload still names counts, read entry by entry; before, such a record restricted nothing. The trace carries the detector's spans and by-value pairs before the collapse in a new
 private column, `_detected_claims`. Known limits: the built-in detector drops a nested span while it reconciles
 candidates, before it reports, so that case is not covered; and a replace runner that overrides
 `ReplacementWorkflow.run()` skips the detect step, so the fix does not apply there; and a map workflow that overrides
