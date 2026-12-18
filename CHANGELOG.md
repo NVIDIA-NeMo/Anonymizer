@@ -891,8 +891,8 @@ down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. Da
 stops a run once ten tasks have finished and at least half of the last ten failed. It counts tasks, not records, so
 the size depends on the workflow: for entity detection at default settings it is up to four records. With
 `disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any
-other failure of every record, such as an invalid API key, an unknown model, an unreachable endpoint or a mix of
-causes, still raises.
+other failure of every record, such as an invalid API key, an unknown model or an unreachable endpoint, still raises;
+so does a mix of causes, except the mix the next entry describes.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
 - Changed in: #465.
 
@@ -1211,3 +1211,4 @@ or under the view size makes one detector call, as before, and its failures are 
 - What to do: nothing. A record of N characters now costs about N / (0.8 x `detector_view_chars`) detector calls.
   Raise `detector_view_chars` for a detector that reads longer text well, or set it to `None` to send every record
   whole, in which case the detector's own input limits apply.
+- Changed in: #520.
