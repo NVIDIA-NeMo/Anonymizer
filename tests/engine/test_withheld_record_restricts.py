@@ -5,7 +5,7 @@
 Record A, "ZX9917 or ZX9917" with only the first occurrence spanned, fails at ``detect`` with ``unspanned_value``.
 Record B's model reply equals A's account number, so B gets a placeholder: in record mode, under a stable Session and
 on a call after a Session restore. The control spans both occurrences: A is released and B is still refused. A row
-whose entity payload is malformed fails at ``replace`` and contributes nothing to the identifiers."""
+whose entity payload is malformed is dropped before the detect step; ``test_dropped_record_restricts`` covers it."""
 
 from __future__ import annotations
 
@@ -20,12 +20,8 @@ from anonymizer.config.models import ReplaceModelSelection
 from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
-    COL_FINAL_ENTITIES,
-    COL_REPLACED_TEXT,
-    COL_TEXT,
-    RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.result import DetectedSpan, DetectionFrame
+from anonymizer.engine.detection.result import DetectedSpan
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
@@ -84,36 +80,6 @@ def test_a_held_substitute_is_refused_after_a_restore_when_a_withheld_record_cla
     out, failed, _ = _run((FIRST,), [("A", A_TEXT), ("B", B_TEXT)], restored)
     assert failed == {"A": "detect:unspanned_value"}
     assert out["B"][1]
-
-
-def test_a_malformed_entity_payload_fails_its_record_and_restricts_nothing(
-    stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
-) -> None:
-    malformed = {"entities": [{"value": "ZX9917", "label": None, "start_position": 0, "end_position": 6}]}
-    b_entities = {"entities": [{"value": "QR3344", "label": "account_number", "start_position": 0, "end_position": 6}]}
-    frame = pd.DataFrame(
-        {
-            COL_TEXT: [A_TEXT, B_TEXT],
-            COL_FINAL_ENTITIES: [malformed, b_entities],
-            COL_ENTITIES_BY_VALUE: [
-                {"entities_by_value": [{"value": "ZX9917", "labels": ["account_number"]}]},
-                {"entities_by_value": [{"value": "QR3344", "labels": ["account_number"]}]},
-            ],
-            RECORD_ID_COLUMN: ["A", "B"],
-        }
-    )
-    llm_workflow = LlmReplaceWorkflow(adapter=cast(Any, None))
-    cast(Any, llm_workflow)._backend = _Backend(REPLIES)
-    result = ReplacementWorkflow(llm_workflow=llm_workflow).run_with_detection(
-        frame,
-        detect=lambda df: DetectionFrame(df, [], tuple(range(len(df)))),
-        replace_method=Substitute(),
-        model_configs=stub_model_configs,
-        selected_models=stub_replace_model_selection,
-    )
-    assert [(f.record_id, f.step) for f in result.failed_records] == [("A", "replace")]
-    assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["B"]
-    assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["ZX9917"]
 
 
 class _PreSessionMaps(LlmReplaceWorkflow):
