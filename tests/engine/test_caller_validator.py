@@ -11,6 +11,7 @@ import gc
 import json
 import logging
 from collections import defaultdict
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -359,24 +360,72 @@ def test_a_run_keeps_an_unanswered_candidate(tmp_path: Path, scripted: dict[str,
     assert _values(result) == ["Ana"]
 
 
+class _RaisingSequence(Sequence[EntityDecision]):
+    """A Sequence whose every access raises with the marker in its message."""
+
+    def __len__(self) -> int:
+        raise RuntimeError(f"len {SECRET}")
+
+    def __getitem__(self, index: Any) -> Any:
+        raise RuntimeError(f"get {SECRET}")
+
+    def __iter__(self) -> Iterator[EntityDecision]:
+        raise RuntimeError(f"iter {SECRET}")
+
+
+def _constructed(candidate_id: str, **fields: Any) -> EntityDecision:
+    """An EntityDecision built without validation, so it passes isinstance but holds an invalid field."""
+    return EntityDecision.model_construct(
+        **{"id": candidate_id, "decision": "keep", "label": None, "score": None, **fields}
+    )
+
+
 @pytest.mark.parametrize(
     ("respond", "reason"),
     [
         (lambda t, c: (_ for _ in ()).throw(RuntimeError(SECRET)), "raised an exception"),
         (lambda t, c: [EntityDecision(id=c[0].id, decision="keep")] * 2, "more than once"),
         (lambda t, c: SECRET, "did not return a sequence of EntityDecision"),
+        (lambda t, c: _RaisingSequence(), "did not return a sequence of EntityDecision"),
+        (lambda t, c: [_constructed(c[0].id, decision=SECRET)], "did not return a sequence of EntityDecision"),
+        (lambda t, c: [_constructed(c[0].id, score=SECRET)], "did not return a sequence of EntityDecision"),
     ],
-    ids=["raises", "duplicate", "invalid"],
+    ids=["raises", "duplicate", "invalid", "raising-sequence", "unvalidated-decision", "unvalidated-score"],
 )
 def test_a_misbehaving_validator_fails_the_record_with_a_fixed_reason(
-    tmp_path: Path, scripted: dict[str, int], respond: Any, reason: str
+    tmp_path: Path,
+    scripted: dict[str, int],
+    respond: Any,
+    reason: str,
+    capfd: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.DEBUG)
     result = _detect(tmp_path, respond)
     assert list(result.dataframe[COL_TEXT]) == [OTHER_TEXT]
     (failed,) = result.failed_records
     assert failed.step == "entity-detection"
     assert reason in failed.reason and "No text from this record was released" in failed.reason
     assert SECRET not in failed.reason
+    captured = capfd.readouterr()
+    assert SECRET not in captured.err + captured.out
+    assert not [record for record in caplog.records if SECRET in record.getMessage()]
+
+
+@pytest.mark.parametrize(
+    "respond",
+    [
+        lambda t, c: _RaisingSequence(),
+        lambda t, c: [_constructed(c[0].id, decision=SECRET)],
+        lambda t, c: [_constructed(c[0].id, score=SECRET)],
+    ],
+    ids=["raising-sequence", "unvalidated-decision", "unvalidated-score"],
+)
+def test_reading_a_bad_return_fails_with_a_fixed_error_and_no_chain(respond: Any) -> None:
+    with pytest.raises(CallerValidatorError) as raised:
+        _run(_two_anas(), respond)
+    assert str(raised.value) == CALLER_VALIDATOR_INVALID_RETURN
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
 
 
 # --- run metadata ---

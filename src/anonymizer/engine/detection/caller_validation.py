@@ -119,51 +119,70 @@ def caller_validate_row(
     decisions = _call(validator, text, candidates)
     row[COL_VALIDATION_INVENTORIES] = [inventory.model_dump(mode="json")]
     row[COL_VALIDATION_DECISIONS] = ValidationRequestDecisionSets(
-        responses=(
-            ValidationRequestDecisionSet(
-                request_id=CALLER_REQUEST_ID,
-                decisions=tuple(
-                    RawValidationDecisionSchema(
-                        id=decision.id,
-                        decision=decision.decision,
-                        proposed_label=decision.label or "",
-                        score=decision.score,
-                    )
-                    for decision in decisions
-                ),
-            ),
-        )
+        responses=(ValidationRequestDecisionSet(request_id=CALLER_REQUEST_ID, decisions=decisions),)
     ).model_dump(mode="json")
     return row
 
 
 def _call(
     validator: EntityValidator, text: str, candidates: tuple[ValidationCandidate, ...]
-) -> tuple[EntityDecision, ...]:
+) -> tuple[RawValidationDecisionSchema, ...]:
+    """Call ``validator`` and read its return value into decisions, or raise ``CallerValidatorError``.
+
+    Everything that touches the caller's objects runs inside the ``try``: the call, iterating the return value, the
+    type checks, re-validating each decision (``model_construct`` skips validation) and the duplicate count. Only a
+    fixed marker leaves the block; logging and raising happen after it ends, so no exception chain, log record or
+    failing log handler carries the caller's exception text or values.
+    """
+    failure: str | None = CALLER_VALIDATOR_RAISED
     raised: str | None = None
+    decisions: tuple[RawValidationDecisionSchema, ...] = ()
     try:
         result = validator.validate_candidates(text, candidates)
+        failure = CALLER_VALIDATOR_INVALID_RETURN
+        decisions, failure = _read(result, candidates)
     except Exception as exc:
-        # Only the type name leaves the block; the message may hold record text. Logging and raising happen after the
-        # block ends, so a failing log handler cannot print or chain the caller's exception.
+        # Only the type name leaves the block; the message may hold record text.
         raised = type(exc).__name__
-    if raised is not None:
-        # A failing handler must not replace the record's fixed failure.
-        with contextlib.suppress(Exception):
-            logger.warning("caller validator raised %s; the record fails", raised)
-        raise CallerValidatorError(CALLER_VALIDATOR_RAISED)
+    if failure is not None:
+        if raised is not None:
+            # A failing handler must not replace the record's fixed failure.
+            with contextlib.suppress(Exception):
+                logger.warning("caller validator failed with %s; the record fails", raised)
+        raise CallerValidatorError(failure)
+    return decisions
+
+
+def _read(
+    result: object, candidates: tuple[ValidationCandidate, ...]
+) -> tuple[tuple[RawValidationDecisionSchema, ...], str | None]:
+    """The decisions in ``result``, and the failure marker or None. May raise; ``_call`` guards it."""
     if inspect.isawaitable(result):
         close = getattr(result, "close", None)
         if callable(close):
             close()
-        raise CallerValidatorError(CALLER_VALIDATOR_INVALID_RETURN)
+        return (), CALLER_VALIDATOR_INVALID_RETURN
     if isinstance(result, (str, bytes)) or not isinstance(result, Sequence):
-        raise CallerValidatorError(CALLER_VALIDATOR_INVALID_RETURN)
-    decisions = tuple(result)
-    if not all(isinstance(decision, EntityDecision) for decision in decisions):
-        raise CallerValidatorError(CALLER_VALIDATOR_INVALID_RETURN)
+        return (), CALLER_VALIDATOR_INVALID_RETURN
+    items = tuple(result)
+    if not all(isinstance(item, EntityDecision) for item in items):
+        return (), CALLER_VALIDATOR_INVALID_RETURN
+    # Re-validate from the fields as plain values: an instance built with model_construct, or a subclass, is checked.
+    checked = tuple(
+        EntityDecision.model_validate({name: getattr(item, name) for name in EntityDecision.model_fields})
+        for item in items
+    )
     given = {candidate.id for candidate in candidates}
-    counts = Counter(decision.id for decision in decisions if decision.id in given)
+    counts = Counter(decision.id for decision in checked if decision.id in given)
     if any(count > 1 for count in counts.values()):
-        raise CallerValidatorError(CALLER_VALIDATOR_DUPLICATE_ANSWERS)
-    return decisions
+        return (), CALLER_VALIDATOR_DUPLICATE_ANSWERS
+    decisions = tuple(
+        RawValidationDecisionSchema(
+            id=decision.id,
+            decision=decision.decision,
+            proposed_label=decision.label or "",
+            score=decision.score,
+        )
+        for decision in checked
+    )
+    return decisions, None
