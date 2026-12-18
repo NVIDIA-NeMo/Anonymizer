@@ -178,6 +178,19 @@ comparisons, `repr()` and serialized output are unchanged.
 - What to do: nothing, unless you pin this package yourself.
 - Changed in: #453.
 
+**The validator settings move to `Detect.validator`.** `Detect.validation_max_entities_per_call` and
+`Detect.validation_excerpt_window_chars` are removed. `Detect.validator` takes an `LLMValidator`, selected by its
+`kind` tag (`llm`, the only kind, and the default), with `max_entities_per_call` (default `100`) and
+`excerpt_window_chars` (default `500`). Passing either old name, in Python, in a YAML or JSON config or in a
+`--config` file, raises an error that names `validator=LLMValidator(...)`. `DetectionOptions` has `validator` in place
+of the two fields, for custom detection workflows. Run metadata keeps its flat `validation_max_entities_per_call` and
+`validation_excerpt_window_chars` keys. A `--config` file whose `detect.validator.kind` is not `llm` is refused,
+with or without a `--validator.*` flag; a flag never replaces the file's `kind`.
+- What to do: write `Detect(validator=LLMValidator(max_entities_per_call=50))`; in YAML,
+  `detect: {validator: {max_entities_per_call: 50}}` (`kind` may be omitted); on the CLI,
+  `--validator.max-entities-per-call 50` and `--validator.excerpt-window-chars 200`. A custom workflow reads
+  `options.validator.max_entities_per_call`.
+
 ### Detection
 
 **The augmenter asks for schema-constrained output.** On OpenAI-compatible providers, augmenter requests send the
@@ -254,6 +267,12 @@ Rewrite routes release the same output. A runner that overrides `run()` sees a d
 override sees the inner span. A Rewrite override gets a rebuilt by-value view for a row that gained an inner span: a
 listed pair loses the labels it has only for values inside kept spans, and labels can change order (`Bo` with
 `['city', 'first_name']` becomes `['first_name']`). That view is the one the built-in Rewrite route already reads.
+- What to do: nothing.
+
+**A validator decision can carry a score.** A validator response may give each decision a `score` between 0 and 1,
+which is recorded on that observation's admission result, in the `_admission_results` trace column only. No candidate,
+entity or output carries it, and nothing reads it. The prompt does not ask for it: the response schema is unchanged. A
+score that is not a finite number in [0, 1] is recorded as none rather than failing the decision.
 - What to do: nothing.
 
 ### Detection contract
@@ -936,6 +955,7 @@ These are additions and break nothing.
   separate entries, while "José" and "Jose", or " Alice " and "Alice", share a key. Its text depends on the mode and
   is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
   keyword, so the field's position (third, after `value`) breaks no caller (#478).
+- `LLMValidator`, the config of `Detect.validator`, exported from `anonymizer`.
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
