@@ -115,7 +115,7 @@ from anonymizer import (
     Anonymizer,
     AnonymizerConfig,
     AnonymizerInput,
-    Detect,
+    Detect, LLMValidator,
     BuiltinRegex, RegexCandidate, RegexRule, RegexValidationResult,
     # Optional discovery: from anonymizer import BUILTIN_REGEX_LABELS
     # Pick what you need:
@@ -144,6 +144,7 @@ def build_config() -> tuple[AnonymizerInput, AnonymizerConfig]:
         gliner_threshold=0.3,  # default; lower (0.2) for recall, raise (0.5) for cost savings
         # Built-in regexes are enabled by default for supported labels in scope.
         # regex_rules=[RegexRule(label="ticket_id", pattern=r"TKT-\d+")],
+        # validator=LLMValidator(max_entities_per_call=100),
     )
 
     # ---- Pick ONE of the two strategies below ----

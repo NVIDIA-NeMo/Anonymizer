@@ -50,6 +50,7 @@ PUBLIC_NAMES = {
     "InvalidConfigError",
     "InvalidDetectorResultError",
     "InvalidInputError",
+    "LLMValidator",
     "Leftover",
     "LoggingConfig",
     "MatchKey",

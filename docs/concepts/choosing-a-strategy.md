@@ -103,7 +103,7 @@ strict_detect = Detect(
 
 For a default label, configured examples are added to its built-in examples rather than replacing them. A non-default label has no built-in examples and must appear in an explicit `entity_labels` set. Examples are positive guidance, not format allowlists: an `api_key` in a different format may still be detected.
 
-Keep configured lists short and use synthetic values because they are sent to model providers. The validator receives the full resolved examples in each validation chunk; lowering `validation_max_entities_per_call` creates more chunks and repeats that complete example section more often, potentially increasing total input tokens and cost. The augmenter receives only configured examples.
+Keep configured lists short and use synthetic values because they are sent to model providers. The validator receives the full resolved examples in each validation chunk; lowering `validator.max_entities_per_call` creates more chunks and repeats that complete example section more often, potentially increasing total input tokens and cost. The augmenter receives only configured examples.
 
 ### `excluded_entity_labels`
 
@@ -129,7 +129,7 @@ Default `0.3`. The validator catches false positives downstream, so erring low i
 | Entities are being missed | Lower | `0.2` or even `0.15` |
 | Validator is slow / expensive — it's being handed a huge candidate list | Raise | `0.4`–`0.5` |
 
-The trade-off is symmetric. **Lowering** the threshold doesn't hurt accuracy — the validator runs in batches of `validation_max_entities_per_call` (default `100`, tunable on `Detect`), so a long candidate list becomes more validator calls but not a worse validator. The cost of `gliner_threshold=0.2` is latency and tokens, not precision. **Raising** the threshold trades that cost for *recall risk*: GLiNER stops surfacing borderline candidates and you're relying on the augmenter LLM alone to fill the gap. Default `0.3` errs low; raise only when validator cost is hurting you, and verify with an `Annotate` preview before trusting a high-threshold setup.
+The trade-off is symmetric. **Lowering** the threshold doesn't hurt accuracy — the validator runs in batches of `validator.max_entities_per_call` (default `100`, tunable on `Detect`), so a long candidate list becomes more validator calls but not a worse validator. The cost of `gliner_threshold=0.2` is latency and tokens, not precision. **Raising** the threshold trades that cost for *recall risk*: GLiNER stops surfacing borderline candidates and you're relying on the augmenter LLM alone to fill the gap. Default `0.3` errs low; raise only when validator cost is hurting you, and verify with an `Annotate` preview before trusting a high-threshold setup.
 
 ---
 
