@@ -509,6 +509,47 @@ def _claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
     ]
 
 
+def dropped_claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
+    """The claims (``COL_DETECTED_CLAIMS``) of returned rows dropped before the detect step, one per row of ``frame``:
+    rows whose entity payload is malformed or whose spans are unsound. Each entry of the entities and by-value cells is
+    read on its own, so one unusable entry does not hide the rest: an entry with a string value counts, under its label
+    or, without a usable one, under ``""`` (an unknown label). The cells' offsets are not trusted, so every claim is a
+    by-value pair and the row has no spans: it adds no composed name. The raw cells are never passed on."""
+    n = len(frame)
+    cells = zip(frame.get(COL_FINAL_ENTITIES, repeat(None, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
+    claims: list[dict[str, list[dict[str, object]]]] = []
+    for raw, listed in cells:
+        pairs: list[dict[str, object]] = []
+        for entry in _entries(raw, "entities"):
+            value, label = entry.get("value"), entry.get("label")
+            if isinstance(value, str) and value:
+                pairs.append({"value": value, "labels": [label if isinstance(label, str) else ""]})
+        for entry in _entries(listed, "entities_by_value", "entities"):
+            value, labels = entry.get("value"), entry.get("labels")
+            if isinstance(value, str) and value:
+                usable = [label for label in labels if isinstance(label, str)] if isinstance(labels, list) else []
+                pairs.append({"value": value, "labels": usable or [""]})
+        claims.append({"entities": [], "entities_by_value": pairs})
+    return claims
+
+
+def _entries(cell: object, key: str, fallback: str | None = None) -> list[dict[str, Any]]:
+    """The dict entries of ``cell``'s list under ``key`` (or ``fallback``), whatever else the cell holds; none for a
+    cell that is not such a payload."""
+    if _absent(cell):
+        return []
+    try:
+        payload = to_python(json.loads(cell) if isinstance(cell, str) else cell)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    items = payload.get(key)
+    if items is None and fallback is not None:
+        items = payload.get(fallback)
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
 def _parsed_entities(raw: object) -> list[Any]:
     if _absent(raw):
         return []
