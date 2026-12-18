@@ -772,6 +772,34 @@ def test_context_window_error_mixed_with_a_provider_refusal_still_fails_the_work
         _run(tmp_path, script, df, run_config=RunConfig(disable_early_shutdown=True), health_check=False)
 
 
+def test_context_window_error_mixed_with_a_cut_off_reply_fails_each_row_and_names_both_causes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One row exceeds the context width and the other's reply is cut off: both causes belong to their own row, so
+    each row is a failed record with its own reason, and the warning does not claim one cause for all of them."""
+    df = _inputs(2, bad={0, 1})
+
+    def script(model: str, prompt: str, earlier: int) -> tuple[int, str, str]:
+        if "lives at 0 " in prompt:
+            return 400, "This model's maximum context length is 10 tokens.", ""
+        return _fail_marked_rows(model, prompt, earlier)
+
+    with caplog.at_level(logging.WARNING):
+        tagged, result = _run(
+            tmp_path, script, df, run_config=RunConfig(disable_early_shutdown=True), health_check=False
+        )
+
+    reasons = _reasons_by_position(tagged, result)
+    assert sorted(reasons) == [0, 1]
+    assert "context width" in reasons[0]
+    assert "could not be parsed into the requested format" in reasons[1]
+    _assert_quotes_no_input(list(reasons.values()), df)
+    warnings = [r.getMessage() for r in caplog.records if r.getMessage().startswith("All 2 record(s)")]
+    assert len(warnings) == 1
+    assert "context width" in warnings[0] and "could not be parsed" in warnings[0]
+    assert "because their inputs exceeded" not in warnings[0]
+
+
 def test_cut_off_on_every_row_mixed_with_another_cause_still_fails_the_workflow(tmp_path: Path) -> None:
     """One row is cut off and the other is refused by the provider: whichever fails first, the run raises."""
     df = _inputs(2, bad={0})
