@@ -13,7 +13,7 @@ for tool installation, authoring, validation, previews, and versioning conventio
 3. Review the hosted preview and iterate on content alongside the remaining work.
 4. Provide a way to reach historical GitHub Pages documentation from Fern.
 5. Generate API reference pages and restore API navigation and symbol links.
-6. Improve notebook handling and rendering in a follow-up PR.
+6. DONE in [PR #499](https://github.com/NVIDIA-NeMo/Anonymizer/pull/499) - Improve and consolidate notebook rendering.
 7. Configure production publishing and frozen release versioning.
 8. Request publication in `cdd-fern` once the site is ready.
 9. Update public documentation links in repository files, package metadata,
@@ -35,9 +35,10 @@ organization `DOCS_FERN_TOKEN` secret. Nothing publishes to the instance or the
 custom domain yet, and no frozen Fern release versions are configured.
 The NVIDIA global theme supplies shared branding.
 
-The API Reference entry is omitted pending generated API pages. Five tutorial
-reading pages are generated from saved notebook cells and outputs without
-execution. Notebook export behavior is intentionally retained for the follow-up.
+The API Reference entry is omitted pending generated API pages. Fern check,
+serve, and preview use the shared exporter to generate five gitignored
+tutorial reading pages from saved notebook cells and outputs. They render
+the saved outputs without executing notebook cells.
 The five developer notes keep their post dates and bylines; the MkDocs blog
 archive remains on the legacy site.
 
