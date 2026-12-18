@@ -839,7 +839,10 @@ def test_the_warning_counts_a_failed_view_beside_a_context_width_row_as_a_mix() 
     traces = [_row_trace(0, "aug", "error", _WIDTH_TRACE_ERROR), _row_trace(1, "aug", "error", _VIEW_TRACE_ERROR)]
     assert adapter._VIEW_REPLY_FAILURE.fullmatch(_VIEW_TRACE_ERROR)
 
-    assert adapter._context_width_failure_counts(traces, record_count=2, buffer_size=2) == (1, 2)
+    assert adapter._row_drop_causes(traces, record_count=2, buffer_size=2) == {
+        adapter._OVER_WIDTH: 1,
+        adapter._VIEW_UNREAD: 1,
+    }
 
 
 @pytest.mark.parametrize("recovered", [_TIMEOUT_TRACE_ERROR, _UNPARSED_TRACE_ERROR], ids=["timeout", "unparsed"])
@@ -855,7 +858,7 @@ def test_the_warning_ignores_an_error_that_recovered_before_every_row_exceeded_t
         _row_trace(1, "aug", "error", _WIDTH_TRACE_ERROR),
     ]
 
-    assert adapter._context_width_failure_counts(traces, record_count=2, buffer_size=2) == (2, 2)
+    assert adapter._row_drop_causes(traces, record_count=2, buffer_size=2) == {adapter._OVER_WIDTH: 2}
 
 
 _AUTH_TRACE_ERROR = (
@@ -880,33 +883,36 @@ def _all_rows_dropped(trace_errors: list[str]) -> tuple[DataDesignerGenerationEr
 def test_all_rows_unparsed_is_row_level_only_when_every_row_failed_that_way() -> None:
     """The classifier itself, without scheduling order: a second row refused by the provider keeps the raise."""
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) == builder.task_traces
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) == (
+        builder.task_traces,
+        {adapter._UNPARSED: 2},
+    )
 
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _AUTH_TRACE_ERROR])
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR])
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
     builder.early_shutdown = True
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
     builder.actual_num_records = 1
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     # The raise names an unparsed reply that is not the run's first non-retryable error.
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
     builder.first_non_retryable_error = ModelGenerationValidationFailureError(_UNPARSED_TRACE_ERROR)
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     # A cause that is not a validation failure, even when every trace reads as one.
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
     other = ModelAuthenticationError(_AUTH_TRACE_ERROR)
     exc.__cause__ = other
     builder.first_non_retryable_error = other
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
 
 class _Records(logging.Handler):

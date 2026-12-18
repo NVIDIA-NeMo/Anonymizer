@@ -99,6 +99,10 @@ _VIEW_REPLY_FAILURE = re.compile(
     r"Generator failed for column '[^'\n]+' during cell generation: "
     r"[^\n]+: view \d+ of \d+ failed after \d+ attempt\(s\) \(ViewReplyError\)"
 )
+# The row-level causes ``_row_drop_cause`` names for a run in which every row was dropped.
+_VIEW_UNREAD = "view_unread"
+_UNPARSED = "unparsed"
+_OVER_WIDTH = "over_width"
 _CAUSE_LINE = re.compile(r"^\s*\|\s*Cause:\s*(.+)", re.MULTILINE)
 _SOLUTION_LINE = re.compile(r"^\s*\|\s*Solution:\s*(.+)", re.MULTILINE)
 # Task traces retain only strings. Exception text can impersonate even a complete classified error,
@@ -633,19 +637,19 @@ class NddAdapter:
                     if preview_num_records is not None
                     else _run_buffer_size(self._data_designer) or record_count
                 )
-                traces = _traces_if_every_row_unparsed(
+                every_row_dropped = _every_row_dropped(
                     exc,
                     builders[-1] if len(builders) == 1 else None,
                     record_count=record_count,
                     buffer_size=buffer_size,
                 )
-                if traces is None:
+                if every_row_dropped is None:
                     raise
-                # Every row was dropped for a cause of its own (an unparsed reply, or an input over the context width).
-                over_width, failed = _context_width_failure_counts(
-                    traces, record_count=record_count, buffer_size=buffer_size
-                )
-                if over_width and over_width == failed:
+                # Every row was dropped for a cause of its own (an unparsed reply, a view whose reply could not be
+                # read, or an input over the context width); the gate counted those causes.
+                traces, causes = every_row_dropped
+                over_width = causes[_OVER_WIDTH]
+                if over_width and over_width == sum(causes.values()):
                     message = (
                         "All %d record(s) in '%s' failed because their inputs exceeded the model's context width; "
                         "each is listed as a failed record."
@@ -763,13 +767,14 @@ def _captured_builders(data_designer: Any, builders: list[Any]) -> Generator[Non
         yield
 
 
-def _traces_if_every_row_unparsed(
+def _every_row_dropped(
     exc: DataDesignerGenerationError, builder: Any | None, *, record_count: int, buffer_size: int
-) -> list[_TaskTrace] | None:
-    """The run's task traces when ``exc`` reports a run whose every row was dropped for a cause that belongs to the
-    row: a model reply that could not be parsed into the requested format (for example a reply cut off at
-    max_tokens), or a request the model refused because the row's input exceeds its context width; otherwise None,
-    and ``exc`` stands as a failure of the whole workflow.
+) -> tuple[list[_TaskTrace], Counter[str]] | None:
+    """The run's task traces, with the causes of the failures that dropped a row counted by ``_row_drop_causes``,
+    when ``exc`` reports a run whose every row was dropped for a cause that belongs to the row: a model reply that
+    could not be parsed into the requested format (for example a reply cut off at max_tokens), a view of a long record
+    whose reply could not be read, or a request the model refused because the row's input exceeds its context width;
+    otherwise None, and ``exc`` stands as a failure of the whole workflow.
 
     DataDesigner drops a row whose task fails with a non-retryable error and raises only when no row is left, naming
     the first such error as the cause. That raise is a row-level outcome only when all of these hold:
@@ -799,39 +804,42 @@ def _traces_if_every_row_unparsed(
     ):
         return None
     task_traces = _task_traces_from_result(builder)
+    causes = _row_drop_causes(task_traces, record_count=record_count, buffer_size=buffer_size)
+    return None if causes is None else (task_traces, causes)
+
+
+def _row_drop_causes(task_traces: list[_TaskTrace], *, record_count: int, buffer_size: int) -> Counter[str] | None:
+    """The causes of the failures that dropped a row, counted, when every requested row has an unrecovered failure and
+    each such failure belongs to its row (``_row_drop_cause``); otherwise None. A column that later recovered is left
+    out. The one classification both decides whether a run in which every row was dropped is row-level and chooses
+    the warning's wording."""
     errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
     if set(errors) != set(range(record_count)):
         return None
+    causes: Counter[str] = Counter()
     for by_column in errors.values():
         for trace in by_column.values():
-            error = str(_trace_attr(trace, "error") or "")
-            if _VIEW_REPLY_FAILURE.fullmatch(error):
-                continue
-            cause_line = _CAUSE_LINE.search(error)
-            if cause_line is None or not (
-                _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1))
-                or _CONTEXT_WIDTH_CAUSE.fullmatch(cause_line.group(1))
-            ):
+            cause = _row_drop_cause(str(_trace_attr(trace, "error") or ""))
+            if cause is None:
                 return None
-    return task_traces
+            causes[cause] += 1
+    return causes
 
 
-def _context_width_failure_counts(
-    task_traces: list[_TaskTrace], *, record_count: int, buffer_size: int
-) -> tuple[int, int]:
-    """How many of the failures that dropped a row name the context-width cause, and how many failures dropped a row
-    in all. Counted over the failures ``_traces_if_every_row_unparsed`` checks: a column that later recovered is left
-    out, and a failed view, whose trace has no ``Cause:`` line, counts as a failure of another cause. The warning for
-    a run in which every row was dropped names the context width for all rows only when the two counts are equal."""
-    errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
-    over_width = failed = 0
-    for by_column in errors.values():
-        for trace in by_column.values():
-            failed += 1
-            cause_line = _CAUSE_LINE.search(str(_trace_attr(trace, "error") or ""))
-            if cause_line is not None and _CONTEXT_WIDTH_CAUSE.fullmatch(cause_line.group(1)):
-                over_width += 1
-    return over_width, failed
+def _row_drop_cause(error: str) -> str | None:
+    """The row-level cause a failed task trace names: a view whose reply could not be read on any attempt (its trace
+    has no ``Cause:`` line), an unparsed model reply, or an input over the model's context width; None for any other
+    failure."""
+    if _VIEW_REPLY_FAILURE.fullmatch(error):
+        return _VIEW_UNREAD
+    cause_line = _CAUSE_LINE.search(error)
+    if cause_line is None:
+        return None
+    if _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1)):
+        return _UNPARSED
+    if _CONTEXT_WIDTH_CAUSE.fullmatch(cause_line.group(1)):
+        return _OVER_WIDTH
+    return None
 
 
 def _is_context_width_failure(cause: BaseException | None) -> bool:
