@@ -568,24 +568,35 @@ def _candidate_key(candidate: AdmittedCandidate) -> tuple[str, str, int, int]:
 def dropped_claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
     """The claims (``COL_DETECTED_CLAIMS``) of returned rows dropped before the detect step, one per row of ``frame``:
     rows whose entity payload is malformed or whose spans are unsound. Each entry of the entities and by-value cells is
-    read on its own, so one unusable entry does not hide the rest: an entry with a string value counts, under its label
-    or, without a usable one, under ``""`` (an unknown label). The cells' offsets are not trusted, so every claim is a
-    by-value pair and the row has no spans: it adds no composed name. The raw cells are never passed on."""
+    read on its own, so one unusable entry does not hide the rest. An entry with a string value and a usable label (a
+    non-empty string) is a by-value pair under that label; one whose own label is unusable (None, missing or ``""``)
+    goes under ``"unlabelled"``, where it counts when its value has two or more words or an ID-like token. The cells'
+    offsets are not trusted, so the row has no spans: it adds no composed name. The raw cells are never passed on."""
     n = len(frame)
     cells = zip(frame.get(COL_FINAL_ENTITIES, repeat(None, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
     claims: list[dict[str, list[dict[str, object]]]] = []
     for raw, listed in cells:
         pairs: list[dict[str, object]] = []
+        unlabelled: list[dict[str, object]] = []
         for entry in _entries(raw, "entities"):
             value, label = entry.get("value"), entry.get("label")
             if isinstance(value, str) and value:
-                pairs.append({"value": value, "labels": [label if isinstance(label, str) else ""]})
+                if isinstance(label, str) and label:
+                    pairs.append({"value": value, "labels": [label]})
+                else:
+                    unlabelled.append({"value": value})
         for entry in _entries(listed, "entities_by_value", "entities"):
             value, labels = entry.get("value"), entry.get("labels")
             if isinstance(value, str) and value:
-                usable = [label for label in labels if isinstance(label, str)] if isinstance(labels, list) else []
-                pairs.append({"value": value, "labels": usable or [""]})
-        claims.append({"entities": [], "entities_by_value": pairs})
+                usable = [lab for lab in labels if isinstance(lab, str) and lab] if isinstance(labels, list) else []
+                if usable:
+                    pairs.append({"value": value, "labels": usable})
+                else:
+                    unlabelled.append({"value": value})
+        cell: dict[str, list[dict[str, object]]] = {"entities": [], "entities_by_value": pairs}
+        if unlabelled:
+            cell["unlabelled"] = unlabelled
+        claims.append(cell)
     return claims
 
 

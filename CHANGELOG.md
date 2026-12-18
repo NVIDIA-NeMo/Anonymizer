@@ -536,8 +536,10 @@ every check passing. One more effect: a record's own substitute that holds its o
 text that keeps its account number) is refused. The restriction holds for the call that sees that record and nothing
 is added to the Session, so a substitute an earlier call stored is still reused after a restore. A record withheld at
 the detect step (for example with `unspanned_value`) still restricts the call: its detected values count, though no
-substitute is requested for it. So does a record whose entity payload is malformed, which fails at `replace`: each value
-its payload still names counts, read entry by entry; before, such a record restricted nothing. On the built-in
+substitute is requested for it. So does a record whose entity payload is malformed, which fails at `replace`: its payload
+is read entry by entry, and each value counts under its own label as for any other record or, where that label is
+missing, empty or not text, when the value has two or more words or a space-separated part of four or more characters
+holding a digit; before, such a record restricted nothing. On the built-in
 detector, an admitted candidate discarded for overlapping a longer one (an account number nested in an address) counts
 too; a candidate the validator dropped does not. The trace carries the detector's spans and by-value pairs before the
 collapse, and the built-in detector's discarded candidates, in a new private column, `_detected_claims`. Known limits:
