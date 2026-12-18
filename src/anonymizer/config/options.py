@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from anonymizer.config.models import ModelSelection
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
+from anonymizer.config.validator import LLMValidator
 
 if TYPE_CHECKING:
     from data_designer.config.models import ModelConfig
@@ -51,8 +52,7 @@ class DetectionOptions:
     augmenter_examples: Mapping[str, tuple[str, ...]]
     """Configured examples, for the effective labels that have them."""
     gliner_threshold: float
-    validation_max_entities_per_call: int
-    validation_excerpt_window_chars: int
+    validator: LLMValidator
     builtin_regexes: bool
     regex_rules: tuple[BuiltinRegex | RegexRule, ...]
     regex_limits: RegexLimits

@@ -10,14 +10,14 @@ Text-matching rules in the package, one place each:
   fallback); ``MatchMode.FOLDED`` for the leftover checks after replacement or rewriting (Replace's
   ``no_detected_value_added`` and ``undetected_value_kept`` advisories; Rewrite's ``replacements_applied``, which
   withholds the text, and ``undetected_value_kept``), for audits (``AnonymizerResult.leftovers()``, the measured
-  leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
-  ``normalized``), and for Substitute's check that a substitute holds no identifier from another record of the call
-  (``FoldedValues``, with ``word_runs`` for the scope rule in ``engine/replace/llm_replace_workflow.py``).
-  ``MatchMode.NARROW`` for locating an augmenter value that ``EXACT`` misses by normalization form or kind of space.
-  ``is_attached_occurrence`` for an occurrence of a value with a short particle attached (``attached_spans``: the
-  augmenter's further occurrences of a value found exactly). ``engine/match_sites.py`` lists every call site and its
-  rule.
-- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
+  leak count, the display's map fallback for originals, ``unspanned_pairs``), and for Substitute's check that a
+  substitute holds no identifier from another record of the call (``FoldedValues``, with ``word_runs`` for the scope
+  rule in ``engine/replace/llm_replace_workflow.py``). ``MatchMode.NARROW`` for locating an augmenter value that
+  ``EXACT`` misses by normalization form or kind of space. ``is_attached_occurrence`` for an occurrence of a value with
+  a short particle attached (``attached_spans``: the augmenter's further occurrences of a value found exactly).
+  ``engine/match_sites.py`` lists every call site and its rule.
+- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
+  the labels of detection repeats (``engine/detection/ledger.py``).
   ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
   ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
@@ -35,6 +35,7 @@ from typing import NamedTuple, NewType, Protocol, assert_never, cast
 
 import regex
 
+from anonymizer.engine.aho_corasick import Automaton
 from anonymizer.engine.schemas import EntitySchema, LocateTier
 from anonymizer.engine.spans import Span, Spans
 
@@ -72,8 +73,7 @@ class MatchMode(StrEnum):
     ``FOLDED``'s consumers: the Replace verifiers (``no_detected_value_added``, ``undetected_value_kept``) and
     Rewrite's ``rewrite_leftovers``, ``AnonymizerResult.leftovers()``, the measured leak count
     (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
-    step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
-    inserted it, in the display's map fallback."""
+    step. ``EXACT`` also finds a substitute where Replace inserted it, in the display's map fallback."""
 
     EXACT = "exact"
     FOLDED = "folded"
@@ -186,6 +186,36 @@ def occurrences(text: str, key: str) -> Iterator[int]:
     while start >= 0:
         yield start
         start = text.find(key, start + 1)
+
+
+# Distinct short keys from which ``exact_spans`` uses one automaton pass instead of one search per key. Measured on 10k
+# to 200k character texts: below 256 keys the per-key search was faster at every length and used less memory.
+_AUTOMATON_MIN_KEYS = 256
+# The longest needle the automaton takes. Its trie holds a node (a dict) per needle character, about 230 bytes each, so
+# this caps the trie at ``_AUTOMATON_MAX_NEEDLE`` nodes per key; a longer key is searched on its own, with no memory
+# that grows with its length.
+_AUTOMATON_MAX_NEEDLE = 64
+
+
+def exact_spans(text: str, values: Iterable[str]) -> dict[MatchKey, Spans]:
+    """Each judged ``MatchMode.EXACT`` key of ``values`` and its matches in ``text``: the source spans of
+    ``matcher(MatchMode.EXACT).match(values, text, "")``. A key longer than ``_AUTOMATON_MAX_NEEDLE`` is always searched
+    on its own (``_KeyMatcher.spans``, a C-level ``str.find``), and so is every key when fewer than
+    ``_AUTOMATON_MIN_KEYS`` short keys remain; otherwise one automaton pass over ``text`` finds the short keys
+    (``Automaton``), a Python step per character of ``text`` and a trie node per needle character. Keys the matcher does
+    not judge are left out."""
+    pipeline = _PIPELINES[MatchMode.EXACT]
+    matchers = list(_matchers({pipeline.key(value) for value in values}, pipeline).items())
+    view = _View.identity(text)
+    short = [(key, m) for key, m in matchers if len(m.needle) <= _AUTOMATON_MAX_NEEDLE]
+    if len(short) < _AUTOMATON_MIN_KEYS:
+        short = []
+    found: dict[MatchKey, list[Span]] = {key: [] for key, _ in short}
+    for start, index in Automaton(m.needle for _, m in short).starts(text) if short else ():
+        key, key_matcher = short[index]
+        if (span := key_matcher.at(view, _ViewIndex(start))) is not None:
+            found[key].append(span)
+    return {key: Spans(found[key]) if key in found else Spans(m.spans(view)) for key, m in matchers}
 
 
 @dataclass(frozen=True)
@@ -834,19 +864,24 @@ class _KeyMatcher:
         return views.cased if self.cased else views.folded
 
     def spans(self, view: _View) -> Iterator[Span]:
-        """Every match in ``view``, overlapping ones included, as a span of the original text: a candidate is a match
-        when it meets the boundary and starts and ends on cluster edges."""
-        whole_word = self.whole_word()
-        text = view.text
-        size = len(self.needle)
+        """Every match in ``view``, overlapping ones included, as a span of the original text (``at`` on each
+        candidate)."""
         for start in view.candidates(self.needle):
-            end = _ViewIndex(start + size)
-            if whole_word and not (
-                _word_edges(text, start, end) or (view.breaks and _word_edges_at_breaks(view, start, end))
-            ):
-                continue
-            if _cluster_edge(text, start) and _end_edge(view, end):
-                yield view.source_span(start, end)
+            if (span := self.at(view, start)) is not None:
+                yield span
+
+    def at(self, view: _View, start: _ViewIndex) -> Span | None:
+        """The match of the needle found at ``start`` in ``view``, as a span of the original text, or ``None``: a
+        candidate is a match when it meets the boundary and starts and ends on cluster edges."""
+        text = view.text
+        end = _ViewIndex(start + len(self.needle))
+        if self.whole_word() and not (
+            _word_edges(text, start, end) or (view.breaks and _word_edges_at_breaks(view, start, end))
+        ):
+            return None
+        if _cluster_edge(text, start) and _end_edge(view, end):
+            return view.source_span(start, end)
+        return None
 
     def whole_word(self) -> bool:
         """Whether a match needs word edges on both sides."""

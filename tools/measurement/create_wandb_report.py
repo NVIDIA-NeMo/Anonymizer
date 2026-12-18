@@ -35,6 +35,7 @@ from measurement_tools.wandb_report_models import (
     parse_wandb_project_path,
     parse_wandb_run_path,
     parse_wandb_run_view,
+    stored_sweep_parameter_names,
     validate_wandb_returned_url,
 )
 from measurement_tools.wandb_setup import WandbSdkEnvironment, require_wandb
@@ -359,6 +360,7 @@ def create_benchmark_group_report(
             description=report_description,
             sweep_param_columns=_sweep_param_columns(views),
             comparison=comparison,
+            views=views,
             wr=wr,
             expr=expr,
         )
@@ -441,10 +443,16 @@ def build_benchmark_group_report(
     description: str,
     sweep_param_columns: list[str] | None = None,
     comparison: GroupComparison | None = None,
+    views: list[WandbRunView] | None = None,
     wr: Any,
     expr: Any,
 ) -> Any:
-    """Build an unsaved report object for a W&B run group."""
+    """Build an unsaved report object for a W&B run group.
+
+    The runs table can only show stored config keys, so a parameter renamed between runs appears there under each
+    stored name. The Sweep Parameters table in the report text reads every run under the current names, so values
+    recorded before a rename share one column.
+    """
     resolved_comparison = comparison or GroupComparison(
         run_kind="sweep_arm",
         config_key="sweep_arm_id",
@@ -468,7 +476,7 @@ def build_benchmark_group_report(
         width="fluid",
         blocks=[
             wr.H1(safe_title),
-            wr.MarkdownBlock(build_group_report_markdown(group=group, comparison=resolved_comparison)),
+            wr.MarkdownBlock(build_group_report_markdown(group=group, comparison=resolved_comparison, views=views)),
             wr.H2("Sweep Panels"),
             wr.PanelGrid(
                 runsets=[runset],
@@ -642,9 +650,40 @@ def _read_group_views(wandb: Any, *, project_path: WandbProjectPath, group: str)
     return views
 
 
+def _sweep_param_names(views: list[WandbRunView]) -> list[str]:
+    return sorted({key for view in views if view.metadata.sweep is not None for key in view.metadata.sweep.params})
+
+
 def _sweep_param_columns(views: list[WandbRunView]) -> list[str]:
-    keys = sorted({key for view in views if view.metadata.sweep is not None for key in view.metadata.sweep.params})
-    return [f"config:sweep_param_{key}" for key in keys]
+    # W&B runs-table columns name one stored config key each and cannot fall back to another key, so a renamed
+    # parameter is selected under its current name and every older name it was stored under.
+    return [
+        f"config:sweep_param_{stored}"
+        for key in _sweep_param_names(views)
+        for stored in stored_sweep_parameter_names(key)
+    ]
+
+
+def _sweep_parameter_table(views: list[WandbRunView]) -> str:
+    names = _sweep_param_names(views)
+    if not names:
+        return ""
+    header = "| Run | Sweep arm | " + " | ".join(_table_code(name) for name in names) + " |"
+    divider = "| --- | --- | " + " | ".join("---:" for _ in names) + " |"
+    rows = []
+    for view in views:
+        params = view.metadata.sweep.params if view.metadata.sweep is not None else {}
+        arm = view.metadata.sweep.arm_id if view.metadata.sweep is not None else ""
+        cells = [_table_code(params[name]) if name in params else "" for name in names]
+        rows.append(f"| {_escape_markdown_text(view.name)} | {_table_code(arm)} | " + " | ".join(cells) + " |")
+    lines = "\n".join([header, divider, *rows])
+    return f"""
+### Sweep Parameters
+
+Runs recorded before a parameter was renamed are read under its current name.
+
+{lines}
+"""
 
 
 def _report_settings(
@@ -668,14 +707,16 @@ def _report_settings(
     )
 
 
-def build_group_report_markdown(*, group: str, comparison: GroupComparison | None = None) -> str:
+def build_group_report_markdown(
+    *, group: str, comparison: GroupComparison | None = None, views: list[WandbRunView] | None = None
+) -> str:
     resolved = comparison or GroupComparison(run_kind="sweep_arm", config_key="sweep_arm_id", label="Sweep Arm")
     return f"""### Group Summary
 
 This report compares benchmark runs in W&B group {_code_span(group)}.
 
 Run kind: {_code_span(resolved.run_kind)}. Comparison axis: {_code_span(resolved.label)}.
-
+{_sweep_parameter_table(views or [])}
 ### Privacy Boundary
 
 This report is built from benchmark W&B summary/config fields. The benchmark runner sanitizes these fields before upload and excludes raw text, prompts, model responses, replacement maps, entity payloads, trace records, paths, URLs, provider config payloads, and sensitive-looking run tags.

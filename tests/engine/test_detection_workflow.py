@@ -24,6 +24,7 @@ from anonymizer.config.anonymizer_config import Detect, DetectionScope
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.options import AugmenterValues, DetectionOptions
 from anonymizer.config.rewrite import PrivacyGoal
+from anonymizer.config.validator import LLMValidator
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_AUGMENTATION_DETECTION_RESULT,
@@ -1309,8 +1310,7 @@ def test_validator_pool_kwargs_thread_through_to_plugin_config(
     stub_detector_model_configs: list[ModelConfig],
     stub_detection_model_selection: DetectionModelSelection,
 ) -> None:
-    """Explicit ``validation_max_entities_per_call`` and ``validation_excerpt_window_chars``
-    propagate from ``run()`` to ``ChunkedValidationConfig``."""
+    """Explicit ``Detect.validator`` settings propagate from ``run()`` to ``ChunkedValidationConfig``."""
     adapter = Mock()
     adapter.run_workflow.return_value = positional_run_result(
         dataframe=pd.DataFrame(
@@ -1325,7 +1325,7 @@ def test_validator_pool_kwargs_thread_through_to_plugin_config(
     workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice"]}),
         options=Detect(
-            gliner_threshold=0.5, validation_max_entities_per_call=17, validation_excerpt_window_chars=42
+            gliner_threshold=0.5, validator=LLMValidator(max_entities_per_call=17, excerpt_window_chars=42)
         ).resolve(),
         context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
     )

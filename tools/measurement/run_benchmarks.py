@@ -1393,9 +1393,14 @@ def _detect_metadata(detect: dict[str, Any]) -> dict[str, Any]:
     }
     if isinstance(entity_labels, list):
         metadata["entity_label_set_hash"] = _stable_hash(",".join(sorted(map(str, entity_labels))))
-    for key in ("gliner_threshold", "validation_max_entities_per_call", "validation_excerpt_window_chars"):
-        if key in detect:
-            metadata[key] = detect[key]
+    if "gliner_threshold" in detect:
+        metadata["gliner_threshold"] = detect["gliner_threshold"]
+    # The run metadata keeps its flat validation_* keys; the spec gives them under detect.validator.
+    validator = detect.get("validator")
+    if isinstance(validator, dict):
+        for key in ("max_entities_per_call", "excerpt_window_chars"):
+            if key in validator:
+                metadata[f"validation_{key}"] = validator[key]
     return metadata
 
 

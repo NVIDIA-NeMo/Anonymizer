@@ -30,6 +30,7 @@ from anonymizer.config.base import HiddenInputModel
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 from anonymizer.config.replace_strategies import Annotate, Hash, Redact, Substitute
 from anonymizer.config.rewrite import PrivacyGoal
+from anonymizer.config.validator import LLMValidator
 from anonymizer.engine.schemas.detection import LatentEntitySchema
 from anonymizer.interface.cli.params import _DetectFlags
 from anonymizer.interface.factory import GlinerEndpoint, NativeGliner
@@ -40,6 +41,7 @@ S = "zqxSENT"
 BASES: dict[type[BaseModel], dict[str, Any]] = {
     AnonymizerConfig: {"replace": {"kind": "redact"}},
     Detect: {},
+    LLMValidator: {},
     _DetectFlags: {},
     DetectionScope: {"effective_labels": [], "allowed_labels": None, "excluded_labels": [], "gliner_threshold": 0.3},
     Rewrite: {},
@@ -234,6 +236,10 @@ def test_location_keeps_names_the_caller_typed() -> None:
 def test_discriminator_tag_is_replaced() -> None:
     with pytest.raises(ValidationError) as raised:
         AnonymizerConfig(replace={"kind": S})
+    assert S not in str(raised.value)
+    assert S not in raised.value.json()
+    with pytest.raises(ValidationError) as raised:
+        Detect(validator={"kind": S})
     assert S not in str(raised.value)
     assert S not in raised.value.json()
 

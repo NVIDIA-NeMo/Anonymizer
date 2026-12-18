@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from enum import StrEnum, auto
 from typing import Any
@@ -16,6 +17,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from anonymizer.config.base import HiddenInputModel
 from anonymizer.engine.schemas.shared import _parse_raw_wrapper
@@ -275,6 +277,8 @@ class AdmissionResult(FrozenStrictModel):
     status: AdmissionStatus
     effective_label: str | None = None
     reason: AdmissionReason
+    score: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    """The validator's score from its decision, when it gave a usable one; recorded only, nothing reads it."""
 
     @model_validator(mode="after")
     def validate_result(self) -> AdmissionResult:
@@ -451,6 +455,20 @@ class RawValidationDecisionSchema(BaseModel):
     decision: ValidationChoice | None = None
     proposed_label: str = Field(default="")
     reason: str | None = None
+    # Hidden from the JSON schema, so the validator prompt does not ask for it; read when a response gives it.
+    score: SkipJsonSchema[float | None] = None
+
+    @field_validator("score", mode="before")
+    @classmethod
+    def drop_unusable_score(cls, value: object) -> float | None:
+        """A score that is not a finite number in [0, 1] becomes None rather than failing the decision."""
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
+        try:
+            score = float(value)
+        except (ValueError, OverflowError):
+            return None
+        return score if math.isfinite(score) and 0.0 <= score <= 1.0 else None
 
     @field_validator("proposed_label", mode="before")
     @classmethod

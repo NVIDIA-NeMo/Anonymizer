@@ -24,6 +24,7 @@ NOT_A_FLAG: dict[tuple[str, str], str] = {
     ("AnonymizerConfig", "replace"): "the subcommand; its model is walked as the mode",
     ("AnonymizerConfig", "rewrite"): "the subcommand; its model is walked as the mode",
     ("AnonymizerConfig", "detect"): "walked as its own root",
+    ("LLMValidator", "kind"): "one kind; its flag arrives with the second",
 }
 # SDK-only surfaces with no field here: RegexRule.validator as a Python callable (a registered name works from the
 # CLI), the Anonymizer arguments that take live objects, and TextRecordsInput (in-memory records).
@@ -46,19 +47,26 @@ def _nested_model(annotation: Any) -> type[BaseModel] | None:
     return None
 
 
-def _expected_flags(model: type[BaseModel], prefix: str = "") -> list[tuple[str, str, str]]:
+def _expected_flags(model: type[BaseModel], prefix: str = "", *, listed: bool = False) -> list[tuple[str, str, str]]:
     """(model, field, flag) for every field, recursing into nested models. A nested model's flags take the field's
-    name as a prefix (``--regex-limits.``) unless the field is flattened with ``Parameter(name="*")``."""
+    name as a prefix (``--regex-limits.``) unless the field is flattened with ``Parameter(name="*")``. With
+    ``listed``, the flags the fields in ``NOT_A_FLAG`` would have instead."""
     expected: list[tuple[str, str, str]] = []
     for field, info in model.model_fields.items():
+        flag = f"--{prefix}{field.replace('_', '-')}"
         if (model.__name__, field) in NOT_A_FLAG:
+            if listed:
+                expected.append((model.__name__, field, flag))
             continue
         nested = _nested_model(info.annotation)
         if nested is None:
-            expected.append((model.__name__, field, f"--{prefix}{field.replace('_', '-')}"))
+            if not listed:
+                expected.append((model.__name__, field, flag))
             continue
         flattened = any(isinstance(m, cyclopts.Parameter) and m.name == ("*",) for m in info.metadata)
-        expected.extend(_expected_flags(nested, prefix if flattened else f"{prefix}{field.replace('_', '-')}."))
+        expected.extend(
+            _expected_flags(nested, prefix if flattened else f"{prefix}{field.replace('_', '-')}.", listed=listed)
+        )
     return expected
 
 
@@ -78,12 +86,13 @@ def test_every_config_field_is_a_flag_or_listed(verb: str, mode: str) -> None:
 def test_the_walk_reaches_nested_models() -> None:
     flags = {flag for _, _, flag in _expected_flags(Detect)} | {flag for _, _, flag in _expected_flags(Rewrite)}
     assert "--regex-limits.max-matches-per-rule" in flags
+    assert "--validator.max-entities-per-call" in flags
     assert {"--protect", "--preserve"} <= flags
 
 
 def test_listed_fields_have_no_flag() -> None:
     for mode, cls in MODES.items():
         flags = _flags("run", mode)
-        for model, field in NOT_A_FLAG:
-            if model == cls.__name__:
-                assert f"--{field.replace('_', '-')}" not in flags, (mode, field)
+        listed = [*_expected_flags(Detect, listed=True), *_expected_flags(cls, listed=True)]
+        assert [entry for entry in listed if entry[2] in flags] == [], mode
+        assert "--validator.kind" not in flags, mode

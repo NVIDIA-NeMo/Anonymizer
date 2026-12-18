@@ -14,7 +14,7 @@ from itertools import product
 import numpy as np
 import pytest
 
-from anonymizer.engine.spans import Span, SpanRelation, Spans, relation, within
+from anonymizer.engine.spans import Span, SpanRelation, Spans, first_label, relation, within
 
 
 @pytest.mark.parametrize(("start", "end"), [(-1, 2), (3, 2), (-2, -1)])
@@ -265,3 +265,35 @@ def test_relation_refuses_an_empty_span(a: Span, b: Span) -> None:
     """An empty span lies ``in`` a span around it yet shares no character, so no leaf fits it."""
     with pytest.raises(ValueError, match="non-empty"):
         relation(a, b)
+
+
+# --- first_label ------------------------------------------------------------------------------------------------------
+
+_LABELLED = [(Span(9, 14), "city"), (Span(0, 5), ""), (Span(0, 5), "last_name"), (Span(0, 5), "First_Name"),
+             (Span(0, 3), "person"), (Span(20, 25), "org")]  # fmt: skip
+
+
+def _first(items: list[tuple[Span, str]]) -> str | None:
+    return first_label(items, span=lambda item: item[0], label=lambda item: item[1])
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_first_label_is_the_same_in_any_input_order(seed: int) -> None:
+    shuffled = _LABELLED[:]
+    random.Random(seed).shuffle(shuffled)
+    assert _first(shuffled) == _first(_LABELLED) == "person"
+
+
+def test_first_label_skips_empty_labels() -> None:
+    assert _first([(Span(0, 5), ""), (Span(9, 14), "city")]) == "city"
+    assert _first([(Span(0, 5), "")]) is None
+
+
+def test_first_label_of_nothing_is_none() -> None:
+    assert _first([]) is None
+
+
+def test_first_label_of_an_identical_span_goes_by_label_key_then_label() -> None:
+    assert _first([(Span(0, 5), "last_name"), (Span(0, 5), "First_Name")]) == "First_Name"
+    assert _first([(Span(0, 5), "city"), (Span(0, 5), "City")]) == "City"
+    assert _first([(Span(0, 5), "City"), (Span(0, 5), "city")]) == "City"

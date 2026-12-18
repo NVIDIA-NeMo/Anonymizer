@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     )
     from anonymizer.config.replace_strategies import Annotate, Hash, Redact, Substitute
     from anonymizer.config.rewrite import PrivacyGoal
+    from anonymizer.config.validator import LLMValidator
     from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
     from anonymizer.engine.ndd.failed_record import FailedRecord
     from anonymizer.engine.protection_policy import ReviewFinding
@@ -83,6 +84,7 @@ _EXPORTS = {
     "Redact": "anonymizer.config.replace_strategies",
     "Substitute": "anonymizer.config.replace_strategies",
     "PrivacyGoal": "anonymizer.config.rewrite",
+    "LLMValidator": "anonymizer.config.validator",
     "AnonymizerError": "anonymizer.interface.errors",
     "AnonymizerIOError": "anonymizer.interface.errors",
     "InvalidConfigError": "anonymizer.interface.errors",
@@ -145,6 +147,7 @@ __all__ = [
     "InvalidConfigError",
     "InvalidDetectorResultError",
     "InvalidInputError",
+    "LLMValidator",
     "Leftover",
     "LoggingConfig",
     "MatchKey",

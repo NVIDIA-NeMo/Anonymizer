@@ -40,6 +40,7 @@ from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.config.rewrite import PrivacyGoal
+from anonymizer.config.validator import LLMValidator
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
     COL_AUGMENTED_ENTITIES,
@@ -505,7 +506,7 @@ def test_anonymizer_records_per_record_measurement_without_raw_pii(tmp_path: Pat
 
     with measurement_session(collector):
         anonymizer.run(
-            config=AnonymizerConfig(replace=Redact(), detect=Detect(validation_max_entities_per_call=2)),
+            config=AnonymizerConfig(replace=Redact(), detect=Detect(validator=LLMValidator(max_entities_per_call=2))),
             data=AnonymizerInput(source=str(input_csv)),
         )
 
@@ -591,6 +592,17 @@ def test_run_metadata_describes_in_memory_records() -> None:
     assert run_record["input_source"] == {"kind": "in_memory", "scheme": None, "suffix": None}
     assert run_record["input_text_column"] == "text"
     assert run_record["input_has_id_column"] is True
+
+
+def test_detect_config_metadata_reads_the_validator_into_flat_keys() -> None:
+    from anonymizer.measurement.records.run import _detect_config_metadata
+
+    metadata = _detect_config_metadata(
+        Detect(validator=LLMValidator(max_entities_per_call=12, excerpt_window_chars=200))
+    )
+
+    assert metadata["validation_max_entities_per_call"] == 12
+    assert metadata["validation_excerpt_window_chars"] == 200
 
 
 def test_detect_config_metadata_exclusions_none_when_not_set() -> None:

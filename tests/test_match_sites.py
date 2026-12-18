@@ -83,6 +83,8 @@ PRIMITIVES: dict[str, Rule] = {
     "anonymizer.engine.value_matching.plain_outside": Rule.PLAIN,
     "anonymizer.engine.value_matching.occurrences": Rule.PLAIN,
     "anonymizer.engine.value_matching.entity_spans": Rule.SLICE,
+    "anonymizer.engine.value_matching.exact_spans": Rule.EXACT,
+    "anonymizer.engine.spans.first_label": Rule.LABEL_KEY,
     "anonymizer.engine.value_matching.normalized": Rule.FOLDED,
     "anonymizer.engine.value_matching.FoldedValues": Rule.FOLDED,
     "anonymizer.folds.value_key": Rule.VALUE_KEY,

@@ -27,6 +27,12 @@ from yaml.scanner import ScannerError
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect
 from anonymizer.config.replace_strategies import HASH_KEY_ENV, names_the_key
+from anonymizer.config.validator import (
+    REMOVED_DETECT_FIELDS,
+    VALIDATOR_KINDS,
+    LLMValidator,
+    removed_detect_fields_message,
+)
 from anonymizer.interface.cli.errors import Arguments, _describe, _flag_after_parse
 from anonymizer.interface.cli.params import MODES, RunOptions, env_only
 from anonymizer.interface.errors import InvalidConfigError
@@ -40,14 +46,17 @@ def _given(model: BaseModel | None) -> dict[str, Any]:
     # is, because Rewrite's before-validator turns it into ``PrivacyGoal()``; that nested model has no fields set, so
     # it contributes an empty mapping, which the merge lays over the file's ``privacy_goal`` mapping without changing
     # it; a file value that is not a mapping is refused by ``_check_file_fields`` before the merge could replace it. A
-    # validator that filled a plain value would replace the file's value; none does today (pinned by a test).
+    # validator that filled a plain value would replace the file's value; the validator's ``kind`` is the one such
+    # value, so it is skipped below (pinned by tests).
     # cyclopts parses the flags into partial models, and this recovers what was given. If pydantic-settings also read
     # the command line, as one more source over the file, the partial flag models and this function would go.
     if model is None:
         return {}
+    # The validator's kind has no flag: the normalizer fills it in, so it is never given and never replaces the file's.
+    skip = {"kind"} if isinstance(model, LLMValidator) else set()
     return {
         name: _given(value) if isinstance(value, BaseModel) else value
-        for name in model.model_fields_set
+        for name in model.model_fields_set - skip
         for value in (getattr(model, name),)
     }
 
@@ -82,6 +91,8 @@ def _check_file_fields(path: Path, data: dict[str, Any], model: type[BaseModel],
     for key, value in data.items():
         info = model.model_fields.get(str(key))
         if info is None:
+            if model is Detect and key in REMOVED_DETECT_FIELDS:
+                raise InvalidConfigError(f"{path}: {where}.{key}: {removed_detect_fields_message([str(key)])}")
             raise InvalidConfigError(f"{path}: {where}.{key}: unknown field")
         nested = _model_of(info.annotation)
         if nested is None or value is None:
@@ -195,6 +206,11 @@ def _read_config_file(path: Path, mode: str, settings_class: type[_Layers]) -> P
             raise InvalidConfigError(
                 f"{path}: replace.kind is {kind}, but this command is {mode}; use the {kind} subcommand"
             )
+    validator = (data.get("detect") or {}).get("validator") if isinstance(data.get("detect"), dict) else None
+    if isinstance(validator, dict) and "kind" in validator:
+        if str(validator["kind"]).lower() not in VALIDATOR_KINDS:
+            # Checked before the flags are merged in; the value is not echoed, as for replace.kind.
+            raise InvalidConfigError(f"{path}: detect.validator.kind is not one of {', '.join(VALIDATOR_KINDS)}")
     targets = {"input": AnonymizerInput, "detect": Detect, section: MODES[mode]}
     for name, model in targets.items():
         if data.get(name) is None:

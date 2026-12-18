@@ -47,13 +47,14 @@ from anonymizer.engine.detection.detection_prompts import (
     _get_latent_prompt,
     _get_validation_prompt,
 )
+from anonymizer.engine.detection.ledger import build_ledger
 from anonymizer.engine.detection.regex_detection import (
     ResolvedRegexRule,
     resolve_regex_constrained_labels,
     resolve_regex_rules,
     validate_exportable_regex_rules,
 )
-from anonymizer.engine.detection.repeat_spans import first_labels, repeat_spans
+from anonymizer.engine.detection.repeat_spans import repeat_spans
 from anonymizer.engine.detection.result import (
     DetectedSpan,
     DetectionFrame,
@@ -503,8 +504,8 @@ def _detection_columns(
             ChunkedValidationConfig(
                 name=COL_VALIDATION_DECISIONS,
                 pool=list(aliases.validators),
-                max_entities_per_call=options.validation_max_entities_per_call,
-                excerpt_window_chars=options.validation_excerpt_window_chars,
+                max_entities_per_call=options.validator.max_entities_per_call,
+                excerpt_window_chars=options.validator.excerpt_window_chars,
                 allowed_entity_labels=scope.allowed,
                 excluded_entity_labels=scope.excluded,
                 prompt_template=_get_validation_prompt(
@@ -633,8 +634,7 @@ def _builtin_row(record_id: str, cells: pd.Series, text: str) -> DetectorRow:
         for item in (EntitiesByValueSchema.from_raw(listed).entities_by_value if _present(listed) else [])
         if item.value
     ]
-    values = [e.value for e in entities] + [value for value, _ in pairs]
-    added = repeat_spans(text, EntitiesSchema(entities=entities), values, first_labels(entities, pairs))
+    added = repeat_spans(text, EntitiesSchema(entities=entities), build_ledger(entities, pairs))
     spans = tuple(
         DetectedSpan(
             start=e.start_position, end=e.end_position, label=e.label, value=e.value, score=e.score, source=e.source

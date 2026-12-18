@@ -100,11 +100,11 @@ Run every candidate against the same quality set. Each experiment should answer 
 | `excluded_entity_labels` | Which label types should be outside the detection scope? | Selected labels, examples, models, threshold, and validator settings |
 | `entity_label_examples` | Do representative positive examples improve detection of domain-specific value formats? | Label scope, models, threshold, and validator settings |
 | `gliner_threshold` | Does a higher or lower proposal threshold improve the accepted precision-recall trade-off? | Labels, validator settings, and models |
-| `validation_max_entities_per_call` | Does validator chunk size affect accuracy or failures on dense records? | Threshold, excerpt size, and validator models |
-| `validation_excerpt_window_chars` | Does more or less surrounding context improve disambiguation on rows split across multiple validation chunks? | Threshold, chunk size, and validator models |
+| `validator.max_entities_per_call` | Does validator chunk size affect accuracy or failures on dense records? | Threshold, excerpt size, and validator models |
+| `validator.excerpt_window_chars` | Does more or less surrounding context improve disambiguation on rows split across multiple validation chunks? | Threshold, chunk size, and validator models |
 | Model assignment | Does a different model meet the quality gate for this role? | Detection controls and all other role assignments |
 
-Under standard execution, single-chunk rows receive the full tagged document, so changing `validation_excerpt_window_chars` does not change their context. Include rows that span multiple chunks when testing this control.
+Under standard execution, single-chunk rows receive the full tagged document, so changing `validator.excerpt_window_chars` does not change their context. Include rows that span multiple chunks when testing this control.
 
 After each change, inspect the retained output and rerun the acceptance checks. Reject changes that improve averages while failing a required label or edge case.
 
@@ -167,7 +167,7 @@ Compare each candidate with the current accepted setting, then keep or reject it
 | Detector admission | Increase the detector alias's `max_parallel_requests` | `1`, `2`, `4`, `8` | GLiNER batch policy and all LLM settings |
 | Validator admission | Increase validator alias limits | `1`, `2`, `4`, `8` per alias; change one alias at a time | Pool topology, chunk size, excerpt size, and model |
 | Validator topology | Compare one alias with multiple equivalent aliases | One alias at `4` versus two equivalent aliases at `2` each | Same total client-side alias limits and provider quotas |
-| Validator chunking | Vary `validation_max_entities_per_call` | Half, current, and twice the accepted size; for example, `50`, `100`, `200` when the accepted size is `100` | Validator model, excerpt size, and total client-side admission |
+| Validator chunking | Vary `validator.max_entities_per_call` | Half, current, and twice the accepted size; for example, `50`, `100`, `200` when the accepted size is `100` | Validator model, excerpt size, and total client-side admission |
 | Augmenter admission | Increase the augmenter alias's `max_parallel_requests` | `1`, `2`, `4`, `8` | Selected detector and validator settings |
 | DataDesigner task scheduling | Vary `max_in_flight_tasks` | `1`, `2`, `4`, `8` from the benchmark baseline | Selected per-alias limits and `buffer_size` |
 | DataDesigner buffering | Vary `buffer_size` | Half, current, and twice the accepted buffer size | Selected per-alias limits and `max_in_flight_tasks` |

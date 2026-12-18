@@ -267,6 +267,7 @@ def _apply_regex_label_eligibility(
             route=result.route,
             status=AdmissionStatus.rejected,
             reason=AdmissionReason.missing_regex_evidence,
+            score=result.score,
         )
         if unsupported(result)
         else result
@@ -292,6 +293,7 @@ def _apply_label_eligibility(
             route=result.route,
             status=AdmissionStatus.rejected,
             reason=AdmissionReason.ineligible_label,
+            score=result.score,
         )
     return result.model_copy(update={"effective_label": normalized_label})
 
@@ -337,6 +339,7 @@ def _admit_llm_observation(
             route=observation.admission_route,
             status=AdmissionStatus.rejected,
             reason=AdmissionReason.validator_drop,
+            score=decision.score,
         )
     if choice is ValidationChoice.reclass:
         proposed_label = decision.proposed_label.strip()
@@ -347,6 +350,7 @@ def _admit_llm_observation(
                 status=AdmissionStatus.fallback_protected,
                 effective_label=observation.label,
                 reason=AdmissionReason.unusable_reclass_fallback,
+                score=decision.score,
             )
         return AdmissionResult(
             observation_ref=observation_ref,
@@ -354,6 +358,7 @@ def _admit_llm_observation(
             status=AdmissionStatus.accepted,
             effective_label=proposed_label,
             reason=AdmissionReason.validator_reclass,
+            score=decision.score,
         )
     return AdmissionResult(
         observation_ref=observation_ref,
@@ -361,6 +366,7 @@ def _admit_llm_observation(
         status=AdmissionStatus.accepted,
         effective_label=observation.label,
         reason=AdmissionReason.validator_keep,
+        score=decision.score,
     )
 
 

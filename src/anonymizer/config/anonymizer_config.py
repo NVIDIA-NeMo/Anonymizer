@@ -30,6 +30,12 @@ from anonymizer.config.rewrite import (
     PrivacyGoal,
     RiskTolerance,
 )
+from anonymizer.config.validator import (
+    REMOVED_DETECT_FIELDS,
+    LLMValidator,
+    Validator,
+    removed_detect_fields_message,
+)
 from anonymizer.engine.constants import DEFAULT_ENTITY_LABELS
 
 logger = logging.getLogger(__name__)
@@ -229,23 +235,9 @@ class Detect(FrozenConfig):
     gliner_threshold: float = Field(
         default=0.3, ge=0.0, le=1.0, description="GLiNER detection confidence threshold (0.0-1.0)."
     )
-    validation_max_entities_per_call: int = Field(
-        default=100,
-        gt=0,
-        description=(
-            "Target maximum number of candidate entities per validator LLM call. "
-            "Overlapping alternatives stay in one chunk; a group larger than this target "
-            "is sent alone with a warning. Chunks are dispatched round-robin across the validator pool."
-        ),
-    )
-    validation_excerpt_window_chars: int = Field(
-        default=500,
-        gt=0,
-        description=(
-            "Number of characters to include before and after a chunk's entity span when "
-            "building the text excerpt sent to the validator. Bounds the prompt context the "
-            "validator sees per chunk; it is NOT the LLM's context window limit."
-        ),
+    validator: Validator = Field(
+        default_factory=LLMValidator,
+        description="The validator that judges each detection candidate. One kind today: LLMValidator.",
     )
     builtin_regexes: bool = Field(
         default=True,
@@ -302,13 +294,21 @@ class Detect(FrozenConfig):
             validator_examples=MappingProxyType(validator_examples),
             augmenter_examples=MappingProxyType(augmenter_examples),
             gliner_threshold=detect.gliner_threshold,
-            validation_max_entities_per_call=detect.validation_max_entities_per_call,
-            validation_excerpt_window_chars=detect.validation_excerpt_window_chars,
+            validator=detect.validator,
             builtin_regexes=detect.builtin_regexes,
             augmenter_values=resolve_augmenter_values(detect),
             regex_rules=tuple(detect.regex_rules),
             regex_limits=detect.regex_limits,
         )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_validation_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            removed = sorted(REMOVED_DETECT_FIELDS.intersection(data))
+            if removed:
+                raise ValueError(removed_detect_fields_message(removed))
+        return data
 
     @field_validator("entity_labels")
     @classmethod
