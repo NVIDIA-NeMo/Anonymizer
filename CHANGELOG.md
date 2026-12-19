@@ -34,11 +34,11 @@ validation error when the strategy is built. v0.6.0 accepted it and left the ori
 - What to do: give a template that renders to at least one character.
 - Changed in: #319.
 
-**`Hash` requires a secret key.** The digest is HMAC-SHA256 of the entity text with `Hash.key`, after casefolding and
-collapsing runs of whitespace (the fold Substitute uses to match variants of a value). v0.6.0 hashed the exact text with
-an unkeyed digest, which could be reversed for low-entropy values, such as dates of birth or ZIP codes, by hashing
-candidates. `Hash()` without a key raises a validation error that says how to pass one. `algorithm` accepts only
-`sha256`; v0.6.0 also accepted `sha1` and `md5`. `Hash.algorithm` is typed `Literal["sha256"]`, so type checkers flag
+**`Hash` requires a secret key.** The digest is HMAC-SHA256 of the entity text with `Hash.key`, after casefolding
+(with the dotless ı as i) and collapsing runs of whitespace (the fold Substitute uses to match variants of a value).
+v0.6.0 hashed the exact text with an unkeyed digest, which could be reversed for low-entropy values, such as dates of
+birth or ZIP codes, by hashing candidates. `Hash()` without a key raises a validation error that says how to pass
+one. `algorithm` accepts only `sha256`; v0.6.0 also accepted `sha1` and `md5`. `Hash.algorithm` is typed `Literal["sha256"]`, so type checkers flag
 the other values. The CLI reads the key from `ANONYMIZER_HASH_KEY`. There is no `--key` flag, so the key stays out of
 argv and shell history. Results keep the strategy without its key, and a config built from one is refused. JSON dumps of
 a config mask the key, so a saved JSON config does not load until you pass the key again; a pickled config keeps it.
@@ -285,6 +285,28 @@ matched exactly.
   value under different labels.
 - Changed in: #512.
 
+**An upper-case copy of a detected name that the validator dropped is spanned as a repeat.** When the built-in detector
+spans the repeats it missed, a value labelled `first_name` or `last_name`, detected in title case and at least three
+letters long ("Dana", "O'Brien", "Smith-Jones"), also gets a span at an all-upper-case copy ("DANA", "O'BRIEN",
+"SMITH-JONES") with the detected value's label, but only where the detector proposed a span at exactly that copy and the
+validator dropped it (the augmenter's suggestions are not validated, so they never count). Substitute writes the same
+replacement there, re-cased ("Carol" becomes "CAROL"; a placeholder is kept as is), without asking the model
+for the copy. Before, the copy kept its text and the advisory `undetected_value_kept` failed for the row. A copy nobody
+proposed still keeps its text and the advisory still flags it, and so does a copy of a name shorter than three letters
+("AL" for "Al"); letters are counted without accents, apostrophes or hyphens. Where the detection trace does not record
+what was proposed and dropped, no copy is spanned. A custom detector has no validator, so it gets no upper-case copies.
+Nothing else is case-folded: no other label, no other case, and a value detected in upper case gives no span to a copy
+in another case. Title case and upper case are Python's `str.istitle` and `str.upper`, without a locale, so a name in a
+script without case (Han, Arabic, Hebrew) gets no copy, a copy spelled otherwise ("ΝΙΚΟΣ" without the accent of "Νίκος",
+"STRAUẞ" for "Strauß") gets no span, and a name with an inner capital ("McDonald") is not title case. A name that is
+also an ordinary word (Will, May, Hope) is still replaced in all-caps text where it was proposed and dropped: with
+"Will" kept, a proposed and dropped "WILL" in "THE WILL OF THE PEOPLE" is spanned and replaced. A copy of a name with a
+dotless ı ("IŞIK" for "Işık") gets the same replacement re-cased too; the two spellings are one value (see "The
+dotless ı is a case variant of i" under Replace).
+- What to do: nothing. Expect more spans (`"source": "repeat"`) in `final_entities` for records that repeat a name in
+  upper case where the validator dropped the copy.
+- Changed in: #514.
+
 **A validator decision can carry a score.** A validator response may give each decision a `score` between 0 and 1,
 which is recorded on that observation's admission result, in the `_admission_results` trace column only. No candidate,
 entity or output carries it, and nothing reads it. The prompt does not ask for it: the response schema is unchanged. A
@@ -419,6 +441,23 @@ mention; a placeholder is used as minted, not re-cased. A mention keeps its own 
 would clash with another value of the record.
 - What to do: nothing. Output differs where v0.6.0 gave variants different substitutes.
 - Changed in: #319.
+
+**The dotless ı is a case variant of i.** Value identity (Substitute's same-value rule, `Hash` tokens, Session
+assignments) case-folds a value, and Python's case folding keeps the dotless ı apart from i although both have the
+upper case I. So "Işık" and its upper case "IŞIK" were two values: two substitutes or two tokens in one record, and
+under a stable Session a second substitute when one call saw "IŞIK" as an upper-case copy and another detected it. The
+dotless ı now folds to i, so a value and any re-casing of it are one value: one substitute per label in a record and
+across the calls of a Session, in either order, and one `Hash` token. It is the only character whose upper case
+folded to another value.
+- Values that differ only by ı and i ("kıl" and "kil") are now one value and share a substitute or a token, as their
+  upper-case forms ("KIL") already did. A substitute that equals a value of the record but for ı and i is replaced by
+  a placeholder, like any substitute that equals a value of the record. The coverage judge counts two such values it
+  reports as one candidate.
+- What to do: nothing for output from v0.6.0. With output from an earlier build of this version: the `Hash` token
+  of a value holding a lower-case ı changes, so re-hash data that must join with it; and a Session snapshot written
+  before this change is rejected by `SessionSnapshot.from_bytes` (`snapshot_incompatible`), with no migration, so
+  start a new Session.
+- Changed in: #514.
 
 **Replace rows have a checked outcome.** Each Redact, Hash and Substitute row has the required check
 `replacements_applied`: the replacements rebuild the text. It also has the advisory `no_detected_value_added`: the
@@ -833,9 +872,8 @@ session and its snapshots are provisional.
   under one label and as the shared substitute under the other. The second use gets a placeholder instead, in either
   row order and across calls. Replaying the same rows, when their values all take their shared substitutes, gives
   the same text and snapshot, whatever order the model returns its entries or the detector its rows in; letter case
-  follows each value's earliest mention, and a substitute that re-casing would turn into another value (`Işıl`) is
-  used as assigned. A call whose earliest spelling of a value differs can get another letter case. A row that itself
-  needs a fallback gets a new placeholder on each replay, because fallbacks are not reused.
+  follows each value's earliest mention. A call whose earliest spelling of a value differs can get another letter
+  case. A row that itself needs a fallback gets a new placeholder on each replay, because fallbacks are not reused.
 - `result.replacement_map(row)` entries carry `placeholder`, a token-shape check tied to the entry's label: it is
   true for a substitute shaped like that label's placeholder, such as `[SUBSTITUTE_FIRST_NAME_1]` for `first_name`, in
   any letter case, whether Anonymizer minted it, the session held it, or the model proposed it.

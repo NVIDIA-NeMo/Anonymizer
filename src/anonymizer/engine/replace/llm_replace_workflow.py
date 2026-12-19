@@ -135,7 +135,9 @@ class LlmReplaceWorkflow:
             raise AnonymizerWorkflowError(f"The Substitute map step's input has no {RECORD_ID_COLUMN} column")
         expected = [EntitiesByValueSchema.from_raw(raw) for raw in source[entities_column]]
         identifiers = _call_identifiers(source, expected)
-        missing = [entity_pairs(entities) for entities in expected]
+        finals = source[COL_FINAL_ENTITIES] if COL_FINAL_ENTITIES in source.columns else [None] * len(expected)
+        copies = [_case_copies(entities, raw) for entities, raw in zip(expected, finals)]
+        missing = [entity_pairs(entities) - set(copied) for entities, copied in zip(expected, copies)]
         accepted: list[dict[str, list[dict[str, str]]]] = [{"replacements": []} for _ in expected]
         pending = _pending(missing, preview_num_records)
         eligible = {position for position, pairs in enumerate(missing) if not pairs} | set(pending)
@@ -246,8 +248,11 @@ class LlmReplaceWorkflow:
         output = source.iloc[kept].drop(columns=[ROW_ORDER_COL]).copy().reset_index(drop=True)
         output[COL_REPLACEMENT_MAP] = pd.Series([accepted[position] for position in kept], dtype=object)
         output[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
-        output[COL_REPLACEMENT_MAP], decisions, placeholder_counts, placeholders = _fold_frame(
+        folded, decisions, placeholder_counts, placeholders = _fold_frame(
             output, entities_column, consistency, view, identifiers
+        )
+        output[COL_REPLACEMENT_MAP] = pd.Series(
+            [_with_case_copies(m, copies[position]) for m, position in zip(folded, kept)], dtype=object
         )
         return LlmReplaceResult(
             dataframe=output,
@@ -366,6 +371,47 @@ def entity_pairs(entities: EntitiesByValueSchema) -> set[tuple[str, str]]:
         for label in entity.labels
         if entity.value and label
     }
+
+
+def _case_copies(entities: EntitiesByValueSchema, final_entities: object) -> dict[tuple[str, str], str]:
+    """Each ``(value, label)`` pair of ``entities`` that is an upper-case copy the repeat step spanned, to the value it
+    copies: a value in upper case whose every span in ``final_entities`` is a repeat (``source="repeat"``), with a
+    title-case value under the same label whose ``str.upper`` it is. The copied value's own spans may all be repeats
+    too (a longer span can cover the one the detector kept); it is still requested. The map step does not request a
+    copy; it takes the copied value's substitute (``_with_case_copies``)."""
+    spans = EntitiesSchema.from_raw(final_entities).entities
+    repeated = {e.value for e in spans if e.source == "repeat"} - {e.value for e in spans if e.source != "repeat"}
+    pairs = entity_pairs(entities)
+    titled = {
+        (value.upper(), label): value for value, label in sorted(pairs) if value.istitle() and not value.isupper()
+    }
+    return {
+        (value, label): titled[(value, label)]
+        for value, label in pairs
+        if value in repeated and value.isupper() and (value, label) in titled
+    }
+
+
+def _with_case_copies(replacement_map: dict, copies: dict[tuple[str, str], str]) -> dict:
+    """``replacement_map`` with an entry for each copy in ``copies`` (``_case_copies``): the copied value's
+    substitute under the same label, re-cased to the copy (``_recase``; a placeholder is kept as minted). The fold
+    checked the substitute, not its re-cased form, so the copy takes the re-cased form only when it folds to the same
+    value, as in the fold's own ``render`` under a view; otherwise it takes the substitute as checked."""
+    entries = replacement_map.get("replacements", [])
+    by_pair = {(e["original"], e["label"]): e["synthetic"] for e in entries}
+    added = []
+    for (copy, label), value in sorted(copies.items()):
+        if (synthetic := by_pair.get((value, label))) is None:
+            continue
+        recased = _recase(synthetic, like=copy, source=value)
+        added.append(
+            {
+                "original": copy,
+                "label": label,
+                "synthetic": recased if _fold(recased) == _fold(synthetic) else synthetic,
+            }
+        )
+    return {**replacement_map, "replacements": [*entries, *added]} if added else replacement_map
 
 
 def _entities_for_pairs(pairs: set[tuple[str, str]]) -> EntitiesByValueSchema:

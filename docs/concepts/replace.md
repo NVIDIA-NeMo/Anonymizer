@@ -110,7 +110,7 @@ AnonymizerConfig(replace=Substitute(
 | `instructions` | `None` | Additional instructions for the LLM replacement generator, passed as literal text (template syntax such as `{{ }}` is not interpreted). |
 | `consistency` | `"record"` | `"record"` gives each value (with its case and whitespace variants) one substitute within its record; two different values of a record can get the same substitute. `"session"` gives each value, by label and value, one substitute across the whole call, and two different values never share one. Each call starts a fresh Session; in Python, pass the same stable Session to `run` or `preview` to share it across calls. A substitute equal to a real value of the record is replaced by `[SUBSTITUTE_<LABEL>_<n>]`, and so is one that holds, as a whole word, a value detected in another record of the call that is a name of two or more words (including a first and last name detected side by side), an email, phone number, ID, address or other direct identifier, a value under a name label or a label outside the built-in list that has a space-separated part of four or more characters holding a digit, or a value of two or more words under a label outside the built-in list whose name ends in `name`; a single-word first or last name from another record can still be used. In `"session"`, so is a substitute another value already uses. A substitute is checked on its own, so two substitutes side by side can spell another record's full name. A mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; in `"record"` this happens only to case or whitespace variants. |
 
-Values match on label plus text, ignoring case and whitespace differences. The default `"record"` keeps each record's substitutes independent of other records. `"session"` makes records linkable across the output and preserves how often each value occurs. In `"session"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
+Values match on label plus text, ignoring case and whitespace differences. The dotless ı counts as a case variant of i, because both have the upper case I: `Işık` and `IŞIK` are one value, and so are two values that differ only by ı and i (`kıl` and `kil`). The default `"record"` keeps each record's substitutes independent of other records. `"session"` makes records linkable across the output and preserves how often each value occurs. In `"session"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
 
 On the command line, pass `--consistency session`, or set `replace.consistency: session` in a `--config` file; a flag replaces the file's value in either direction. Each `anonymizer run` or `anonymizer preview` starts a fresh Session.
 
@@ -183,7 +183,7 @@ AnonymizerConfig(replace=Annotate(format_template="[{label}: {text}]"))
 
 ## Hash
 
-Replaces entities with a keyed hash digest: HMAC-SHA256 of the entity text with a secret `key` you supply. With the same key, the same entity text always produces the same token, enabling consistent de-identification across records and runs.
+Replaces entities with a keyed hash digest: HMAC-SHA256 of the entity text with a secret `key` you supply. With the same key, the same entity text always produces the same token, enabling consistent de-identification across records and runs. Case and whitespace variants of a value get one token, by the same rule Substitute uses to match values (`Işık` and `IŞIK` share a token, and so do `kıl` and `kil`).
 
 ```python
 import os
@@ -262,15 +262,16 @@ session = Session.restore(SessionSnapshot.from_bytes(saved))
   `combined_rewrite_runner`) are an advanced and testing seam: Anonymizer keeps calling an override the way its base
   method was called, and when a call needs something an override cannot be shown to support, the call fails with an
   error instead of running without it.
-- The snapshot bytes hold original values in plain text. Protecting them is your responsibility.
+- The snapshot bytes hold original values in plain text. Protecting them is your responsibility. A snapshot records
+  the rule its values are matched by; `SessionSnapshot.from_bytes` raises `snapshot_incompatible` for one written
+  under another rule, and there is no migration.
 - The Session also holds record-local fallback entries: a substitute used in one record in place of a value's shared
   one is recorded so no other value, and no other label of the same value, takes it later. Within a call too, a
   substitute is either a value's shared one or a record-local fallback, never both, so replaying the same rows, when
   their values all take their shared substitutes, gives the same text and leaves the snapshot unchanged, whatever
   order the model returns its entries or the detector its rows in. Each spelling's letter case follows the value's
-  spelling at its earliest mention, in row order; a re-cased substitute that would become another value (`Işıl` upper
-  cased is `IŞIL`) is used as assigned. A call whose earliest spelling of a value differs can get another letter case
-  of its substitute. A row that itself needs a record-local fallback gets a new placeholder each time it is
+  spelling at its earliest mention, in row order. A call whose earliest spelling of a value differs can get another
+  letter case of its substitute. A row that itself needs a record-local fallback gets a new placeholder each time it is
   replayed, because fallbacks are not reused. These entries are bookkeeping, not assignments.
 - `Session()` without `stable_replacements=True` retains nothing, and the call behaves as it does without
   `session=`. A custom replace runner is called as it is without `session=`, so a `run()` or

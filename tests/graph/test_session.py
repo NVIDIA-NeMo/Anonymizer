@@ -214,6 +214,8 @@ def test_incompatible_snapshot_is_rejected() -> None:
         {**good, "version": 2},
         {**good, "format": "other"},
         {**good, "mode": {**good["mode"], "normalization": "unknown-v9"}},
+        # The value key before the dotless ı was folded: its slots are keyed otherwise, so it does not load.
+        {**good, "mode": {**good["mode"], "normalization": "casefold-whitespace-v1"}},
         {**good, "mode": {**good["mode"], "stable_replacements": False, "identity_matching": True}},
         {**good, "mode": {**good["mode"], "normalization": []}},
         {**good, "slots": [{"subject": ""}]},
