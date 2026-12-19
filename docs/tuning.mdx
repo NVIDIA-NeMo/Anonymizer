@@ -109,7 +109,7 @@ Run every candidate against the same quality set. Each experiment should answer 
 | `validator.excerpt_window_chars` | Does more or less surrounding context improve disambiguation on rows split across multiple validation chunks? | Threshold, chunk size, and validator models |
 | Model assignment | Does a different model meet the quality gate for this role? | Detection controls and all other role assignments |
 
-Under standard execution, single-chunk rows receive the full tagged document, so changing `validator.excerpt_window_chars` does not change their context. Include rows that span multiple chunks when testing this control.
+Under standard execution, single-chunk rows receive the full tagged document when it fits the validator's internal size limit, so changing `validator.excerpt_window_chars` does not change their context. Include rows that span multiple chunks when testing this control.
 
 After each change, inspect the retained output and rerun the acceptance checks. Reject changes that improve averages while failing a required label or edge case.
 

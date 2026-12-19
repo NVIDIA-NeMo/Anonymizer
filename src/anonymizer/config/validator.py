@@ -38,16 +38,19 @@ class LLMValidator(FrozenConfig):
         description=(
             "Target maximum number of candidate entities per validator LLM call. "
             "Overlapping alternatives stay in one chunk; a group larger than this target "
-            "is sent alone with a warning. Chunks are dispatched round-robin across the validator pool."
+            "is sent alone with a warning. A chunk whose prompt is over an internal size limit is "
+            "split into smaller calls. Chunks are dispatched round-robin across the validator pool."
         ),
     )
     excerpt_window_chars: int = Field(
         default=500,
         gt=0,
         description=(
-            "Number of characters to include before and after a chunk's entity span when "
-            "building the text excerpt sent to the validator. Bounds the prompt context the "
-            "validator sees per chunk; it is NOT the LLM's context window limit."
+            "Number of characters to include before and after a chunk's entity spans when "
+            "building the text excerpt sent to the validator. It widens the excerpt and does not "
+            "bound the prompt: the excerpt also spans everything between the chunk's first and last "
+            "entity, and a record sent as one chunk gets its full text instead when that fits an "
+            "internal size limit. Prompt size is bounded by that limit, not by this setting."
         ),
     )
 

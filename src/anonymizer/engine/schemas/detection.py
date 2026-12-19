@@ -226,6 +226,7 @@ class AdmissionReason(StrEnum):
     validator_drop = auto()
     missing_decision_fallback = auto()
     unusable_reclass_fallback = auto()
+    conflicting_decisions_fallback = auto()
     direct_acceptance = auto()
     augmenter_output = auto()
     ineligible_label = auto()
@@ -259,6 +260,7 @@ class AdmissionResult(FrozenStrictModel):
         fallback_reasons = {
             AdmissionReason.missing_decision_fallback,
             AdmissionReason.unusable_reclass_fallback,
+            AdmissionReason.conflicting_decisions_fallback,
         }
         llm_reasons = {
             AdmissionReason.validator_keep,

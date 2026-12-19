@@ -989,6 +989,30 @@ These are additions and break nothing.
 
 ## Pending changes
 
+**Validator calls are held to an internal size limit.** A validator call could grow without limit: a record with up
+to `validator.max_entities_per_call` candidates was sent whole, and a larger record's excerpt spanned every candidate
+of its chunk, so a long record could exceed a model's context window and fail. Each call is now held to 15,640
+estimated tokens (2.7 UTF-8 bytes of prompt per token), sized for a 32,768-token window with 16,384 tokens reserved
+for the reply. Bytes are counted because Chinese, Japanese, Korean and Thai text takes more tokens per character than
+English (0.4 to 0.8 measured on synthetic text) but three bytes per character, so a character count under-counts it;
+text that is mostly digits still can be under-counted. A record sent whole that is over it gets an
+excerpt instead, and a call over it is split into smaller calls. A group of overlapping detections over it on its own
+is still sent alone with a warning. There is no new setting. The description of `validator.excerpt_window_chars` said
+it bounds the prompt context; it does not, and now says so.
+- What to do: nothing. Long, sparse or non-Latin records can make more validator calls than
+  `candidates / max_entities_per_call`, and dense records near 100 candidates per call can split. For a window
+  smaller than 32,768 tokens, lower `validator.max_entities_per_call`.
+
+**A validator answer that repeats a candidate id no longer fails the record.** When a validator response answered
+one candidate more than once, the response was retried (a one-model pool once, a larger pool on the next model), and
+the record failed when no model gave a clean answer. Repeats are now resolved without another call. Answers that
+agree (the same decision and, for a relabel, the same label after trimming and case folding) are applied once.
+Answers that disagree keep the span protected under its detected label, like an omitted decision, recorded in the
+`_admission_results` trace column under the new reason `conflicting_decisions_fallback`. A protected span is an
+ordinary kept span, so the same spelling elsewhere in the record is protected too.
+- What to do: nothing. Records that failed this way are now released, with the disagreeing spans protected without
+  a validator decision.
+
 **The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the
 server holding that memory, and later requests could fail until a restart. The server now releases the memory and
 answers 503 with a message that says it ran out of memory; only requests batched with it are affected. Other

@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import logging
+from fractions import Fraction
 
 import pytest
 
-from anonymizer.engine.prompt_utils import substitute_placeholders
+from anonymizer.engine.prompt_utils import PROMPT_BYTES_PER_TOKEN, estimate_prompt_tokens, substitute_placeholders
 
 # ---------------------------------------------------------------------------
 # Basic substitution
@@ -89,3 +90,20 @@ def test_non_strict_allows_malformed_keys() -> None:
 
 def test_non_strict_empty_replacements() -> None:
     assert substitute_placeholders("<<A>>", {}, strict=False) == "<<A>>"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("", 0), ("x", 1), ("x" * 27, 10), ("x" * 28, 11), ("x" * 42_228, 15_640), ("한" * 9, 10), ("é" * 27, 20)],
+)
+def test_estimate_prompt_tokens_is_utf8_bytes_over_the_measured_divisor_rounded_up(text: str, expected: int) -> None:
+    assert Fraction(27, 10) == PROMPT_BYTES_PER_TOKEN
+    assert estimate_prompt_tokens(text) == expected
+
+
+def test_estimate_under_counts_text_of_mostly_digits_known_limit() -> None:
+    # Known limit, pinned so a change is noticed, not a safety claim: some tokenizers (Nemotron 3.5 measured) count
+    # one token per digit, so a prompt that is mostly digits has about one token per byte while the estimate gives
+    # one per 2.7 bytes. Such a request can still exceed the model's window.
+    digits = "0123456789" * 1_000
+    assert estimate_prompt_tokens(digits) < len(digits) / 2
