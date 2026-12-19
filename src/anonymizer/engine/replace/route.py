@@ -25,6 +25,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from functools import partial
 from itertools import repeat
 from typing import Any
 
@@ -71,6 +72,7 @@ from anonymizer.engine.ndd.backend import (
     run_invocation,
 )
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, ReviewFlag, missed_repeat
+from anonymizer.engine.replace.inserted_labels import LabelRule, label_rule, label_spans
 from anonymizer.engine.replace.llm_replace_workflow import (
     REPLACEMENT_MAP_SOURCE_LLM,
     LlmReplaceResult,
@@ -87,7 +89,7 @@ from anonymizer.engine.replace.strategies import (
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
 from anonymizer.engine.spans import Span
-from anonymizer.engine.value_matching import MatchMode, count_values, format_cause
+from anonymizer.engine.value_matching import Leftover, MatchMode, count_values, format_cause
 from anonymizer.logging import ProgressTracker
 from anonymizer.measurement import record_stage
 
@@ -118,7 +120,13 @@ def run_local_route(
         return _build_local_replacement_map(entities=entities, strategy=strategy)
 
     graph = _lower(output_df, text_column, entities_column)
-    result = _protect_rows(graph, type(strategy).__name__.lower(), build_map, isinstance(strategy, Annotate))
+    result = _protect_rows(
+        graph,
+        type(strategy).__name__.lower(),
+        build_map,
+        isinstance(strategy, Annotate),
+        label_rule=label_rule(strategy),
+    )
     output_df[COL_REPLACEMENT_MAP] = [result.value(d, "replacement_map") for d in graph.targets]
     _log_stats(output_df[COL_REPLACEMENT_MAP])
     output_df[COL_REPLACED_TEXT] = [result.value(d) for d in graph.targets]
@@ -142,7 +150,9 @@ def run_substitute_route(
         llm_workflow, replace_method, map_arguments, failures, lambda target: (dataframe, target), placeholders
     )
     graph = _lower(dataframe, COL_TEXT, COL_FINAL_ENTITIES)
-    result = _protect_rows(graph, "substitute", None, False, map_step, session=session)
+    result = _protect_rows(
+        graph, "substitute", None, False, map_step, session=session, label_rule=label_rule(Substitute())
+    )
     kept = [position for position, target in enumerate(graph.targets) if result.outcome(target).available]
     output_df = dataframe.iloc[kept].reset_index(drop=True)
     targets = [graph.targets[position] for position in kept]
@@ -322,6 +332,7 @@ def run_replace_pipeline(
         map_step,
         detect_op,
         session,
+        label_rule=label_rule(replace_method),
     )
     replace_elapsed = time.perf_counter() - started - sum(elapsed)  # detection records its own stage
     failures.extend(malformed)
@@ -400,6 +411,8 @@ def _protect_rows(
     map_step: Operation | None = None,
     detect_op: Operation | None = None,
     session: Session | None = None,
+    *,
+    label_rule: LabelRule | None = None,
 ) -> ProtectionResult:
     """Run ``replace`` then the patch verifier over every lowered row.
 
@@ -407,6 +420,8 @@ def _protect_rows(
     ``replacement_map`` input when there is one, else from ``build_map`` over those mentions; ``detect_op``, when
     given, runs first and supplies the mentions the graph does not declare. ``session`` goes to ``prepare`` and
     ``protect``; under a stable one, a local ``build_map`` decides nothing, so ``replace`` returns no decisions.
+    ``label_rule`` names the patches whose label spelling the added-value advisories skip (``label_spans``); without
+    it nothing is skipped.
     """
     positions = {target: position for position, target in enumerate(graph.targets)}
     local_under_session = map_step is None and session is not None and session.mode.stable_replacements
@@ -462,15 +477,27 @@ def _protect_rows(
     if not annotate:  # Annotate keeps each original inside its label by design
         no_original = Operation.verifier(
             "verify-no-original",
-            _verify_no_original,
-            {"text": TEXT, "source": TEXT, "mentions": MENTIONS, "assess": ASSESSOR},
+            partial(_verify_no_original, rule=label_rule),
+            {
+                "text": TEXT,
+                "source": TEXT,
+                "mentions": MENTIONS,
+                "replacement_map": REPLACEMENT_MAP,
+                "assess": ASSESSOR,
+            },
             checks=("no_detected_value_added",),
             subject=("text",),
         )
         kept = Operation.verifier(
             "verify-undetected-kept",
-            _verify_undetected_kept,
-            {"text": TEXT, "source": TEXT, "mentions": MENTIONS, "assess": ASSESSOR},
+            partial(_verify_undetected_kept, rule=label_rule),
+            {
+                "text": TEXT,
+                "source": TEXT,
+                "mentions": MENTIONS,
+                "replacement_map": REPLACEMENT_MAP,
+                "assess": ASSESSOR,
+            },
             checks=(ReviewFlag.UNDETECTED_VALUE_KEPT.value,),
             subject=("text",),
         )
@@ -529,31 +556,51 @@ def _patches(source: str, mentions: tuple[Mention, ...], replacement_map: dict) 
     return [patches.get((source[m.start : m.end], m.label)) for m in mentions]
 
 
-def _verify_no_original(text: str, source: str, mentions: tuple[Mention, ...], assess: Assessor) -> Assessment:
+def _leftovers(
+    text: str, source: str, mentions: tuple[Mention, ...], replacement_map: dict, rule: LabelRule | None
+) -> tuple[Leftover, ...]:
+    """``count_values`` over the row, folded, less the output matches inside a label a patch spells (``label_spans``):
+    a detected "Court" is not added by ``[REDACTED_COURT_NAME]``."""
+    entities = [(Span(m.start, m.end), m.label) for m in sorted(mentions, key=lambda m: m.start)]
+    skip = label_spans(source, entities, replacement_map, text, rule)
+    return count_values(source, entities, text, mode=MatchMode.FOLDED, skip_output=skip)
+
+
+def _verify_no_original(
+    text: str,
+    source: str,
+    mentions: tuple[Mention, ...],
+    replacement_map: dict,
+    assess: Assessor,
+    *,
+    rule: LabelRule | None = None,
+) -> Assessment:
     """Whether the replaced text, substitutes included, holds no accepted mention's value more often than the source
     holds it outside every mention (``count_values``, the rule Rewrite's ``replacements_applied`` uses); the reason
     names each value over that bound. Never raises: an error could not be assessed."""
     try:
-        ordered = sorted(mentions, key=lambda m: m.start)
-        leftovers = count_values(
-            source, [(Span(m.start, m.end), m.label) for m in ordered], text, mode=MatchMode.FOLDED
-        )
+        leftovers = _leftovers(text, source, mentions, replacement_map, rule)
         over = [x for x in leftovers if x.over_bound]
         return assess(not over, format_cause(over))
     except Exception:
         return assess(None, "check_error")
 
 
-def _verify_undetected_kept(text: str, source: str, mentions: tuple[Mention, ...], assess: Assessor) -> Assessment:
+def _verify_undetected_kept(
+    text: str,
+    source: str,
+    mentions: tuple[Mention, ...],
+    replacement_map: dict,
+    assess: Assessor,
+    *,
+    rule: LabelRule | None = None,
+) -> Assessment:
     """Whether the replaced text keeps no detected value that the source also holds outside every mention, counted
     folded (``count_values``, ``MatchMode.FOLDED``): a case or accent variant ("may" after a detected ``May``) that
     no span replaced fails this advisory, as Rewrite's ``undetected_value_kept`` flags it. Edits nothing. Never
     raises: an error could not be assessed."""
     try:
-        ordered = sorted(mentions, key=lambda m: m.start)
-        leftovers = count_values(
-            source, [(Span(m.start, m.end), m.label) for m in ordered], text, mode=MatchMode.FOLDED
-        )
+        leftovers = _leftovers(text, source, mentions, replacement_map, rule)
         kept = [x for x in leftovers if x.undetected_kept]
         return assess(not kept, format_cause(kept))
     except Exception:
