@@ -15,6 +15,7 @@ from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.graph_core.session import SessionChanges
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.protection_policy import ReviewFinding, findings_of
+from anonymizer.engine.replace.inserted_labels import label_rule, label_spans
 from anonymizer.engine.replace.llm_replace_workflow import is_placeholder
 from anonymizer.engine.rewrite.rewrite_workflow import rewrite_leftovers
 from anonymizer.engine.row_partitioning import cell_text
@@ -185,7 +186,9 @@ class _DisplayMixin:
         # these entities, so converting final_entities here gives the same spans.
         source = cell_text(record[text])
         entities = EntitiesSchema.from_raw(record[COL_FINAL_ENTITIES]).entities
-        return count_values(source, entity_spans(source, entities), str(record[output]), mode=MatchMode.FOLDED)
+        spans, replaced = entity_spans(source, entities), str(record[output])
+        skip = label_spans(source, spans, record.get(COL_REPLACEMENT_MAP), replaced, label_rule(replace_method))
+        return count_values(source, spans, replaced, mode=MatchMode.FOLDED, skip_output=skip)
 
     def display_record(self, index: int | None = None) -> None:
         """Render a record with entity highlights and replacement map in a notebook.

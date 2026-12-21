@@ -21,6 +21,9 @@ Replace mode replaces each [detected entity](/concepts/detection) with an altern
 | **Annotate** | `<Alice, first_name>` | Yes | No |
 | **Hash** | `<HASH_FIRST_NAME_3bc51062973c>` | Yes | No |
 
+A Redact, Annotate or Hash `format_template` rejects placeholders inside format specs at construction. Use fixed
+widths or precisions such as `{label:>12}` or `{digest:.8}` in place of nested placeholders such as `{label:{text}}`.
+
 ---
 
 ## Substitute
@@ -317,7 +320,7 @@ In Replace mode, `not_met` means the row's replacements did not all land: its re
 failed, for example because the replacement map omitted a detected entity.
 
 Redact, Hash and Substitute rows (not Annotate) also carry the advisory `no_detected_value_added`. The replaced text
-is scanned whole, replacements included:
+is scanned whole, replacements included, except the label a token spells (see below):
 
 - `failed`: the text holds a detected value more often than the source holds that value outside the detected spans.
 - `passed`: it does not.
@@ -328,8 +331,16 @@ position, among the row's entities sorted by start, of the value's own detected 
 detected span that contains one of its matches, or `-` (`e-`) when no detected span holds it; `n` the value's occurrences
 in the source, `d` those inside a detected span, and `o` its occurrences in the replaced text. It holds no record
 text. To see which value an entry names and where it occurs, `result.leftovers(row)` returns one `Leftover` for
-every detected value, in the order `cause` uses (`cause` lists only those over the bound), with its `position`, `value`, `key`, `label`, `span`, `in_source`, `undetected_spans` and
-`output_spans`; unlike `cause`, it returns record text. Both types can be imported for annotations: `from anonymizer import Leftover, MatchKey`. `key` is the value's identity under the folded match `leftovers()` uses. It keeps case, so "Alice" and "alice" are separate entries; values with the same key are counted as one, for example "José" and "Jose", or " Alice " and "Alice". Its text depends on the match mode and is not stable across modes or releases. For example:
+every detected value in `cause` order. Each entry contains record text and the fields `position`, `value`, `key`,
+`label`, `span`, `in_source`, `undetected_spans` and `output_spans`. Both `output_spans` and the advisory leave out
+matches inside the label part of a token, such as "Court" in `[REDACTED_COURT_NAME]`. The result saves the strategy
+the run used to identify that part of the token. A result built by hand or loaded from an older file without a saved
+strategy includes those matches too.
+
+Use `from anonymizer import Leftover, MatchKey` to import both types for annotations. `key` identifies the value
+under the folded match used by `leftovers()`. It keeps case, so "Alice" and "alice" are separate entries. Values with
+the same key, such as "José" and "Jose" or " Alice " and "Alice", count as one entry. The key's text can vary by
+match mode and release.
 
 ```python
 [(x.position, x.value, x.output_spans) for x in result.leftovers(0)]
@@ -344,8 +355,12 @@ not flagged.
 
 `no_detected_value_added` matches words, not meanings: an ordinary word spelled like a detected value, such as "will"
 when the name "Will" was detected, passes it when the source already held it outside the detected spans, and a
-replacement that equals or contains another detected value is reported. Like every advisory, it never changes the row's
-qualification or release.
+replacement that equals or contains another detected value is reported. The label a replacement spells is not counted:
+in a Redact or Hash token, the text the `{label}` field renders; in a Substitute placeholder, the label it names. So
+`[REDACTED_COURT_NAME]` does not hold a detected "Court", while the literal "court_name" in a `{label}-court_name` token
+does. A substitute the model wrote, and a Redact or Hash template without the `{label}` field, count in full. A
+configured label that spells the value is skipped by design: with the label `alice`, `[REDACTED_ALICE]` does not hold a
+detected "Alice". Like every advisory, it never changes the row's qualification or release.
 
 ### Findings
 
@@ -356,7 +371,7 @@ the row's qualification or release.
 | Finding | Advisory | Meaning |
 | --- | --- | --- |
 | `detected_value_in_output` | `no_detected_value_added` is `failed` | The replaced text holds a detected value; read the row. |
-| `variant_kept` | `undetected_value_kept` is `failed` | A variant of a detected value outside the spans is kept, as intended. |
+| `variant_kept` | `undetected_value_kept` is `failed` | The replaced text keeps a detected value, or a case or accent variant of it, that the source also holds outside the detected spans. It can be an ordinary word ("may" after a detected `May`) or a missed mention of the same name; read the row. |
 | `placeholder_in_output` | `placeholder_in_text` is `failed` (Substitute only) | Substitute placed a placeholder it minted in this call; nothing leaks, read the row. |
 | `could_not_assess` | any of them is `could_not_assess`, or the row has no assessment from a check the run performed | A check could not decide for this row, including a stale assessment. Shown once per row. It is not the row's qualification. |
 

@@ -34,6 +34,11 @@ def _normalize_replace_kind(value: Any) -> Any:
     return value
 
 
+_NESTED_SPEC_MESSAGE = (
+    "format_template must not put a placeholder inside a format spec (such as {label:>{digest}}); use a fixed width"
+    " or precision, such as {label:>12}"
+)
+
 # A strategy's kind is the CLI subcommand that picks it (``anonymizer run redact``), not a flag.
 _KIND_IS_THE_SUBCOMMAND = cyclopts.Parameter(parse=False)
 
@@ -43,6 +48,16 @@ class ReplaceMethodBase(FrozenConfig):
 
     def _render_template(self, template: str, *, text: str, label: str, **extra: str) -> str:
         return template.format(text=text, label=label, **extra)
+
+    @staticmethod
+    def _refuse_nested_specs(value: str) -> None:
+        """Refuse a replacement field inside a format spec (``{label:>{digest}}``, ``{label:{text}}``).
+
+        A value placed inside a format spec is read as format instructions: an invalid spec fails at replacement, and
+        an excessive width can exhaust memory. Fixed widths and precisions (``{label:>12}``) stay valid.
+        """
+        if any(spec and "{" in spec for _, _, spec, _ in Formatter().parse(value)):
+            raise ValueError(_NESTED_SPEC_MESSAGE)
 
     @staticmethod
     def _validate_template(
@@ -100,21 +115,20 @@ class Redact(ReplaceMethodBase):
     @field_validator("format_template")
     @classmethod
     def validate_format_template(cls, value: str) -> str:
+        cls._refuse_nested_specs(value)
         cls._validate_template(
             value=value,
             required_fields=set(),
             allowed_fields={"label"},
         )
-        # Nested format specs depend on the actual label; validate their render below.
-        if not any(spec and "{" in spec for _, _, spec, _ in Formatter().parse(value)):
-            try:
-                rendered = value.format(label="label")
-            except (ValueError, IndexError, KeyError) as exc:
-                # Python's own text quotes the format spec, which is part of the template.
-                raise ValueError(
-                    f"Invalid redaction template: it does not render for a label ({type(exc).__name__})"
-                ) from None
-            cls._require_nonempty(rendered, value)
+        try:
+            rendered = value.format(label="label")
+        except (ValueError, IndexError, KeyError) as exc:
+            # Python's own text quotes the format spec, which is part of the template.
+            raise ValueError(
+                f"Invalid redaction template: it does not render for a label ({type(exc).__name__})"
+            ) from None
+        cls._require_nonempty(rendered, value)
         return value
 
     @staticmethod
@@ -150,6 +164,7 @@ class Annotate(ReplaceMethodBase):
     @field_validator("format_template")
     @classmethod
     def validate_format_template(cls, value: str) -> str:
+        cls._refuse_nested_specs(value)
         cls._validate_template(
             value=value,
             required_fields={"text", "label"},
@@ -285,6 +300,7 @@ class Hash(ReplaceMethodBase):
     @field_validator("format_template")
     @classmethod
     def validate_format_template(cls, value: str) -> str:
+        cls._refuse_nested_specs(value)
         cls._validate_template(
             value=value,
             required_fields={"digest"},
