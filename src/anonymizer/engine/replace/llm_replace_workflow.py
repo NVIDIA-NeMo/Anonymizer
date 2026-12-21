@@ -6,14 +6,12 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sys
 from collections import Counter
-from collections.abc import Container, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum, auto
-from functools import cache
 from math import inf
-from typing import Literal, assert_never
+from typing import TYPE_CHECKING, Literal, assert_never
 
 import pandas as pd
 from data_designer.config.column_configs import LLMStructuredColumnConfig
@@ -21,7 +19,7 @@ from data_designer.config.models import ModelConfig
 from pydantic import BaseModel
 
 from anonymizer.config.models import ReplaceModelSelection
-from anonymizer.engine.cells import normalize_payload
+from anonymizer.engine.cells import normalize_payload, to_python
 from anonymizer.engine.constants import (
     COL_ENTITIES_BY_VALUE,
     COL_ENTITIES_FOR_REPLACE,
@@ -31,6 +29,9 @@ from anonymizer.engine.constants import (
     COL_REPLACEMENT_MAP,
     COL_REPLACEMENT_MAP_SOURCE,
     COL_REPLACEMENT_RETRY_CONTEXT,
+    COL_SLOT_REQUEST_ATTEMPT,
+    COL_SLOT_REQUEST_ID,
+    COL_SLOTS_FOR_REPLACE,
     COL_TEXT,
     DEFAULT_ENTITY_LABEL_CATEGORY,
     ENTITY_LABEL_EXAMPLES,
@@ -45,15 +46,33 @@ from anonymizer.engine.ndd.backend import BackendRun, DataDesignerBackend
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
 from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholders
 from anonymizer.engine.protection_policy import FailureStep
+from anonymizer.engine.replace.occurrence_plan import (
+    Binding,
+    Key,
+    ProposalRequest,
+    bind,
+    build_request,
+    match_answers,
+)
+from anonymizer.engine.replace.substitute_text import _UNICODE_SPACE_TRANSLATION, _label_token, _recase
 from anonymizer.engine.row_partitioning import ROW_ORDER_COL, merge_and_reorder, split_rows
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntityReplacementMapSchema
+from anonymizer.engine.schemas.replace import SlotReplacementMap
 from anonymizer.engine.value_matching import FoldedValues, normalized, word_runs
 from anonymizer.folds import label_key
 from anonymizer.measurement import record_stage, stage_timer
 
+if TYPE_CHECKING:
+    from anonymizer.engine.graph_core.authoring import Datum, Mention
+
 logger = logging.getLogger("anonymizer.replace.llm_workflow")
-_PLACEHOLDER = re.compile(r"\[SUBSTITUTE_(.+)_([1-9]\d*)\]")  # see ``_is_placeholder``
 REPLACEMENT_MAP_SOURCE_LLM = "llm"
+_NOT_A_MAP = object()  # a response cell that is not a mapping: ``match_answers`` reads it as an invalid answer
+
+# Whether an alias the retry still answers more than once, with different substitutes, takes its first answer in
+# response order (counted as ``duplicate_first_answer``) instead of failing its record. This constant is the rule's one
+# place; ``generate_slot_assignments`` reads it.
+SURVIVING_DUPLICATE_TAKES_FIRST_ANSWER = True
 
 # Workflow-internal scratch columns used only to build the replacement-generator
 # prompt. Created in `generate_map_only` and dropped before returning — nothing
@@ -72,6 +91,30 @@ class LlmReplaceResult:
     # Per returned row: the placeholders the fold minted that the row's map holds, the row's one placeholder record;
     # None when the workflow keeps no such record, which the advisory reads as could not assess.
     placeholders: tuple[tuple[str, ...], ...] | None = None
+
+
+@dataclass(frozen=True)
+class SlotAssignmentResult:
+    """``generate_slot_assignments``'s kept rows and the answers matched for each.
+
+    ``dataframe`` holds the kept input rows in input order, without request columns; ``source_positions`` gives each
+    one's input position and ``answered`` its ``(request, answers)``: the attempt-0 request, listing every alias of the
+    record, and the substitute bound to each alias, which is the form ``occurrence_plan.plan_uses`` reads.
+    ``due_positions`` are the rows the call answers: rows with no slot, and the rows it requests (a preview's first
+    ones); a due row that is not kept has a failed record. ``problem_counts`` totals ``match_answers``'s problems over
+    both attempts, by kind, plus ``duplicate_first_answer``: the aliases still duplicated after the retry that took
+    their first answer. ``decisions`` and ``placeholder_counts`` keep ``LlmReplaceResult``'s fields: nothing is
+    decided or minted here.
+    """
+
+    dataframe: pd.DataFrame
+    failed_records: list[FailedRecord]
+    source_positions: tuple[int, ...]
+    answered: tuple[tuple[ProposalRequest, dict[str, str]], ...]
+    due_positions: frozenset[int]
+    problem_counts: dict[str, int] = field(default_factory=dict)
+    decisions: tuple[tuple[Decision, ...], ...] = ()
+    placeholder_counts: dict[str, int] = field(default_factory=dict)
 
 
 def _pending(missing: Sequence[object], preview_num_records: int | None) -> list[int]:
@@ -258,6 +301,184 @@ class LlmReplaceWorkflow:
             placeholders=placeholders,
         )
 
+    def generate_slot_assignments(
+        self,
+        dataframe: pd.DataFrame,
+        *,
+        targets: Sequence[Datum],
+        mentions: Iterable[Mention],
+        model_configs: list[ModelConfig],
+        selected_models: ReplaceModelSelection,
+        instructions: str | None = None,
+        preview_num_records: int | None = None,
+        bindings: Mapping[Mention, Binding] | None = None,
+        key: Key = "value",
+        view: SessionView | None = None,
+    ) -> SlotAssignmentResult:
+        """Ask for one substitute per slot of each row's mentions, by alias, retrying unanswered aliases once.
+
+        Row ``i`` is ``targets[i]``. Each row's request is ``occurrence_plan.build_request`` over its mentions, under
+        ``bindings`` (default: every mention unbound, record scope) and ``view``. A slot ``view`` holds keeps its line,
+        marked held: its answer is optional, and it is never retried and never fails its record. The prompt is the pair request's with the entity heading and
+        entity line changed, and the response is read by ``match_answers`` against the row's own request id and
+        attempt, which travel as row columns. An alias left without an answer (missing, a duplicate, or a row whose
+        response is stale or malformed) is asked again once, alone, with the answers accepted so far shown by
+        spelling; accepted answers survive the retry. An alias the retry still answers more than once, differently,
+        takes its first answer in response order while ``SURVIVING_DUPLICATE_TAKES_FIRST_ANSWER`` is on, and is
+        counted as ``duplicate_first_answer``. A row still unanswered after the retry, or dropped by the workflow,
+        is a failed record at ``REPLACE_MAP_GENERATION``; a failed first call raises, a failed retry fails only the
+        retried rows. Substitute's record mode calls it from the route's map step.
+        """
+        if len(targets) != len(dataframe):
+            raise ValueError(f"Expected one target per row: got {len(targets)} targets for {len(dataframe)} rows")
+        source = dataframe.copy()
+        if RECORD_ID_COLUMN not in source and not source.empty:
+            raise AnonymizerWorkflowError(f"The Substitute map step's input has no {RECORD_ID_COLUMN} column")
+        by_target: dict[Datum, list[Mention]] = {}
+        for mention in mentions:
+            by_target.setdefault(mention.datum, []).append(mention)
+        if bindings is None:
+            bindings = bind((m for ms in by_target.values() for m in ms), (), "record")
+        requests = [
+            build_request(str(position), 0, target, by_target.get(target, ()), bindings, key=key, view=view)
+            for position, target in enumerate(targets)
+        ]
+        answers: list[dict[str, str]] = [{} for _ in requests]
+        missing = [list(request.entries) for request in requests]
+        pending = _pending(missing, preview_num_records)
+        due = {position for position, aliases in enumerate(missing) if not aliases} | set(pending)
+        failed: list[FailedRecord] = []
+        dropped: set[int] = set()
+        problems: Counter[str] = Counter()
+        duplicates: dict[int, int] = {}
+        first_answered: dict[int, int] = {}  # per retried row, the duplicated aliases that took their first answer
+
+        for attempt in range(2):
+            if not pending:
+                break
+            asked = {
+                position: ProposalRequest(
+                    requests[position].request_id,
+                    attempt,
+                    requests[position].target,
+                    {alias: requests[position].entries[alias] for alias in missing[position]},
+                    requests[position].held & set(missing[position]),
+                )
+                for position in pending
+            }
+            batch = source.iloc[pending].copy()
+            batch[COL_SLOTS_FOR_REPLACE] = [_slot_lines(asked[position]) for position in pending]
+            batch[COL_ENTITY_EXAMPLES] = [_create_entity_examples(_slot_entities(asked[p])) for p in pending]
+            batch[COL_SLOT_REQUEST_ID] = [asked[position].request_id for position in pending]
+            batch[COL_SLOT_REQUEST_ATTEMPT] = attempt
+            batch[ROW_ORDER_COL] = pending
+            if attempt:
+                batch[COL_REPLACEMENT_RETRY_CONTEXT] = [
+                    json.dumps(_accepted_by_spelling(requests[position], answers[position])) for position in pending
+                ]
+            try:
+                result = self._run_slot_generation(
+                    batch,
+                    model_configs=model_configs,
+                    selected_models=selected_models,
+                    instructions=instructions,
+                    preview_num_records=preview_num_records,
+                    retry=bool(attempt),
+                )
+            except AnonymizerWorkflowError:
+                if not attempt:
+                    raise
+                # A wholly failed retry may raise instead of returning an empty frame; first-attempt rows survive.
+                for position in pending:
+                    failed.append(
+                        FailedRecord(
+                            record_id=str(source[RECORD_ID_COLUMN].iloc[position]),
+                            step=FailureStep.REPLACE_MAP_GENERATION,
+                            reason="Replacement map retry failed before a complete map was returned",
+                        )
+                    )
+                dropped.update(pending)
+                pending = []
+                break
+            failed.extend(result.failed_records)
+            returned: set[int] = set()
+            for _, row in result.dataframe.iterrows():
+                position = int(row[ROW_ORDER_COL])
+                if position not in asked or position in returned:
+                    continue
+                returned.add(position)
+                response = _slot_response(row)
+                bound, found = match_answers(asked[position], response)
+                problems.update(kind for kind, _ in found)
+                firsts: dict[str, str] = {}
+                if attempt and SURVIVING_DUPLICATE_TAKES_FIRST_ANSWER:
+                    # The retry asks only unanswered aliases, never a held one.
+                    surviving = {alias for kind, alias in found if kind == "duplicate"}
+                    if firsts := _first_answers(response, surviving):
+                        bound = {**bound, **firsts}
+                        problems["duplicate_first_answer"] += len(firsts)
+                        first_answered[position] = len(firsts)
+                # The failure reason counts only duplicates still unanswered: one that took its first answer is not.
+                duplicates[position] = sum(kind == "duplicate" and alias not in firsts for kind, alias in found)
+                answers[position].update(bound)
+                # What match_answers reports unanswered is retried, a stale response leaving every alias asked; a held
+                # alias never is.
+                unanswered = (
+                    set(asked[position].entries)
+                    if any(kind == "stale" for kind, _ in found)
+                    else {alias for kind, alias in found if kind in ("missing", "duplicate")}
+                ) - requests[position].held
+                missing[position] = [a for a in missing[position] if a in unanswered and a not in answers[position]]
+
+            # Positional association survives duplicate record IDs and reordered workflow output. Do not retry rows
+            # already dropped by DataDesigner.
+            reported = Counter(failure.record_id for failure in result.failed_records)
+            for position in sorted(set(pending) - returned):
+                dropped.add(position)
+                record_id = str(source[RECORD_ID_COLUMN].iloc[position])
+                if reported[record_id]:
+                    reported[record_id] -= 1
+                else:
+                    failed.append(
+                        FailedRecord(
+                            record_id, FailureStep.REPLACE_MAP_GENERATION, "Record missing from workflow output"
+                        )
+                    )
+            pending = [position for position in pending if position in returned and missing[position]]
+            if pending and attempt == 0:
+                logger.warning(
+                    "Slot answers incomplete in %d record(s); retrying %d unanswered slot(s) once",
+                    len(pending),
+                    sum(len(missing[position]) for position in pending),
+                )
+
+        if first_answered:
+            # Counts only: the answers are model-written text.
+            logger.warning(
+                "Slot answers still duplicated after the retry; took the first answer for %d slot(s) in %d record(s)",
+                sum(first_answered.values()),
+                len(first_answered),
+            )
+        for position in pending:
+            duplicate = duplicates.get(position, 0)
+            failed.append(
+                FailedRecord(
+                    record_id=str(source[RECORD_ID_COLUMN].iloc[position]),
+                    step=FailureStep.REPLACE_MAP_GENERATION,
+                    reason=f"Replacement map incomplete after one retry: {len(missing[position])} requested slot(s) "
+                    f"have no answer (missing={len(missing[position]) - duplicate}, duplicate={duplicate})",
+                )
+            )
+        kept = sorted(due - dropped - set(pending))
+        return SlotAssignmentResult(
+            dataframe=source.iloc[kept].copy().reset_index(drop=True),
+            failed_records=failed,
+            source_positions=tuple(kept),
+            answered=tuple((requests[position], answers[position]) for position in kept),
+            due_positions=frozenset(due),
+            problem_counts=dict(problems),
+        )
+
     def generate_map_only(
         self,
         dataframe: pd.DataFrame,
@@ -357,6 +578,37 @@ class LlmReplaceWorkflow:
             preview_num_records=min(preview_num_records, len(dataframe)) if preview_num_records is not None else None,
         )
 
+    def _run_slot_generation(
+        self,
+        dataframe: pd.DataFrame,
+        *,
+        model_configs: list[ModelConfig],
+        selected_models: ReplaceModelSelection,
+        instructions: str | None,
+        preview_num_records: int | None,
+        retry: bool,
+    ) -> BackendRun:
+        return self._backend.run(
+            dataframe,
+            model_configs=model_configs,
+            columns=[
+                LLMStructuredColumnConfig(
+                    name=COL_REPLACEMENT_MAP,
+                    prompt=_get_replacement_mapping_prompt(
+                        entities_column=COL_SLOTS_FOR_REPLACE,
+                        instructions=instructions,
+                        retry=retry,
+                        entity_heading=_SLOT_HEADING,
+                        entity_line=_SLOT_LINE,
+                    ),
+                    model_alias=resolve_model_alias("replacement_generator", selected_models),
+                    output_format=SlotReplacementMap,
+                )
+            ],
+            workflow_name="replace-map-generation",
+            preview_num_records=min(preview_num_records, len(dataframe)) if preview_num_records is not None else None,
+        )
+
 
 def entity_pairs(entities: EntitiesByValueSchema) -> set[tuple[str, str]]:
     """The ``(value, label)`` pairs of a by-value entity list, skipping an empty value or label."""
@@ -366,6 +618,66 @@ def entity_pairs(entities: EntitiesByValueSchema) -> set[tuple[str, str]]:
         for label in entity.labels
         if entity.value and label
     }
+
+
+def _line_labels(line: Mapping[str, object]) -> list[str]:
+    """A request line's labels, as strings."""
+    labels = line.get("labels")
+    return [str(label) for label in labels] if isinstance(labels, list) else []
+
+
+def _slot_lines(request: ProposalRequest) -> list[dict[str, str]]:
+    """The request's alias lines as the prompt lists them."""
+    return [
+        {"id": str(line["id"]), "value": str(line["value"]), "labels_str": ", ".join(_line_labels(line))}
+        for line in request.lines()
+    ]
+
+
+def _slot_entities(request: ProposalRequest) -> EntitiesByValueSchema:
+    """The request's shown spellings and labels, for the pair request's label examples."""
+    return EntitiesByValueSchema.model_validate(
+        {"entities_by_value": [{"value": line["value"], "labels": _line_labels(line)} for line in request.lines()]}
+    )
+
+
+def _accepted_by_spelling(request: ProposalRequest, answers: Mapping[str, str]) -> dict[str, list[dict[str, object]]]:
+    """The retry's context: each answered alias as its shown spelling, labels and substitute, with no alias."""
+    return {
+        "replacements": [
+            {"original": line["value"], "labels": _line_labels(line), "synthetic": answers[str(line["id"])]}
+            for line in request.lines()
+            if line["id"] in answers
+        ]
+    }
+
+
+def _slot_response(row: pd.Series) -> dict[str, object]:
+    """A returned row as ``match_answers`` reads it: the row's own request id and attempt, and its answers. A cell
+    that is not a mapping is an invalid answer, never an exception."""
+    cell = normalize_payload(row.get(COL_REPLACEMENT_MAP))
+    if isinstance(cell, Mapping):
+        replacements = cell.get("replacements")
+    else:
+        replacements = None if cell is None else _NOT_A_MAP
+    return {
+        "request_id": to_python(row.get(COL_SLOT_REQUEST_ID)),
+        "attempt": to_python(row.get(COL_SLOT_REQUEST_ATTEMPT)),
+        "replacements": replacements,
+    }
+
+
+def _first_answers(response: Mapping[str, object], aliases: set[str]) -> dict[str, str]:
+    """Each of ``aliases``' first answer in ``response``, in response order, among the answers ``match_answers``
+    accepts as answers: a mapping with that id and a ``synthetic`` holding a non-space character."""
+    firsts: dict[str, str] = {}
+    items = response.get("replacements")
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, Mapping) or (alias := item.get("id")) not in aliases or alias in firsts:
+            continue
+        if isinstance(synthetic := item.get("synthetic"), str) and synthetic.strip():
+            firsts[alias] = synthetic
+    return firsts
 
 
 def _entities_for_pairs(pairs: set[tuple[str, str]]) -> EntitiesByValueSchema:
@@ -531,17 +843,6 @@ def _first_offsets(raw: object) -> dict[str, int]:
         if entity.value and entity.start_position < offsets.get(entity.value, entity.start_position + 1):
             offsets[entity.value] = entity.start_position
     return offsets
-
-
-def _recase(synthetic: str, *, like: str, source: str) -> str:
-    """``synthetic`` in ``like``'s case where it differs from ``source``'s; a placeholder is always kept as minted."""
-    if like == source or _is_placeholder(synthetic):
-        return synthetic
-    if like.isupper():
-        return synthetic.upper()
-    if like.islower():
-        return synthetic.lower()
-    return synthetic.title() if like[:1].isupper() and (synthetic.isupper() or synthetic.islower()) else synthetic
 
 
 def _fold_replacement_maps(
@@ -888,45 +1189,6 @@ class _AssignedElsewhere:
         )
 
 
-def _token_piece(char: str) -> str:
-    """What one label character contributes to a placeholder token: its upper-case form, or ``_`` if not alphanumeric.
-    The form can be longer than the character, and need not be alphanumeric (``ǰ`` gives ``J`` and a combining mark)."""
-    return char.upper() if char.isalnum() else "_"
-
-
-def _label_token(label: str) -> str:
-    return "".join(map(_token_piece, label)).strip("_") or "VALUE"
-
-
-@cache
-def _token_pieces() -> tuple[frozenset[str], int]:
-    """Every string ``_token_piece`` returns, and the longest of them."""
-    pieces = frozenset(_token_piece(chr(code)) for code in range(sys.maxunicode + 1))
-    return pieces, max(map(len, pieces))
-
-
-def _is_token(token: str) -> bool:
-    """Whether ``token`` is ``_label_token`` of some label: a non-empty concatenation of ``_token_piece`` results that
-    neither starts nor ends with ``_``."""
-    if not token or token.startswith("_") or token.endswith("_"):
-        return False
-    if _label_token(token) == token:  # nearly every token: each character is its own piece
-        return True
-    pieces, longest = _token_pieces()
-    reachable = [True] + [False] * len(token)
-    for end in range(1, len(token) + 1):
-        reachable[end] = any(
-            reachable[end - n] and token[end - n : end] in pieces for n in range(1, min(longest, end) + 1)
-        )
-    return reachable[-1]
-
-
-def _is_placeholder(value: str) -> bool:
-    """Whether ``value`` is a token ``_collision_safe_synthetic`` can mint."""
-    match = _PLACEHOLDER.fullmatch(value)
-    return match is not None and _is_token(match[1])
-
-
 def _placeholder_prefix(label: str) -> str:
     return f"[SUBSTITUTE_{_label_token(label)}_"
 
@@ -980,12 +1242,21 @@ def _collision_safe_synthetic(label: str, *, index: int, protected_original_valu
         index += 1
 
 
+_ENTITY_HEADING = "Entities to replace:"
+_ENTITY_LINE = '- "{{ entity.value }}" ({{ entity.labels_str }})'
+_SLOT_HEADING = "Entities to replace (answer each one by its id):"
+_SLOT_LINE = '- {{ entity.id }} "{{ entity.value }}" ({{ entity.labels_str }})'
+
+
 def _get_replacement_mapping_prompt(
     *,
     entities_column: str,
     instructions: str | None = None,
     retry: bool = False,
+    entity_heading: str = _ENTITY_HEADING,
+    entity_line: str = _ENTITY_LINE,
 ) -> str:
+    """The replacement-map prompt; the per-slot request changes only ``entity_heading`` and ``entity_line``."""
     # DataDesigner renders this prompt as Jinja; the user's text is wrapped so it is sent as written.
     instruction_block = f"\nAdditional instructions: {jinja_literal(instructions)}\n" if instructions else ""
     prompt = """Generate synthetic replacements for sensitive entities. ONE value per entity, used consistently.
@@ -1015,9 +1286,9 @@ Example of a good replacement that shifts subfields:
 
 Context: {{ tagged_text }}
 
-Entities to replace:
+<<ENTITY_HEADING>>
 {%- for entity in <<ENTITIES_COLUMN>> %}
-- "{{ entity.value }}" ({{ entity.labels_str }})
+<<ENTITY_LINE>>
 {%- endfor %}
 
 Examples: {{ <<ENTITY_EXAMPLES_COLUMN>> }}
@@ -1071,7 +1342,9 @@ Before generating replacements, verify:
                 if retry
                 else ""
             ),
+            "<<ENTITY_HEADING>>": entity_heading,
             "<<ENTITIES_COLUMN>>": entities_column,
+            "<<ENTITY_LINE>>": entity_line,
             "<<ENTITY_EXAMPLES_COLUMN>>": COL_ENTITY_EXAMPLES,
         },
     )

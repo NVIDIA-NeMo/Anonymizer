@@ -68,6 +68,7 @@ from anonymizer.engine.constants import (
     COL_REWRITTEN_TEXT,
     COL_REWRITTEN_TEXT_NEXT,
     COL_SENSITIVITY_DISPOSITION,
+    COL_SLOTS_FOR_REPLACE,
     COL_TAGGED_TEXT,
     COL_TEXT,
     COL_UTILITY_SCORE,
@@ -305,6 +306,19 @@ class Script:
             labels = rows[0]["_entity_classification_unmapped_labels"]
             local = rows[0]["_entity_classification_local"]
             return {COL_ENTITY_CLASSIFICATION: [{**local, **dict.fromkeys(labels, "quasi_identifier")}]}
+        if workflow == "replace-map-generation" and rows and COL_SLOTS_FOR_REPLACE in rows[0]:
+            # Substitute's record mode asks once per slot, by alias.
+            return {
+                COL_REPLACEMENT_MAP: [
+                    {
+                        "replacements": [
+                            {"id": line["id"], "synthetic": SYNTHETIC[line["value"]]}
+                            for line in row[COL_SLOTS_FOR_REPLACE]
+                        ]
+                    }
+                    for row in rows
+                ]
+            }
         if workflow == "replace-map-generation":
             return {COL_REPLACEMENT_MAP: [_replacement_map(text, case.lexicon) for text in texts]}
         if workflow in ("rewrite-pipeline", "rewrite-combined"):

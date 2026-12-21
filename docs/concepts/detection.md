@@ -166,7 +166,7 @@ whitespace only.
 | Unspanned pairs | detection | folded | listed in the replacement view; nothing is edited |
 | `no_detected_value_added` | Replace | folded | advisory |
 | `undetected_value_kept` | Replace, Rewrite | folded | advisory in Replace, review flag in Rewrite |
-| Another record's identifier in a substitute | Replace (Substitute) | folded | the mention falls back to its own proposal, and to a placeholder when that holds one too |
+| Another record's identifier in a substitute | Replace (Substitute) | folded; labels compared stripped and casefolded | the mention falls back to its own proposal, and to a placeholder when that holds one too |
 | `replacements_applied` | Rewrite | folded | fails the check; the text is withheld |
 | Rewrite baseline | Rewrite | case-sensitive substring, no word edges | a value to replace that has no span of its own and occurs outside every substitute keeps Rewrite from starting from the replaced text |
 | `result.leftovers(row)` | results | folded | reported |

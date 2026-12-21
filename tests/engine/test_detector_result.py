@@ -26,6 +26,7 @@ from anonymizer.engine.constants import (
     COL_LEAKAGE_MASS,
     COL_REPLACEMENT_MAP,
     COL_REWRITTEN_TEXT,
+    COL_SLOTS_FOR_REPLACE,
     COL_TAG_NOTATION,
     COL_TAGGED_TEXT,
     COL_TEXT,
@@ -49,6 +50,7 @@ from anonymizer.engine.schemas import LatentEntitySchema
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from tests.detector_results import builtin_stub
+from tests.engine.slot_answers import by_id
 from tests.parity.harness import RECORDS, Case, scripted
 
 TEXTS = {"a": "Alice lives in Paris.", "b": "Bob met Alice."}
@@ -259,7 +261,7 @@ def test_a_spans_only_detector_runs_through_substitute() -> None:
             {"replacements": [{"original": v, "label": "first_name", "synthetic": s} for v, s in pairs if v in t]}
             for t in out[COL_TEXT]
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     anonymizer = Anonymizer(detection_workflow=_SpansOnly())
     with patch.object(NddAdapter, "run_workflow", run_workflow):
@@ -418,7 +420,7 @@ def test_a_built_in_substitute_run_replaces_every_repeat_with_one_map_entry() ->
             }
             for _ in range(len(out))
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     anonymizer = Anonymizer(detection_workflow=builtin_stub(_builtin_first_only))
     with patch.object(NddAdapter, "run_workflow", run_workflow):
@@ -576,8 +578,8 @@ def test_a_repeated_phrase_with_a_different_extent_no_longer_withholds_the_recor
 
 
 def test_a_merged_repeat_reaches_the_substitute_map_step_as_a_value() -> None:
-    """The union is an ordinary detected value for Substitute: the map step is asked for it (and for the parts it
-    absorbed), and its synthetic replaces the whole union."""
+    """Under ``consistency="session"`` the union is an ordinary detected value: the map step is asked for it (and for
+    the parts it absorbed), and its synthetic replaces the whole union. Session mode gives two values two substitutes."""
     pairs: list[object] = []
 
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
@@ -587,11 +589,11 @@ def test_a_merged_repeat_reaches_the_substitute_map_step_as_a_value() -> None:
             {
                 "replacements": [
                     {"original": F075_UNION, "label": "organization", "synthetic": "the Charter"},
-                    {"original": "the Convention", "label": "organization", "synthetic": "the Charter"},
+                    {"original": "the Convention", "label": "organization", "synthetic": "the Treaty"},
                     {
                         "original": "Convention for the Protection of Human Rights",
                         "label": "organization",
-                        "synthetic": "Charter",
+                        "synthetic": "Accord",
                     },
                 ]
             }
@@ -601,12 +603,42 @@ def test_a_merged_repeat_reaches_the_substitute_map_step_as_a_value() -> None:
     data = TextRecordsInput(records=[TextRecord(id="r", text=F075)])
     with patch.object(NddAdapter, "run_workflow", run_workflow):
         result = Anonymizer(detection_workflow=_f075_detector()).run(
-            config=AnonymizerConfig(replace=Substitute()), data=data
+            config=AnonymizerConfig(replace=Substitute(consistency="session")), data=data
         )
     assert result.failed_records == []
     values = {entry["value"] for entry in cast(Any, pairs[0])}
     assert F075_UNION in values
     assert "Convention for the Protection of Human Rights" in values
+    released = result.dataframe["text_replaced"].iloc[0]
+    assert "Convention" not in released and released.count("the Charter") == released.count("the Treaty") == 1
+
+
+def test_a_merged_repeat_reaches_the_record_mode_map_step_without_its_absorbed_part() -> None:
+    """In record mode the map step is asked for the union itself, not for the part it absorbed, and the union's
+    synthetic replaces it."""
+    asked: list[set[str]] = []
+
+    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
+        out = df.copy().reset_index(drop=True)
+        asked.extend({line["value"] for line in lines} for lines in out[COL_SLOTS_FOR_REPLACE])
+        out[COL_REPLACEMENT_MAP] = [
+            {
+                "replacements": [
+                    {"original": F075_UNION, "label": "organization", "synthetic": "the Charter"},
+                    {"original": "the Convention", "label": "organization", "synthetic": "the Charter"},
+                ]
+            }
+        ] * len(out)
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
+
+    data = TextRecordsInput(records=[TextRecord(id="r", text=F075)])
+    with patch.object(NddAdapter, "run_workflow", run_workflow):
+        result = Anonymizer(detection_workflow=_f075_detector()).run(
+            config=AnonymizerConfig(replace=Substitute()), data=data
+        )
+    assert result.failed_records == []
+    assert F075_UNION in asked[0]
+    assert "Convention for the Protection of Human Rights" not in asked[0]
     released = result.dataframe["text_replaced"].iloc[0]
     assert "Convention" not in released and released.count("the Charter") == 2
 
@@ -688,7 +720,7 @@ def test_a_built_in_case_variant_gains_no_repeat_span() -> None:
                 ]
             }
         ] * len(out)
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     data = TextRecordsInput(records=[TextRecord(id="r", text="Alice met alice.")])
     with patch.object(NddAdapter, "run_workflow", run_workflow):
@@ -817,11 +849,43 @@ def test_a_detector_that_reorders_its_frame_gives_rewrite_each_records_own_entit
     assert entities == {PRIVATE: ["QA-7410"]}  # a record without entities is not rewritten
 
 
+@pytest.mark.parametrize("bound_elsewhere", [False, True], ids=["override", "stock-bound-elsewhere"])
+def test_a_generate_validated_maps_override_is_refused_in_record_mode(bound_elsewhere: bool) -> None:
+    """Record mode does not call ``generate_validated_maps()``, so an override of it would be skipped; it is refused
+    before detection instead, whether it is a subclass override or the stock method bound to another workflow."""
+    from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult
+    from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
+    from anonymizer.interface.errors import InvalidConfigError
+
+    class Maps(LlmReplaceWorkflow):
+        def __init__(self) -> None:
+            pass
+
+        def generate_validated_maps(self, dataframe: pd.DataFrame, **_: Any) -> LlmReplaceResult:
+            raise AssertionError("not called")
+
+    detector = Mock()
+    maps = Maps()
+    if bound_elsewhere:  # the stock method, bound to another workflow: not the map workflow's own
+        maps = LlmReplaceWorkflow(Mock())
+        object.__setattr__(maps, "generate_validated_maps", LlmReplaceWorkflow(Mock()).generate_validated_maps)
+    anonymizer = Anonymizer(detection_workflow=detector, replace_runner=ReplacementWorkflow(llm_workflow=maps))
+    data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE)])
+    with pytest.raises(InvalidConfigError, match="custom replacement-map workflow is not supported in record mode"):
+        anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=data)
+    detector.run.assert_not_called()
+
+
 @pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
 @pytest.mark.parametrize("mutate", ["sort", "drop", "duplicate"])
-def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(mutate: str, preview: bool) -> None:
-    from anonymizer.engine.constants import COL_REPLACEMENT_MAP
-    from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult
+def test_a_slot_generation_that_changes_its_frame_cannot_move_answers_between_records(
+    mutate: str, preview: bool
+) -> None:
+    """A map workflow whose model call (``_run_slot_generation``) changes its batch frame: answers are placed by row
+    position and read against each row's own request, so none reaches another record; a dropped row fails at
+    ``replace-map-generation``. Only the private record has a span, so only it is in the batch."""
+    from anonymizer.engine.constants import COL_REPLACEMENT_MAP, COL_SLOTS_FOR_REPLACE
+    from anonymizer.engine.ndd.backend import BackendRun
     from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 
     synthetic = {PRIVATE: "PRIV-0001", PUBLIC: "PUB-0002"}
@@ -829,26 +893,30 @@ def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(
     class Detector:
         def run(self, dataframe: pd.DataFrame, **_: object) -> DetectorResult:
             spans = (DetectedSpan(0, 7, "id", "QA-7410"),)
-            return DetectorResult(rows=tuple(DetectorRow(i, spans) for i in dataframe[RECORD_ID_COLUMN]))
+            return DetectorResult(
+                rows=tuple(
+                    DetectorRow(i, spans if t == PRIVATE else ())
+                    for i, t in zip(dataframe[RECORD_ID_COLUMN], dataframe[COL_TEXT])
+                )
+            )
 
     class Maps(LlmReplaceWorkflow):
         def __init__(self) -> None:
             pass
 
-        def generate_validated_maps(self, dataframe: pd.DataFrame, **_: Any) -> LlmReplaceResult:
+        def _run_slot_generation(self, dataframe: pd.DataFrame, **_: Any) -> BackendRun:
             _MutatingDetector(mutate).run(dataframe)
             out = dataframe.copy().reset_index(drop=True)
             out[COL_REPLACEMENT_MAP] = [
-                {"replacements": [{"original": "QA-7410", "label": "id", "synthetic": synthetic[t]}]}
-                for t in out[COL_TEXT]
+                {"replacements": [{"id": line["id"], "synthetic": synthetic[t]} for line in lines]}
+                for t, lines in zip(out[COL_TEXT], out[COL_SLOTS_FOR_REPLACE])
             ]
-            return LlmReplaceResult(dataframe=out, failed_records=[], placeholders=((),) * len(out))
+            return BackendRun(
+                dataframe=out, failed_records=[], source_positions=tuple(range(len(out))), observed_requests=None
+            )
 
     data = TextRecordsInput(records=[TextRecord(id="private", text=PRIVATE), TextRecord(id="public", text=PUBLIC)])
-    anonymizer = Anonymizer(
-        detection_workflow=Detector(),
-        replace_runner=ReplacementWorkflow(llm_workflow=Maps()),
-    )
+    anonymizer = Anonymizer(detection_workflow=Detector(), replace_runner=ReplacementWorkflow(llm_workflow=Maps()))
     config = AnonymizerConfig(replace=Substitute())
     result = (
         anonymizer.preview(config=config, data=data, num_records=2)
@@ -856,9 +924,9 @@ def test_a_map_workflow_that_changes_its_frame_cannot_move_maps_between_records(
         else anonymizer.run(config=config, data=data)
     )
     released = dict(zip(result.dataframe["id"], result.dataframe["text_replaced"]))
-    expected = {"private": "PRIV-0001 is the password for Mira.", "public": "PUB-0002 is a printed example."}
-    lost = {"sort": set(), "drop": {"private"}, "duplicate": {"private", "public"}}[mutate]
-    assert _failures(result) == {(i, "substitute-map", "dropped_output") for i in lost}
+    expected = {"private": "PRIV-0001 is the password for Mira.", "public": PUBLIC}
+    lost = {"sort": set(), "drop": {"private"}, "duplicate": set()}[mutate]
+    assert _failures(result) == {(i, "replace-map-generation", "Record missing from workflow output") for i in lost}
     assert released == {i: t for i, t in expected.items() if i not in lost}
 
 

@@ -20,9 +20,11 @@ from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkfl
 from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _build_entities_by_value
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
-from anonymizer.engine.replace.llm_replace_workflow import _collision_safe_synthetic, _is_placeholder
+from anonymizer.engine.replace.llm_replace_workflow import _collision_safe_synthetic
+from anonymizer.engine.replace.substitute_text import _is_placeholder
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.errors import InvalidConfigError
+from tests.engine.slot_answers import by_id
 
 TEXT = "Bob met Jon and jon."
 from tests.detector_results import as_detector_result
@@ -76,7 +78,7 @@ def _substitute(tmp_path: Path, label: str, session: Session | None, consistency
             }
             for _ in out[COL_TEXT]
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     source = tmp_path / "in.csv"
     pd.DataFrame({"text": [TEXT]}).to_csv(source, index=False)

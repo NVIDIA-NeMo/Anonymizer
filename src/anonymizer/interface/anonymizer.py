@@ -389,6 +389,24 @@ def _reject_runner_without_session(runner: ReplacementWorkflow, config: Anonymiz
             )
 
 
+def _reject_map_override(runner: ReplacementWorkflow, config: AnonymizerConfig) -> None:
+    """Reject, under Substitute without a stable Session, a replace runner whose map workflow's
+    ``generate_validated_maps()`` is not the stock method bound to that workflow, by the comparison
+    ``_reject_runner_without_session`` makes. Record mode does not call that method, so an override would be skipped
+    without a word."""
+    llm_workflow = getattr(runner, "_llm_workflow", None)
+    if not isinstance(config.replace, Substitute) or llm_workflow is None:
+        return
+    method = llm_workflow.generate_validated_maps
+    stock = LlmReplaceWorkflow.generate_validated_maps
+    if getattr(method, "__func__", None) is not stock or getattr(method, "__self__", None) is not llm_workflow:
+        raise InvalidConfigError(
+            "A custom replace runner whose map workflow overrides generate_validated_maps() cannot run Substitute in "
+            "record mode: a custom replacement-map workflow is not supported in record mode on this route. To change "
+            "the replace model, set it through model_configs."
+        )
+
+
 def _initialize_logging() -> None:
     """Run one-time logging setup if the user hasn't already called configure_logging()."""
     from anonymizer import logging as _logging_mod
@@ -544,7 +562,8 @@ class Anonymizer:
                 Annotate and Hash leave it unchanged. Rewrite, and a custom replace runner that
                 overrides ``run()``, ``run_with_detection()`` or its map workflow's
                 ``generate_validated_maps()``, even one that forwards ``**kwargs``, reject a stable
-                Session with ``InvalidConfigError`` before detection. Under
+                Session with ``InvalidConfigError`` before detection; under Substitute, an override
+                of ``generate_validated_maps()`` is rejected without one too. Under
                 ``Substitute(consistency="session")`` without a ``session``, the call uses a fresh
                 stable Session of its own; a passed Session must then be stable.
                 Its snapshot holds original values in plain text. See the Replace concepts page.
@@ -1328,6 +1347,7 @@ class Anonymizer:
                     "Session(stable_replacements=True), or no session for a fresh one."
                 )
         if session is None or not session.mode.stable_replacements:
+            _reject_map_override(self._replace_runner, config)
             return session
         if config.replace is not None:
             _reject_runner_without_session(self._replace_runner, config)

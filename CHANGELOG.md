@@ -413,6 +413,33 @@ result:
 
 ### Replace
 
+**In record mode, Substitute asks for one substitute per value, by id.** `Substitute()` (`consistency="record"`, the
+default) lists each value of a record once, with every label it was detected under, under an id the model answers
+by. A value detected under two labels (`Jordan` as a name and a country) now gets one substitute within its record
+where it got one per label. Case and whitespace variants of a value are one entry, so a later spelling no longer
+takes a substitute of its own when the shared one clashes with another value (`Jordan met Taylor. JORDAN left.` with
+`Casey` proposed for both values now gives `Casey met Casey. CASEY left.`). A value found only inside a longer
+detected span (`May` inside `May Day`, or a part absorbed when a repeat is merged into a longer span) is no
+longer requested and has no entry in the row's replacement map; it was
+never applied. A substitute refused because it equals a value of the record becomes one placeholder for all of the
+value's mentions, named for the label of the value's first mention. An id the model still answers more than once
+after the retry, with different substitutes, takes its first answer, and the record is kept. `consistency="session"` and a stable Session keep
+the request by label and value until a later change.
+- What to do: read `result.replacement_map(row)`: a value detected under two labels has an entry per label with the
+  same substitute. Measurement's `replacement_missing_final_entity_count` counts a value found only inside a longer
+  span as missing.
+
+**A map workflow's `generate_validated_maps()` override is rejected under Substitute.** A custom replacement-map
+workflow is not supported in record mode, which asks for one substitute per value, by id. A custom replace runner whose
+map workflow overrides `generate_validated_maps()` now raises `InvalidConfigError` before detection without a
+stable Session too, instead of being skipped. Under a stable Session it was already rejected.
+- What to do: remove the override; to change the replace model, set it through `model_configs`.
+
+**`Replacement.placeholder` reads across a value's labels.** It is true when the substitute has the shape of a
+placeholder for any label among the row's entries with the same original and substitute, so every entry of a value
+detected under two labels reads true for its one placeholder.
+- What to do: nothing, unless you compared `placeholder` with the entry's own label.
+
 **Variants of a value share one substitute within a record.** Case, whitespace and Unicode-space variants of a value
 (for example `Paris`, `PARIS`, and a value spelled with a narrow no-break space) get one substitute, re-cased to each
 mention; a placeholder is used as minted, not re-cased. A mention keeps its own substitute only where the shared one
@@ -513,18 +540,23 @@ are unchanged, as are Redact and Hash advisories.
   names as `ReviewFinding` members.
 - Changed in: #491.
 
-**Substitute refuses a substitute that holds another record's full name or identifier.** A substitute that contains, as a whole
-word and ignoring case and accents, a value detected in another record of the same call is replaced by
+**Substitute refuses a substitute that holds another record's full name or identifier.** A substitute that contains, as
+a whole word and ignoring case and accents, a value detected in another record of the same call is replaced by
 `[SUBSTITUTE_<LABEL>_<n>]` when that value is a name of two or more words (including a first and last name detected side
 by side), an email address, phone number, ID, address or other direct identifier, a value under a name label or a label
 outside the built-in list that has a space-separated part of four or more characters holding a digit (`W3916020`,
 `jdoe42`), or a value of two or more words under a label outside the built-in list whose name ends in `name`
-(`pet_name`, not `diagnosis`). A single-word first or last name from another record can still be used. v0.6.0
-released such a substitute with every check passing. A substitute the Session holds is kept, except in a call whose
-records hold the value it matches. Known limits: a substitute is checked on its own, so two substitutes side by side
-can spell another record's full name; a later call without that value still uses a held substitute, even after an
-earlier call found it as a real value; and under a stable Session, a name an earlier call detected as a separate first
-and last name is not matched as a full name, so a later call can still use that full name as a substitute.
+(`pet_name`, not `diagnosis`). A single-word first or last name from another record can still be used. v0.6.0 released
+such a substitute with every check passing. A substitute the Session holds is kept, except in a call whose records hold
+the value it matches. Two substitutes side by side, or one substitute beside unchanged text, that together spell such a
+value are caught too: the later of them by position in the text becomes a placeholder at every mention in that record,
+and the check repeats until none is left. Under a stable Session that placeholder stays in the record; the Session keeps
+the value's substitute for later records and calls, and `result.session_changes` counts it as `placeholders_composed`
+(added in this release), not `placeholders_protected`. A record where such a value is still spelled with no substitute left to replace is
+`not_met` with cause `identifier_in_output` and is not released. Known limits: a later call without that value still
+uses a held substitute, even after an earlier call found it as a real value; and under a stable Session, a name an
+earlier call detected as a separate first and last name is not matched as a full name, so a later call can still use
+that full name as a substitute.
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
 - Changed in: #503.
 
@@ -822,10 +854,11 @@ session and its snapshots are provisional.
   labels can keep one substitute; for such a value, record-mode (default) output is unchanged from v0.6.0.
 - What to do: under a stable Session, to see each label's substitute, read `result.replacement_map(row)`, whose
   entries carry each label and its substitute.
-- Without a stable session, including `Session()`, a custom replace runner's `run()` and its map workflow's
-  `generate_validated_maps()` are called as before `session` existed, so overrides with the older signatures keep
-  working. A `run_with_detection()` override must also accept `detector` (or `**kwargs`); one that does not raises
-  `InvalidConfigError` before detection (see "Detection contract").
+- Without a stable session, including `Session()`, a custom replace runner's `run()` is called as before `session`
+  existed, so an override with the older signature keeps working. A `run_with_detection()` override must also accept
+  `detector` (or `**kwargs`); one that does not raises `InvalidConfigError` before detection (see "Detection
+  contract"). An override of the map workflow's `generate_validated_maps()` is rejected in every Substitute mode (see
+  "Replace").
 - Under a stable session, a custom replace runner is also rejected before detection when it overrides
   `run_with_detection()` or its map workflow's `generate_validated_maps()`, even when the override forwards
   `**kwargs` or `session`, and when the stock method is bound to another object.
@@ -1121,7 +1154,7 @@ now names the file, line and column and a fixed description of the problem, and 
 - What to do: nothing; open the file at the line and column given.
 
 **A custom detector, map workflow or runner can no longer move results between records.** `run()` and `preview()`
-pass a `detection_workflow`, a caller's `LlmReplaceWorkflow.generate_validated_maps` and a caller's Replace or Rewrite
+pass a `detection_workflow`, a caller's map workflow and a caller's Replace or Rewrite
 runner `run()` a copy of their input frame, and place
 what they return by record id against the frame as it was before the call. A workflow that sorted, dropped or
 overwrote rows of the frame in place could put one record's spans or replacement map on another record, or lose a
