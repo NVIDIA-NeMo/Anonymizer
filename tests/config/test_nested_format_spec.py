@@ -132,6 +132,7 @@ def test_a_value_read_as_format_instructions_is_refused() -> None:
         Redact(format_template="{label:{text}}")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="address-space cap requires Linux RLIMIT_AS")
 def test_a_width_taken_from_a_numeric_value_is_refused_before_it_can_exhaust_memory() -> None:
     """Before, this template was accepted and ``replace`` padded the label to the width the entity text spelled:
     "99999999999999" asked for about 100 TB. Under a 1 GiB address-space cap and a timeout, the template is now

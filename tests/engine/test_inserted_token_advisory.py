@@ -130,6 +130,8 @@ def test_only_the_rendered_label_field_is_skipped(tmp_path: Path) -> None:
     assert output["text_replaced"].tolist() == ["The COURT_NAME-court_name ruled."]
     assert _advisories(kept[0], 0)["no_detected_value_added"][0] == "failed"
     assert _agrees(kept[0], 0, "no_detected_value_added") == "e0:N1,D1,O1"
+    (leftover,) = kept[0].leftovers(0)
+    assert [(span.start, span.end) for span in leftover.output_spans] == [(15, 20)]
 
 
 @pytest.mark.parametrize(
@@ -143,6 +145,11 @@ def test_only_the_rendered_label_field_is_skipped(tmp_path: Path) -> None:
             "The <H_COURT_38e54b3d7b25> ruled.",
             id="hash-precision",
         ),
+        pytest.param(
+            Hash(key="k" * 32, format_template="{label:>256}_{digest}"),
+            f"The {'COURT_NAME':>256}_38e54b3d7b25 ruled.",
+            id="long-hash-label",
+        ),
     ],
 )
 def test_a_formatted_label_field_is_skipped(tmp_path: Path, strategy: ReplaceMethod, replaced: str) -> None:
@@ -151,8 +158,11 @@ def test_a_formatted_label_field_is_skipped(tmp_path: Path, strategy: ReplaceMet
     output = _protect(tmp_path, ["The Court ruled."], {}, strategy=strategy, kept=kept)
 
     assert output["text_replaced"].tolist() == [replaced]
-    assert _advisories(kept[0], 0)["no_detected_value_added"] == ("passed", "")
-    assert _agrees(kept[0], 0, "no_detected_value_added") == ""
+    advisories = _advisories(kept[0], 0)
+    assert advisories["no_detected_value_added"] == ("passed", "")
+    assert advisories["undetected_value_kept"] == ("passed", "")
+    (leftover,) = kept[0].leftovers(0)
+    assert not leftover.output_spans
 
 
 def test_a_digit_label_is_found_in_its_field_not_in_the_digest() -> None:
@@ -215,6 +225,7 @@ def test_a_nested_spec_skips_nothing(template: str) -> None:
     assert label_rule(strategy) is None
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="address-space cap requires Linux RLIMIT_AS")
 @pytest.mark.parametrize(
     ("template", "patch"),
     [
@@ -247,6 +258,7 @@ def test_a_template_with_a_width_from_a_value_stays_bounded(template: str, patch
     assert done.stdout.strip() in {"None", "[]"}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="address-space cap requires Linux RLIMIT_AS")
 @pytest.mark.parametrize("template", ["{label:>256}_{digest}", "{label:>100000}_{digest}", "{label:0>100000}{digest}"])
 def test_a_long_token_keeps_its_label_and_stays_bounded(template: str) -> None:
     """A literal width can make a token of any length; its candidates are the distinct hex runs, so the label is

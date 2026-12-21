@@ -16,7 +16,8 @@ Replace mode replaces each [detected entity](detection.md) with an alternative t
 | **Annotate** | `<Alice, first_name>` | Yes | No |
 | **Hash** | `<HASH_FIRST_NAME_3bc51062973c>` | Yes | No |
 
-A Redact, Annotate or Hash `format_template` that puts a placeholder inside a format spec, such as `{label:>{digest}}` or `{label:{text}}`, is refused when the strategy is built; use a fixed width or precision, such as `{label:>12}`.
+A Redact, Annotate or Hash `format_template` rejects placeholders inside format specs at construction. Use fixed
+widths or precisions such as `{label:>12}` or `{digest:.8}` in place of nested placeholders such as `{label:{text}}`.
 
 ---
 
@@ -327,8 +328,16 @@ position, among the row's entities sorted by start, of the value's own detected 
 detected span that contains one of its matches, or `-` (`e-`) when no detected span holds it; `n` the value's occurrences
 in the source, `d` those inside a detected span, and `o` its occurrences in the replaced text. It holds no record
 text. To see which value an entry names and where it occurs, `result.leftovers(row)` returns one `Leftover` for
-every detected value, in the order `cause` uses (`cause` lists only those over the bound), with its `position`, `value`, `key`, `label`, `span`, `in_source`, `undetected_spans` and
-`output_spans`; unlike `cause`, it returns record text. A match inside the label an inserted token spells is not in `output_spans`, as the advisory does not count it; a result without a saved strategy (built by hand, or loaded from a pre-strategy format) skips nothing and counts it. Both types can be imported for annotations: `from anonymizer import Leftover, MatchKey`. `key` is the value's identity under the folded match `leftovers()` uses. It keeps case, so "Alice" and "alice" are separate entries; values with the same key are counted as one, for example "José" and "Jose", or " Alice " and "Alice". Its text depends on the match mode and is not stable across modes or releases. For example:
+every detected value in `cause` order. Each entry contains record text and the fields `position`, `value`, `key`,
+`label`, `span`, `in_source`, `undetected_spans` and `output_spans`. Both `output_spans` and the advisory leave out
+matches inside the label part of a token, such as "Court" in `[REDACTED_COURT_NAME]`. The result saves the strategy
+the run used to identify that part of the token. A result built by hand or loaded from an older file without a saved
+strategy includes those matches too.
+
+Use `from anonymizer import Leftover, MatchKey` to import both types for annotations. `key` identifies the value
+under the folded match used by `leftovers()`. It keeps case, so "Alice" and "alice" are separate entries. Values with
+the same key, such as "José" and "Jose" or " Alice " and "Alice", count as one entry. The key's text can vary by
+match mode and release.
 
 ```python
 [(x.position, x.value, x.output_spans) for x in result.leftovers(0)]
