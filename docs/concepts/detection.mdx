@@ -424,6 +424,56 @@ is consumed across bounded matching batches; Python validation callbacks and tim
 between batches do not consume it. This is not a sandbox or execution timeout for
 validator code.
 
+## Additional entity detectors
+
+GLiNER finds most PII, but a second detector with different strengths catches part of what it misses. List
+further detector aliases under `additional_entity_detectors` (empty by default). Each runs once per record next to
+`entity_detector`; their candidates are combined before the one validation pass, and validation, augmentation and
+overlap resolution are unchanged.
+
+```yaml
+model_configs:
+  - alias: pii-tracer
+    model: perplexity-ai/PII-Tracer
+    provider: pii-tracer-local
+    skip_health_check: true
+providers:
+  - name: pii-tracer-local
+    endpoint: http://127.0.0.1:8002/v1
+    api_key: EMPTY
+selected_models:
+  detection:
+    additional_entity_detectors: [pii-tracer]
+```
+
+An additional detector must answer the same chat-completion contract as the GLiNER server: the text in the last
+message, `{"entities": [{text, label, start, end, score}]}` as the reply content. Detection labels and
+`gliner_threshold` are sent to every detector in `extra_body`; a fixed-taxonomy detector may ignore the labels.
+Labels outside Anonymizer's set are mapped: `private_person` → `first_name`, `private_email` → `email`,
+`private_phone` → `phone_number`, `private_address` → `street_address`, `private_url` → `url`,
+`private_date` → `date`, `secret` → `password`, `other_pii` → `unique_id`. Mapped entities outside the effective
+label scope (strict `entity_labels`, `excluded_entity_labels`) are dropped. A `private_person` span that other
+detectors already split into `first_name`/`last_name` spans is dropped, so the finer labels win.
+
+[`perplexity-ai/PII-Tracer`](https://huggingface.co/perplexity-ai/PII-Tracer) (MIT, 0.6B) is the detector this was
+measured with. `tools/serve_pii_tracer.py` serves a pinned revision on this contract (it needs `torch` and
+`transformers>=5.2`, and loads the repository's model code with `trust_remote_code`):
+
+```bash
+python tools/serve_pii_tracer.py --host 127.0.0.1 --port 8002 --device cuda
+```
+
+On a detector-only benchmark of 16 PII datasets (about 6,100 records; the default GLiNER2 model, no validator), adding
+PII-Tracer and raising `gliner_threshold` to `0.4` raised recall from 85% to 90% at about the same number of
+candidates per record, with recall and precision at least as high as GLiNER alone at `0.3` on every dataset. The
+gains are mostly names, contact details and identifiers. Each additional detector is one more call per record, and
+`max_parallel_requests` applies per alias.
+
+The server splits texts longer than 1,024 tokens into 1,024-token windows that overlap by half. PII-Tracer finds less
+as its input grows, even within its 4,096-token limit: on about 540 long documents (16,000 to 66,000 characters), it
+found 3 points less alone than on the same records one at a time, and these windows recovered that. With GLiNER2 the
+long-text loss is under half a point, and the windows add about half a point at the same number of candidates.
+
 ## Chunked validation
 
 When a row has many detected entities, Anonymizer splits validation across LLM calls using `validator.max_entities_per_call`. Detections that cover some of the same text stay together so the validator can compare them—for example, `San Diego` detected as a city and `Diego` detected as a first name. If keeping related detections together requires exceeding the limit, Anonymizer sends them in a separate call and logs a warning. The call must still fit the model's context window.
@@ -599,13 +649,14 @@ For `gliner_threshold`, start with the default `0.3`. If you're seeing too many 
 
 ## Model roles
 
-The detection pipeline uses three model roles, each mapped to a model alias in the bundled configs:
+The detection pipeline uses these model roles, each mapped to a model alias in the bundled configs:
 
 | Role | Default alias | Purpose |
 |------|--------------|---------|
 | `entity_detector` | [`gliner-pii-detector`](https://huggingface.co/fastino/gliner2-privacy-filter-PII-multi) | GLiNER2 PII model, served through a compatible local endpoint. |
 | `entity_validator` | [`gpt-oss-120b`](https://openrouter.ai/openai/gpt-oss-120b) | Validates and reclassifies detected entities. |
 | `entity_augmenter` | [`gpt-oss-120b`](https://openrouter.ai/openai/gpt-oss-120b) | Finds entities the NER model missed. |
+| `additional_entity_detectors` | none | Further detectors whose candidates join the main detector's. See [Additional entity detectors](#additional-entity-detectors). |
 | `latent_detector` | [`nemotron-30b-thinking`](https://openrouter.ai/nvidia/nemotron-3-nano-30b-a3b) | Identifies inferable entities (rewrite only). |
 
 See [Models](/concepts/models) for how to override these.

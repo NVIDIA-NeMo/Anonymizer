@@ -1041,6 +1041,16 @@ spelling, so the span is still found. One entry answers every requested spelling
 map matches the same way under the same label.
 - What to do: nothing; rerun records withheld this way.
 
+**Additional entity detectors (opt-in).** `selected_models.detection.additional_entity_detectors` lists further
+detector aliases. Each runs once per record next to `entity_detector`, and their candidates are combined before the
+single validation pass; validation, augmentation and overlap resolution are unchanged. Detectors answer the GLiNER
+chat contract; labels of fixed-taxonomy detectors (`private_person`, `private_email`, …, `other_pii`) are mapped to
+Anonymizer labels, and a full-name span already split into first and last names by another detector is dropped.
+`tools/serve_pii_tracer.py` serves `perplexity-ai/PII-Tracer` on that contract, splitting texts over 1,024 tokens into
+half-overlapping 1,024-token windows. The default is empty: one detector call, as before.
+- What to do: nothing. To try it, serve PII-Tracer, add it to `model_configs` and `additional_entity_detectors`, and
+  consider `gliner_threshold=0.4` to keep the candidate count near today's.
+
 **Results keep the input's index.** `run()` and `preview()` kept the input's index only for Redact, Annotate or Hash
 with a custom detector that returned it; every other path, including the built-in detector, returned 0..n-1 with no
 name. `dataframe` and `trace_dataframe` now keep the input's index labels and name,
