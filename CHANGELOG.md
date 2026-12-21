@@ -1014,7 +1014,7 @@ when imported, so the server exited during startup with `Unable to start the loc
 environment now requires torch below 2.16. The changed requirements give a new cache key, so cached server environments
 rebuild, including broken ones.
 - What to do: nothing; start the runtime again. The previous cached environment is no longer used and can be deleted.
-- Changed in: #TBD.
+- Changed in: #529.
 
 **Substitute no longer withholds a record whose value the model writes with different white space or case.** A
 detected value that contains a line break, tab or run of spaces (common in hard-wrapped text), or that the model
