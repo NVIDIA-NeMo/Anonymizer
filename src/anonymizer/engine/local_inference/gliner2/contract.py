@@ -19,6 +19,7 @@ TOKEN_ENV = "ANONYMIZER_LOCAL_GLINER2_TOKEN"
 DEVICE_ENV = "ANONYMIZER_LOCAL_GLINER2_DEVICE"
 DTYPE_ENV = "ANONYMIZER_LOCAL_GLINER2_DTYPE"
 ATTENTION_ENV = "ANONYMIZER_LOCAL_GLINER2_ATTENTION"
+MEMORY_LIMIT_ENV = "ANONYMIZER_LOCAL_GLINER2_MEMORY_LIMIT"
 
 DEFAULT_THRESHOLD = 0.3
 DEFAULT_FLAT_NER = False
@@ -36,6 +37,16 @@ OverlapPolicy = Literal["allow", "longest", "disallow"]
 DeviceRequest = Literal["auto", "cuda", "mps", "cpu"]
 DtypeRequest = Literal["auto", "float32", "bfloat16"]
 AttentionRequest = Literal["auto", "standard", "disentangled_flash"]
+
+
+class DetectorOutOfMemory(RuntimeError):
+    """The detector ran out of memory on a batch; carries only counts, never request text."""
+
+    def __init__(self, *, texts: int, window_tokens: int | None = None) -> None:
+        where = "" if window_tokens is None else f" (one window of {window_tokens} model tokens did not fit)"
+        super().__init__(f"GLiNER2 ran out of memory on a batch of {texts} text(s){where}; retry, or lower batch_size")
+        self.texts = texts
+        self.window_tokens = window_tokens
 
 
 class WireSpan(NamedTuple):

@@ -136,6 +136,16 @@ def test_benchmark_detect_metadata_includes_post_exclusion_effective_labels(
     assert metadata["effective_entity_label_count"] == 1
 
 
+def test_benchmark_detect_metadata_reads_the_validator_into_flat_keys(run_benchmarks_tool: ModuleType) -> None:
+    metadata = run_benchmarks_tool._detect_metadata(
+        {"gliner_threshold": 0.4, "validator": {"max_entities_per_call": 12, "excerpt_window_chars": 200}}
+    )
+
+    assert metadata["gliner_threshold"] == 0.4
+    assert metadata["validation_max_entities_per_call"] == 12
+    assert metadata["validation_excerpt_window_chars"] == 200
+
+
 def test_build_wandb_metadata_projects_sweep_run_tags(tmp_path: Path, run_benchmarks_tool: ModuleType) -> None:
     spec = _minimal_benchmark_spec(
         run_benchmarks_tool,
@@ -889,3 +899,29 @@ def test_wandb_case_elapsed_metrics_reject_negative_and_nonfinite(wandb_logging_
     for elapsed_sec in (-1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="finite and non-negative"):
             wandb_logging_tool.summarize_benchmark_cases([SimpleNamespace(status=status, elapsed_sec=elapsed_sec)])
+
+
+@pytest.mark.parametrize(
+    ("schema_version", "param"),
+    [
+        (1, "configs_all_detect_validation_max_entities_per_call"),
+        (1, "configs_all_detect_validation_excerpt_window_chars"),
+        (2, "configs_all_detect_validation_max_entities_per_call"),
+        (2, "configs_all_detect_validation_excerpt_window_chars"),
+        (2, "configs_all_detect_validator_max_entities_per_call"),
+        (2, "configs_all_detect_validator_excerpt_window_chars"),
+    ],
+)
+def test_wandb_metadata_reads_old_and_current_validator_sweep_params(
+    wandb_setup_tool: ModuleType, schema_version: int, param: str
+) -> None:
+    metadata = wandb_setup_tool.WandbRunMetadata.model_validate(
+        {
+            "run_kind": "sweep_arm",
+            "benchmark": {"suite_id": "suite-a", "measurement_schema_version": schema_version},
+            "sweep": {"id": "validator-sweep", "arm_id": "arm-001", "params": {param: 50}},
+        },
+        strict=True,
+    )
+
+    assert metadata.sweep.params == {param: 50}

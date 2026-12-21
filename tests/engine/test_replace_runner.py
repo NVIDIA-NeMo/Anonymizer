@@ -46,6 +46,7 @@ from anonymizer.engine.graph_core.execution import PreparedProtection, Protectio
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd import backend
 from anonymizer.engine.ndd.adapter import FailedRecord, WorkflowRunResult
+from anonymizer.engine.protection_policy import ReviewFinding
 from anonymizer.engine.replace import route
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult, LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
@@ -167,6 +168,7 @@ def test_substitute_runner_applies_generated_map(
             }
         ),
         failed_records=[FailedRecord(record_id="r1", step="replace-map-generation", reason="none")],
+        placeholders=((),),
         source_positions=(0,),
     )
     runner = ReplacementWorkflow(llm_workflow=llm_workflow)
@@ -205,6 +207,7 @@ def test_malformed_entities_row_fails_while_others_are_replaced(
         return LlmReplaceResult(
             dataframe=dataframe.assign(**{COL_REPLACEMENT_MAP: [{"replacements": replacements}] * len(dataframe)}),
             failed_records=[],
+            placeholders=((),) * len(dataframe),
         )
 
     llm_workflow = Mock()
@@ -528,6 +531,7 @@ def test_runner_does_not_invoke_judges(
             }
         ),
         failed_records=[],
+        placeholders=((),),
         source_positions=(0,),
     )
     detection_judge = Mock()
@@ -737,7 +741,12 @@ def test_run_reports_each_rows_protection_outcome(omit_bob: bool, tmp_path: Path
     def _generate_validated_maps(dataframe: pd.DataFrame, **_: object) -> LlmReplaceResult:
         maps = [{"replacements": replacements}] * len(dataframe)
         frame = dataframe.assign(**{COL_REPLACEMENT_MAP: maps})
-        return LlmReplaceResult(dataframe=frame, failed_records=[], source_positions=tuple(range(len(frame))))
+        return LlmReplaceResult(
+            dataframe=frame,
+            failed_records=[],
+            source_positions=tuple(range(len(frame))),
+            placeholders=((),) * len(frame),
+        )
 
     llm_workflow = Mock()
     llm_workflow.generate_validated_maps.side_effect = _generate_validated_maps
@@ -951,6 +960,7 @@ def test_leftovers_explain_a_substitute_that_brings_a_value_back(tmp_path: Path)
     llm_workflow.generate_validated_maps.side_effect = lambda frame, **_: LlmReplaceResult(
         dataframe=frame.assign(**{COL_REPLACEMENT_MAP: [{"replacements": replacements}]}),
         failed_records=[],
+        placeholders=((),),
         source_positions=(0,),
     )
     detector = returns_detector_result(Mock(spec=EntityDetectionWorkflow))
@@ -972,6 +982,9 @@ def test_leftovers_explain_a_substitute_that_brings_a_value_back(tmp_path: Path)
 
     (advisory,) = _added(result.outcome(0))
     assert (advisory.check, advisory.status, advisory.cause) == ("no_detected_value_added", "failed", "e1:N1,D1,O1")
+    assert result.findings(0) == (ReviewFinding.DETECTED_VALUE_IN_OUTPUT,)
+    assert result.dataframe["review_findings"].tolist() == [["detected_value_in_output"]]
+    assert result.outcome(0).qualification == "met"
     _agrees(result, 0, advisory.cause)
     jose = result.leftovers(0)[1]
     assert (jose.value, jose.label, jose.span, jose.undetected_spans, jose.output_spans) == (

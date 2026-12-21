@@ -93,7 +93,6 @@ def _run(tmp_path: Path, script: Script, preview_num_records: int | None) -> Rep
     "extra_entry",
     [
         pytest.param(None, id="omitted"),
-        pytest.param({**_BOB, "original": "bob"}, id="changed-original"),
         pytest.param({**_BOB, "label": "name"}, id="changed-label"),
     ],
 )

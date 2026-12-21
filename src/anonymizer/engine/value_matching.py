@@ -5,12 +5,16 @@
 
 Text-matching rules in the package, one place each:
 
-- Value occurrence (this module): ``MatchMode.EXACT`` for checks that edit text or fail a row (the Replace and
-  Rewrite leftover checks, ``unspanned_value``, repeat spans) and for finding a substitute where Replace inserted it
-  (the display's map fallback); ``MatchMode.FOLDED`` for advisories and audits (``AnonymizerResult.leftovers()``, the
-  measured leak count, the display's map fallback for originals, ``unspanned_pairs``, detection repeat labels through
-  ``normalized``).
-- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest.
+- Value occurrence (this module): ``MatchMode.EXACT`` for the detect step's checks, which add spans or fail a row
+  (repeat spans, ``unspanned_value``), and for finding a substitute where Replace inserted it (the display's map
+  fallback); ``MatchMode.FOLDED`` for the leftover checks after replacement or rewriting (Replace's
+  ``no_detected_value_added`` and ``undetected_value_kept`` advisories; Rewrite's ``replacements_applied``, which
+  withholds the text, and ``undetected_value_kept``), for audits (``AnonymizerResult.leftovers()``, the measured
+  leak count, the display's map fallback for originals, ``unspanned_pairs``), and for Substitute's check that a
+  substitute holds no identifier from another record of the call (``FoldedValues``, with ``word_runs`` for the scope
+  rule in ``engine/replace/llm_replace_workflow.py``). ``engine/match_sites.py`` lists every call site and its rule.
+- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
+  the labels of detection repeats (``engine/detection/ledger.py``).
   ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
   ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
@@ -32,15 +36,17 @@ from typing import NamedTuple, NewType, Protocol, assert_never, cast
 
 import regex
 
+from anonymizer.engine.aho_corasick import Automaton
 from anonymizer.engine.schemas import EntitySchema
 from anonymizer.engine.spans import Span, Spans
 
 
 class MatchMode(StrEnum):
-    """How ``count_values`` matches a value. ``EXACT``: the value as spelled, whole words; for every check that edits
-    text or fails a row, so a common word that folds to a detected name ("may" for ``May``) is left alone.
-    ``FOLDED``: case and accents folded (``normalized``, casefold unless ``is_short_code``), whole words; for
-    advisories and audits, where a variant spelling is flagged, never edited.
+    """How ``count_values`` matches a value. ``EXACT``: the value as spelled, whole words; for the detect step's
+    checks, which add spans or fail a row, so a common word that folds to a detected name ("may" for ``May``) is left
+    alone. ``FOLDED``: case and accents folded (``normalized``, casefold unless ``is_short_code``), whole words; for
+    the leftover checks and audits, where a variant spelling is counted, never edited. Rewrite's
+    ``replacements_applied`` is the one ``FOLDED`` check a row must pass: when it fails, the text is withheld.
 
     ``EXACT`` does not normalize: spans are sliced from the same text the value came from, so it compares code
     points, keeps whitespace and compatibility forms as spelled ("Mary Jane" does not match "Mary\\nJane", "Alice"
@@ -60,10 +66,10 @@ class MatchMode(StrEnum):
     Its normalization is ``anonymizer.folds.value_key`` up to case (``test_folds`` checks it); it is the literal test
     for the coverage judge's candidates.
 
-    ``FOLDED``'s consumers: ``AnonymizerResult.leftovers()``, the measured leak count
+    ``FOLDED``'s consumers: the Replace verifiers (``no_detected_value_added``, ``undetected_value_kept``) and
+    Rewrite's ``rewrite_leftovers``, ``AnonymizerResult.leftovers()``, the measured leak count
     (``measurement/metrics/rewrite.py``), the display's map fallback for originals, ``unspanned_pairs`` in the detect
-    step, and the ``normalized`` label keys of detection repeats. ``EXACT`` also finds a substitute where Replace
-    inserted it, in the display's map fallback."""
+    step. ``EXACT`` also finds a substitute where Replace inserted it, in the display's map fallback."""
 
     EXACT = "exact"
     FOLDED = "folded"
@@ -175,6 +181,36 @@ def occurrences(text: str, key: str) -> Iterator[int]:
     while start >= 0:
         yield start
         start = text.find(key, start + 1)
+
+
+# Distinct short keys from which ``exact_spans`` uses one automaton pass instead of one search per key. Measured on 10k
+# to 200k character texts: below 256 keys the per-key search was faster at every length and used less memory.
+_AUTOMATON_MIN_KEYS = 256
+# The longest needle the automaton takes. Its trie holds a node (a dict) per needle character, about 230 bytes each, so
+# this caps the trie at ``_AUTOMATON_MAX_NEEDLE`` nodes per key; a longer key is searched on its own, with no memory
+# that grows with its length.
+_AUTOMATON_MAX_NEEDLE = 64
+
+
+def exact_spans(text: str, values: Iterable[str]) -> dict[MatchKey, Spans]:
+    """Each judged ``MatchMode.EXACT`` key of ``values`` and its matches in ``text``: the source spans of
+    ``matcher(MatchMode.EXACT).match(values, text, "")``. A key longer than ``_AUTOMATON_MAX_NEEDLE`` is always searched
+    on its own (``_KeyMatcher.spans``, a C-level ``str.find``), and so is every key when fewer than
+    ``_AUTOMATON_MIN_KEYS`` short keys remain; otherwise one automaton pass over ``text`` finds the short keys
+    (``Automaton``), a Python step per character of ``text`` and a trie node per needle character. Keys the matcher does
+    not judge are left out."""
+    pipeline = _PIPELINES[MatchMode.EXACT]
+    matchers = list(_matchers({pipeline.key(value) for value in values}, pipeline).items())
+    view = _View.identity(text)
+    short = [(key, m) for key, m in matchers if len(m.needle) <= _AUTOMATON_MAX_NEEDLE]
+    if len(short) < _AUTOMATON_MIN_KEYS:
+        short = []
+    found: dict[MatchKey, list[Span]] = {key: [] for key, _ in short}
+    for start, index in Automaton(m.needle for _, m in short).starts(text) if short else ():
+        key, key_matcher = short[index]
+        if (span := key_matcher.at(view, _ViewIndex(start))) is not None:
+            found[key].append(span)
+    return {key: Spans(found[key]) if key in found else Spans(m.spans(view)) for key, m in matchers}
 
 
 @dataclass(frozen=True)
@@ -311,16 +347,48 @@ class _DropIgnorables:
 _IGNORABLE = regex.compile(r"[\p{Default_Ignorable_Code_Point}--[\u200c\u200d]]", regex.V1)
 
 
+# The scripts whose nonspacing marks ``FOLDED`` drops: accents on Latin, Greek and Cyrillic letters and the optional
+# vowel points of Arabic and Hebrew. A mark after a letter of any other script (a Devanagari vowel sign or virama, a
+# Thai vowel or tone mark, a kana voicing mark) is part of the spelling and stays. A mark after a Common or Inherited
+# character, or at the start of the text, is dropped, as before.
+_STRIPS_MARKS = regex.compile(
+    r"[\p{sc=Latin}\p{sc=Greek}\p{sc=Cyrillic}\p{sc=Arabic}\p{sc=Hebrew}\p{sc=Common}\p{sc=Inherited}\p{sc=Unknown}]"
+)
+# The scripts whose nukta (canonical combining class 7) ``FOLDED`` drops as an accent, so "ज़" folds to "ज".
+_DROPS_NUKTA = regex.compile(
+    r"[\p{sc=Devanagari}\p{sc=Bengali}\p{sc=Gurmukhi}\p{sc=Gujarati}\p{sc=Oriya}\p{sc=Tamil}\p{sc=Telugu}"
+    r"\p{sc=Kannada}\p{sc=Malayalam}]"
+)
+
+
+def _kept(chars: Iterable[str]) -> Iterator[bool]:
+    """For each character, whether ``_StripMarks`` keeps it: all but a nonspacing mark (``Mn``) whose base, the last
+    character before it that is not a mark, is in ``_STRIPS_MARKS``, and a nukta after a ``_DROPS_NUKTA`` base."""
+    strips = True
+    base = ""
+    for c in chars:
+        category = unicodedata.category(c)
+        if category == "Mn":
+            yield not (strips or (unicodedata.combining(c) == 7 and _DROPS_NUKTA.match(base) is not None))
+            continue
+        if category[0] != "M" and c not in "\u200c\u200d":  # a joiner leaves the base before it in place
+            strips = c.isascii() or _STRIPS_MARKS.match(c) is not None
+            base = c
+        yield True
+
+
 class _StripMarks:
-    """Drop nonspacing marks (``Mn``): accents fold away."""
+    """Drop the nonspacing marks (``Mn``) of Latin, Greek, Cyrillic, Arabic and Hebrew letters (``_STRIPS_MARKS``) and
+    the Indic nukta (``_DROPS_NUKTA``): accents and vowel points fold away; the vowel signs, viramas and tone marks of
+    other scripts stay."""
 
     @staticmethod
     def text(text: str) -> str:
-        return text if text.isascii() else "".join(c for c in text if unicodedata.category(c) != "Mn")
+        return text if text.isascii() else "".join(c for c, keep in zip(text, _kept(text)) if keep)
 
     @staticmethod
     def aligned(chars: _Chars) -> _Chars:
-        return [(c, i) for c, i in chars if c.isascii() or unicodedata.category(c) != "Mn"]
+        return [char for char, keep in zip(chars, _kept(char[0] for char in chars)) if keep]
 
 
 class _CollapseWhitespace:
@@ -386,7 +454,7 @@ _JOIN_HOST = regex.compile(
 
 def _end_edge(view: _View, k: _ViewIndex) -> bool:
     """Whether a match in ``view`` may end at ``k``: ``_cluster_edge``, except that a ``_JOINERS`` character there blocks
-    only after a ``_JOIN_HOST`` character, decided on the source text (``FOLDED`` has stripped the virama before a
+    only after a ``_JOIN_HOST`` character, decided on the source text (``FOLDED`` may have stripped the mark before a
     half-form joiner)."""
     text = view.text
     after: int = k
@@ -613,19 +681,24 @@ class _KeyMatcher:
         return views.cased if self.cased else views.folded
 
     def spans(self, view: _View) -> Iterator[Span]:
-        """Every match in ``view``, overlapping ones included, as a span of the original text: a candidate is a match
-        when it meets the boundary and starts and ends on cluster edges."""
-        whole_word = self.whole_word()
-        text = view.text
-        size = len(self.needle)
+        """Every match in ``view``, overlapping ones included, as a span of the original text (``at`` on each
+        candidate)."""
         for start in view.candidates(self.needle):
-            end = _ViewIndex(start + size)
-            if whole_word and not (
-                _word_edges(text, start, end) or (view.breaks and _word_edges_at_breaks(view, start, end))
-            ):
-                continue
-            if _cluster_edge(text, start) and _end_edge(view, end):
-                yield view.source_span(start, end)
+            if (span := self.at(view, start)) is not None:
+                yield span
+
+    def at(self, view: _View, start: _ViewIndex) -> Span | None:
+        """The match of the needle found at ``start`` in ``view``, as a span of the original text, or ``None``: a
+        candidate is a match when it meets the boundary and starts and ends on cluster edges."""
+        text = view.text
+        end = _ViewIndex(start + len(self.needle))
+        if self.whole_word() and not (
+            _word_edges(text, start, end) or (view.breaks and _word_edges_at_breaks(view, start, end))
+        ):
+            return None
+        if _cluster_edge(text, start) and _end_edge(view, end):
+            return view.source_span(start, end)
+        return None
 
     def whole_word(self) -> bool:
         """Whether a match needs word edges on both sides."""
@@ -638,6 +711,12 @@ class _KeyMatcher:
                 assert_never(self.boundary)
 
 
+def _folded_needle(key: MatchKey) -> str:
+    """The caseless needle for ``key``, already ``pipeline.key``: the matcher's (``_matchers``) and the index's
+    (``FoldedValues``), so the two agree."""
+    return key.casefold()
+
+
 def _matchers(keys: Iterable[MatchKey], pipeline: _Pipeline) -> dict[MatchKey, _KeyMatcher]:
     """One matcher per distinct key, each already ``pipeline.key`` (normalizing is not idempotent: a dropped mark can
     leave marks out of canonical order, so a key is normalized once); a blank key and a one-character unspaced key get
@@ -645,7 +724,7 @@ def _matchers(keys: Iterable[MatchKey], pipeline: _Pipeline) -> dict[MatchKey, _
     matchers: dict[MatchKey, _KeyMatcher] = {}
     for key in set(keys) - {""}:
         cased = not pipeline.fold_case or is_short_code(key)
-        needle = key if cased else key.casefold()
+        needle = key if cased else _folded_needle(key)
         boundary = _boundary(needle)
         if boundary is not None:
             matchers[key] = _KeyMatcher(needle, cased, boundary)
@@ -653,7 +732,8 @@ def _matchers(keys: Iterable[MatchKey], pipeline: _Pipeline) -> dict[MatchKey, _
 
 
 def normalized(text: str) -> str:
-    """NFKD with combining marks dropped and whitespace collapsed: the ``FOLDED`` normalizers."""
+    """NFKD with accents, vowel points and the Indic nukta dropped (``_StripMarks``) and whitespace collapsed: the
+    ``FOLDED`` normalizers."""
     return _PIPELINES[MatchMode.FOLDED].normalize(text)
 
 
@@ -682,3 +762,83 @@ def is_short_code(value: str) -> bool:
     """A value of at most three characters, all uppercase (an ID, a state code): ``FOLDED`` matches it with its
     case, so "ID" does not match "id"."""
     return len(value) <= 3 and value.isupper()
+
+
+# --- Word runs and a set of values searched together -----------------------------------------------------------------
+
+_RUN = regex.compile(_WORD + "+")
+_HAN = regex.compile(r"\p{Han}+")
+
+
+def _runs(text: str) -> list[str]:
+    return [m.group() for m in _RUN.finditer(text)]
+
+
+def word_runs(value: str) -> int:
+    """How many words ``value`` has under the ``FOLDED`` whole-word rule: the maximal runs of ``_WORD`` characters (a
+    letter, mark or number; an underscore, hyphen or apostrophe separates) in its ``FOLDED`` key, with a run of three
+    or more Han characters counted as two (a family and a given name written without a space). "Ruiz-Castillo",
+    "J. Smith", "山田太郎" and "マイケル・ジョーダン" have two; "太郎" and "マイケル" one."""
+    key = _PIPELINES[MatchMode.FOLDED].key(value)
+    return sum(2 if len(run) >= 3 and _HAN.fullmatch(run) else 1 for run in _runs(key))
+
+
+class FoldedValues:
+    """A set of values searched together under ``MatchMode.FOLDED``: ``holds(text)`` says whether any of them occurs
+    in ``text`` exactly as ``count_values(..., mode=MatchMode.FOLDED)`` would count it.
+
+    A value is indexed by its folded key's word runs, or, when the key holds an unspaced-script character or no word
+    character at all ("****"), by the folded key itself. ``holds`` looks up every window of the text's word runs up to
+    the longest indexed run tuple, and every substring of the folded text at each length of the second index; each hit is
+    confirmed with the ``FOLDED`` matcher. A text with a zero-width space or word joiner (dropped by the fold, but a
+    word edge for the matcher) is instead searched by every substring at each length of any value's folded key. The
+    cost of ``holds`` grows with the text's length times the square of the longest run tuple, plus the text's length
+    times the number of distinct key lengths when it holds such a character, not with the number of values."""
+
+    def __init__(self, values: Iterable[str]) -> None:
+        pipeline = _PIPELINES[MatchMode.FOLDED]
+        self.values: tuple[str, ...] = tuple(dict.fromkeys(v for v in values if pipeline.judges(v)))
+        self._windows: dict[tuple[str, ...], list[str]] = {}
+        self._needles: dict[str, list[str]] = {}
+        self._keys: dict[str, list[str]] = {}  # every value by its folded key, for a text with a dropped word break
+        for value in self.values:
+            # The matcher's needle: the key normalized once, since normalizing is not idempotent.
+            folded = _folded_needle(pipeline.key(value))
+            self._keys.setdefault(folded, []).append(value)
+            runs = tuple(_runs(folded))
+            if not runs or any(_unspaced(c) for c in folded):
+                self._needles.setdefault(folded, []).append(value)
+            else:
+                self._windows.setdefault(runs, []).append(value)
+        self._widest = max(map(len, self._windows), default=0)
+        self._lengths = sorted({len(needle) for needle in self._needles})
+        self._key_lengths = sorted({len(key) for key in self._keys})
+
+    def __bool__(self) -> bool:
+        return bool(self.values)
+
+    def holds(self, text: str) -> bool:
+        """Whether some value occurs in ``text`` as a whole word, case and accents folded (``MatchMode.FOLDED``)."""
+        if not self.values:
+            return False
+        pipeline = _PIPELINES[MatchMode.FOLDED]
+        folded = pipeline.views(text).folded.text
+        candidates: list[str] = []
+        if any(c in _BREAKS for c in text):  # a dropped break is a word edge the folded text no longer shows
+            candidates.extend(_substrings(folded, self._keys, self._key_lengths))
+        else:
+            runs = _runs(folded)
+            for start in range(len(runs)):
+                for end in range(start + 1, min(start + self._widest, len(runs)) + 1):
+                    candidates.extend(self._windows.get(tuple(runs[start:end]), ()))
+            candidates.extend(_substrings(folded, self._needles, self._lengths))
+        if not candidates:
+            return False
+        return any(found.source for found in pipeline.match(dict.fromkeys(candidates), text, "").values())
+
+
+def _substrings(text: str, index: dict[str, list[str]], lengths: Sequence[int]) -> Iterator[str]:
+    """The values ``index`` holds under each substring of ``text`` of one of ``lengths``."""
+    for size in lengths:
+        for start in range(len(text) - size + 1):
+            yield from index.get(text[start : start + size], ())
