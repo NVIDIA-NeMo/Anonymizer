@@ -178,7 +178,7 @@ def _command(verb: Verb, mode: str, arguments: Arguments) -> Callable[..., None]
         verb.body(mode, arguments, **kwargs)
 
     signature = inspect.signature(verb.body)
-    command.__signature__ = signature.replace(parameters=list(signature.parameters.values())[2:])  # ty: ignore[unresolved-attribute]
+    command.__signature__ = signature.replace(parameters=list(signature.parameters.values())[2:])  # ty: ignore[missing-attribute]
     command.__annotations__ = _annotations(mode, verb.extra)
     command.__name__ = mode
     return _cli_error_handler(mode, command, arguments)

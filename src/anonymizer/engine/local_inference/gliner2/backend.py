@@ -33,7 +33,7 @@ try:
         WireSpan,
     )
 except ImportError:  # Direct execution inside the isolated server environment.
-    from contract import (  # ty: ignore[unresolved-import] -- direct-script import path
+    from contract import (  # ty: ignore[import-not-found] -- direct-script import path
         ATTENTION_ENV,
         MEMORY_LIMIT_ENV,
         Attention,

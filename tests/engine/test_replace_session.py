@@ -524,7 +524,7 @@ def test_a_result_that_cannot_be_placed_raises_and_leaves_the_session_untouched(
 class _OldSignature(ReplacementWorkflow):
     """Overrides ``run_with_detection`` with the signature it had before ``session``."""
 
-    def run_with_detection(  # ty: ignore[invalid-method-override]
+    def run_with_detection(  # ty: ignore[incompatible-method-override]
         self,
         dataframe: pd.DataFrame,
         *,
@@ -555,7 +555,7 @@ class _DroppingRunner(ReplacementWorkflow):
 class _OldValidatedMaps(LlmReplaceWorkflow):
     """Overrides ``generate_validated_maps`` with the signature it had before ``session``."""
 
-    def generate_validated_maps(  # ty: ignore[invalid-method-override]
+    def generate_validated_maps(  # ty: ignore[incompatible-method-override]
         self,
         dataframe: pd.DataFrame,
         *,
