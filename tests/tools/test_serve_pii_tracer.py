@@ -86,3 +86,14 @@ def test_invalid_json_is_a_400(server: tuple[str, _FakeTracer]) -> None:
     reply = httpx.post(f"{url}/v1/chat/completions", content=b"{not json", headers={"Content-Type": "application/json"})
 
     assert reply.status_code == 400 and json.loads(reply.text) == {"error": "invalid request"}
+
+
+def test_token_windows_keep_a_short_text_whole() -> None:
+    offsets = [(i, i + 1) for i in range(10)]
+    assert serve_pii_tracer.token_windows(offsets, 10, window=10, stride=5) == [(0, 10)]
+
+
+def test_token_windows_overlap_by_half_and_reach_the_end() -> None:
+    offsets = [(2 * i, 2 * i + 1) for i in range(25)]  # one-character tokens separated by spaces
+    windows = serve_pii_tracer.token_windows(offsets, 49, window=10, stride=5)
+    assert windows == [(0, 19), (10, 29), (20, 39), (30, 49)]

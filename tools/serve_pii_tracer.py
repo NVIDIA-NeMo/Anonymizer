@@ -8,8 +8,8 @@ in the last message returns ``{"entities": [{text, label, start, end, score}]}``
 detection workflow maps its labels to Anonymizer's), ``threshold`` filters span scores.
 
 Loads a pinned revision with ``trust_remote_code`` (the repository's ``modeling_pii_masking.py``); review that file
-before changing the revision. Documents longer than the model's 4,096-token window are split into overlapping token
-windows. Requires ``torch`` and ``transformers>=5.2``; standard library otherwise.
+before changing the revision. Texts longer than 1,024 tokens are split into 1,024-token windows that overlap by half:
+recall falls as inputs grow, even within the model's 4,096-token limit, and short windows recover it. Requires ``torch`` and ``transformers>=5.2``; standard library otherwise.
 
     python tools/serve_pii_tracer.py --host 127.0.0.1 --port 8002 [--device cuda]
 
@@ -31,7 +31,7 @@ from typing import Any, Protocol
 MODEL_ID = "perplexity-ai/PII-Tracer"
 MODEL_REVISION = "d25c16f2e57e321f6d2527715c01df9112f956f5"
 TOKEN_ENV = "ANONYMIZER_PII_TRACER_TOKEN"
-MAX_TOKENS, WINDOW, STRIDE = 4000, 3500, 3000
+WINDOW, STRIDE = 1024, 512  # tokens per window, tokens between window starts
 MAX_BODY_BYTES = 16 * 1024 * 1024
 
 
@@ -51,14 +51,7 @@ class PiiTracer:
 
     def detect(self, text: str, threshold: float) -> list[dict[str, Any]]:
         offsets = self._model.tokenizer(text, return_offsets_mapping=True, add_special_tokens=False)["offset_mapping"]
-        windows = [(0, len(text))]
-        if len(offsets) > MAX_TOKENS:
-            windows = []
-            for first in range(0, len(offsets), STRIDE):
-                last = min(first + WINDOW, len(offsets)) - 1
-                windows.append((offsets[first][0], offsets[last][1]))
-                if last == len(offsets) - 1:
-                    break
+        windows = token_windows(offsets, len(text))
         best: dict[tuple[int, int, str], float] = {}
         with self._lock:
             for start, end in windows:
@@ -71,6 +64,21 @@ class PiiTracer:
             for (s, e, label), score in sorted(best.items())
             if score >= threshold
         ]
+
+
+def token_windows(
+    offsets: list[tuple[int, int]], text_length: int, window: int = WINDOW, stride: int = STRIDE
+) -> list[tuple[int, int]]:
+    """Character ranges of overlapping token windows; the whole text when it fits in one window."""
+    if len(offsets) <= window:
+        return [(0, text_length)]
+    windows = []
+    for first in range(0, len(offsets), stride):
+        last = min(first + window, len(offsets)) - 1
+        windows.append((offsets[first][0], offsets[last][1]))
+        if last == len(offsets) - 1:
+            break
+    return windows
 
 
 def request_text(body: dict[str, Any]) -> str:

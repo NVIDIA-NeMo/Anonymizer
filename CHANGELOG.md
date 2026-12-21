@@ -1023,8 +1023,8 @@ detector aliases. Each runs once per record next to `entity_detector`, and their
 single validation pass; validation, augmentation and overlap resolution are unchanged. Detectors answer the GLiNER
 chat contract; labels of fixed-taxonomy detectors (`private_person`, `private_email`, …, `other_pii`) are mapped to
 Anonymizer labels, and a full-name span already split into first and last names by another detector is dropped.
-`tools/serve_pii_tracer.py` serves `perplexity-ai/PII-Tracer` on that contract. The default is empty: one detector
-call, as before.
+`tools/serve_pii_tracer.py` serves `perplexity-ai/PII-Tracer` on that contract, splitting texts over 1,024 tokens into
+half-overlapping 1,024-token windows. The default is empty: one detector call, as before.
 - What to do: nothing. To try it, serve PII-Tracer, add it to `model_configs` and `additional_entity_detectors`, and
   consider `gliner_threshold=0.4` to keep the candidate count near today's.
 

@@ -464,6 +464,11 @@ candidates per record, with recall and precision at least as high as GLiNER alon
 gains are mostly names, contact details and identifiers. Each additional detector is one more call per record, and
 `max_parallel_requests` applies per alias.
 
+The server splits texts longer than 1,024 tokens into 1,024-token windows that overlap by half. PII-Tracer finds less
+as its input grows, even within its 4,096-token limit: on about 540 long documents (16,000 to 66,000 characters), it
+found 3 points less alone than on the same records one at a time, and these windows recovered that. With GLiNER2 the
+long-text loss is under half a point, and the windows add about half a point at the same number of candidates.
+
 ## Chunked validation
 
 When a row has many detected entities, Anonymizer splits validation across LLM calls using `validator.max_entities_per_call`. Detections that cover some of the same text stay together so the validator can compare them—for example, `San Diego` detected as a city and `Diego` detected as a first name. If keeping related detections together requires exceeding the limit, Anonymizer sends them in a separate call and logs a warning. The call must still fit the model's context window.
