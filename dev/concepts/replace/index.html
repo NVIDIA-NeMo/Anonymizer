@@ -3775,6 +3775,8 @@
 </tr>
 </tbody>
 </table>
+<p>A Redact, Annotate or Hash <code>format_template</code> rejects placeholders inside format specs at construction. Use fixed
+widths or precisions such as <code>{label:&gt;12}</code> or <code>{digest:.8}</code> in place of nested placeholders such as <code>{label:{text}}</code>.</p>
 <hr />
 <h2 id="substitute">Substitute<a class="headerlink" href="#substitute" title="Permanent link">&para;</a></h2>
 <p>Replaces entities with LLM-generated synthetic values that are contextually plausible. This is the only replacement strategy that requires an LLM call.</p>
@@ -4107,7 +4109,7 @@ carries no outcomes.</p>
 <p>In Replace mode, <code>not_met</code> means the row's replacements did not all land: its required <code>replacements_applied</code> check
 failed, for example because the replacement map omitted a detected entity.</p>
 <p>Redact, Hash and Substitute rows (not Annotate) also carry the advisory <code>no_detected_value_added</code>. The replaced text
-is scanned whole, replacements included:</p>
+is scanned whole, replacements included, except the label a token spells (see below):</p>
 <ul>
 <li><code>failed</code>: the text holds a detected value more often than the source holds that value outside the detected spans.</li>
 <li><code>passed</code>: it does not.</li>
@@ -4118,8 +4120,15 @@ position, among the row's entities sorted by start, of the value's own detected 
 detected span that contains one of its matches, or <code>-</code> (<code>e-</code>) when no detected span holds it; <code>n</code> the value's occurrences
 in the source, <code>d</code> those inside a detected span, and <code>o</code> its occurrences in the replaced text. It holds no record
 text. To see which value an entry names and where it occurs, <code>result.leftovers(row)</code> returns one <code>Leftover</code> for
-every detected value, in the order <code>cause</code> uses (<code>cause</code> lists only those over the bound), with its <code>position</code>, <code>value</code>, <code>key</code>, <code>label</code>, <code>span</code>, <code>in_source</code>, <code>undetected_spans</code> and
-<code>output_spans</code>; unlike <code>cause</code>, it returns record text. Both types can be imported for annotations: <code>from anonymizer import Leftover, MatchKey</code>. <code>key</code> is the value's identity under the folded match <code>leftovers()</code> uses. It keeps case, so "Alice" and "alice" are separate entries; values with the same key are counted as one, for example "José" and "Jose", or " Alice " and "Alice". Its text depends on the match mode and is not stable across modes or releases. For example:</p>
+every detected value in <code>cause</code> order. Each entry contains record text and the fields <code>position</code>, <code>value</code>, <code>key</code>,
+<code>label</code>, <code>span</code>, <code>in_source</code>, <code>undetected_spans</code> and <code>output_spans</code>. Both <code>output_spans</code> and the advisory leave out
+matches inside the label part of a token, such as "Court" in <code>[REDACTED_COURT_NAME]</code>. The result saves the strategy
+the run used to identify that part of the token. A result built by hand or loaded from an older file without a saved
+strategy includes those matches too.</p>
+<p>Use <code>from anonymizer import Leftover, MatchKey</code> to import both types for annotations. <code>key</code> identifies the value
+under the folded match used by <code>leftovers()</code>. It keeps case, so "Alice" and "alice" are separate entries. Values with
+the same key, such as "José" and "Jose" or " Alice " and "Alice", count as one entry. The key's text can vary by
+match mode and release.</p>
 <pre class="highlight"><code class="language-python">[(x.position, x.value, x.output_spans) for x in result.leftovers(0)]</code></pre>
 <p>Redact, Hash and Substitute rows also carry the advisory <code>undetected_value_kept</code>, counted the same way (case and accents
 folded): <code>failed</code> when the replaced text keeps a detected value that the source also holds outside the detected spans,
@@ -4129,8 +4138,12 @@ value a custom detector reports only in its pair list, with no span, is not coun
 not flagged.</p>
 <p><code>no_detected_value_added</code> matches words, not meanings: an ordinary word spelled like a detected value, such as "will"
 when the name "Will" was detected, passes it when the source already held it outside the detected spans, and a
-replacement that equals or contains another detected value is reported. Like every advisory, it never changes the row's
-qualification or release.</p>
+replacement that equals or contains another detected value is reported. The label a replacement spells is not counted:
+in a Redact or Hash token, the text the <code>{label}</code> field renders; in a Substitute placeholder, the label it names. So
+<code>[REDACTED_COURT_NAME]</code> does not hold a detected "Court", while the literal "court_name" in a <code>{label}-court_name</code> token
+does. A substitute the model wrote, and a Redact or Hash template without the <code>{label}</code> field, count in full. A
+configured label that spells the value is skipped by design: with the label <code>alice</code>, <code>[REDACTED_ALICE]</code> does not hold a
+detected "Alice". Like every advisory, it never changes the row's qualification or release.</p>
 <h3 id="findings">Findings<a class="headerlink" href="#findings" title="Permanent link">&para;</a></h3>
 <p><code>result.findings(row)</code> names what the advisories of a row found, as <code>ReviewFinding</code> members (exported from <code>anonymizer</code>),
 each once and in this order. The Replace frame's <code>review_findings</code> column holds the same names. A finding never changes
@@ -4152,7 +4165,7 @@ the row's qualification or release.</p>
 <tr>
 <td><code>variant_kept</code></td>
 <td><code>undetected_value_kept</code> is <code>failed</code></td>
-<td>A variant of a detected value outside the spans is kept, as intended.</td>
+<td>The replaced text keeps a detected value, or a case or accent variant of it, that the source also holds outside the detected spans. It can be an ordinary word ("may" after a detected <code>May</code>) or a missed mention of the same name; read the row.</td>
 </tr>
 <tr>
 <td><code>placeholder_in_output</code></td>
