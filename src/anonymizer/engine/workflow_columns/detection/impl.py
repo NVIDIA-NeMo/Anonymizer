@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from functools import cached_property
 from typing import Any
@@ -12,6 +13,7 @@ from data_designer.engine.column_generators.generators.base import (
     ColumnGeneratorCellByCell,
     ColumnGeneratorWithModelRegistry,
 )
+from data_designer.engine.models.recipes.response_recipes import TextResponseRecipe
 
 from anonymizer.engine.constants import (
     COL_REGEX_ACCEPTED_ENTITIES,
@@ -40,6 +42,11 @@ from anonymizer.engine.detection.custom_columns import (
     prepare_detector_source,
     prepare_validation_inputs,
 )
+from anonymizer.engine.detection.detector_reply import (
+    DETECTOR_REPLY_RETRIES,
+    DetectorReplyError,
+    validate_detector_reply,
+)
 from anonymizer.engine.detection.regex_detection import (
     build_regex_detection_results,
     calculate_regex_timeout,
@@ -52,8 +59,11 @@ from anonymizer.engine.workflow_columns.detection.config import (
     ChunkedValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
+    DetectorCallConfig,
     RegexDetectionConfig,
 )
+
+logger = logging.getLogger(__name__)
 
 _TRANSFORMS: dict[DetectionTransformOperation, Callable[[dict[str, Any]], dict[str, Any]]] = {
     DetectionTransformOperation.PREPARE_DETECTOR_SOURCE: prepare_detector_source,
@@ -82,6 +92,57 @@ class DetectionTransformGenerator(ColumnGeneratorCellByCell[DetectionTransformCo
                 regex_constrained_entity_labels=self.config.regex_constrained_entity_labels,
             )
         return _TRANSFORMS[operation](data)
+
+
+class DetectorCallGenerator(ColumnGeneratorWithModelRegistry[DetectorCallConfig]):
+    """Call the detector on the Record text and publish its reply unchanged once it parses.
+
+    A reply that does not parse is asked again ``DETECTOR_REPLY_RETRIES`` time(s); when it still does not parse, the
+    Record fails with a ``DetectorReplyError`` naming this column, never the Record text or the reply. A model or
+    provider error is not retried here and reaches the scheduler unchanged.
+    """
+
+    _RECIPE = TextResponseRecipe()
+
+    @staticmethod
+    def get_generation_strategy() -> GenerationStrategy:
+        return GenerationStrategy.CELL_BY_CELL
+
+    def generate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
+        raise NotImplementedError("DetectorCallGenerator is async-only; use agenerate().")
+
+    async def _ask(self, prompt: str) -> str:
+        run_config = self.resource_provider.run_config
+        reply, _trace = await self.get_model(self.config.model_alias).agenerate(
+            prompt=self._RECIPE.apply_recipe_to_user_prompt(prompt),
+            parser=self._RECIPE.parse,
+            max_correction_steps=run_config.max_conversation_correction_steps,
+            max_conversation_restarts=run_config.max_conversation_restarts,
+            purpose=f"running generation for column '{self.config.name}'",
+        )
+        return self._RECIPE.serialize_output(reply)
+
+    async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
+        if not self.config.enabled:
+            data[self.config.name] = ""
+            return data
+        text = str(data[COL_TEXT])
+        if not text:
+            # As the plain LLM text column did: an empty prompt fails the Record without a call.
+            raise ValueError(f"{self.config.name}: the Record text is empty")
+        attempts = DETECTOR_REPLY_RETRIES + 1
+        for attempt in range(1, attempts + 1):
+            reply = await self._ask(text)
+            try:
+                validate_detector_reply(reply)
+            except DetectorReplyError as exc:
+                logger.warning(
+                    "%s: detector reply attempt %d of %d did not parse: %s", self.config.name, attempt, attempts, exc
+                )
+                continue
+            data[self.config.name] = reply
+            return data
+        raise DetectorReplyError(f"{self.config.name}: the detector reply did not parse after {attempts} attempt(s)")
 
 
 class ChunkedValidationGenerator(ColumnGeneratorWithModelRegistry[ChunkedValidationConfig]):
