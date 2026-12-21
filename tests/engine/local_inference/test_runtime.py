@@ -21,6 +21,10 @@ def test_isolated_server_environment_requires_gliner2_local_and_flash_extras() -
     assert "gliner2[local,disentangled-flash]==2.1.0" in native_runtime_module._SERVER_REQUIREMENTS
 
 
+def test_isolated_server_environment_bounds_torch_below_jit_script_removal() -> None:
+    assert "torch<2.16" in native_runtime_module._SERVER_REQUIREMENTS
+
+
 @pytest.mark.parametrize(
     "name",
     ["NVIDIA_API_KEY", "SERVICE_ACCESS_TOKEN", "DB_PASSWORD", "CLIENT_SECRET"],

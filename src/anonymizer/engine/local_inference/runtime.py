@@ -54,6 +54,8 @@ _SERVER_REQUIREMENTS = (
     "huggingface-hub>=0.33,<1",
     "protobuf>=5,<7",
     "sentencepiece>=0.2,<1",
+    # torch 2.16 removed torch.jit.script, which DeBERTa-v2 in transformers 4.57 still uses at import.
+    "torch<2.16",
     "uvicorn>=0.30,<1",
 )
 
