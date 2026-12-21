@@ -29,11 +29,6 @@ ignored it everywhere except in `RegexLimits`, `BuiltinRegex` and `RegexRule`. `
 - What to do: rename the label.
 - Changed in: #407, #474.
 
-**An empty Redact template is rejected.** `Redact(format_template="")`, or a template that renders empty, raises a
-validation error when the strategy is built. v0.6.0 accepted it and left the original detected value in the output.
-- What to do: give a template that renders to at least one character.
-- Changed in: #319.
-
 **A placeholder inside a format spec is refused.** A Redact, Annotate or Hash `format_template` that takes a width or
 precision from a replaced value, such as `{label:>{digest}}`, `{label:{text}}` or `<{text}, {label:>{text}}>`, raises a
 validation error when the strategy is built. Before, such a template was accepted (Redact checked only its fixed
@@ -42,6 +37,11 @@ and an excessive width, such as a numeric span or a digest of digits, could exha
 precisions, such as `{label:>12}` or `{digest:.8}`, are unchanged.
 - What to do: use a fixed width or precision.
 - Changed in: #518.
+
+**An empty Redact template is rejected.** `Redact(format_template="")`, or a template that renders empty, raises a
+validation error when the strategy is built. v0.6.0 accepted it and left the original detected value in the output.
+- What to do: give a template that renders to at least one character.
+- Changed in: #319.
 
 **`Hash` requires a secret key.** The digest is HMAC-SHA256 of the entity text with `Hash.key`, after casefolding and
 collapsing runs of whitespace (the fold Substitute uses to match variants of a value). v0.6.0 hashed the exact text with
