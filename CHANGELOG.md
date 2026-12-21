@@ -1023,6 +1023,14 @@ The local server now requires disentangled-flash 1.1.2 or later, so cached serve
 - What to do: nothing; on a shared device, set the variable to leave room for other processes.
 - Changed in: #505.
 
+**The local GLiNER2 server starts again on a fresh install.** A server environment built after torch 2.16 was
+released resolved torch 2.16, which removed `torch.jit.script`. The DeBERTa-v2 model in transformers 4.57 still uses it
+when imported, so the server exited during startup with `Unable to start the local GLiNER2 runtime`. The server
+environment now requires torch below 2.16. The changed requirements give a new cache key, so cached server environments
+rebuild, including broken ones.
+- What to do: nothing; start the runtime again. The previous cached environment is no longer used and can be deleted.
+- Changed in: #529.
+
 **Substitute no longer withholds a record whose value the model writes with different white space or case.** A
 detected value that contains a line break, tab or run of spaces (common in hard-wrapped text), or that the model
 wrote with different letter case, came back from the replacement model with one space or another case, did not count
