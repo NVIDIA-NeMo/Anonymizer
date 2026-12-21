@@ -430,8 +430,8 @@ def test_custom_label_names_are_sent_as_written(name: str) -> None:
 # sha256 of each prompt built from the default privacy goal and default labels at the base of this change. Text with
 # no "{" is not wrapped, so these prompts are unchanged.
 _DEFAULT_PROMPT_SHA256 = {
-    "augment": "52bafed25c9351777643910c32e730ec0d631e25c6a606dc6933d3ef75a9f8ab",
-    "augment_strict": "a613a3431b05f124d75ad506321dada275fac4b57179a19603b3e5b0d8ad98b6",
+    "augment": "6dba8f64b328975d7b7ac3378981c4ac97b8e9d2e314764cc7f798a50e1bca11",
+    "augment_strict": "03088d97ef30f28e6c2133ae87d0dc5f1f0c40b473326b4be8cdac341d87b98b",
     "coverage_all": "ef7e42dea5ce9ca78a1c8da496674e5c13cbf2de187e205c626fd5c2a79a0ce3",
     "coverage_scoped": "148ccd078b84e7d8ef14a5b2c3970fe3d53d8fd23f381b0f4011ef2c0ae214cb",
     "disposition": "005c4641712091e1550363c3b20a3efab01d4c6c5cf24151e3b23b550d35aee8",

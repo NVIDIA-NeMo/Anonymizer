@@ -9,8 +9,9 @@ mention, checked by source-plus-patches reconstruction). Except under Annotate, 
 (``verify-no-original``) reports the non-required check ``no_detected_value_added`` as an advisory, and a third
 (``verify-undetected-kept``) the advisory ``undetected_value_kept``. Substitute adds a fourth
 (``verify-placeholder-in-text``), the advisory ``placeholder_in_text``, read from the placeholders its map step placed.
-The legacy DataFrame projection derives from the
-canonical result without rerunning work; Annotate output is an annotation result and is never Protected.
+A row whose detection has an ``UnlocatedCount`` also gets the advisory ``augmenter_unlocated``
+(``with_unlocated_advisory``). The legacy DataFrame projection derives from the canonical result without rerunning
+work; Annotate output is an annotation result and is never Protected.
 
 Substitute runs as one invocation. Its phase-scoped ``substitute-map`` step makes one ``LlmReplaceWorkflow`` call
 over the whole frame (DataDesigner batches it) and returns each row's replacement map; a row DataDesigner dropped gets
@@ -42,7 +43,13 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detect_step import DetectState, accepted_mentions, detect_step, missing
+from anonymizer.engine.detection.detect_step import (
+    DetectState,
+    accepted_mentions,
+    detect_step,
+    missing,
+    with_unlocated_advisory,
+)
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.authoring import (
@@ -367,7 +374,7 @@ def run_replace_pipeline(
         output_row_count=len(output_df),
         failed_record_count=len(failures) - len(detection.frame.failed_records),
     )
-    outcomes = tuple(result.outcome(d) for d in targets)
+    outcomes = tuple(with_unlocated_advisory(result.outcome(d), detection.rows[row_of[d]]) for d in targets)
     return ReplacementResult(
         dataframe=output_df,
         failed_records=failures,

@@ -16,10 +16,11 @@ from data_designer.config.models import ModelConfig
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput
 from anonymizer.config.models import EvaluateModelSelection, ReplaceModelSelection
-from anonymizer.config.replace_strategies import Hash, Redact, Substitute
+from anonymizer.config.replace_strategies import Annotate, Hash, Redact, Substitute
 from anonymizer.engine.constants import (
     COL_ATTRIBUTE_FIDELITY_JUDGE,
     COL_ATTRIBUTE_FIDELITY_VALID,
+    COL_AUGMENTED_ENTITIES,
     COL_DETECTION_VALID,
     COL_ENTITIES_BY_VALUE,
     COL_ENTITY_COVERAGE,
@@ -35,6 +36,7 @@ from anonymizer.engine.constants import (
     COL_TYPE_FIDELITY_VALID,
     RECORD_ID_COLUMN,
 )
+from anonymizer.engine.detection.detect_step import NormalizedDetection
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
@@ -90,6 +92,33 @@ def test_local_replace_runner_uses_strategy_directly(
     )
     assert result.failed_records == []
     assert COL_REPLACED_TEXT in result.dataframe.columns
+    assert "[REDACTED_FIRST_NAME]" in result.dataframe[COL_REPLACED_TEXT].iloc[0]
+
+
+def test_replace_route_reads_each_row_without_searching_owners(
+    stub_dataframe_with_entities: pd.DataFrame,
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The route looks up each target's detection row by its index map; ``NormalizedDetection.row`` searches the
+    owner list, which is quadratic over a run."""
+
+    def searched(self: NormalizedDetection, owner: object) -> object:
+        raise AssertionError("replace route searched the owner list")
+
+    monkeypatch.setattr(NormalizedDetection, "row", searched)
+    dataframe = _ids(stub_dataframe_with_entities.drop(columns=[COL_FINAL_ENTITIES]))
+    detected = _ids(stub_dataframe_with_entities)
+    result = ReplacementWorkflow().run_with_detection(
+        dataframe,
+        detect=lambda _frame: DetectionFrame(dataframe=detected, failed_records=[]),
+        replace_method=Redact(),
+        model_configs=stub_model_configs,
+        selected_models=stub_replace_model_selection,
+    )
+    assert result.failed_records == []
+    assert result.outcomes is not None and len(result.outcomes) == len(dataframe)
     assert "[REDACTED_FIRST_NAME]" in result.dataframe[COL_REPLACED_TEXT].iloc[0]
 
 
@@ -1142,3 +1171,61 @@ def _added(outcome: Any) -> tuple[Any, ...]:
     """The outcome's ``no_detected_value_added`` advisories: these tests are about that check, not the
     ``undetected_value_kept`` advisory beside it."""
     return tuple(a for a in outcome.advisories if a.check == "no_detected_value_added")
+
+
+# --- The unlocated flag (spec L13) -------------------------------------------------------------------------------------
+
+
+def _replace_outcomes(strategy: Any, augmented: list[object] | None, models: Any, selection: Any) -> list[Any]:
+    """Two "Alice" rows through the Replace route; ``augmented`` is their ``_augmented_entities`` cells, or none."""
+    entities = {"entities": [{"value": "Alice", "label": "first_name", "start_position": 0, "end_position": 5}]}
+    columns: dict[str, list[object]] = {
+        COL_TEXT: ["Alice called", "Alice wrote"],
+        COL_FINAL_ENTITIES: [entities, entities],
+        COL_ENTITIES_BY_VALUE: [{"entities_by_value": [{"value": "Alice", "labels": ["first_name"]}]}] * 2,
+    }
+    if augmented is not None:
+        columns[COL_AUGMENTED_ENTITIES] = augmented
+    llm_workflow = None
+    if isinstance(strategy, Substitute):
+
+        def generate(dataframe: pd.DataFrame, **_: object) -> WorkflowRunResult:
+            out = dataframe.copy()
+            out[COL_REPLACEMENT_MAP] = [
+                {"replacements": [{"original": "Alice", "label": "first_name", "synthetic": "Maya"}]}
+            ] * len(out)
+            return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+
+        adapter = Mock()
+        adapter.run_workflow.side_effect = generate
+        llm_workflow = LlmReplaceWorkflow(adapter=adapter)
+    result = ReplacementWorkflow(llm_workflow=llm_workflow).run_with_detection(
+        _ids(pd.DataFrame(columns)),
+        detect=lambda df: DetectionFrame(df, [], tuple(range(len(df))), labels=("first_name",)),
+        replace_method=strategy,
+        model_configs=models,
+        selected_models=selection,
+    )
+    assert result.outcomes is not None
+    return list(result.outcomes)
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    [Redact(), Annotate(), Hash(key="s3cr3t"), Substitute()],
+    ids=["redact", "annotate", "hash", "substitute"],
+)
+def test_replace_reports_unlocated_augmenter_values_as_an_advisory(
+    strategy: Any, stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
+) -> None:
+    """The ``augmenter_unlocated`` advisory is present exactly on the row with an ``UnlocatedCount`` (failed, naming the
+    count and configured labels, never the value) and absent on the other; no row's qualification moves."""
+    unlocated = {"entities": [{"value": "Zed", "label": "first_name", "placement": "unlocated"}], "items": 1}
+    flagged = _replace_outcomes(
+        strategy, [unlocated, {"entities": [], "items": 0}], stub_model_configs, stub_replace_model_selection
+    )
+    plain = _replace_outcomes(strategy, None, stub_model_configs, stub_replace_model_selection)
+    found = [[(a.status, a.cause) for a in o.advisories if a.check == "augmenter_unlocated"] for o in flagged]
+    assert found == [[("failed", "1 augmenter value(s) not found in the text; labels: first_name")], []]
+    assert [o.qualification for o in flagged] == [o.qualification for o in plain]
+    assert [o.advisories for o in flagged[1:]] == [o.advisories for o in plain[1:]]

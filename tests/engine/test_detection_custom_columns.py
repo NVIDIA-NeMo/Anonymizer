@@ -20,7 +20,6 @@ import pytest
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_ADMITTED_CANDIDATES,
-    COL_AUGMENTED_CANDIDATES,
     COL_DETECTED_ENTITIES,
     COL_INITIAL_TAGGED_TEXT,
     COL_MERGED_ENTITIES,
@@ -53,7 +52,7 @@ from anonymizer.engine.schemas import (
     AdmissionResults,
     AdmissionRoute,
     AdmissionStatus,
-    AugmentedEntitiesSchema,
+    AugmenterResponse,
     DetectionResult,
     EffectiveLabelPolicy,
     Observation,
@@ -212,7 +211,7 @@ def _augment(
     excluded_labels: list[str] | None = None,
 ) -> None:
     facade = Mock()
-    facade.agenerate = AsyncMock(return_value=(AugmentedEntitiesSchema.model_validate({"entities": entities}), []))
+    facade.agenerate = AsyncMock(return_value=(AugmenterResponse.model_validate({"entities": entities}), []))
     row[RECORD_ID_COLUMN] = "record-1"
     asyncio.run(
         augment_row_async(
@@ -322,20 +321,18 @@ def test_finalize_preserves_admission_label_scope_after_reclassification() -> No
     assert result[COL_TAGGED_TEXT] == "San Diego"
 
 
-def test_validation_rejection_is_not_replayed_against_augmenter_observation() -> None:
+@pytest.mark.parametrize("protected", [["first_name"], None], ids=["protected", "unprotected"])
+def test_a_seed_drop_rules_its_augmenter_twin_unless_protected(protected: list[str] | None) -> None:
     row = _validation_row(text="Alice", decision=ValidationChoice.drop)
-
-    admit_validation_decisions(row)
-    apply_validation_to_seed_entities(row)
-    assert row[COL_ADMITTED_CANDIDATES] == {"candidates": []}
-
     _augment(row, [{"value": "Alice", "label": "first_name"}])
+
+    admit_validation_decisions(row, augmenter_protected_labels=protected)
+    apply_validation_to_seed_entities(row)
     merge_and_build_candidates(row)
     finalize_entities(row)
 
-    assert [(item["value"], item["source"]) for item in row[COL_DETECTED_ENTITIES]["entities"]] == [
-        ("Alice", "augmenter")
-    ]
+    expected = [("Alice", "augmenter")] if protected else []
+    assert [(item["value"], item["source"]) for item in row[COL_DETECTED_ENTITIES]["entities"]] == expected
     assert COL_ADMISSION_RESULTS in row
 
 
@@ -411,15 +408,9 @@ def test_finalize_entities_does_not_require_merged_entities() -> None:
     assert result[COL_DETECTED_ENTITIES] == {"entities": []}
 
 
-@pytest.mark.parametrize("column", [COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES])
-def test_merge_requires_admitted_candidates(column: str) -> None:
-    row: dict[str, Any] = {
-        COL_TEXT: "Alice",
-        COL_ADMITTED_CANDIDATES: {"candidates": []},
-        COL_AUGMENTED_CANDIDATES: {"candidates": []},
-    }
-    del row[column]
-    with pytest.raises(KeyError, match=column):
+def test_merge_requires_admitted_candidates() -> None:
+    row: dict[str, Any] = {COL_TEXT: "Alice"}
+    with pytest.raises(KeyError, match=COL_ADMITTED_CANDIDATES):
         merge_and_build_candidates(row)
 
 

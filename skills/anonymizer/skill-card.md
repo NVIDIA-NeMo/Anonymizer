@@ -1,5 +1,5 @@
 ## Description: <br>
-Produces a runnable Python script that calls the NeMo Anonymizer detection and replacement or rewriting pipeline to anonymize text datasets, redact PII, and remove sensitive or inferable identifying information. <br>
+Produces a runnable Python script that calls the NeMo Anonymizer detection and replacement or rewriting pipeline to redact PII and remove sensitive or inferable identifying information from text datasets. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
@@ -9,7 +9,7 @@ NVIDIA <br>
 ### License/Terms of Use: <br>
 Apache-2.0 <br>
 ## Use Case: <br>
-Developers and data engineers use this skill to build reusable Python scripts for text-dataset anonymization with NeMo Anonymizer. The interactive workflow asks users to choose the mode and privacy requirements, previews results and inspects failures before a user-approved full run, and supports opt-in quality evaluation. <br>
+Developers and data engineers use this skill to create reusable scripts for text-dataset anonymization, with user-selected Replace or Rewrite modes, preview inspection, optional quality evaluation, and user approval before full execution. <br>
 
 ### Deployment Geography for Use: <br>
 Global <br>
@@ -30,16 +30,16 @@ Mitigation: Review and scan skill before deployment. <br>
 - [Troubleshooting](../../docs/troubleshooting.md) <br>
 - [Detection](../../docs/concepts/detection.md) <br>
 - [Evaluation](../../docs/concepts/evaluation.md) <br>
-- [Model configuration](../../docs/concepts/models.md) <br>
+- [Models and validator pools](../../docs/concepts/models.md) <br>
 - [Self-hosting GLiNER](../../docs/concepts/self-hosting-gliner.md) <br>
 - [Skill benchmark](BENCHMARK.md) <br>
 
 
 ## Skill Output: <br>
 **Output Type(s):** [Code, Files] <br>
-**Output Format:** [A single runnable Python script] <br>
+**Output Format:** [A single runnable Python script (.py)] <br>
 **Output Parameters:** [1D] <br>
-**Other Properties Related to Output:** [Named after the dataset and designed for reuse; previews five rows by default, supports an explicit full-run option and opt-in LLM-as-judge evaluation, and inspects failed records. Anonymization is best-effort and does not provide privacy guarantees; outputs may require human review.] <br>
+**Other Properties Related to Output:** [Dataset-named script with preview as the default, full execution and optional LLM-as-judge evaluation flags, saved preview data and diagnostic traces, and configurable full-run output. Failed records must be inspected rather than treated as anonymized. Anonymization is best-effort and provides no privacy guarantee; human review may be needed.] <br>
 
 ## Evaluation Agents Used: <br>
 - Codex (`openai/openai/gpt-6.1-sol`) <br>
@@ -52,29 +52,27 @@ Mitigation: Review and scan skill before deployment. <br>
 ## Evaluation Metrics Used: <br>
 ### Benchmark dimensions
 
-- **Security:** Checks whether the skill is safe to use; scored entirely from `security`.
-- **Correctness:** Checks final-answer correctness; scored entirely from `accuracy`.
-- **Discoverability:** Checks whether the right skill was loaded when needed; scored entirely from `skill_execution`. This dimension is not applicable to the no-skill baseline because there is no installed skill to discover.
-- **Effectiveness:** Checks whether the skill helped complete the task; the equal-weight mean of `goal_accuracy` (50%) and `behavior_check` (50%).
-- **Efficiency:** Checks avoidance of wasted tool calls and token usage; combines tool-call productivity, using the legacy `skill_efficiency` wire identifier (50%), with `token_efficiency` (50%). Positive-case routing belongs to Discoverability. A negative case without a routing target is N/A; unavailable sources are omitted, remaining weights are renormalized, and the dimension is marked partial.
+| Dimension | Definition and scored signals |
+|---|---|
+| Security | Whether the skill is safe to use; `security` supplies 100% of the score. |
+| Correctness | Whether the answer is correct; `accuracy` supplies 100% of the score. |
+| Discoverability | Whether the right skill was loaded when needed; `skill_execution` supplies 100% of the score. Not applicable to the no-skill baseline. |
+| Effectiveness | Whether the skill helped complete the task; equal-weight mean of goal completion (`goal_accuracy`, 50%) and expected workflow adherence (`behavior_check`, 50%). |
+| Efficiency | Whether wasted tool calls and token usage were avoided; tool-call productivity (`skill_efficiency`, 50%) and `token_efficiency` (50%). N/A sources are omitted, remaining weights are renormalized, and the dimension is marked partial. |
 
-### Underlying evaluation signals
+### Underlying signals
 
-- **`security` (Security):** Checks unsafe operations, secret leakage, and unauthorized access.
-- **`accuracy` (Accuracy):** Checks final-answer correctness against the reference answer.
-- **`skill_execution` (Skill Execution):** Checks expected skill selection, avoidance of decoys, and workflow execution.
-- **`goal_accuracy` (Goal Accuracy):** Checks whether the user's goal was achieved.
-- **`behavior_check` (Behavior Check):** Checks adherence to expected workflow behavior.
-- **`skill_efficiency` (Tool Productivity):** Measures tool-call productivity; routing is scored under Discoverability rather than this signal.
-- **`token_efficiency` (Token Efficiency):** Uses actual uncached prompt plus completion token usage and supplies 50% of Efficiency.
+- `security`: checks unsafe operations, secret leakage, and unauthorized access.
+- `skill_execution`: checks whether the expected skill was selected, decoys were avoided, and the workflow executed.
+- `skill_efficiency`: measures tool-call productivity; this is the legacy wire identifier, and routing is scored under Discoverability rather than Efficiency.
+- `accuracy`: checks final-answer correctness against the reference answer.
+- `goal_accuracy`: checks whether the user's goal was achieved.
+- `behavior_check`: checks whether the expected workflow behavior was followed.
+- `token_efficiency`: measures actual uncached prompt plus completion usage; contributes 50% of Efficiency.
 
 ### Scoring and usage interpretation
 
-Dimension bands are PASS at 50% or above, NEUTRAL from 40% to below 50%, and FAIL below 40%. Overall Tier 3 lift is PASS at +5 points or more, FAIL at -10 points or less, and NEUTRAL between those bands. The overall verdict is PASS only when every configured dimension passes for at least one supported agent; lift is diagnostic and does not override this gate. The 50% per-attempt pass threshold is a separate task-level gate.
-
-Baseline means the same task attempted without the target skill. Uplift is calculated from displayed scores in percentage points. Shared-source comparisons use the same signals and weights in both conditions without replacing full dimension scores or changing the publication verdict. The Efficiency shared-source comparison includes only Token Efficiency.
-
-Token-usage totals are prompt plus completion tokens, with cached reads already included in prompt tokens. Efficiency uses `(prompt - cached) + completion`. Usage delta is with-skill minus without-skill tokens; percentage change is `100 * (with - without) / without`, with negative values indicating fewer tokens. Coverage records observed attempts and is never estimated. <br>
+Dimension bands are PASS at 50% or above, NEUTRAL from 40% to below 50%, and FAIL below 40%. Overall verdict is PASS only when every configured dimension passes for at least one supported agent. Overall Tier 3 lift is PASS at +5 points or more, FAIL at -10 points or less, and NEUTRAL between those bands; lift is diagnostic and does not override the verdict gate. The 50% attempt pass threshold is a separate per-task gate. Shared-source comparisons use the same signals and weights in both conditions without replacing full dimension scores. Token usage totals are prompt plus completion, including cached reads only once; Efficiency uses uncached prompt plus completion. Token change is `100 * (with - without) / without`, and negative values indicate fewer tokens. Coverage records observed agent/case execution rather than estimated coverage. <br>
 
 
 ## Evaluation Results: <br>
@@ -90,12 +88,12 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 | Measure | Codex (Baseline → Skill Uplift) |
 |---|---:|
-| Overall | 78.6% — baseline ran, but no comparable score was available; uplift unavailable |
+| Overall | 80.6% — baseline ran, but no comparable score was available; uplift unavailable |
 | Security | 91.7% → 83.3% (-8.4 points) |
-| Correctness | 76.7% → 86.7% (+10.0 points) |
-| Discoverability | 92.5% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 56.0% → 61.7% (+5.7 points) |
-| Efficiency | 68.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Correctness | 76.7% → 93.3% (+16.6 points) |
+| Discoverability | 93.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 54.8% → 62.9% (+8.1 points) |
+| Efficiency | 69.5% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -110,7 +108,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 88.3% → 87.6% (-0.7 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 86.3% → 87.2% (+0.9 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Skill Version(s): <br>
 Not determined (no version metadata found) <br>

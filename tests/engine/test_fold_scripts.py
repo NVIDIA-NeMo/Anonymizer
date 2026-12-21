@@ -170,7 +170,7 @@ def test_text_and_aligned_agree_on_marked_scripts() -> None:
     pipeline = value_matching._PIPELINES[MatchMode.FOLDED]
     for _ in range(5_000):
         text = "".join(rng.choice(_POOL) for _ in range(rng.randint(0, 12)))
-        chars = list(zip(text, range(len(text))))
+        chars: value_matching._Chars = [(c, i, i) for i, c in enumerate(text)]
         out = text
         for step in pipeline.normalizers:
             out = step.text(out)

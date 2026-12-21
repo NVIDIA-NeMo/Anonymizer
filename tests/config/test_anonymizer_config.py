@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from anonymizer.config.anonymizer_config import (
     AnonymizerConfig,
     AnonymizerInput,
+    AugmenterValues,
     Detect,
     DetectionScope,
     EvaluateConfig,
@@ -22,6 +23,7 @@ from anonymizer.config.anonymizer_config import (
     TextRecord,
     TextRecordsInput,
     infer_input_source_suffix,
+    resolve_augmenter_values,
     resolve_effective_detection_labels,
 )
 from anonymizer.config.regex import BuiltinRegex, RegexCandidate, RegexLimits, RegexRule, RegexValidationResult
@@ -1320,3 +1322,26 @@ def test_a_mis_cased_hash_key_field_is_kept_out_of_the_error(spelling: str) -> N
         for shown in (str(error), repr(error), repr(error.errors()), error.json(), repr(pickle.dumps(error))):
             assert secret not in shown
         assert "spelled `key`" in str(error)
+
+
+def test_augmenter_values_is_unset_by_default_and_resolves_to_protect() -> None:
+    detect = Detect()
+    assert detect.augmenter_values is None
+    assert resolve_augmenter_values(detect) is AugmenterValues.PROTECT
+    options = detect.resolve()
+    assert options.augmenter_values is AugmenterValues.PROTECT
+    assert DetectionScope.of(options).augmenter_values is AugmenterValues.PROTECT
+
+
+def test_an_explicit_augmenter_values_is_kept_through_the_options_and_the_reported_scope() -> None:
+    detect = Detect(augmenter_values="validate")
+    assert detect.augmenter_values is AugmenterValues.VALIDATE
+    assert resolve_augmenter_values(detect) is AugmenterValues.VALIDATE
+    options = detect.resolve()
+    assert options.augmenter_values is AugmenterValues.VALIDATE
+    assert DetectionScope.of(options).augmenter_values is AugmenterValues.VALIDATE
+
+
+def test_an_unknown_augmenter_values_setting_is_rejected_at_config_time() -> None:
+    with pytest.raises(ValidationError):
+        Detect(augmenter_values="keep")

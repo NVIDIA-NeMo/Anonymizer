@@ -11,13 +11,22 @@ from typing import Any
 
 import pandas as pd
 
-from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_FINAL_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.constants import (
+    COL_AUGMENTED_ENTITIES,
+    COL_ENTITIES_BY_VALUE,
+    COL_FINAL_ENTITIES,
+    COL_TEXT,
+    RECORD_ID_COLUMN,
+)
+from anonymizer.engine.detection.augmentation import parse_response, place_proposals
 from anonymizer.engine.detection.detect_step import (
     DETECTION_EVIDENCE,
     DetectionEvidence,
     DetectState,
     EvidenceStatus,
+    UnlocatedCount,
     detect_step,
+    with_unlocated_advisory,
 )
 from anonymizer.engine.detection.result import (
     DetectedSpan,
@@ -35,6 +44,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+from anonymizer.engine.schemas import AugmenterResponse, EffectiveLabelPolicy, SourceTextRef, SourceView
 
 TEXTS = ("Alice met Bob in Paris.", "Carol left Rome.", "Nothing here.")
 
@@ -194,3 +204,87 @@ def test_after_review_rebinding_a_reader_of_both_outputs_sees_graph_mentions_and
         assert all(m.datum is target for m in mentions)
         assert isinstance(evidence, DetectionEvidence)
         assert not _holds_mention(evidence)
+
+
+# --- The unlocated flag (spec L13) -------------------------------------------------------------------------------------
+
+_PLACED = {
+    "entities": [
+        {"value": "Alice", "label": "first_name", "placement": "located", "tier": "exact", "occurrences": 1},
+        {"value": "Zed", "label": "first_name", "placement": "unlocated"},
+        {"value": "Q-7", "label": "account_id", "placement": "unlocated"},
+        {"value": "Bob", "label": "first_name", "placement": "known"},
+    ],
+    "items": 4,
+}
+
+
+def _with_augmented(rows: list[dict[str, Any]], cells: list[object]) -> Callable:
+    base = _frame(rows)
+
+    def detect(df: pd.DataFrame) -> DetectionFrame:
+        result = base(df)
+        result.dataframe[COL_AUGMENTED_ENTITIES] = cells
+        return dataclasses.replace(result, labels=("first_name", "account_id"))
+
+    return detect
+
+
+def test_unlocated_pairs_make_the_evidence_incomplete_with_a_value_free_count() -> None:
+    r, targets, _ = _run(_with_augmented(ROWS, [_PLACED, None, {"entities": [], "items": 0}]))
+    first, second, third = _evidence(r, targets)
+    assert first is not None and first.status is EvidenceStatus.INCOMPLETE
+    assert first.unlocated == UnlocatedCount(2, ("first_name", "account_id"))
+    assert "Zed" not in first.unlocated.cause and "Q-7" not in first.unlocated.cause
+    assert second is not None and (second.status, second.unlocated) == (EvidenceStatus.ANSWERED, None)
+    assert third is not None and (third.status, third.unlocated) == (EvidenceStatus.ANSWERED_EMPTY, None)
+
+
+def test_the_unlocated_advisory_exists_only_for_a_row_with_a_count() -> None:
+    state = DetectState()
+    source = _source()
+    scope = GraphScope()
+    targets = tuple(scope.datum(t) for t in source[COL_TEXT])
+    result = protect(
+        prepare(
+            ProtectionGraph(scope, targets),
+            Workflow("w", (detect_step(source, _with_augmented(ROWS, [_PLACED, None, None]), state),)),
+        )
+    )
+    flagged, clean, _ = (with_unlocated_advisory(result.outcome(t), state.detection.row(t)) for t in targets)
+    assert [(a.check, a.status, a.cause) for a in flagged.advisories] == [
+        ("augmenter_unlocated", "failed", "2 augmenter value(s) not found in the text; labels: first_name, account_id")
+    ]
+    assert clean.advisories == () and flagged.qualification == clean.qualification
+
+
+def _placed_cell(text: str, entities: list[dict[str, str]]) -> dict[str, Any]:
+    """A permissive-mode reply parsed and placed in ``text``, as the augmenter writes its trace cell."""
+    view = SourceView(
+        source_text_ref=SourceTextRef(record_id="r", field_id="text"), start_position=0, end_position=len(text)
+    )
+    reply = AugmenterResponse.model_validate({"entities": entities})
+    parsed = parse_response(reply, policy=EffectiveLabelPolicy.from_labels(allowed_labels=None, excluded_labels=[]))
+    placed = place_proposals(canonical_text=text, source_view=view, parsed=parsed, seed_values=())
+    return placed.grounded_entities.model_dump(mode="json")
+
+
+def test_the_cause_names_only_configured_labels_in_their_configured_spelling() -> None:
+    """A label the model invented (permissive mode) is counted as "other", never written into the cause."""
+    cell = _placed_cell(
+        "Call Anna today",
+        [{"value": "Zoltan", "label": "Zoltan_Kovacs"}, {"value": "Bob", "label": "FIRST NAME"}],
+    )
+    count = UnlocatedCount.of(cell, ("first_name", "city"))
+    assert count is not None
+    assert count.cause == "1 augmenter value(s) not found in the text; labels: none configured; 1 other"
+    assert "zoltan" not in count.cause.casefold() and "Bob" not in count.cause
+
+    both = _placed_cell(
+        "Call Anna today", [{"value": "Zoltan", "label": "Zoltan_Kovacs"}, {"value": "Ed", "label": "first_name"}]
+    )
+    count = UnlocatedCount.of(both, ("First_Name", "city"))
+    assert count is not None
+    assert count.cause == "2 augmenter value(s) not found in the text; labels: First_Name; 1 other"
+    for label in count.labels:
+        assert label in ("First_Name", "city")
