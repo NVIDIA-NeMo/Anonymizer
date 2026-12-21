@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import inspect
 import json
 import logging
 from collections.abc import Callable
@@ -28,6 +27,7 @@ from data_designer.engine.models.clients.base import ModelClient
 from data_designer.engine.models.clients.types import AssistantMessage, ChatCompletionResponse
 from data_designer.engine.models.errors import ModelGenerationValidationFailureError
 from data_designer.engine.models.facade import ModelFacade
+from data_designer.engine.models.recipes.response_recipes import PydanticResponseRecipe
 from pydantic import ValidationError
 
 from anonymizer.engine.constants import (
@@ -40,6 +40,7 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.chunked_validation import (
     VALIDATION_EXCERPT_VAR,
+    VALIDATOR_PROMPT_TOKEN_BUDGET,
     ChunkedValidationParams,
     _dispatch_chunk_async,
     build_validation_conflict_groups,
@@ -50,7 +51,9 @@ from anonymizer.engine.detection.chunked_validation import (
 )
 from anonymizer.engine.detection.custom_columns import admit_validation_decisions
 from anonymizer.engine.detection.postprocess import TagNotation
+from anonymizer.engine.prompt_utils import estimate_prompt_tokens
 from anonymizer.engine.schemas import (
+    AdmissionReason,
     AdmissionResults,
     AdmissionRoute,
     AdmissionStatus,
@@ -58,6 +61,7 @@ from anonymizer.engine.schemas import (
     EffectiveLabelPolicy,
     Observation,
     RawValidationDecisionSchema,
+    RawValidationDecisionsSchema,
     SourceTextRef,
     SourceView,
     ValidationChoice,
@@ -443,6 +447,165 @@ def _build_row(
 _MINIMAL_TEMPLATE = "TAGGED:{{ _seed_tagged_text }}|SKELETON:{{ _validation_skeleton }}|NOTATION:{{ _tag_notation }}"
 
 
+def _sent_tokens(prompt: str) -> int:
+    """The estimate over the prompt as sent, with the response-schema instructions appended."""
+    return estimate_prompt_tokens(
+        PydanticResponseRecipe(data_type=RawValidationDecisionsSchema).apply_recipe_to_user_prompt(prompt)
+    )
+
+
+def _spread_observations(text: str, values: list[str]) -> list[Observation]:
+    return [
+        _lifecycle_observation(f"o{index}", value, "first_name", text.index(value), text.index(value) + len(value))
+        for index, value in enumerate(values, start=1)
+    ]
+
+
+class TestValidationPromptBudget:
+    """A request whose estimated prompt is over the internal budget is split; the full-text path is capped too."""
+
+    @staticmethod
+    def _prepare(text: str, observations: list[Observation], *, budget: int, full_text: bool = True) -> list[Any]:
+        return prepare_validation_requests(
+            detection_result=_detection_result(text, observations),
+            canonical_text=text,
+            max_entities_per_call=100,
+            excerpt_window_chars=20,
+            single_chunk_full_text=full_text,
+            notation=TagNotation.xml,
+            prompt_template=_MINIMAL_TEMPLATE,
+            effective_label_policy=EffectiveLabelPolicy(),
+            prompt_token_budget=budget,
+        )
+
+    def test_single_chunk_full_text_falls_back_to_excerpt_over_budget(self) -> None:
+        text = "START_ONLY_MARKER " + ("filler " * 400) + "Alice met Bob." + (" filler" * 400) + " END_ONLY_MARKER"
+        observations = _spread_observations(text, ["Alice", "Bob"])
+        excerpt_only = self._prepare(text, observations, budget=10**9, full_text=False)
+        budget = _sent_tokens(excerpt_only[0].prompt) + 10
+
+        (request,) = self._prepare(text, observations, budget=budget)
+
+        assert "START_ONLY_MARKER" not in request.prompt
+        assert "END_ONLY_MARKER" not in request.prompt
+        assert _sent_tokens(request.prompt) <= budget
+        assert [entry.value for entry in request.inventory.entries] == ["Alice", "Bob"]
+
+    def test_single_chunk_full_text_is_kept_when_it_fits(self) -> None:
+        text = ("HEADER_MARKER " * 40) + "Alice met Bob." + (" FOOTER_MARKER" * 40)
+
+        (request,) = self._prepare(text, _spread_observations(text, ["Alice", "Bob"]), budget=10**9)
+
+        assert "HEADER_MARKER" in request.prompt
+        assert "FOOTER_MARKER" in request.prompt
+
+    def test_request_over_budget_is_split_until_each_fits(self) -> None:
+        filler = " filler" * 150
+        names = ["Alice", "Bobby", "Carol", "Dave", "Erin", "Frank", "Grace", "Heidi"]
+        text = filler.join(names)
+        observations = _spread_observations(text, names)
+        (whole,) = self._prepare(text, observations, budget=10**9, full_text=False)
+        budget = _sent_tokens(whole.prompt) // 2
+
+        requests = self._prepare(text, observations, budget=budget)
+
+        assert len(requests) > 1
+        assert all(_sent_tokens(request.prompt) <= budget for request in requests)
+        assert [request.inventory.request_id for request in requests] == [
+            f"validation-request-{index}" for index in range(1, len(requests) + 1)
+        ]
+        assert [entry.value for request in requests for entry in request.inventory.entries] == names
+
+    def test_single_group_over_budget_is_sent_alone_with_a_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        text = "Alice Johnson"
+        observations = [
+            _lifecycle_observation("o1", "Alice", "first_name", 0, 5),
+            _lifecycle_observation("o2", "Alice Johnson", "full_name", 0, 13),
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="anonymizer.detection.chunked_validation"):
+            (request,) = self._prepare(text, observations, budget=1)
+
+        assert len(request.inventory.entries) == 2
+        messages = [record.getMessage() for record in dict.fromkeys(caplog.records)]
+        assert len(messages) == 1
+        assert "over the internal budget" in messages[0]
+        assert "Alice" not in messages[0]
+
+    def test_system_prompt_counts_toward_the_budget(self) -> None:
+        names = ["Alice", "Bobby", "Carol", "Dave"]
+        text = " filler".join(names)
+        observations = _spread_observations(text, names)
+
+        def prepare(system_prompt: str | None, budget: int) -> list[Any]:
+            return prepare_validation_requests(
+                detection_result=_detection_result(text, observations),
+                canonical_text=text,
+                max_entities_per_call=100,
+                excerpt_window_chars=20,
+                single_chunk_full_text=True,
+                notation=TagNotation.xml,
+                prompt_template=_MINIMAL_TEMPLATE,
+                effective_label_policy=EffectiveLabelPolicy(),
+                system_prompt=system_prompt,
+                prompt_token_budget=budget,
+            )
+
+        (whole,) = prepare(None, 10**9)
+        budget = _sent_tokens(whole.prompt) + 50
+
+        assert len(prepare(None, budget)) == 1
+        assert len(prepare("x" * 2_000, budget)) > 1
+
+    @pytest.mark.parametrize(
+        ("filler", "names"),
+        [
+            pytest.param("회의 보고서 계약 서류 검토 ", ["김민준", "이서연"], id="korean"),
+            pytest.param("会議報告書契約書類確認結果", ["佐藤花子", "鈴木一郎"], id="japanese"),
+            pytest.param("会议报告合同文件审查结果", ["王伟", "李娜"], id="chinese"),
+        ],
+    )
+    def test_wide_script_full_text_over_the_default_budget_gets_an_excerpt(self, filler: str, names: list[str]) -> None:
+        # About 36,000 characters: under the old rule (characters / 2.7, budget 16,000) the whole text was sent.
+        # These scripts take more tokens per character than English (0.4 to 0.8 measured on synthetic text) but
+        # three bytes per character, so a character count under-counts them and the request can pass the window.
+        half = filler * (18_000 // len(filler))
+        text = "START_ONLY_MARKER " + half + f" {names[0]} {names[1]} " + half + " END_ONLY_MARKER"
+        assert len(text) / 2.7 < 16_000
+
+        (request,) = prepare_validation_requests(
+            detection_result=_detection_result(text, _spread_observations(text, names)),
+            canonical_text=text,
+            max_entities_per_call=100,
+            excerpt_window_chars=500,
+            single_chunk_full_text=True,
+            notation=TagNotation.xml,
+            prompt_template=_MINIMAL_TEMPLATE,
+            effective_label_policy=EffectiveLabelPolicy(),
+        )
+
+        assert "START_ONLY_MARKER" not in request.prompt
+        assert "END_ONLY_MARKER" not in request.prompt
+        assert _sent_tokens(request.prompt) <= VALIDATOR_PROMPT_TOKEN_BUDGET
+        assert [entry.value for entry in request.inventory.entries] == names
+
+    def test_default_budget_leaves_an_ordinary_record_in_one_request(self) -> None:
+        text = "Alice met Bob in Chicago."
+        requests = prepare_validation_requests(
+            detection_result=_detection_result(text, _spread_observations(text, ["Alice", "Bob", "Chicago"])),
+            canonical_text=text,
+            max_entities_per_call=100,
+            excerpt_window_chars=500,
+            single_chunk_full_text=True,
+            notation=TagNotation.xml,
+            prompt_template=_MINIMAL_TEMPLATE,
+            effective_label_policy=EffectiveLabelPolicy(),
+        )
+
+        assert len(requests) == 1
+        assert VALIDATOR_PROMPT_TOKEN_BUDGET == 15_640
+
+
 class TestLifecycleValidationRequests:
     def test_chunked_validation_persists_request_bound_inventories_and_decisions(self) -> None:
         text = "Alice Johnson"
@@ -523,108 +686,30 @@ class TestLifecycleValidationRequests:
         responses = ValidationRequestDecisionSets.model_validate(output[COL_VALIDATION_DECISIONS]).responses
         assert [decision.id for decision in responses[0].decisions] == ["c1", "c2"]
 
-    @pytest.mark.parametrize(("restarts", "corrections"), [(0, 0), (2, 1)])
-    def test_duplicate_assigned_alias_retries_same_single_alias_request(self, restarts: int, corrections: int) -> None:
+    @pytest.mark.parametrize("pool", [["v0"], ["v0", "v1"]])
+    def test_repeated_assigned_alias_is_stored_as_returned_without_retry_or_failover(self, pool: list[str]) -> None:
         text = "Alice"
-        detection_result = _detection_result(
-            text,
-            [_lifecycle_observation("o1", "Alice", "first_name", 0, 5)],
-        )
-        row = {
-            COL_TEXT: text,
-            COL_SEED_DETECTION_RESULT: detection_result.model_dump(mode="json"),
-            COL_TAG_NOTATION: TagNotation.xml.value,
-        }
-        responses = iter(
-            [
-                {
-                    "decisions": [
-                        {"id": "c1", "decision": "drop"},
-                        {"id": "c1", "decision": "keep"},
-                    ]
-                },
-                {"decisions": [{"id": "c1", "decision": "keep"}]},
-            ]
-        )
-        facade = FakeFacade("v0", response=lambda _prompt: next(responses))
+        row = _build_row(text=text, observations=[_lifecycle_observation("o1", "Alice", "first_name", 0, 5)])
+        facades = {alias: FakeFacade(alias, response=_DUPLICATE) for alias in pool}
         params = ChunkedValidationParams(
-            pool=["v0"],
-            max_entities_per_call=5,
-            excerpt_window_chars=20,
-            max_conversation_restarts=restarts,
-            max_correction_steps=corrections,
-            prompt_template=_MINIMAL_TEMPLATE,
-        )
-
-        output = asyncio.run(chunked_validate_row_async(row, params, {"v0": facade}))
-
-        assert len(facade.calls) == 2
-        assert all(
-            call["kwargs"] == {"max_conversation_restarts": restarts, "max_correction_steps": corrections}
-            for call in facade.calls
-        )
-        decision_sets = ValidationRequestDecisionSets.model_validate(output[COL_VALIDATION_DECISIONS])
-        assert [item.decision for item in decision_sets.responses[0].decisions] == [ValidationChoice.keep]
-        assert decision_sets.responses[0].decisions[0].decision is ValidationChoice.keep
-
-    def test_duplicate_assigned_alias_fails_over_to_next_pool_member(self) -> None:
-        text = "Alice"
-        detection_result = _detection_result(
-            text,
-            [_lifecycle_observation("o1", "Alice", "first_name", 0, 5)],
-        )
-        row = {
-            COL_TEXT: text,
-            COL_SEED_DETECTION_RESULT: detection_result.model_dump(mode="json"),
-            COL_TAG_NOTATION: TagNotation.xml.value,
-        }
-        invalid = FakeFacade(
-            "v0",
-            response={
-                "decisions": [
-                    {"id": "c1", "decision": "drop"},
-                    {"id": "c1", "decision": "keep"},
-                ]
-            },
-        )
-        valid = FakeFacade(
-            "v1",
-            response={"decisions": [{"id": "c1", "decision": "keep"}]},
-        )
-        params = ChunkedValidationParams(
-            pool=["v0", "v1"],
+            pool=pool,
             max_entities_per_call=5,
             excerpt_window_chars=20,
             prompt_template=_MINIMAL_TEMPLATE,
         )
 
-        output = asyncio.run(chunked_validate_row_async(row, params, {"v0": invalid, "v1": valid}))
+        output = asyncio.run(chunked_validate_row_async(row, params, facades))
 
-        assert len(invalid.calls) == 1
-        assert len(valid.calls) == 1
+        assert [len(facade.calls) for facade in facades.values()] == [1] + [0] * (len(pool) - 1)
         decision_sets = ValidationRequestDecisionSets.model_validate(output[COL_VALIDATION_DECISIONS])
-        assert decision_sets.responses[0].decisions[0].decision is ValidationChoice.keep
+        assert [item.decision for item in decision_sets.responses[0].decisions] == [
+            ValidationChoice.drop,
+            ValidationChoice.keep,
+        ]
 
-    def test_duplicate_assigned_alias_exhaustion_fails_the_row(self) -> None:
+    def test_conflicting_repeated_alias_reaches_admission_as_fallback(self) -> None:
         text = "Alice"
-        detection_result = _detection_result(
-            text,
-            [_lifecycle_observation("o1", "Alice", "first_name", 0, 5)],
-        )
-        row = {
-            COL_TEXT: text,
-            COL_SEED_DETECTION_RESULT: detection_result.model_dump(mode="json"),
-            COL_TAG_NOTATION: TagNotation.xml.value,
-        }
-        facade = FakeFacade(
-            "v0",
-            response={
-                "decisions": [
-                    {"id": "c1", "decision": "drop"},
-                    {"id": "c1", "decision": "keep"},
-                ]
-            },
-        )
+        row = _build_row(text=text, observations=[_lifecycle_observation("o1", "Alice", "first_name", 0, 5)])
         params = ChunkedValidationParams(
             pool=["v0"],
             max_entities_per_call=5,
@@ -632,9 +717,15 @@ class TestLifecycleValidationRequests:
             prompt_template=_MINIMAL_TEMPLATE,
         )
 
-        with pytest.raises(RuntimeError, match="duplicate assigned aliases"):
-            asyncio.run(chunked_validate_row_async(row, params, {"v0": facade}))
-        assert len(facade.calls) == 2
+        output = asyncio.run(chunked_validate_row_async(row, params, {"v0": FakeFacade("v0", response=_DUPLICATE)}))
+        admit_validation_decisions(output)
+
+        (result,) = AdmissionResults.model_validate(output[COL_ADMISSION_RESULTS]).results
+        assert (result.status, result.reason, result.effective_label) == (
+            AdmissionStatus.fallback_protected,
+            AdmissionReason.conflicting_decisions_fallback,
+            "first_name",
+        )
 
 
 class TestChunkedValidateRowPoolOfOne:
@@ -1109,10 +1200,6 @@ class TestChunkedValidateRowFailurePropagation:
             asyncio.run(chunked_validate_row_async(row, params, {"v0": v0, "v1": v1}))
 
 
-def test_dispatch_requires_assigned_aliases() -> None:
-    assert inspect.signature(_dispatch_chunk_async).parameters["assigned_aliases"].default is inspect.Parameter.empty
-
-
 @pytest.mark.parametrize("recover", [False, True])
 def test_failover_logs_carry_no_exception_alias_or_source_text(recover: bool, caplog: pytest.LogCaptureFixture) -> None:
     secret = "sensitive-exception-message"
@@ -1436,24 +1523,11 @@ def _scripted_facade(alias: str, outcomes: list[dict[str, Any] | None]) -> FakeF
     ("script", "expected_calls", "expected_logs", "recovers"),
     [
         pytest.param(
-            {"v0": [_DUPLICATE, _VALID]},
-            [("v0", 0), ("v0", 1)],
-            [
-                (logging.WARNING, "validator chunk 3: response repeated assigned aliases; retrying same request"),
-                (logging.INFO, "validator chunk 3: recovered after 1 prior attempt(s)"),
-            ],
+            {"v0": [_DUPLICATE]},
+            [("v0", 0)],
+            [],
             True,
-            id="one-member-duplicate-then-valid",
-        ),
-        pytest.param(
-            {"v0": [_DUPLICATE, _DUPLICATE]},
-            [("v0", 0), ("v0", 1)],
-            [
-                (logging.WARNING, "validator chunk 3: response repeated assigned aliases; retrying same request"),
-                (logging.ERROR, "validator chunk 3: request failed; pool exhausted — row will be dropped"),
-            ],
-            False,
-            id="one-member-duplicate-twice",
+            id="one-member-repeat-is-returned",
         ),
         pytest.param(
             {"v0": [None]},
@@ -1463,7 +1537,7 @@ def _scripted_facade(alias: str, outcomes: list[dict[str, Any] | None]) -> FakeF
             id="one-member-raises-without-retry",
         ),
         pytest.param(
-            {"v0": [None], "v1": [_DUPLICATE], "v2": [_VALID]},
+            {"v0": [None], "v1": [None], "v2": [_VALID]},
             [("v0", 0), ("v1", 1), ("v2", 2)],
             [
                 (logging.WARNING, "validator chunk 3: request failed; failing over to next pool member (2 remaining)"),
@@ -1474,7 +1548,7 @@ def _scripted_facade(alias: str, outcomes: list[dict[str, Any] | None]) -> FakeF
             id="pool-fails-over-then-recovers",
         ),
         pytest.param(
-            {"v0": [_DUPLICATE], "v1": [None]},
+            {"v0": [None], "v1": [None]},
             [("v0", 0), ("v1", 1)],
             [
                 (logging.WARNING, "validator chunk 3: request failed; failing over to next pool member (1 remaining)"),
@@ -1482,6 +1556,13 @@ def _scripted_facade(alias: str, outcomes: list[dict[str, Any] | None]) -> FakeF
             ],
             False,
             id="pool-exhausted",
+        ),
+        pytest.param(
+            {"v0": [_DUPLICATE], "v1": []},
+            [("v0", 0)],
+            [],
+            True,
+            id="pool-repeat-does-not-fail-over",
         ),
         pytest.param(
             {"v0": [_VALID], "v1": []},
@@ -1510,13 +1591,12 @@ def test_dispatch_attempt_sequence_purposes_and_logs(
                 chunk_index=3,
                 max_conversation_restarts=0,
                 max_correction_steps=0,
-                assigned_aliases=("c1",),
             )
         )
 
     with caplog.at_level(logging.DEBUG, logger="anonymizer.detection.chunked_validation"):
         if recovers:
-            assert [decision.id for decision in dispatch().decisions] == ["c1"]
+            assert {decision.id for decision in dispatch().decisions} == {"c1"}
         else:
             with pytest.raises(RuntimeError):
                 dispatch()
@@ -1536,7 +1616,6 @@ def test_dispatch_rejects_empty_pool() -> None:
                 chunk_index=0,
                 max_conversation_restarts=0,
                 max_correction_steps=0,
-                assigned_aliases=("c1",),
             )
         )
 

@@ -46,7 +46,6 @@ from anonymizer.engine.constants import (
     COL_VALIDATION_INVENTORIES,
     COL_VALIDATION_SKELETON,
 )
-from anonymizer.engine.detection.admission import find_duplicate_assigned_aliases
 from anonymizer.engine.detection.backend import load_seed_detection_results
 from anonymizer.engine.detection.postprocess import (
     EntitySpan,
@@ -56,6 +55,7 @@ from anonymizer.engine.detection.postprocess import (
     group_marker,
     group_overlapping_spans,
 )
+from anonymizer.engine.prompt_utils import estimate_prompt_tokens
 from anonymizer.engine.schemas import (
     AdmissionRoute,
     DetectionResult,
@@ -76,9 +76,13 @@ logger = logging.getLogger("anonymizer.detection.chunked_validation")
 # Prompt variable only; its request-specific excerpt is never stored as a row column.
 VALIDATION_EXCERPT_VAR = "_seed_tagged_text"
 
-
-class _SemanticValidationResponseError(RuntimeError):
-    """A parsed response violates its dispatched request inventory."""
+VALIDATOR_PROMPT_TOKEN_BUDGET = 15_640
+"""Estimated tokens (:func:`estimate_prompt_tokens`) one validator request may carry as sent, with the response-schema
+instructions and any system prompt; a request over it is split. Sized for a 32,768-token window that reserves 16,384
+tokens for the reply, with a 5% margin on the measured English prompts: at the worst measured ratio of reported to
+estimated tokens (0.995), 15,640 estimated tokens are at most 15,565 real ones, 95% of 16,384. Of the 106 measured
+English requests (48 distinct prompts), 3 are over it (one 100-candidate prompt, estimated at 15,818) and split. Text
+that is mostly digits is the measured exception (see :func:`estimate_prompt_tokens`)."""
 
 
 # Jinja2 environment used to render the per-chunk validation prompt.
@@ -112,14 +116,17 @@ class ChunkedValidationParams(BaseModel):
             An overlapping conflict group larger than this is sent alone,
             intact, with a warning.
         excerpt_window_chars: Chars of surrounding raw text included in each
-            chunk's excerpt on either side of the chunk span.
+            chunk's excerpt on either side of the chunk span. It widens the
+            excerpt and bounds nothing; the request size is bounded by
+            ``VALIDATOR_PROMPT_TOKEN_BUDGET``.
         max_parallel_chunks: Optional row-local cap on concurrently dispatched
             chunks. Plugin generators derive a default cap from validator model
             capacity.
         max_conversation_restarts: Full conversation restarts allowed per alias.
         max_correction_steps: Correction rounds allowed per conversation.
         single_chunk_full_text: If True, a row with one validation chunk sees
-            the full tagged document. If False, even a single chunk uses the
+            the full tagged document when that request fits
+            ``VALIDATOR_PROMPT_TOKEN_BUDGET``, and an excerpt otherwise. If False, even a single chunk uses the
             excerpt window. The default preserves production parity with the
             pre-chunking validation path; benchmarks may disable it to probe
             compact validation prompts.
@@ -245,6 +252,8 @@ def prepare_validation_requests(
     notation: TagNotation,
     prompt_template: str,
     effective_label_policy: EffectiveLabelPolicy,
+    system_prompt: str | None = None,
+    prompt_token_budget: int = VALIDATOR_PROMPT_TOKEN_BUDGET,
 ) -> list[_PreparedValidationRequest]:
     """Create immutable request inventories and conflict-aware prompts.
 
@@ -252,13 +261,28 @@ def prepare_validation_requests(
     observations in its source excerpt remain plain text without label hints.
     Prompt offsets are relative to the untagged excerpt; inventory offsets
     remain canonical source positions.
+
+    Every request is held to ``prompt_token_budget`` estimated tokens
+    (:func:`estimate_prompt_tokens`) over the prompt as sent: the rendered
+    template, the response-schema instructions and ``system_prompt``. A single
+    chunk that would carry the full text falls back to an excerpt when the
+    full text is over; a request over it is split in two by conflict groups
+    until each part fits. A single conflict group over it is sent alone, as is,
+    with a warning.
     """
     groups = build_validation_conflict_groups(detection_result.observations)
     chunks = chunk_validation_conflict_groups(groups, max_entities_per_call)
-    prepared: list[_PreparedValidationRequest] = []
     view = detection_result.source_view.span
-    for request_index, chunk in enumerate(chunks, start=1):
-        if len(chunks) == 1 and single_chunk_full_text:
+    recipe = PydanticResponseRecipe(data_type=RawValidationDecisionsSchema)
+    system_text = recipe.apply_recipe_to_system_prompt(system_prompt) or ""
+
+    def estimated_tokens(request: _PreparedValidationRequest) -> int:
+        return estimate_prompt_tokens(recipe.apply_recipe_to_user_prompt(request.prompt) + system_text)
+
+    def build(
+        request_index: int, chunk: Sequence[tuple[Observation, ...]], full_text: bool
+    ) -> _PreparedValidationRequest:
+        if full_text:
             context = view
         else:
             covered = Span.cover(observation.span for group in chunk for observation in group)
@@ -342,17 +366,41 @@ def prepare_validation_requests(
                 for entry in inventory.entries
             ]
         }
-        prepared.append(
-            _PreparedValidationRequest(
-                inventory=inventory,
-                prompt=render_chunk_prompt(
-                    template=prompt_template,
-                    excerpt=tagged_context,
-                    skeleton=skeleton,
-                    notation=notation,
-                ),
-            )
+        return _PreparedValidationRequest(
+            inventory=inventory,
+            prompt=render_chunk_prompt(
+                template=prompt_template,
+                excerpt=tagged_context,
+                skeleton=skeleton,
+                notation=notation,
+            ),
         )
+
+    prepared: list[_PreparedValidationRequest] = []
+
+    def place(chunk: Sequence[tuple[Observation, ...]], full_text: bool) -> None:
+        request = build(len(prepared) + 1, chunk, full_text)
+        estimate = estimated_tokens(request)
+        if estimate <= prompt_token_budget:
+            prepared.append(request)
+        elif full_text:
+            place(chunk, False)
+        elif len(chunk) > 1:
+            middle = len(chunk) // 2
+            place(chunk[:middle], False)
+            place(chunk[middle:], False)
+        else:
+            logger.warning(
+                "Validation request for one conflict group of %d candidates is estimated at %d tokens, "
+                "over the internal budget of %d; sending it alone as is",
+                len(chunk[0]),
+                estimate,
+                prompt_token_budget,
+            )
+            prepared.append(request)
+
+    for chunk in chunks:
+        place(chunk, len(chunks) == 1 and single_chunk_full_text)
     return prepared
 
 
@@ -385,14 +433,12 @@ async def _dispatch_chunk_async(
     chunk_index: int,
     max_conversation_restarts: int,
     max_correction_steps: int,
-    assigned_aliases: tuple[str, ...],
 ) -> RawValidationDecisionsSchema:
     """Dispatch a chunk with sequential failover through the validator pool.
 
-    A one-member pool gets two attempts on its member; the second runs only when the
-    first response repeats assigned aliases. A larger pool gets one attempt per member,
-    in pool order. Any other failure moves to the next member, and the last failure
-    is raised.
+    Each pool member gets one attempt, in pool order; an exception moves to the next member, and the last failure is
+    raised. A parsed response is returned as given: an alias answered more than once is resolved at admission, not
+    retried here.
     """
     if not facades:
         raise RuntimeError(
@@ -403,14 +449,8 @@ async def _dispatch_chunk_async(
     final_prompt = recipe.apply_recipe_to_user_prompt(prompt)
     final_system = recipe.apply_recipe_to_system_prompt(system_prompt)
 
-    # Each attempt: (facade, retry the same member on duplicate aliases, pool members left after it).
-    if len(facades) == 1:
-        only = facades[0][1]
-        attempts = [(only, True, 0), (only, False, 0)]
-    else:
-        attempts = [(facade, False, len(facades) - index - 1) for index, (_, facade) in enumerate(facades)]
-
-    for attempt_index, (facade, retry_on_duplicates, remaining) in enumerate(attempts):
+    failure: Exception | None = None
+    for attempt_index, (_, facade) in enumerate(facades):
         try:
             output, _ = await facade.agenerate(
                 prompt=final_prompt,
@@ -423,27 +463,14 @@ async def _dispatch_chunk_async(
         except Exception as exc:
             failure = exc
         else:
-            duplicate_aliases = find_duplicate_assigned_aliases(
-                decisions=output.decisions,
-                assigned_aliases=assigned_aliases,
-            )
-            if not duplicate_aliases:
-                if attempt_index > 0:
-                    logger.info(
-                        "validator chunk %d: recovered after %d prior attempt(s)",
-                        chunk_index,
-                        attempt_index,
-                    )
-                return output
-            failure = _SemanticValidationResponseError(
-                f"validator response contains duplicate assigned aliases {duplicate_aliases}"
-            )
-            if retry_on_duplicates:
-                logger.warning(
-                    "validator chunk %d: response repeated assigned aliases; retrying same request",
+            if attempt_index > 0:
+                logger.info(
+                    "validator chunk %d: recovered after %d prior attempt(s)",
                     chunk_index,
+                    attempt_index,
                 )
-                continue
+            return output
+        remaining = len(facades) - attempt_index - 1
         if remaining == 0:
             break
         logger.warning(
@@ -455,7 +482,7 @@ async def _dispatch_chunk_async(
         "validator chunk %d: request failed; pool exhausted — row will be dropped",
         chunk_index,
     )
-    raise failure
+    raise failure if failure is not None else RuntimeError("validator pool made no attempt")
 
 
 def _build_lifecycle_dispatch_kwargs(
@@ -482,6 +509,7 @@ def _build_lifecycle_dispatch_kwargs(
         single_chunk_full_text=params.single_chunk_full_text,
         notation=notation,
         prompt_template=params.prompt_template,
+        system_prompt=params.system_prompt,
         effective_label_policy=EffectiveLabelPolicy.from_labels(
             allowed_labels=params.allowed_entity_labels,
             excluded_labels=params.excluded_entity_labels,
@@ -500,7 +528,6 @@ def _build_lifecycle_dispatch_kwargs(
                 "chunk_index": chunk_index,
                 "max_conversation_restarts": params.max_conversation_restarts,
                 "max_correction_steps": params.max_correction_steps,
-                "assigned_aliases": tuple(entry.alias for entry in request.inventory.entries),
             }
         )
     return requests, dispatch_kwargs_per_chunk
