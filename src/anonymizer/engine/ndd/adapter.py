@@ -30,11 +30,13 @@ from data_designer.config.seed import PartitionBlock, SamplingStrategy
 from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.utils.constants import TRACE_COLUMN_POSTFIX
 from data_designer.config.utils.trace_type import TraceType
-from data_designer.engine.models.errors import ModelGenerationValidationFailureError
+from data_designer.engine.dataset_builders.errors import DatasetGenerationError
+from data_designer.engine.models.errors import ModelContextWindowExceededError, ModelGenerationValidationFailureError
 from data_designer.interface.errors import DataDesignerGenerationError
 
 from anonymizer.config.regex import REGEX_WALL_CEILING_FACTOR
 from anonymizer.engine.constants import COL_REGEX_ENTITIES, RECORD_ID_COLUMN
+from anonymizer.engine.detection.view_calls import ViewCallError
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.observe import report_requests
 from anonymizer.engine.ndd._source_frame import WorkflowSourceFrame, designer_hook
@@ -85,8 +87,22 @@ _MAX_REASON_CHARS = 500
 _REGEX_CPU_BUDGET_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' timed out after \S+ CPU seconds? ")
 _REGEX_STARVED_FAILURE = re.compile(r"(?:^|: )Regex rule '[^'\n]*' was starved: ")
 _PARSE_FAILURE_CAUSE = re.compile(r"The model output from .+ could not be parsed into the requested format while .+")
+# A request refused because the row's input does not fit the model's context width: a property of that row's input.
+_CONTEXT_WIDTH_CAUSE = re.compile(
+    r"The input data for model .+ was found to exceed its supported context width while .+"
+)
 _MAX_TOKENS_SOLUTION = "The response appears to have been cut off because it reached max_tokens"
 _CONTEXT_WINDOW_SOLUTION = "The response appears to have been cut off because the model context window"
+# The trace text of a cell whose view failed every attempt with an unreadable reply (``ViewCallError`` from
+# ``ViewReplyError``): it names the column, step and view only.
+_VIEW_REPLY_FAILURE = re.compile(
+    r"Generator failed for column '[^'\n]+' during cell generation: "
+    r"[^\n]+: view \d+ of \d+ failed after \d+ attempt\(s\) \(ViewReplyError\)"
+)
+# The row-level causes ``_row_drop_cause`` names for a run in which every row was dropped.
+_VIEW_UNREAD = "view_unread"
+_UNPARSED = "unparsed"
+_OVER_WIDTH = "over_width"
 _CAUSE_LINE = re.compile(r"^\s*\|\s*Cause:\s*(.+)", re.MULTILINE)
 _SOLUTION_LINE = re.compile(r"^\s*\|\s*Solution:\s*(.+)", re.MULTILINE)
 # Task traces retain only strings. Exception text can impersonate even a complete classified error,
@@ -616,23 +632,40 @@ class NddAdapter:
                     else:
                         output_df = preview_results.dataset
             except DataDesignerGenerationError as exc:
-                traces = _traces_if_every_row_unparsed(
+                buffer_size = (
+                    record_count
+                    if preview_num_records is not None
+                    else _run_buffer_size(self._data_designer) or record_count
+                )
+                every_row_dropped = _every_row_dropped(
                     exc,
                     builders[-1] if len(builders) == 1 else None,
                     record_count=record_count,
-                    buffer_size=record_count
-                    if preview_num_records is not None
-                    else _run_buffer_size(self._data_designer) or record_count,
+                    buffer_size=buffer_size,
                 )
-                if traces is None:
+                if every_row_dropped is None:
                     raise
-                # Every row was dropped because its model reply could not be parsed: each row fails on its own.
-                logger.warning(
-                    "All %d record(s) in '%s' failed because their model replies could not be parsed into the "
-                    "requested format; each is listed as a failed record.",
-                    record_count,
-                    workflow_name,
-                )
+                # Every row was dropped for a cause of its own (an unparsed reply, a view whose reply could not be
+                # read, or an input over the context width); the gate counted those causes.
+                traces, causes = every_row_dropped
+                over_width = causes[_OVER_WIDTH]
+                if over_width and over_width == sum(causes.values()):
+                    message = (
+                        "All %d record(s) in '%s' failed because their inputs exceeded the model's context width; "
+                        "each is listed as a failed record."
+                    )
+                elif over_width:
+                    message = (
+                        "All %d record(s) in '%s' failed, each for a cause of its own: an input that exceeded the "
+                        "model's context width, or a model reply that could not be parsed into the requested format "
+                        "or could not be read for a view; each is listed as a failed record."
+                    )
+                else:
+                    message = (
+                        "All %d record(s) in '%s' failed because their model replies could not be parsed into the "
+                        "requested format; each is listed as a failed record."
+                    )
+                logger.warning(message, record_count, workflow_name)
                 task_traces, output_df = traces, _empty_output(source_frame.dataframe, columns)
             # A refused row completed in DataDesigner with empty cells; it is listed, not returned.
             output_df, source_positions = source_frame.project(output_df, requested=record_count, excluded=refusals)
@@ -734,27 +767,35 @@ def _captured_builders(data_designer: Any, builders: list[Any]) -> Generator[Non
         yield
 
 
-def _traces_if_every_row_unparsed(
+def _every_row_dropped(
     exc: DataDesignerGenerationError, builder: Any | None, *, record_count: int, buffer_size: int
-) -> list[_TaskTrace] | None:
-    """The run's task traces when ``exc`` reports a run whose every row was dropped because a model reply could not be
-    parsed into the requested format (for example a reply cut off at max_tokens); otherwise None, and ``exc`` stands
-    as a failure of the whole workflow.
+) -> tuple[list[_TaskTrace], Counter[str]] | None:
+    """The run's task traces, with the causes of the failures that dropped a row counted by ``_row_drop_causes``,
+    when ``exc`` reports a run whose every row was dropped for a cause that belongs to the row: a model reply that
+    could not be parsed into the requested format (for example a reply cut off at max_tokens), a view of a long record
+    whose reply could not be read, or a request the model refused because the row's input exceeds its context width;
+    otherwise None, and ``exc`` stands as a failure of the whole workflow.
 
     DataDesigner drops a row whose task fails with a non-retryable error and raises only when no row is left, naming
     the first such error as the cause. That raise is a row-level outcome only when all of these hold:
 
-    - its cause is the builder's first non-retryable error and is a ``ModelGenerationValidationFailureError``: the
-      model answered and the answer was unusable, which is a property of that row's reply;
+    - its cause is the builder's first non-retryable error and is a ``ModelGenerationValidationFailureError``, a cell
+      error raised by a ``ViewCallError`` (a view of a long record whose reply could not be read on any attempt), or
+      a ``ModelContextWindowExceededError`` (raised directly or as the cause of a cell error): the answer was
+      unusable or the input was too long, which is a property of that row;
     - the builder wrote no record and did not stop early (an early stop is DataDesigner judging the run unhealthy);
     - the task traces record an unrecovered failure for every requested row, and every such failure is an unparsed
-      model reply.
+      model reply, a view that failed with ``ViewReplyError``, or an input over the model's context width.
 
     Anything else raises as before: configuration and build errors, connection and auth errors, rate limits,
     an early shutdown, a mix of causes, or a run without task traces.
     """
     cause = exc.__cause__
-    if builder is None or not isinstance(cause, ModelGenerationValidationFailureError):
+    if builder is None or not (
+        isinstance(cause, ModelGenerationValidationFailureError)
+        or _is_view_failure(cause)
+        or _is_context_width_failure(cause)
+    ):
         return None
     if (
         getattr(builder, "first_non_retryable_error", None) is not cause
@@ -763,15 +804,59 @@ def _traces_if_every_row_unparsed(
     ):
         return None
     task_traces = _task_traces_from_result(builder)
+    causes = _row_drop_causes(task_traces, record_count=record_count, buffer_size=buffer_size)
+    return None if causes is None else (task_traces, causes)
+
+
+def _row_drop_causes(task_traces: list[_TaskTrace], *, record_count: int, buffer_size: int) -> Counter[str] | None:
+    """The causes of the failures that dropped a row, counted, when every requested row has an unrecovered failure and
+    each such failure belongs to its row (``_row_drop_cause``); otherwise None. A column that later recovered is left
+    out. The one classification both decides whether a run in which every row was dropped is row-level and chooses
+    the warning's wording."""
     errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
     if set(errors) != set(range(record_count)):
         return None
+    causes: Counter[str] = Counter()
     for by_column in errors.values():
         for trace in by_column.values():
-            cause_line = _CAUSE_LINE.search(str(_trace_attr(trace, "error") or ""))
-            if cause_line is None or not _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1)):
+            cause = _row_drop_cause(str(_trace_attr(trace, "error") or ""))
+            if cause is None:
                 return None
-    return task_traces
+            causes[cause] += 1
+    return causes
+
+
+def _row_drop_cause(error: str) -> str | None:
+    """The row-level cause a failed task trace names: a view whose reply could not be read on any attempt (its trace
+    has no ``Cause:`` line), an unparsed model reply, or an input over the model's context width; None for any other
+    failure."""
+    if _VIEW_REPLY_FAILURE.fullmatch(error):
+        return _VIEW_UNREAD
+    cause_line = _CAUSE_LINE.search(error)
+    if cause_line is None:
+        return None
+    if _PARSE_FAILURE_CAUSE.fullmatch(cause_line.group(1)):
+        return _UNPARSED
+    if _CONTEXT_WIDTH_CAUSE.fullmatch(cause_line.group(1)):
+        return _OVER_WIDTH
+    return None
+
+
+def _is_context_width_failure(cause: BaseException | None) -> bool:
+    """Whether ``cause`` is the model refusing a request because its input exceeds the context width, raised by a
+    model column directly or as the cause of a custom column's cell error (the augmenter). Other provider errors
+    (authentication, a missing model, rate limits, timeouts) say nothing about one row and never match."""
+    if isinstance(cause, DatasetGenerationError):
+        cause = cause.__cause__
+    return isinstance(cause, ModelContextWindowExceededError)
+
+
+def _is_view_failure(cause: BaseException | None) -> bool:
+    """Whether ``cause`` is DataDesigner's cell error raised by a ``ViewCallError``: a view of a long record that
+    failed every attempt. ``call_per_view`` raises one only for a retried reply error and re-raises a provider error
+    unwrapped, so a provider error never matches. The ``ViewCallError`` is recognised by type because its own cause is
+    cleared when ``call_per_view`` re-raises it out of its task group; the per-row trace check names the reply error."""
+    return isinstance(cause, DatasetGenerationError) and isinstance(cause.__cause__, ViewCallError)
 
 
 def _empty_output(frame: pd.DataFrame, columns: list[ColumnConfigT]) -> pd.DataFrame:

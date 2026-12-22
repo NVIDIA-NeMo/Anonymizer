@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -27,11 +28,13 @@ from anonymizer.engine.constants import (
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_DETECTOR_SOURCE,
+    COL_DETECTOR_VIEW_ATTEMPTS,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
     COL_MERGED_ENTITIES,
     COL_RAW_DETECTED,
+    COL_RAW_DETECTED_BY_DETECTOR_PREFIX,
     COL_REGEX_ENTITIES,
     COL_SEED_ENTITIES,
     COL_SEED_ENTITIES_JSON,
@@ -80,6 +83,7 @@ from anonymizer.engine.workflow_columns.detection.config import (
     DetectionTransformConfig,
     DetectionTransformOperation,
     RegexDetectionConfig,
+    ViewDetectionConfig,
 )
 from anonymizer.measurement import stage_timer
 
@@ -357,17 +361,27 @@ class EntityDetectionWorkflow:
         labels: list[str],
         gliner_detection_threshold: float,
     ) -> list[ModelConfig]:
+        """Copy ``model_configs`` with the detection labels and threshold set on every detector alias.
+
+        That is ``entity_detector`` and each of ``additional_entity_detectors``. A label-conditioned detector
+        (GLiNER) reads them from ``extra_body``; a fixed-taxonomy detector's server ignores them.
+        """
+        detectors = {selected_models.entity_detector, *selected_models.additional_entity_detectors}
         resolved = deepcopy(list(model_configs))
         for config in resolved:
-            if config.alias != selected_models.entity_detector:
+            if config.alias not in detectors:
                 continue
             if config.inference_parameters.extra_body is None:
                 config.inference_parameters.extra_body = {}
             config.inference_parameters.extra_body["labels"] = labels
             config.inference_parameters.extra_body["threshold"] = gliner_detection_threshold
             config.inference_parameters.extra_body["flat_ner"] = False
-            break
         return resolved
+
+
+def detector_raw_column(index: int, alias: str) -> str:
+    """The column holding one detector's raw output when several detectors run (index 0 is ``entity_detector``)."""
+    return f"{COL_RAW_DETECTED_BY_DETECTOR_PREFIX}{index}_{re.sub(r'[^A-Za-z0-9_]', '_', alias)}"
 
 
 @dataclass(frozen=True)
@@ -413,6 +427,7 @@ class _DetectionAliases:
     detector: str
     validators: Sequence[str]
     augmenter: str
+    additional_detectors: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, selected_models: DetectionModelSelection) -> _DetectionAliases:
@@ -438,6 +453,11 @@ class _DetectionAliases:
             detector=resolve_model_alias("entity_detector", selected_models),
             validators=validator_aliases,
             augmenter=resolve_model_alias("entity_augmenter", selected_models),
+            additional_detectors=tuple(
+                alias
+                for alias in selected_models.additional_entity_detectors
+                if alias != selected_models.entity_detector
+            ),
         )
 
 
@@ -464,14 +484,7 @@ def _detection_columns(
                 operation=DetectionTransformOperation.PREPARE_DETECTOR_SOURCE,
                 drop=True,
             ),
-            LLMTextColumnConfig(
-                name=COL_RAW_DETECTED,
-                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
-                model_alias=aliases.detector,
-                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value="")
-                if not scope.model_labels
-                else None,
-            ),
+            *_detector_columns(scope=scope, aliases=aliases, view_chars=options.detector_view_chars),
             DetectionTransformConfig(
                 name=COL_SEED_ENTITIES,
                 operation=DetectionTransformOperation.PARSE_DETECTED_ENTITIES,
@@ -533,6 +546,62 @@ def _detection_columns(
             DetectionTransformConfig(
                 name=COL_DETECTED_ENTITIES,
                 operation=DetectionTransformOperation.FINALIZE_ENTITIES,
+            ),
+        ],
+    )
+
+
+def _detector_columns(
+    *, scope: _DetectionLabelScope, aliases: _DetectionAliases, view_chars: int | None
+) -> list[ColumnConfigT]:
+    """The columns that fill ``COL_RAW_DETECTED``: one detector column, or one per detector and their fan-in.
+
+    Each detector column calls its detector once per view of the Record text (``Detect.detector_view_chars``); a
+    Record at or under the view size is one call, as before. With ``additional_entity_detectors``, every detector's
+    candidates are combined before validation, so the validator runs once per record on the union, exactly as for one
+    detector call.
+    """
+    if not scope.model_labels:
+        return [
+            LLMTextColumnConfig(
+                name=COL_RAW_DETECTED,
+                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
+                model_alias=aliases.detector,
+                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value=""),
+            )
+        ]
+    if not aliases.additional_detectors:
+        return cast(
+            list[ColumnConfigT],
+            [
+                ViewDetectionConfig(
+                    name=COL_RAW_DETECTED,
+                    model_alias=aliases.detector,
+                    view_chars=view_chars,
+                    attempts_column=COL_DETECTOR_VIEW_ATTEMPTS,
+                )
+            ],
+        )
+    detectors = [aliases.detector, *aliases.additional_detectors]
+    columns = [detector_raw_column(index, alias) for index, alias in enumerate(detectors)]
+    return cast(
+        list[ColumnConfigT],
+        [
+            *(
+                ViewDetectionConfig(
+                    name=column,
+                    model_alias=alias,
+                    view_chars=view_chars,
+                    attempts_column=f"{COL_DETECTOR_VIEW_ATTEMPTS}__{index}",
+                )
+                for index, (column, alias) in enumerate(zip(columns, detectors))
+            ),
+            DetectionTransformConfig(
+                name=COL_RAW_DETECTED,
+                operation=DetectionTransformOperation.COMBINE_DETECTOR_OUTPUTS,
+                detector_raw_columns=columns,
+                allowed_entity_labels=scope.allowed,
+                excluded_entity_labels=scope.excluded,
             ),
         ],
     )

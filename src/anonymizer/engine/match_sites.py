@@ -211,9 +211,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("names_the_key", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),
     ),
     "engine/detection/augmentation.py": (("_ground_item", "_find_exact_occurrences", R.PLAIN, S.GROUNDING),),
-    "engine/detection/backend.py": (
-        ("_GlinerDetectionBackend.to_detection_result", ".casefold", R.CASEFOLD, S.DETECTOR_ECHO),
-    ),
+    "engine/detection/backend.py": (("screen_raw_entity", ".casefold", R.CASEFOLD, S.DETECTOR_ECHO),),
     "engine/detection/candidates.py": (
         ("reconcile_candidates", "_rank_candidates", R.LONGEST_FIRST, S.OVERLAP_RECONCILE),
         ("reconcile_candidates", ".overlaps", R.GEOMETRY, S.OVERLAP_RECONCILE),
@@ -257,6 +255,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("repeat_spans", "plain_outside", R.PLAIN, S.REPEAT),
         ("repeat_spans", "straddlers", R.GEOMETRY, S.REPEAT),
     ),
+    "engine/detection/views.py": (("merge_view_entities", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),),
     "engine/edits.py": (("Edits.admit", "group_overlapping_spans", R.GEOMETRY, S.EDIT_CONFLICTS),),
     "engine/evaluation/entity_coverage_judge.py": (
         ("<module>", "re.compile", R.WORD_REGEX, S.JUDGE_LITERAL),

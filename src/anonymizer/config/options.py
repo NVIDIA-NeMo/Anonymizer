@@ -32,6 +32,8 @@ class DetectionOptions:
     """Configured examples, for the effective labels that have them."""
     gliner_threshold: float
     validator: LLMValidator
+    detector_view_chars: int | None
+    """The detector reads a longer Record in views of at most this many characters."""
     builtin_regexes: bool
     regex_rules: tuple[BuiltinRegex | RegexRule, ...]
     regex_limits: RegexLimits

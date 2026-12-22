@@ -236,6 +236,7 @@ _NUMERIC_SWEEP_PARAMETER_TAILS = frozenset(
         "detect_gliner_threshold",
         # Runs recorded before the validator settings moved onto Detect.validator keep the old names.
         "detect_validation_excerpt_window_chars",
+        "detect_detector_view_chars",
         "detect_validation_max_entities_per_call",
         "detect_validator_excerpt_window_chars",
         "detect_validator_max_entities_per_call",
@@ -384,6 +385,7 @@ class DetectMetadata(StrictFrozenModel):
     gliner_threshold: Probability | None = None
     validation_max_entities_per_call: NonNegativeInt | None = None
     validation_excerpt_window_chars: NonNegativeInt | None = None
+    detector_view_chars: NonNegativeInt | None = None
 
     @model_validator(mode="after")
     def validate_effective_label_count(self) -> DetectMetadata:
@@ -1092,6 +1094,7 @@ OUTBOUND_FIELD_POLICIES: dict[type[BaseModel], dict[str, FieldPolicy]] = {
         "gliner_threshold",
         "validation_max_entities_per_call",
         "validation_excerpt_window_chars",
+        "detector_view_chars",
     ),
     ReplaceMetadata: _aggregate_policies(
         "strategy", "normalize_label", "algorithm", "digest_length", "has_format_template", "has_instructions"

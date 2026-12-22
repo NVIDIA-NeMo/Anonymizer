@@ -728,6 +728,78 @@ def test_cut_off_on_every_row_fails_each_row_instead_of_the_workflow(tmp_path: P
     assert result.source_positions == ()
 
 
+def _context_window_when_failing(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
+    if "FAILS" in prompt:
+        return 400, "This model's maximum context length is 10 tokens.", ""
+    return COMPLETE
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["create", "preview"])
+@pytest.mark.parametrize("count", [1, 3])
+def test_context_window_error_on_every_row_fails_each_row_instead_of_the_workflow(
+    tmp_path: Path, count: int, preview: bool
+) -> None:
+    """A batch whose every request exceeds the model's context width, a single-record batch included, fails its rows
+    as a partial batch does: the error is a property of each row's input."""
+    df = _inputs(count, bad=set(range(count)))
+
+    tagged, result = _run(
+        tmp_path, _context_window_when_failing, df, preview_num_records=count if preview else None, health_check=False
+    )
+
+    reasons = _reasons_by_position(tagged, result)
+    assert sorted(reasons) == list(range(count))
+    for reason in reasons.values():
+        assert reason.startswith(f"{_PREFIX}: {_COLUMN}: ")
+        assert "context width" in reason
+    _assert_quotes_no_input(list(reasons.values()), df)
+    assert result.dataframe.empty
+    assert _COLUMN in result.dataframe.columns
+    assert result.source_positions == ()
+
+
+def test_context_window_error_mixed_with_a_provider_refusal_still_fails_the_workflow(tmp_path: Path) -> None:
+    """One row exceeds the context width and the other is refused by the provider: whichever fails first, the run
+    raises."""
+    df = _inputs(2, bad={0})
+
+    def script(model: str, prompt: str, earlier: int) -> tuple[int, str, str]:
+        return (
+            _context_window_when_failing(model, prompt, earlier) if "FAILS" in prompt else (401, "invalid api key", "")
+        )
+
+    with pytest.raises(AnonymizerWorkflowError, match="context width|invalid or expired"):
+        _run(tmp_path, script, df, run_config=RunConfig(disable_early_shutdown=True), health_check=False)
+
+
+def test_context_window_error_mixed_with_a_cut_off_reply_fails_each_row_and_names_both_causes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One row exceeds the context width and the other's reply is cut off: both causes belong to their own row, so
+    each row is a failed record with its own reason, and the warning does not claim one cause for all of them."""
+    df = _inputs(2, bad={0, 1})
+
+    def script(model: str, prompt: str, earlier: int) -> tuple[int, str, str]:
+        if "lives at 0 " in prompt:
+            return 400, "This model's maximum context length is 10 tokens.", ""
+        return _fail_marked_rows(model, prompt, earlier)
+
+    with caplog.at_level(logging.WARNING):
+        tagged, result = _run(
+            tmp_path, script, df, run_config=RunConfig(disable_early_shutdown=True), health_check=False
+        )
+
+    reasons = _reasons_by_position(tagged, result)
+    assert sorted(reasons) == [0, 1]
+    assert "context width" in reasons[0]
+    assert "could not be parsed into the requested format" in reasons[1]
+    _assert_quotes_no_input(list(reasons.values()), df)
+    warnings = [r.getMessage() for r in caplog.records if r.getMessage().startswith("All 2 record(s)")]
+    assert len(warnings) == 1
+    assert "context width" in warnings[0] and "could not be parsed" in warnings[0]
+    assert "because their inputs exceeded" not in warnings[0]
+
+
 def test_cut_off_on_every_row_mixed_with_another_cause_still_fails_the_workflow(tmp_path: Path) -> None:
     """One row is cut off and the other is refused by the provider: whichever fails first, the run raises."""
     df = _inputs(2, bad={0})
@@ -744,6 +816,51 @@ _UNPARSED_TRACE_ERROR = (
     "while running generation.\n  | Solution: The response appears to have been cut off because it reached "
     "max_tokens.\n  |----------"
 )
+
+
+_WIDTH_TRACE_ERROR = (
+    "Error\n  | Cause: The input data for model m was found to exceed its supported context width while running "
+    "generation for column 'c'.\n"
+)
+_VIEW_TRACE_ERROR = (
+    "Generator failed for column 'aug' during cell generation: augment: view 1 of 2 failed after 3 attempt(s) "
+    "(ViewReplyError)"
+)
+_TIMEOUT_TRACE_ERROR = "Error\n  | Cause: The request to model m timed out while running generation for column 'c'.\n"
+
+
+def _row_trace(row: int, column: str, status: str, error: str | None = None) -> Any:
+    return {"column": column, "row_group": 0, "row_index": row, "status": status, "error": error}
+
+
+def test_the_warning_counts_a_failed_view_beside_a_context_width_row_as_a_mix() -> None:
+    """A failed view has no cause line; it still dropped its row for another cause, so the warning must not say
+    every record exceeded the context width."""
+    traces = [_row_trace(0, "aug", "error", _WIDTH_TRACE_ERROR), _row_trace(1, "aug", "error", _VIEW_TRACE_ERROR)]
+    assert adapter._VIEW_REPLY_FAILURE.fullmatch(_VIEW_TRACE_ERROR)
+
+    assert adapter._row_drop_causes(traces, record_count=2, buffer_size=2) == {
+        adapter._OVER_WIDTH: 1,
+        adapter._VIEW_UNREAD: 1,
+    }
+
+
+@pytest.mark.parametrize("recovered", [_TIMEOUT_TRACE_ERROR, _UNPARSED_TRACE_ERROR], ids=["timeout", "unparsed"])
+def test_the_warning_ignores_an_error_that_recovered_before_every_row_exceeded_the_context_width(
+    recovered: str,
+) -> None:
+    """An error on another column that later succeeded dropped no row, so every record still failed for the
+    context width alone."""
+    traces = [
+        _row_trace(0, "det", "error", recovered),
+        _row_trace(0, "det", "ok"),
+        _row_trace(0, "aug", "error", _WIDTH_TRACE_ERROR),
+        _row_trace(1, "aug", "error", _WIDTH_TRACE_ERROR),
+    ]
+
+    assert adapter._row_drop_causes(traces, record_count=2, buffer_size=2) == {adapter._OVER_WIDTH: 2}
+
+
 _AUTH_TRACE_ERROR = (
     "  |----------\n  | Cause: The API key provided for model 'stub-model' was found to be invalid or expired "
     "while running generation.\n  |----------"
@@ -766,33 +883,36 @@ def _all_rows_dropped(trace_errors: list[str]) -> tuple[DataDesignerGenerationEr
 def test_all_rows_unparsed_is_row_level_only_when_every_row_failed_that_way() -> None:
     """The classifier itself, without scheduling order: a second row refused by the provider keeps the raise."""
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) == builder.task_traces
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) == (
+        builder.task_traces,
+        {adapter._UNPARSED: 2},
+    )
 
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _AUTH_TRACE_ERROR])
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR])
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
     builder.early_shutdown = True
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
     builder.actual_num_records = 1
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     # The raise names an unparsed reply that is not the run's first non-retryable error.
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
     builder.first_non_retryable_error = ModelGenerationValidationFailureError(_UNPARSED_TRACE_ERROR)
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
     # A cause that is not a validation failure, even when every trace reads as one.
     exc, builder = _all_rows_dropped([_UNPARSED_TRACE_ERROR, _UNPARSED_TRACE_ERROR])
     other = ModelAuthenticationError(_AUTH_TRACE_ERROR)
     exc.__cause__ = other
     builder.first_non_retryable_error = other
-    assert adapter._traces_if_every_row_unparsed(exc, builder, record_count=2, buffer_size=2) is None
+    assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
 
 
 class _Records(logging.Handler):
