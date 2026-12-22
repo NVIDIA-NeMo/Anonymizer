@@ -14,8 +14,9 @@ import pytest
 from pydantic import BaseModel
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect, Rewrite
+from anonymizer.config.validator import EntityValidator, LLMValidator
 from anonymizer.interface.cli.app import app
-from anonymizer.interface.cli.params import MODES
+from anonymizer.interface.cli.params import MODES, _DetectFlags
 
 # Fields with no flag of their own, and why. See CHANGELOG "CLI and config surface".
 NOT_A_FLAG: dict[tuple[str, str], str] = {
@@ -24,10 +25,10 @@ NOT_A_FLAG: dict[tuple[str, str], str] = {
     ("AnonymizerConfig", "replace"): "the subcommand; its model is walked as the mode",
     ("AnonymizerConfig", "rewrite"): "the subcommand; its model is walked as the mode",
     ("AnonymizerConfig", "detect"): "walked as its own root",
-    ("LLMValidator", "kind"): "one kind; its flag arrives with the second",
+    ("LLMValidator", "kind"): "the one kind with a CLI form; a caller's EntityValidator is a Python object only",
 }
 # SDK-only surfaces with no field here: RegexRule.validator as a Python callable (a registered name works from the
-# CLI), the Anonymizer arguments that take live objects, and TextRecordsInput (in-memory records).
+# CLI), a caller's EntityValidator on Detect.validator (the flags model narrows it to LLMValidator), the Anonymizer arguments that take live objects, and TextRecordsInput (in-memory records).
 
 
 def _flags(verb: str, mode: str) -> set[str]:
@@ -40,8 +41,19 @@ def _nested_model(annotation: Any) -> type[BaseModel] | None:
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         return annotation
     if get_origin(annotation) in (Union, types.UnionType):
-        models = [arg for arg in get_args(annotation) if isinstance(arg, type) and issubclass(arg, BaseModel)]
-        others = [arg for arg in get_args(annotation) if arg is not type(None) and arg not in models]
+        # A caller's EntityValidator has no CLI form, so Detect.validator walks as LLMValidator.
+        models = [
+            arg
+            for arg in get_args(annotation)
+            if isinstance(arg, type) and issubclass(arg, BaseModel) and not issubclass(arg, EntityValidator)
+        ]
+        others = [
+            arg
+            for arg in get_args(annotation)
+            if arg is not type(None)
+            and arg not in models
+            and not (isinstance(arg, type) and issubclass(arg, EntityValidator))
+        ]
         if len(models) == 1 and not others:
             return models[0]
     return None
@@ -96,3 +108,8 @@ def test_listed_fields_have_no_flag() -> None:
         listed = [*_expected_flags(Detect, listed=True), *_expected_flags(cls, listed=True)]
         assert [entry for entry in listed if entry[2] in flags] == [], mode
         assert "--validator.kind" not in flags, mode
+
+
+def test_the_flags_offer_only_the_llm_validator() -> None:
+    """A caller's EntityValidator is a Python object only: cyclopts is given LLMValidator, never the union."""
+    assert _DetectFlags.model_fields["validator"].annotation is LLMValidator

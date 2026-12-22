@@ -27,6 +27,7 @@ from anonymizer.engine.detection.augmentation import (
     build_response_format_switch,
     reply_char_limit,
 )
+from anonymizer.engine.detection.caller_validation import caller_validate_row, resolve_caller_validator
 from anonymizer.engine.detection.chunked_validation import (
     ChunkedValidationParams,
     chunked_validate_row_async,
@@ -49,6 +50,7 @@ from anonymizer.engine.ndd.adapter import effective_max_tokens
 from anonymizer.engine.schemas import EntitiesSchema, SourceTextRef
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
+    CallerValidationConfig,
     ChunkedValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
@@ -110,6 +112,18 @@ class ChunkedValidationGenerator(ColumnGeneratorWithModelRegistry[ChunkedValidat
     async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
         models = {alias: self.get_model(alias) for alias in self.config.pool}
         return await chunked_validate_row_async(data, self._params(models), models)
+
+
+class CallerValidationGenerator(ColumnGeneratorCellByCell[CallerValidationConfig]):
+    """Run a caller's EntityValidator once per row with candidates. Sync, so the validator must be thread-safe."""
+
+    def generate(self, data: dict[str, Any]) -> dict[str, Any]:
+        return caller_validate_row(
+            data,
+            validator=resolve_caller_validator(self.config.validator_id),
+            allowed_entity_labels=self.config.allowed_entity_labels,
+            excluded_entity_labels=self.config.excluded_entity_labels,
+        )
 
 
 class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]):

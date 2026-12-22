@@ -152,6 +152,56 @@ as above, and a record with a straddling pair fails at the `detect` step with `o
 runner whose `run()` forwards to `super().run()` fails a record whose spans break the contract at the `replace` step
 with the same reasons. In both, the other records proceed.
 
+### Your own validator
+
+`Detect.validator` also takes an instance of your own `EntityValidator` subclass, in place of the LLM validator. It
+judges every detected candidate and calls no validator model. It is a Python object only: a config file or a CLI flag
+cannot select it (`detect.validator.kind: custom` is refused), and an exported detection workflow refuses it.
+
+```python
+from anonymizer import Detect, EntityDecision, EntityValidator, ValidationCandidate
+
+PRODUCT_NAMES = frozenset({"Aurora", "Jasper"})
+
+
+class AllowProductNames(EntityValidator):
+    """Keep every candidate, except a known product name detected as a person's name."""
+
+    def validate_candidates(self, text: str, candidates: tuple[ValidationCandidate, ...]) -> list[EntityDecision]:
+        return [
+            EntityDecision(
+                id=candidate.id,
+                decision="drop" if candidate.value in PRODUCT_NAMES and candidate.label == "first_name" else "keep",
+            )
+            for candidate in candidates
+        ]
+
+
+detect = Detect(validator=AllowProductNames())
+```
+
+Each candidate gets its own decision, even when two candidates share a value. `EntityValidator` is a frozen pydantic
+model, so a validator that keeps state needs a `PrivateAttr` or a mutable object of its own.
+
+The contract, per record:
+
+- **What it is given.** The whole record text, and every candidate in that record. `start` and `end` are Python
+  string indices into that text (Unicode code points, end exclusive), so `text[start:end] == value`. A record with no
+  candidates makes no call.
+- **Ids.** Each candidate has an opaque `id`, local to this one call. Answer with it. Two candidates can share a value,
+  a label or a range, so never identify a candidate by them.
+- **Answers.** One `EntityDecision` per id: `keep`, `drop`, or `reclass` with a new `label`, and an optional `score`
+  in [0, 1]. A `reclass` without a label keeps the candidate protected. A `reclass` to an excluded, out-of-scope or
+  reserved label is rejected by label eligibility, and the value is then released, as for the LLM validator.
+- **An omitted answer** keeps the candidate protected, as detected.
+- **An answer for an id it was not given** is ignored with a warning. The candidate it may have meant has no answer, so
+  it stays protected.
+- **Two answers for one id**, an exception, or a return value that is not a sequence of `EntityDecision` fail the
+  record. It is listed in `failed_records` with a fixed reason, and none of its text is released. The exception's text
+  is not repeated. There is no retry.
+
+`validate_candidates` is synchronous and may run on several records at once, so it must be thread-safe.
+
 ### Which matching rule each check uses
 
 Each check that looks for a detected value in text, or decides that two values are the same value, uses one rule.
@@ -241,7 +291,7 @@ records use the same caller-provided IDs in `result.failed_records`. Use
 | `gliner_threshold` | `0.3` | GLiNER confidence threshold (0.0--1.0). Lower values detect more entities but may increase false positives. |
 | `builtin_regexes` | `True` | Enable built-in recognizers for supported labels in the effective detection scope. |
 | `regex_rules` | `[]` | Custom `RegexRule` patterns and per-label `BuiltinRegex` settings. |
-| `validator` | `LLMValidator()` | The validator that judges each detected candidate, chosen by its `kind`. `LLMValidator` (`kind: llm`, the only kind) has `max_entities_per_call` (default `100`): the number of detected entities to validate per LLM call, which may be exceeded to keep detections covering the same text together (see [Chunked validation](#chunked-validation)); and `excerpt_window_chars` (default `500`): characters of context included before and after a chunk's entity spans in the validator prompt, which bounds per-chunk prompt size and is not the model's context-window limit. In YAML, `detect: {validator: {max_entities_per_call: 50}}`; on the CLI, `--validator.max-entities-per-call 50`. |
+| `validator` | `LLMValidator()` | The validator that judges each detected candidate, chosen by its `kind`. `LLMValidator` (`kind: llm`, the one kind a file or flag can select) has `max_entities_per_call` (default `100`): the number of detected entities to validate per LLM call, which may be exceeded to keep detections covering the same text together (see [Chunked validation](#chunked-validation)); and `excerpt_window_chars` (default `500`): characters of context included before and after a chunk's entity spans in the validator prompt, which bounds per-chunk prompt size and is not the model's context-window limit. In YAML, `detect: {validator: {max_entities_per_call: 50}}`; on the CLI, `--validator.max-entities-per-call 50`. From Python, an instance of your own `EntityValidator` subclass also works; see [Your own validator](#your-own-validator). |
 
 ---
 

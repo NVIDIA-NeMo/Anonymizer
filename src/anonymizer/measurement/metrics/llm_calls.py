@@ -42,10 +42,11 @@ def estimate_llm_calls_by_stage(
 def _validation_chunk_count(
     detected_candidate_count: int | None,
     *,
-    validation_max_entities_per_call: int,
+    validation_max_entities_per_call: int | None,
 ) -> int | None:
     if detected_candidate_count is None:
         return None
-    if detected_candidate_count <= 0:
+    # None: a caller's EntityValidator, which makes no LLM validation calls.
+    if detected_candidate_count <= 0 or validation_max_entities_per_call is None:
         return 0
     return int(math.ceil(detected_candidate_count / validation_max_entities_per_call))

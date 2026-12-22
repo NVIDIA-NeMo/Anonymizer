@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
 import cyclopts
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, model_validator
 
 from anonymizer.config.base import FrozenConfig
 
-VALIDATOR_KINDS: tuple[str, ...] = ("llm",)
+VALIDATOR_KINDS: tuple[str, ...] = ("llm", "custom")
 """The `kind` tags `Detect.validator` accepts."""
+
+FILE_VALIDATOR_KINDS: tuple[str, ...] = ("llm",)
+"""The kinds a config file or the CLI can select. A caller's `EntityValidator` is a Python object only."""
 
 
 def _normalize_validator_kind(value: Any) -> Any:
@@ -30,7 +34,7 @@ def _normalize_validator_kind(value: Any) -> Any:
 class LLMValidator(FrozenConfig):
     """Validate detection candidates with the `entity_validator` LLM pool, in chunked calls."""
 
-    # One kind today, so it is not a flag; a second kind makes `--validator.kind` the flag that selects it.
+    # Not a flag: the CLI offers one kind, since a caller's EntityValidator is a Python object only.
     kind: Annotated[Literal["llm"], cyclopts.Parameter(parse=False)] = "llm"
     max_entities_per_call: int = Field(
         default=100,
@@ -52,8 +56,73 @@ class LLMValidator(FrozenConfig):
     )
 
 
+class ValidationCandidate(FrozenConfig):
+    """One candidate a caller's validator is asked to judge.
+
+    ``start`` and ``end`` are Python string indices (Unicode code points, end exclusive) into the ``text`` passed with
+    the candidates, which is the whole record text: ``text[start:end] == value``. ``id`` is opaque and local to one
+    call; it is the only identity to answer with. Two candidates may share a value, a range or both, so never
+    identify a candidate by its value, label or offsets.
+    """
+
+    id: str
+    value: str
+    label: str
+    start: int = Field(ge=0)
+    end: int = Field(gt=0)
+    source: str
+    """Which detector proposed the candidate (for example ``gliner``)."""
+
+
+class EntityDecision(FrozenConfig):
+    """A caller's answer for one candidate, named by the candidate's ``id``."""
+
+    id: str
+    decision: Literal["keep", "drop", "reclass"]
+    label: str | None = None
+    """The new label for ``reclass``; ignored otherwise. A blank label on ``reclass`` keeps the candidate protected."""
+    score: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class EntityValidator(FrozenConfig):
+    """Base class for a caller's own validator, passed as an instance on ``Detect.validator``.
+
+    Subclass it and implement :meth:`validate_candidates`. It replaces the LLM validator for the whole run. It is a
+    Python object only: a config file and the CLI cannot select it, and an exported workflow refuses it.
+
+    Contract, per record with at least one candidate (a record with none makes no call):
+
+    - The call gets the whole record text and every candidate of that record, each with an opaque request-local id.
+    - Answer at most once per id. A candidate with no answer stays protected (it is kept as detected).
+    - An answer whose id was not given is ignored with a warning; the candidate it may have meant stays protected.
+    - Two answers for one id fail the record, as does an exception or a return value that is not a sequence of
+      ``EntityDecision``. A failed record is reported in ``failed_records`` and none of its text is released. The
+      exception's text is not repeated in the failure reason.
+
+    ``validate_candidates`` is synchronous and may run on several threads at once, so it must be thread-safe.
+    """
+
+    kind: Annotated[Literal["custom"], cyclopts.Parameter(parse=False)] = "custom"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_subclass_instance(cls, data: Any) -> Any:
+        target = type(data) if isinstance(data, EntityValidator) else cls
+        if target is EntityValidator:
+            raise ValueError(
+                "subclass EntityValidator and pass an instance from Python; a mapping or file cannot select it"
+            )
+        if target.validate_candidates is EntityValidator.validate_candidates:
+            raise ValueError("an EntityValidator subclass must implement validate_candidates")
+        return data
+
+    def validate_candidates(self, text: str, candidates: tuple[ValidationCandidate, ...]) -> Sequence[EntityDecision]:
+        """Judge ``candidates`` found in ``text``; return one ``EntityDecision`` per candidate id."""
+        raise NotImplementedError(f"{type(self).__name__} must implement validate_candidates")
+
+
 Validator = Annotated[
-    LLMValidator,
+    LLMValidator | EntityValidator,
     Field(discriminator="kind"),
     BeforeValidator(_normalize_validator_kind),
 ]
