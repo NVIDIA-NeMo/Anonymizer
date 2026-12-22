@@ -953,6 +953,11 @@ These change no public name and no behaviour for supported input.
 - **The detect step publishes detection evidence.** Beside each target's `mentions`, the detect step publishes an
   internal `evidence` output: the values the detector reported without an accepted span, its latent entries and
   whether it answered with anything. Nothing public reads it yet, and failures are unchanged.
+- **Graph operations can be linked to an earlier step's results.** An internal phase-scoped operation can publish one
+  private value per target it returned, and a later internal operation can read that collection, or a reduction of
+  it, as extra arguments. The values never enter the graph result, and a linked operation's exception is kept out of
+  the result too; the runner logs its type name. Links are checked when the graph is prepared, before anything runs.
+  No built-in step uses them yet, and the public SDK has no constructor for them.
 
 ### New public names
 
@@ -1075,6 +1080,12 @@ released. A target that is not released stays unavailable, so its source text is
 `dataclasses.replace(target, text=...)`) returned the copy's text, which no verifier checked. They now return the
 text the graph was built with (#506).
 - What to do: nothing; pass the target the graph was built with.
+
+**A phase operation's reply that cannot be read fails its targets.** When a phase-scoped operation returned a sequence
+subclass whose iteration raised, or that yielded fewer entries than its length, `protect` raised that error (or a
+`KeyError`) instead of finishing. Every target of that call now fails as `invalid_output`. A plain list or tuple, and
+a sequence subclass that yields the entries its length promises, are read as before.
+- What to do: nothing; a call that raised for such a reply now returns a result with those targets failed.
 
 **A graph target that needed a repair does not update the Session.** A target that entered a repair round of any
 `Repair` contributes no decisions to the Session, from any step before, inside or after the loop; its substitutes are
