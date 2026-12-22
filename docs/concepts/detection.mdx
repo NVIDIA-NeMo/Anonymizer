@@ -37,7 +37,7 @@ When rewrite is configured, an additional step identifies **latent entities** --
 
 ### Occurrences and boundaries
 
-Each detection refers to a specific source span. Accepting one occurrence does not automatically accept every occurrence of the same text: in `May visited in May`, the two occurrences can have different meanings. After detection, the built-in detector separately adds a span at each exact repeat of a detected value that has none, labeled like the first detected span of that value (see [Custom detection workflows](#custom-detection-workflows)); this protects repeats downstream and is not a detection of them. Accepting `John Smith` also does not synthesize separate `first_name` and `last_name` detections.
+Each detection refers to a specific source span. Accepting one occurrence does not automatically accept every occurrence of the same text: in `May visited in May`, the two occurrences can have different meanings. After detection, the built-in detector separately adds a span at each exact repeat of a detected value that has none, and at an all-upper-case copy of a first or last name detected in title case where the detector proposed that copy and the validator dropped it, labeled like the first detected span of that value (see [Custom detection workflows](#custom-detection-workflows)); this protects repeats downstream and is not a detection of them. Accepting `John Smith` also does not synthesize separate `first_name` and `last_name` detections.
 
 An augmenter suggestion can identify multiple occurrences when its exact value and surrounding context match at multiple positions. This is contextual matching, not propagation of an accepted value throughout the document. Other occurrences need their own detector observation or grounded augmentation suggestion; the augmenter is not guaranteed to recover them.
 
@@ -111,42 +111,54 @@ normalization: "Mary Jane" does not occur in "Mary Jane" split across two lines,
 "Ａlice", and "Le" does not occur in a decomposed "Lê". Neither rule starts a match on, or ends one before, a combining
 mark or a spacing mark (such as a Devanagari vowel sign), so "राम" does not occur in "रामायण", and a folded value does
 not occur inside another word ("स" does not occur in "सीता"), except in a script written without spaces (see
-[Known limits](#known-limits)). Accents are the marks on Latin, Greek and Cyrillic
-letters and the vowel points of Arabic and Hebrew, and the nukta is treated as an accent, so "ज़रा" occurs in "जरा"; the
-vowel signs, viramas and tone marks of other scripts, such as Devanagari, Thai or the kana voicing marks, are part of
-the spelling, so "मरा" does not occur in "मेरा" and "ガス" does not occur in "カステラ".
-A zero-width joiner or variation selector after a value
-blocks it only when it joins an emoji or a mark, so "Alice" directly before a joiner still occurs; a zero-width
-non-joiner never blocks. The folded rule also ignores invisible format characters (soft hyphen, zero-width space, word
-joiner, bidi marks, byte-order mark), so a name with one inside still occurs; a zero-width space or word joiner between
-words still separates them. A one-character value in an unspaced script, such as 王, which neither rule matches, counts
-wherever it appears as spelled. The Replace modes (Redact, Hash, Annotate, Substitute) replace spans only, so with a
-custom detector a row with a reported value that occurs, as spelled, in its text outside every kept span fails at the
-`detect` step with the reason `unspanned_value`. That includes a span's value repeated without a span, and a value that
-contains two spans (`Paris/Rome` over spans on `Paris` and `Rome`). A case or accent variant outside every span does not
-fail the row. Built-in detection instead adds a span at each such occurrence (a missed repeat) before it returns, in
-Replace and Rewrite alike and whichever runner runs, by three rules. First, a span is added only at an exact occurrence
-of a value the detector reported, and it takes that value's label, the label of the first detected span of the same
-value; a word inside a reported value is not itself a reported value. Second, an occurrence nested inside a span adds
-nothing, and an occurrence that contains a span is added and the span inside it is dropped; either way the outer span
-is kept, as with any nested spans, and nothing is merged. Third, only an
-occurrence that partly overlaps a kept or an added span, each with characters outside the other, forms a union: the
-smallest span that covers both, widened until no span straddles it. The union takes the label of its longest part (an
-occurrence or a kept span; between parts of equal length, the label that sorts first), so the same parts give the same
-label wherever they repeat, and the parts' values stay in the row's by-value view. In "field work was done in York, UK
-by a New York University affiliated researcher" nothing is added or merged: with only `New York University`
-(organization) reported, the standalone "York" is not a reported value and gets no span; with `York` (city) reported
-too, the "York" inside the organization is nested, so the standalone "York" stays a city and "New York University" an
-organization. In "New York University is in New York." with spans on "York University" and the second "New York", the
-first "New York" straddles "York University", and one span, labelled organization, covers "New York University".
-`final_entities` can therefore hold spans the model did not find (marked `"source": "repeat"`, with an `id` like any
-other span). In Substitute a union is an ordinary detected value, and the map step generates its replacement. A
-custom detector gets no repeat spans, so its straddling repeat still fails the row with `unspanned_value`. A variant
-spelling gets no span and keeps its text: with `May` detected, "May said she may come back in May." keeps "may". The
-row is not failed and stays met, but the advisory `undetected_value_kept` fails for it, counted with case and accents
-folded, and `result.leftovers(row)` shows the count. The added span replaces the whole matched word, so text around a
-detected value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span
-like any other span, and a missed repeat that has no span, such as a variant spelling, stays in its replacement view.
+[Known limits](#known-limits)). Accents are the marks on Latin, Greek and Cyrillic letters
+and the vowel points of Arabic and Hebrew, and the nukta is treated as an accent, so "ज़रा" occurs in "जरा"; the vowel
+signs, viramas and tone marks of other scripts, such as Devanagari, Thai or the kana voicing marks, are part of the
+spelling, so "मरा" does not occur in "मेरा" and "ガス" does not occur in "カステラ". A zero-width joiner or variation selector
+after a value blocks it only when it joins an emoji or a mark, so "Alice" directly before a joiner still occurs; a
+zero-width non-joiner never blocks. The folded rule also ignores invisible format characters (soft hyphen, zero-width
+space, word joiner, bidi marks, byte-order mark), so a name with one inside still occurs; a zero-width space or word
+joiner between words still separates them. A one-character value in an unspaced script, such as 王, which neither rule
+matches, counts wherever it appears as spelled. The Replace modes (Redact, Hash, Annotate, Substitute) replace spans
+only, so with a custom detector a row with a reported value that occurs, as spelled, in its text outside every kept span
+fails at the `detect` step with the reason `unspanned_value`. That includes a span's value repeated without a span, and
+a value that contains two spans (`Paris/Rome` over spans on `Paris` and `Rome`). A case or accent variant outside every
+span does not fail the row. Built-in detection instead adds a span at each such occurrence (a missed repeat) before it
+returns, in Replace and Rewrite alike and whichever runner runs, by three rules. First, a span is added only at an exact
+occurrence of a value the detector reported (the one exception, an upper-case copy of a name, is described below), and
+it takes that value's label, the label of the first detected span of the same value; a word inside a reported value is
+not itself a reported value. Second, an occurrence nested inside a span adds nothing, and an occurrence that contains a
+span is added and the span inside it is dropped; either way the outer span is kept, as with any nested spans, and
+nothing is merged. Third, only an occurrence that partly overlaps a kept or an added span, each with characters outside
+the other, forms a union: the smallest span that covers both, widened until no span straddles it. The union takes the
+label of its longest part (an occurrence or a kept span; between parts of equal length, the label that sorts first), so
+the same parts give the same label wherever they repeat, and the parts' values stay in the row's by-value view. In
+"field work was done in York, UK by a New York University affiliated researcher" nothing is added or merged: with only
+`New York University` (organization) reported, the standalone "York" is not a reported value and gets no span; with
+`York` (city) reported too, the "York" inside the organization is nested, so the standalone "York" stays a city and "New
+York University" an organization. In "New York University is in New York." with spans on "York University" and the
+second "New York", the first "New York" straddles "York University", and one span, labelled organization, covers "New
+York University". One case variant is also a repeat, in a narrow case: a value labelled `first_name` or `last_name`,
+detected in title case and at least three letters long, such as "Dana", spreads to its all-upper-case copy "DANA" with
+the same label, but only where the detector proposed a span at exactly that copy and the validator dropped it (the
+augmenter's suggestions are not validated, so they never count). A copy nobody proposed gets no span, and neither does a
+copy of a shorter name ("AL" for "Al"); letters are counted without accents, apostrophes or hyphens. Where the detection
+trace does not record what was proposed and dropped, no copy gets a span. Title case and upper case are Python's
+`str.istitle` and `str.upper`, without a locale, so a name in a script without case gets no copy, and a value detected
+in upper case gives no span to a copy in another case. A name that is also an ordinary word, such as Will, May or Hope,
+can still be replaced in all-caps text: if the record keeps "Will" and the detector proposed "WILL" in "THE WILL OF THE
+PEOPLE" and the validator dropped it, that "WILL" is spanned and replaced. In Substitute the copy gets the kept value's
+replacement re-cased to upper case, and the model is not asked for the copy. A name with a dotless ı works the same
+way: "IŞIK" is the upper case of "Işık" and the two spellings are one value. A placeholder is kept as is. A custom
+detector has no validator, so it gets no upper-case copies. `final_entities` can therefore hold spans the model did not
+find (marked `"source": "repeat"`, with an `id` like any other span). In Substitute a union is an ordinary detected
+value, and the map step generates its replacement. A custom detector gets no repeat spans, so its straddling repeat
+still fails the row with `unspanned_value`. Any other variant spelling, such as a different case or accent, gets no span
+and keeps its text: with `May` detected, "May said she may come back in May." keeps "may". The row is not failed and
+stays met, but the advisory `undetected_value_kept` fails for it, counted with case and accents folded, and
+`result.leftovers(row)` shows the count. The added span replaces the whole matched word, so text around a detected
+value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span like any
+other span, and a missed repeat that has no span, such as a variant spelling, stays in its replacement view.
 
 Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing seam. A runner that overrides `run()`
 must keep `_anonymizer_record_id` on every row it returns. A row with no id, an id that is not an input id, or an id

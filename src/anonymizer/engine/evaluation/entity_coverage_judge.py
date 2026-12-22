@@ -451,8 +451,8 @@ def _filter_nonliteral_entities(
 
 
 def _deduplicate_candidate_values(candidates: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Keep the first judge candidate for each ``value_key``, the fold ``MatchMode.CASELESS`` searches under
-    (``tests/test_folds.py`` checks it), so "Alice" and "alice" are one candidate."""
+    """Keep the first judge candidate for each ``value_key``, the fold ``MatchMode.CASELESS`` searches under but for
+    the dotless ı (``tests/test_folds.py`` checks it), so "Alice" and "alice" are one candidate."""
     deduplicated: list[dict[str, object]] = []
     seen: set[str] = set()
     for candidate in candidates:
