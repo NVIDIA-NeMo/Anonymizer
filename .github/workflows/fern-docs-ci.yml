@@ -13,6 +13,8 @@ on:
       - ".mise.toml"
       - "mise.lock"
       - ".mise/tasks/fern.toml"
+      - "tools/docs/**"
+      - "tests/tools/test_export_fern_notebooks.py"
       - ".mise/tasks/docs/fern/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -25,6 +27,8 @@ on:
       - ".mise.toml"
       - "mise.lock"
       - ".mise/tasks/fern.toml"
+      - "tools/docs/**"
+      - "tests/tools/test_export_fern_notebooks.py"
       - ".mise/tasks/docs/fern/**"
       - "pyproject.toml"
       - "uv.lock"
@@ -57,3 +61,5 @@ jobs:
           dependency-profile: docs
       - name: Validate configuration and MDX
         run: mise run docs:fern:check
+      - name: Test notebook exporter
+        run: uv run --locked --group docs pytest tests/tools/test_export_fern_notebooks.py

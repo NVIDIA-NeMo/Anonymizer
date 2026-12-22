@@ -15,4 +15,10 @@ run = "fern docs dev"
 
 ["docs:fern:notebooks"]
 description = "Regenerate Fern tutorial reading pages from saved notebooks and outputs without executing cells."
-run = "uv run --locked --group docs python docs/fern/scripts/generate_pages.py"
+run = """
+env -u FERN_TOKEN uv run --locked --group docs python tools/docs/export_fern_notebooks.py --notebook-dir docs/notebooks \
+    --notebook-url-prefix https://github.com/NVIDIA-NeMo/Anonymizer/blob/main/docs/notebooks \
+    --intro 'See the [tutorial setup](/tutorials/overview).' \
+    --include-outputs \
+    --link-alias 'https://nvidia-nemo.github.io/Anonymizer/latest/tutorials/=/tutorials/overview'
+"""
