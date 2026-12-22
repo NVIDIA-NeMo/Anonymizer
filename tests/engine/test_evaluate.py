@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from typing import Any
 from unittest.mock import Mock
@@ -12,6 +13,7 @@ import pytest
 from data_designer.config.column_configs import CustomColumnConfig
 from data_designer.config.models import ModelConfig
 from data_designer.engine.models.errors import ModelGenerationValidationFailureError
+from data_designer.engine.models.recipes.response_recipes import PydanticResponseRecipe
 
 from anonymizer.config.models import RewriteModelSelection
 from anonymizer.config.rewrite import SENSITIVITY_WEIGHTS, EvaluationCriteria
@@ -32,8 +34,10 @@ from anonymizer.engine.rewrite.evaluate import (
     compute_utility_score,
     compute_weighted_leakage_rate,
 )
+from anonymizer.engine.rewrite.repair import _leaked_items_text
 from anonymizer.engine.schemas.rewrite import (
     PrivacyAnswerItemSchema,
+    PrivacyAnswersSchema,
     PrivacyQAPairsSchema,
 )
 
@@ -306,9 +310,17 @@ def _marker(monkeypatch: pytest.MonkeyPatch, reply: str | None, text: str | None
         ([_answer(1)], True),  # item 2 omitted
         ([_answer(1), _answer(2, None)], True),  # an explicit null answer counts as omitted
         ([_answer(1), _answer(2), _answer(3, None)], False),  # a null for an id not asked is dropped
-        ([_answer(1), _answer(2), _answer(2, None)], False),  # a null in a duplicate is dropped with it
+        ([_answer(1), _answer(2), _answer(2, None)], True),  # a null in a later copy leaves the id unanswered
+        ([_answer(1), _answer(2, None), _answer(2)], True),  # and in the first copy
     ],
-    ids=["complete", "omitted", "null-answer", "null-for-an-id-not-asked", "null-in-a-duplicate"],
+    ids=[
+        "complete",
+        "omitted",
+        "null-answer",
+        "null-for-an-id-not-asked",
+        "null-in-a-later-copy",
+        "null-in-the-first-copy",
+    ],
 )
 def test_privacy_column_marks_a_response_that_leaves_a_question_unanswered(
     monkeypatch: pytest.MonkeyPatch, answers: list[dict[str, Any]], marker: bool
@@ -407,3 +419,20 @@ def test_an_unreadable_second_privacy_request_does_not_stop_the_step(
     assert stop.refusals.as_dict() == {}
     assert [row[COL_PRIVACY_ITEMS_OMITTED] for row in rows] == [True] * 4  # kept, with item 2 scored as leaked
     assert model.requests == 8
+
+
+def test_copies_that_differ_only_in_reason_or_evidence_give_one_repair_prompt_in_every_order() -> None:
+    """Copies that agree on answer and confidence keep the first in canonical (reason, evidence) order, so the
+    repair prompt is the same for every order of the reply."""
+    copies = [
+        {"id": 1, "answer": "yes", "confidence": 0.9, "reason": reason, "evidence": evidence}
+        for reason, evidence in [("R2.", ["b"]), ("R1.", ["a"]), ("R1.", []), ("R2.", [])]
+    ]
+    parser = evaluate._make_privacy_answer_parser(PydanticResponseRecipe(data_type=PrivacyAnswersSchema), [1, 2])
+    qa = PrivacyQAPairsSchema.model_validate(_TWO_ITEMS)
+    prompts = set()
+    for order in itertools.permutations(copies):
+        value, defaulted = parser(json.dumps({"answers": [*order, _answer(2)]}))
+        assert not defaulted
+        prompts.add(_leaked_items_text(value.answers, qa))
+    assert prompts == {'- [HIGH] x: "v" -- Q? (confidence_leakage_occurred: 0.90; reason: R1.)'}

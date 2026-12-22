@@ -643,6 +643,19 @@ null answer is still scored as leaked with full confidence. The row's outcome is
   often your evaluator model leaves questions out.
 - Changed in: #448.
 
+**Contradictory answers to a Rewrite privacy question count as unanswered.** When the privacy evaluation gives one
+question two or more answers that differ in `answer` or `confidence`, the question is unanswered, as for an omitted
+question or a null answer: one more request asks it again, and a conflict that remains is scored as leaked with full
+confidence and, in the final round, withholds the row with `privacy_coverage` (cause `privacy_items_omitted`). Before,
+the first answer was kept, so the order of the answers in the response could release or withhold the same text.
+A null in any copy of a question also leaves it unanswered; before, a null in a later copy was dropped and the row
+could be released. Copies that agree on both fields keep the first in canonical order, sorted by `reason` and then by
+`evidence` quote by quote, so the reason and evidence given to repair no longer depend on the order either.
+- Cost: one more privacy request for each evaluation in which a question gets contradictory answers or a null in a later
+  copy, unless that evaluation was already asking again.
+- What to do: nothing; the end-of-run coverage warning also counts rows whose conflict or null remained.
+- Changed in: #527.
+
 **`Rewrite.instructions` reaches the rewrite.** It used to be accepted and never read. It is now given to the rewrite
 and repair models as literal text, after the privacy goal, which takes precedence. The evaluator, the QA generator,
 the disposition and domain steps and the judges do not see it. `run rewrite --instructions ...` sets it.
@@ -1003,6 +1016,12 @@ These are additions and break nothing.
   `exhausted`, all defaulting to the previous values outside a Repair (#477).
 
 ## Pending changes
+
+**Rewrite repair shows the source text when replacement was not ready.** When replacement was not ready for a
+record, the repair prompt gave the model the text `nan` as the original instead of the source text. It now gives the
+source text, as intended.
+- What to do: nothing.
+- Changed in: #527.
 
 **The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the
 server holding that memory, and later requests could fail until a restart. The server now releases the memory and

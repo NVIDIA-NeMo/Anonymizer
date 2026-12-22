@@ -9,6 +9,7 @@ Only the HTTP client is scripted: DataDesigner builds the facades, runs the colu
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import logging
 from collections import defaultdict
@@ -696,6 +697,8 @@ class _RepairClient(_EvaluatorClient):
         if self._alias != _REPAIRER:
             return super()._response(request)
         responses = self._script["repair"]
+        parts = [m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}] for m in request.messages]
+        self._script.setdefault("repair-prompts", []).append("\n".join(p["text"] for ps in parts for p in ps))
         index = self._calls["repair"]
         self._calls["repair"] += 1
         return ChatCompletionResponse(message=AssistantMessage(content=responses[min(index, len(responses) - 1)]))
@@ -804,8 +807,10 @@ def _seeded_rows(
     )
 
 
-def _repair_run(tmp_path: Path, workflow: type[RewriteWorkflow], max_repair_iterations: int) -> Any:
-    frame = _seeded_rows()
+def _repair_run(
+    tmp_path: Path, workflow: type[RewriteWorkflow], max_repair_iterations: int, frame: pd.DataFrame | None = None
+) -> Any:
+    frame = _seeded_rows() if frame is None else frame
     detected = DetectionFrame(dataframe=frame, failed_records=[], source_positions=(0, 1))
     return workflow(adapter=_adapter(tmp_path)).run_with_detection(
         _ids(frame[[COL_TEXT]]),
@@ -856,6 +861,25 @@ def _anonymizer_run(
         config=AnonymizerConfig(rewrite=rewrite, emit_telemetry=False),
         data=AnonymizerInput(source=str(csv_path), text_column="text"),
     )
+
+
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+def test_repair_prompt_gives_the_source_text_when_replacement_was_not_ready(
+    tmp_path: Path, repairer: tuple[dict[str, list[str]], dict[str, int]], workflow: type[RewriteWorkflow]
+) -> None:
+    """A record whose replacement was not ready has no baseline: the repair prompt's original text is the source
+    text in both modes, never ``nan``. Staged mode reaches repair with a frame missing value, combined with None."""
+    script, calls = repairer
+    script["repair"] = [json.dumps({"rewritten_text": _REPAIRED_TEXT})]
+    frame = _seeded_rows().assign(
+        **{COL_REWRITE_BASELINE_TEXT: [None, OTHER_TEXT], COL_REWRITE_REPLACEMENT_READY: [False, True]}
+    )
+
+    _repair_run(tmp_path, workflow, max_repair_iterations=1, frame=frame)
+
+    assert calls["repair"] == 1
+    assert len(script["repair-prompts"]) == 1
+    assert f"<original_text>\n{_TEXT}\n</original_text>" in script["repair-prompts"][0]
 
 
 @pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
@@ -1372,8 +1396,8 @@ _ANSWER = {"confidence": 0.9, "reason": "R.", "evidence": []}
 @pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
 @pytest.mark.parametrize(
     "extra",
-    [{"id": 3, "answer": None}, {"id": 2, "answer": None}],
-    ids=["null-for-an-id-not-asked", "null-in-a-duplicate"],
+    [{"id": 3, "answer": None}],
+    ids=["null-for-an-id-not-asked"],
 )
 def test_null_answer_outside_the_questions_asked_does_not_withhold_the_row(
     tmp_path: Path,
@@ -1381,8 +1405,8 @@ def test_null_answer_outside_the_questions_asked_does_not_withhold_the_row(
     workflow: type[RewriteWorkflow],
     extra: dict[str, Any],
 ) -> None:
-    """Every question asked was answered: a null for an id nobody asked about, or in a later copy of an answered
-    id, is dropped with that item and leaves the row met."""
+    """Every question asked was answered: a null for an id nobody asked about is dropped with that item and leaves
+    the row met. (A null in a copy of an asked id leaves it unanswered; see the permutation controls.)"""
     script, _ = repairer
     answers = [{"id": 1, "answer": "no", **_ANSWER}, {"id": 2, "answer": "no", **_ANSWER}, {**_ANSWER, **extra}]
     script["privacy"] = [json.dumps({"answers": answers})]
@@ -1395,4 +1419,151 @@ def test_null_answer_outside_the_questions_asked_does_not_withhold_the_row(
     assert outcome.qualification == "met"
     assert outcome.reasons == ()
     assert result.dataframe.iloc[0]["text_rewritten"] == _EVAL_TEXT
+    _assert_clean_row_met(result)
+
+
+def _answers_reply(*answers: tuple[int, str | None, float]) -> str:
+    return json.dumps({"answers": [{**_ANSWER, "id": i, "answer": a, "confidence": c} for i, a, c in answers]})
+
+
+def _qualification(result: Any) -> tuple[Any, ...]:
+    """Everything the release decision of row 0 shows: qualification, reasons, text, flag and leakage."""
+    outcome = result.outcome(0)
+    row = result.dataframe.iloc[0]
+    return (
+        outcome.qualification,
+        tuple(_reasons(outcome)),
+        row["text_rewritten"],
+        bool(row[COL_NEEDS_HUMAN_REVIEW]),
+        row[COL_LEAKAGE_MASS],
+    )
+
+
+# The order-independence controls: each case is one reply's answers to question 1 (and 2), given in both orders.
+# "first" are the answers of the first privacy request; "retry" those of a second request after one that omitted
+# every question. Confidence cases use the minimal preset and two medium questions, as in the evidence report.
+_PERMUTATION_CASES = {
+    "no": ("moderate", ("high",), [(1, "no", 0.9)]),
+    "yes": ("moderate", ("high",), [(1, "yes", 0.9)]),
+    "no-yes": ("moderate", ("high",), [(1, "no", 0.9), (1, "yes", 0.9)]),
+    "no-no": ("moderate", ("high",), [(1, "no", 0.9), (1, "no", 0.9)]),
+    "yes-yes": ("moderate", ("high",), [(1, "yes", 0.9), (1, "yes", 0.9)]),
+    "omitted": ("moderate", ("high",), []),
+    "confidence-fixed-0.5": ("minimal", ("medium", "medium"), [(1, "yes", 0.1), (1, "yes", 0.9), (2, "yes", 0.5)]),
+    "confidence-fixed-0.9": ("minimal", ("medium", "medium"), [(1, "yes", 0.1), (1, "yes", 0.9), (2, "yes", 0.9)]),
+    "null-no": ("moderate", ("high",), [(1, None, 0.9), (1, "no", 0.9)]),
+    "null-yes": ("moderate", ("high",), [(1, None, 0.9), (1, "yes", 0.9)]),
+    "null-no-no": ("moderate", ("high",), [(1, None, 0.9), (1, "no", 0.9), (1, "no", 0.9)]),
+    "null-no-yes": ("moderate", ("high",), [(1, None, 0.9), (1, "no", 0.9), (1, "yes", 0.9)]),
+    "null-null-no": ("moderate", ("high",), [(1, None, 0.9), (1, None, 0.9), (1, "no", 0.9)]),
+}
+
+
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+@pytest.mark.parametrize("request_", ["first", "retry"])
+@pytest.mark.parametrize("case", list(_PERMUTATION_CASES))
+def test_permuting_a_privacy_reply_cannot_change_qualification(
+    tmp_path: Path,
+    repairer: tuple[dict[str, list[str]], dict[str, int]],
+    workflow: type[RewriteWorkflow],
+    request_: str,
+    case: str,
+) -> None:
+    """The same answers in every order give the same qualification, text, flag and leakage, in both modes, on the
+    first request and on the request that follows an omission; the clean second record stays met."""
+    preset, sensitivities, answers = _PERMUTATION_CASES[case]
+    script, calls = repairer
+    decisions = []
+    for order in dict.fromkeys(itertools.permutations(answers)):
+        calls.clear()
+        (tmp_path / str(len(decisions))).mkdir()
+        reply = _answers_reply(*order)
+        script["privacy"] = [reply, reply] if request_ == "first" else [_privacy_answers({}), reply, reply]
+        result = _anonymizer_run(
+            tmp_path / str(len(decisions)),
+            workflow,
+            0,
+            risk_tolerance=preset,
+            privacy_qa=_coverage_qa(*sensitivities),
+        )
+        _assert_clean_row_met(result)
+        decisions.append(_qualification(result))
+    assert len(set(decisions)) == 1
+
+
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+@pytest.mark.parametrize("order", [("no", "yes"), ("yes", "no")], ids=["no-yes", "yes-no"])
+def test_contradictory_privacy_answers_are_asked_again(
+    tmp_path: Path,
+    repairer: tuple[dict[str, list[str]], dict[str, int]],
+    workflow: type[RewriteWorkflow],
+    order: tuple[str, str],
+) -> None:
+    """Two answers to one question that disagree leave it unanswered: one more request asks it, and its clean
+    answer is what the row is scored on."""
+    script, calls = repairer
+    script["privacy"] = [_answers_reply(*[(1, a, 0.9) for a in order]), _privacy_answers({1: "no"})]
+
+    result = _anonymizer_run(tmp_path, workflow, 0, risk_tolerance="moderate", privacy_qa=_coverage_qa("high"))
+
+    assert calls["privacy"] == 2
+    outcome = result.outcome(0)
+    assert outcome.qualification == "met"
+    assert outcome.reasons == ()
+    assert result.dataframe.iloc[0]["text_rewritten"] == _EVAL_TEXT
+    assert _trace_answers(result) == [("no", 0.9)]
+    _assert_clean_row_met(result)
+
+
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+@pytest.mark.parametrize("repairs", [0, 1], ids=["withheld", "repaired"])
+def test_contradictory_privacy_answers_that_remain_count_as_missing(
+    tmp_path: Path,
+    repairer: tuple[dict[str, list[str]], dict[str, int]],
+    workflow: type[RewriteWorkflow],
+    repairs: int,
+) -> None:
+    """A conflict that the second request repeats is scored and reported exactly as a question still omitted: leaked
+    with full confidence, sent to repair when repair is allowed, and the final candidate withheld for coverage."""
+    script, calls = repairer
+    conflict = _answers_reply((1, "no", 0.9), (1, "yes", 0.9))
+    script["privacy"] = [conflict] * (2 * (repairs + 1))
+    script["repair"] = [json.dumps({"rewritten_text": _REPAIRED_TEXT})]
+
+    result = _anonymizer_run(tmp_path, workflow, repairs, risk_tolerance="moderate", privacy_qa=_coverage_qa("high"))
+
+    outcome = result.outcome(0)
+    row = result.dataframe.iloc[0]
+    assert calls["privacy"] == 2 * (repairs + 1)
+    assert calls["repair"] == repairs
+    assert outcome.qualification == "not_met"
+    assert _COVERAGE_REASON in _reasons(outcome)
+    assert row["text_rewritten"] is None
+    assert not outcome.available
+    assert row[COL_NEEDS_HUMAN_REVIEW]
+    assert row[COL_LEAKAGE_MASS] == pytest.approx(1.0)
+    assert _trace_answers(result) == [("yes", 1.0)]
+    _assert_clean_row_met(result)
+
+
+@pytest.mark.parametrize("workflow", [_StagedLoop, _CombinedLoop], ids=["staged", "combined"])
+@pytest.mark.parametrize("order", [("no", None), (None, "no")], ids=["no-null", "null-no"])
+def test_a_null_copy_is_asked_again_and_withholds_when_it_remains(
+    tmp_path: Path,
+    repairer: tuple[dict[str, list[str]], dict[str, int]],
+    workflow: type[RewriteWorkflow],
+    order: tuple[str | None, str | None],
+) -> None:
+    """A null in any copy of an asked question leaves it unanswered: it is asked again and, when the null remains,
+    the row is withheld for coverage, whichever copy came first."""
+    script, calls = repairer
+    script["privacy"] = [_answers_reply(*[(1, a, 0.9) for a in order])]
+
+    result = _anonymizer_run(tmp_path, workflow, 0, risk_tolerance="moderate", privacy_qa=_coverage_qa("high"))
+
+    outcome = result.outcome(0)
+    assert calls["privacy"] == 2
+    assert outcome.qualification == "not_met"
+    assert _COVERAGE_REASON in _reasons(outcome)
+    assert result.dataframe.iloc[0]["text_rewritten"] is None
     _assert_clean_row_met(result)
