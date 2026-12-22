@@ -1004,6 +1004,11 @@ These are additions and break nothing.
 
 ## Pending changes
 
+**Rewrite repair shows the source text when replacement was not ready.** When replacement was not ready for a
+record, the repair prompt gave the model the text `nan` as the original instead of the source text. It now gives the
+source text, as intended.
+- What to do: nothing.
+
 **The local GLiNER2 server recovers from running out of memory.** A request that ran out of device memory left the
 server holding that memory, and later requests could fail until a restart. The server now releases the memory and
 answers 503 with a message that says it ran out of memory; only requests batched with it are affected. Other

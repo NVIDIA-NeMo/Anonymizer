@@ -91,6 +91,17 @@ class TestRenderRepairPrompt:
 
         assert "Alice lives in Seattle." in result
 
+    @pytest.mark.parametrize("baseline", [None, float("nan"), pd.NA, "missing"], ids=["none", "nan", "na", "absent"])
+    def test_missing_baseline_renders_the_source_text(self, baseline: object) -> None:
+        row = {COL_TEXT: "Alice lives in Seattle.", COL_REWRITTEN_TEXT: "Maria lives in a city."}
+        if not isinstance(baseline, str):
+            row[COL_REWRITE_BASELINE_TEXT] = baseline
+        params = RepairParams(privacy_goal_str=_STUB_PRIVACY_GOAL.to_prompt_string(), max_privacy_leak=1.0)
+
+        result = _render_repair_prompt(row, params)
+
+        assert "<original_text>\nAlice lives in Seattle.\n</original_text>" in result
+
     def test_uses_pre_replaced_baseline_instead_of_original_sensitive_text(self) -> None:
         row = {
             COL_TEXT: "Alice lives in Seattle.",
