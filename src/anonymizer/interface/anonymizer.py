@@ -65,6 +65,7 @@ from anonymizer.engine.constants import (
     COL_REPLACED_TEXT,
     COL_REVIEW_FINDINGS,
     COL_REWRITTEN_TEXT,
+    COL_RUN_NEEDS_HUMAN_REVIEW,
     COL_TAGGED_TEXT,
     COL_TEXT,
     COL_TYPE_FIDELITY_INVALID_REPLACEMENTS,
@@ -75,7 +76,7 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectionFrame, render_detector_result, validate_detector_result
-from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
+from anonymizer.engine.evaluation.detection_judge import DETECTION_JUDGE_COLUMNS, DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
@@ -303,14 +304,15 @@ def _reported_outcomes(
             return replace(found, status="scored")
         return found
 
-    judges = {names[i] for i in verifiers}
+    # Every judge's advisory, active in this call or not: a result shows only this evaluation's judges.
+    judges = {"coverage", *(name for name, _ in _ASSESSMENTS.values())}
 
     def reported(p: int | None) -> TargetOutcome:
         if p is None:
             unplaced = (Advisory(names[i], names[i], "could_not_assess", _UNPLACED_CAUSE) for i in verifiers)
             return replace(unassessed, advisories=tuple(unplaced))
         base = by_id.get(source_ids[p], unassessed)
-        kept = (a for a in base.advisories if a.verifier not in judges)  # an earlier evaluation's judges
+        kept = (a for a in base.advisories if a.verifier not in judges)  # any earlier evaluation's judges
         return replace(base, advisories=(*kept, *(advisory(p, i) for i in verifiers)))
 
     return tuple(reported(p) for p in positions)
@@ -325,13 +327,20 @@ def _judged_by_rewrite_judge(metrics: dict) -> bool:
 
 
 def _flag_missed_entities(df: pd.DataFrame) -> pd.DataFrame:
-    """Set needs_human_review on rows whose coverage judge reported missed entities."""
+    """Set needs_human_review from the run's own flag and this evaluation's missed entities.
+
+    The run's flag is kept in a private column the first time a result is evaluated, so a later evaluation of that
+    result adds only its own coverage misses and never keeps an earlier evaluation's.
+    """
     if COL_NEEDS_HUMAN_REVIEW not in df.columns or COL_MISSED_ENTITIES not in df.columns:
         return df
+    run_flag = (
+        df[COL_RUN_NEEDS_HUMAN_REVIEW] if COL_RUN_NEEDS_HUMAN_REVIEW in df.columns else df[COL_NEEDS_HUMAN_REVIEW]
+    )
     # .str.len() sizes list and array cells and gives NaN for None or NaN; astype(object) keeps .str
     # usable when every cell is NaN.
     missed = df[COL_MISSED_ENTITIES].astype(object).str.len().gt(0)
-    return df.assign(**{COL_NEEDS_HUMAN_REVIEW: df[COL_NEEDS_HUMAN_REVIEW].mask(missed, True)})
+    return df.assign(**{COL_RUN_NEEDS_HUMAN_REVIEW: run_flag, COL_NEEDS_HUMAN_REVIEW: run_flag.mask(missed, True)})
 
 
 def _log_unavailable_scores(
@@ -820,6 +829,9 @@ class Anonymizer:
         internal_df = from_output_shape(
             _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
         ).reset_index(drop=True)
+        if not evaluate_config.compute_detection_validity:
+            # A judge inactive in this call leaves no columns from an earlier evaluation.
+            internal_df = internal_df.drop(columns=list(DETECTION_JUDGE_COLUMNS), errors="ignore")
 
         if rewrite_config is not None:
 

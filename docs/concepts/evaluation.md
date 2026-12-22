@@ -379,8 +379,9 @@ each judge appended as an advisory. The advisory's `check` and `verifier` name t
 
 A judge never changes the row's qualification or release: `qualification` and `protected` still say whether the run
 released the row. Treat a judge's `failed` advisory as evidence to review before using the row. Evaluating an
-`evaluate()` result again replaces each judge's advisory rather than adding a second one, and the input result is
-not changed.
+`evaluate()` result again shows only this call's judges: each active judge's advisory and columns replace the earlier
+ones, a judge that is not active in this call (such as detection validity with `compute_detection_validity=False`)
+leaves no advisory or columns from the earlier evaluation, and the input result is not changed.
 
 Rows are matched by record id, never by order or text, since records can share their text:
 
