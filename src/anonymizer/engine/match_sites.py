@@ -47,6 +47,7 @@ class MatchSite(StrEnum):
     REPLACE_ADVISORY = "replace_advisory"
     SUBSTITUTE_IDENTIFIERS = "substitute_identifiers"
     SUBSTITUTE_IDENTIFIER_OVERLAP = "substitute_identifier_overlap"
+    REWRITE_NAMES = "rewrite_names"
     REWRITE_LEFTOVERS = "rewrite_leftovers"
     REWRITE_BASELINE = "rewrite_baseline"
     LEFTOVERS_REPORT = "leftovers_report"
@@ -122,6 +123,23 @@ CHECKS: dict[MatchSite, Check] = {
     ),
     # Which placed substitute an identifier match in the rendered record overlaps (record mode).
     S.SUBSTITUTE_IDENTIFIER_OVERLAP: Check(frozenset({R.GEOMETRY})),
+    S.REWRITE_NAMES: Check(
+        frozenset({R.NARROW, R.NFC, R.CASEFOLD}),
+        (
+            (
+                "Retained source names",
+                "Rewrite (opt-in)",
+                "NFC whole words, case folded only after an honorific or in a matching name pair",
+                "requests a local mask for matched names",
+            ),
+            (
+                "Retained email components",
+                "Rewrite (opt-in)",
+                "NFC and lowercasing for addresses, mailboxes in addresses and complete domains",
+                "requests a local mask for matched email components",
+            ),
+        ),
+    ),
     S.REWRITE_LEFTOVERS: Check(
         frozenset({R.FOLDED, R.SLICE}),
         (("`replacements_applied`", "Rewrite", "folded", "fails the check; the text is withheld"),),
@@ -335,6 +353,12 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_substitute_map_step.generate_maps", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_verify_patches", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_leftovers", "count_values", R.FOLDED, S.REPLACE_ADVISORY),
+    ),
+    "engine/rewrite/email_evidence.py": (("_key", "unicodedata.normalize", R.NFC, S.REWRITE_NAMES),),
+    "engine/rewrite/name_evidence.py": (
+        ("NameEvidence.retained", "matcher", R.NARROW, S.REWRITE_NAMES),
+        ("_key", "unicodedata.normalize", R.NFC, S.REWRITE_NAMES),
+        ("_key", ".casefold", R.CASEFOLD, S.REWRITE_NAMES),
     ),
     "engine/rewrite/rewrite_workflow.py": (
         ("rewrite_leftovers", "count_values", R.FOLDED, S.REWRITE_LEFTOVERS),

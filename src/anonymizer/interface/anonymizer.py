@@ -40,6 +40,7 @@ from anonymizer.config.anonymizer_config import (
     TextRecordsInput,
     resolve_effective_detection_labels,
 )
+from anonymizer.config.entity_labels import label_keys
 from anonymizer.config.options import DetectionOptions, RunContext
 from anonymizer.config.replace_strategies import HASH_KEY_REQUIRED_MESSAGE, Hash, ReplaceMethod, Substitute
 from anonymizer.config.rewrite import PrivacyGoal
@@ -403,6 +404,35 @@ def _reject_map_override(runner: ReplacementWorkflow, config: AnonymizerConfig) 
         )
 
 
+def _override(owner: object, expected: type, names: Sequence[str]) -> str | None:
+    """Identify replaced methods, including stock methods rebound to another instance."""
+    for name in names:
+        method = getattr(owner, name, None)
+        if (
+            getattr(method, "__func__", None) is not getattr(expected, name)
+            or getattr(method, "__self__", None) is not owner
+        ):
+            return name
+    return None
+
+
+def _detection_options(config: AnonymizerConfig) -> DetectionOptions:
+    """Ask once for selected and preserved labels. Preservation never overrides an explicit exclusion."""
+    detect = config.detect
+    options = detect.resolve()
+    if not config.rewrite or not config.rewrite.preserve:
+        return options
+    if set(config.rewrite.preserve) & label_keys(options.excluded_labels):
+        raise InvalidConfigError("A preserved label cannot be excluded from detection.")
+    selected = label_keys(options.ordered_labels)
+    extra = [label for label in config.rewrite.preserve if label not in selected]
+    if not extra:
+        return options
+    expanded = detect.model_copy(update={"entity_labels": [*options.ordered_labels, *extra]}).resolve()
+    # An open label set stays open even after adding a preservation rule.
+    return expanded if options.strict_labels else dataclasses.replace(expanded, entity_labels=None)
+
+
 def _initialize_logging() -> None:
     """Run one-time logging setup if the user hasn't already called configure_logging()."""
     from anonymizer import logging as _logging_mod
@@ -621,7 +651,7 @@ class Anonymizer:
         return exporter.build_detection_config(
             resolved.dataframe,
             seed_path=seed_path,
-            options=config.detect.resolve(),
+            options=_detection_options(config),
             context=self._run_context(data_summary=data.data_summary, preview_num_records=None),
         )
 
@@ -648,7 +678,7 @@ class Anonymizer:
         self._validate_preflight_config(config)
         return self._detection_exporter().build_detection_builder_for_seed(
             seed_path=seed_path,
-            options=config.detect.resolve(),
+            options=_detection_options(config),
             context=self._run_context(data_summary=data_summary, preview_num_records=None),
             job_index=job_index,
             num_jobs=num_jobs,
@@ -1093,7 +1123,7 @@ class Anonymizer:
             preview_num_records = effective_records
         else:
             logger.info("🔍 Running entity detection on %d records", num_records)
-        detection = config.detect.resolve()
+        detection = _detection_options(config)
         configured_label_count = len(
             resolve_effective_detection_labels(config.detect.entity_labels, regex_rules=config.detect.regex_rules)
         )
@@ -1270,8 +1300,30 @@ class Anonymizer:
             "Rewrite cannot take a stable Session. Use a replace strategy, or run Rewrite without a stable Session."
         )
 
+    def _require_stock_rewrite(self, strategy: Rewrite) -> None:
+        """An opaque runner can silently ignore a required evaluator or split a Record."""
+        runner = self._combined_rewrite_runner if strategy.use_combined_graph else self._rewrite_runner
+        expected = CombinedRewriteWorkflow if strategy.use_combined_graph else RewriteWorkflow
+        names = ["run", "run_with_detection", "_run_detected", "_produce"]
+        if strategy.use_combined_graph:
+            names.append("build_graph")
+        else:
+            names.append("_evaluate_repair_stages")
+        if _override(runner, expected, names):
+            raise InvalidConfigError("Bound inputs and local Rewrite rules require the built-in Rewrite runner.")
+
     def _validate_preflight_config(self, config: AnonymizerConfig) -> None:
         """Run semantic preflight checks shared by validate, run, and preview."""
+        rewrite = config.rewrite
+        if rewrite is not None and (
+            rewrite.evaluator is not None
+            or rewrite.repair is not None
+            or rewrite.preserve
+            or rewrite.targeted_repair is not False
+        ):
+            self._require_stock_rewrite(rewrite)
+            Rewrite.model_validate(dict(rewrite))
+            _detection_options(config)
         # A result keeps its Hash without the key; a config copied from one is refused here, before detection.
         if isinstance(config.replace, Hash) and config.replace.key is None:
             raise InvalidConfigError(HASH_KEY_REQUIRED_MESSAGE)

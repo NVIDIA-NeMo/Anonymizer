@@ -242,6 +242,7 @@ def test_leakage_review_rules() -> None:
 def test_utility_review_rules() -> None:
     assert _reviews([{COL_UTILITY_SCORE: 0.3}, {COL_UTILITY_SCORE: 0.2999}], leak=0.9, util=0.3) == [False, True]
     assert _reviews([{COL_UTILITY_SCORE: 0.0}], leak=0.9, util=None) == [False]
+    assert _reviews([{COL_UTILITY_SCORE: pd.NA}, {}], leak=0.9, util=0.3) == [True, False]
     assert _reviews([{COL_UTILITY_SCORE: 0.05, COL_LEAKAGE_MASS: 0.0}], leak=0.9, util=0.3) == [True]
 
 
@@ -360,3 +361,25 @@ def test_combined_rewrite_records_its_own_stage_name() -> None:
         workflow.run_with_detection(_ids(pd.DataFrame({COL_TEXT: ["a", "b"]})), detect=lambda _: detection, **_OPTIONS)
     stages = [r["stage"] for r in collector.records if not r.get("stage", "graph_").startswith("graph_")]
     assert stages == ["CombinedRewriteWorkflow.run"]
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_only_an_explicit_binding_requests_strict_projection_without_local_review(
+    monkeypatch: pytest.MonkeyPatch, bound: bool
+) -> None:
+    """A synthesized detection graph must not turn table review into strict bound release."""
+    from anonymizer.engine.rewrite import rewrite_workflow
+
+    strict = Mock(wraps=rewrite_workflow._strict_projection)
+    monkeypatch.setattr(rewrite_workflow, "_strict_projection", strict)
+    texts = ["x"]
+    detection = _detection(texts, entity_rows=(), positions=(0,))
+    workflow = _stubbed(RewriteWorkflow(Mock()))
+    result = workflow.run_with_detection(
+        _ids(pd.DataFrame({COL_TEXT: texts})),
+        detect=lambda _: detection,
+        binding_graph=graph(*texts)[0] if bound else None,
+        **_OPTIONS,
+    )
+    assert list(result.dataframe[COL_REWRITTEN_TEXT]) == texts
+    assert strict.call_count == int(bound)

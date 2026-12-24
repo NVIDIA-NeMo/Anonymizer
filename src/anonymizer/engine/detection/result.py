@@ -12,8 +12,8 @@ input order, carrying their input record id.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pandas as pd
@@ -47,6 +47,11 @@ class DetectionFrame:
     # The detection's effective labels, in their configured spelling: the only labels an advisory may name. The
     # facade sets them; a frame built elsewhere has none.
     labels: tuple[str, ...] = ()
+    include_origins: bool = False
+    # A detector can also explicitly fail a record with the same reason the host uses for an omission.
+    omitted_ids: frozenset[str] = field(default_factory=frozenset, repr=False)
+    # Input positions, including omissions. No raw path or contributor metadata goes to the model.
+    contributions: dict[int, SpanContributions] = field(default_factory=dict, repr=False)
 
 
 # The three types stay plain frozen dataclasses, like ``FailedRecord``: constructing one never raises, and the seam
@@ -93,6 +98,14 @@ class DetectedSpan:
             "source": isinstance(self.source, str),
         }
         return next((name for name, ok in checks.items() if not ok), "")
+
+
+@dataclass(frozen=True, repr=False)
+class SpanContributions:
+    """Detector spans before the fold, separate from the caller's exact declarations on that input."""
+
+    declared: tuple[DetectedSpan, ...]
+    detected: tuple[DetectedSpan, ...]
 
 
 @dataclass(frozen=True)
@@ -189,7 +202,13 @@ def validate_detector_result(source: pd.DataFrame, result: object) -> DetectorRe
     return result
 
 
-def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> DetectionFrame:
+def render_detector_result(
+    source: pd.DataFrame,
+    result: DetectorResult,
+    *,
+    declared: Mapping[str, tuple[DetectedSpan, ...]] | None = None,
+    keep_spans: bool = False,
+) -> DetectionFrame:
     """The frame later steps read for a validated ``result``: one row per answered input record, in input order.
 
     Each row keeps its input columns and gains ``final_entities`` (its spans), ``_entities_by_value`` (its spans'
@@ -200,6 +219,28 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Dete
     position = {record_id: p for p, record_id in enumerate(ids)}
     rows = sorted(result.rows, key=lambda row: position[row.record_id])
     positions = tuple(position[row.record_id] for row in rows)
+    contributions = {}
+    if declared:
+        # Only answered rows may gain mentions. Keep the detector diagnostics and every
+        # original span. The ordinary span fold gives an exact tie to the first label and
+        # keeps a larger covering claim regardless of which contributor supplied it.
+        by_id = {row.record_id: tuple(row.spans) for row in rows}
+        contributions = {position[key]: SpanContributions(spans, by_id.get(key, ())) for key, spans in declared.items()}
+        rows = [
+            replace(row, spans=(*(replace(s, source="structured") for s in spans), *row.spans))
+            if (spans := declared.get(row.record_id))
+            else row
+            for row in rows
+        ]
+    elif keep_spans:
+        # Retain a detached receipt for bound fields while the original row positions are known.
+        contributions = {
+            p: SpanContributions(
+                (), tuple(DetectedSpan(s.start, s.end, s.label, s.value, s.score, s.source) for s in row.spans)
+            )
+            for p, row in zip(positions, rows, strict=True)
+            if row.spans
+        }
     frame = source.iloc[list(positions)].reset_index(drop=True)
     texts = [cell_text(t) for t in frame[COL_TEXT]] if COL_TEXT in frame.columns else [""] * len(rows)
     notations = [get_tag_notation(text) for text in texts]
@@ -222,7 +263,13 @@ def render_detector_result(source: pd.DataFrame, result: DetectorResult) -> Dete
     ]
     if isinstance(result._diagnostics, pd.DataFrame):
         frame = _with_diagnostics(frame, result._diagnostics)
-    return DetectionFrame(frame, [*result.failed, *dropped], positions)
+    return DetectionFrame(
+        frame,
+        [*result.failed, *dropped],
+        positions,
+        omitted_ids=frozenset(f.record_id for f in dropped),
+        contributions=contributions,
+    )
 
 
 def _with_diagnostics(rendered: pd.DataFrame, builtin: pd.DataFrame) -> pd.DataFrame:

@@ -12,6 +12,7 @@ from data_designer.config.models import ModelConfig
 
 from anonymizer.engine.cells import is_missing, to_python
 from anonymizer.engine.constants import RECORD_ID_COLUMN
+from anonymizer.engine.ndd._source_frame import source_ordinals
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.backend import BackendRun, DataDesignerBackend
 
@@ -70,14 +71,16 @@ def run_columns(
     model_configs: list[ModelConfig],
     workflow_name: str,
     preview_num_records: int | None = None,
+    ordinals: tuple[int, ...] | None = None,
 ) -> tuple[BackendRun, list[str]]:
     """Seed *frame* for *columns* and run them; returns the run and the seed column names."""
     seed_cols = derive_seed_columns(columns, frame)
-    run = DataDesignerBackend(adapter).run(
-        select_seed_cols(frame, seed_cols),
-        columns=columns,
-        workflow_name=workflow_name,
-        model_configs=model_configs,
-        preview_num_records=preview_num_records,
-    )
+    with source_ordinals(ordinals):
+        run = DataDesignerBackend(adapter).run(
+            select_seed_cols(frame, seed_cols),
+            columns=columns,
+            workflow_name=workflow_name,
+            model_configs=model_configs,
+            preview_num_records=preview_num_records,
+        )
     return run, seed_cols

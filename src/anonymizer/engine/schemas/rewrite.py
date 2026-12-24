@@ -45,7 +45,16 @@ import logging
 from enum import StrEnum, auto
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 logger = logging.getLogger("anonymizer.rewrite.sensitivity_disposition")
 
@@ -392,7 +401,7 @@ class PrivacyAnswer(StrEnum):
     no = auto()
 
 
-# The reason the schema gives a null answer it defaults; the privacy parser reads it to count the item as omitted.
+# The reason the schema gives a null answer it defaults; only explicit nulls have the private marker.
 NULL_PRIVACY_ANSWER_REASON = "Model returned null answer; defaulted to highest-confidence leak."
 _NULL_PRIVACY_REASON = "Model returned no reason."
 _EMPTY_PRIVACY_REASON = "Model returned an empty reason."
@@ -487,21 +496,34 @@ class PrivacyAnswerItemSchema(BaseModel):
     reason: str = Field(min_length=1, max_length=_PRIVACY_REASON_LIMIT)
     evidence: list[str] = Field(default_factory=list)
 
-    @model_validator(mode="before")
+    # The provider can write any reason, including our default text. Only the parsed
+    # answer itself may determine which questions can be asked again.
+    _was_null: bool = PrivateAttr(default=False)
+
+    @property
+    def was_null(self) -> bool:
+        return self._was_null
+
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_null_privacy_fields(cls, value: object) -> object:
+    def normalize_null_privacy_fields(
+        cls, value: object, handler: ModelWrapValidatorHandler[PrivacyAnswerItemSchema]
+    ) -> PrivacyAnswerItemSchema:
         """Normalize a null answer atomically so privacy evaluation fails closed."""
         if not isinstance(value, dict):
-            return value
+            return handler(value)
 
         normalized = value.copy()
-        if "answer" in normalized and normalized["answer"] is None:
+        was_null = "answer" in normalized and normalized["answer"] is None
+        if was_null:
             normalized["answer"] = PrivacyAnswer.yes
             normalized["confidence"] = 1.0
             normalized["reason"] = NULL_PRIVACY_ANSWER_REASON
         elif "reason" in normalized and normalized["reason"] is None:
             normalized["reason"] = _NULL_PRIVACY_REASON
-        return normalized
+        result = handler(normalized)
+        result._was_null = was_null
+        return result
 
     @field_validator("confidence", mode="before")
     @classmethod

@@ -18,6 +18,7 @@ from pydantic_core import to_jsonable_python
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import GraphScope, Limits, Operation, ProtectionGraph, Workflow
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+from anonymizer.engine.graph_core.kernel import current_token
 from anonymizer.engine.graph_core.public_kernel import Kind, register_kind
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
@@ -99,6 +100,17 @@ def call_on_empty_input(graph: ProtectionGraph, *operations: Operation) -> None:
     if not graph.targets:
         for operation in operations:
             operation.fn(())
+
+
+class WorkflowCancelled(AnonymizerWorkflowError):
+    """A cooperative cancellation stopped the SDK call."""
+
+
+def check_cancelled() -> None:
+    """Check the inherited token at dispatch boundaries outside graph scheduling."""
+    token = current_token()
+    if token is not None and token.cancelled:
+        raise WorkflowCancelled("The workflow was cancelled before it finished.")
 
 
 def raise_if_cancelled(result: ProtectionResult) -> None:

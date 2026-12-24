@@ -79,6 +79,40 @@ preview.display_record()
 | `max_repair_iterations` | `3` | Maximum repair rounds. Set to 0 to disable repair. |
 | `strict_entity_protection` | `False` | If `True`, forces every detected entity to be protected regardless of risk. No entity can be left unchanged. |
 
+### Limit model repairs to quoted edits
+
+If full repairs lose unrelated details, set `targeted_repair=True` on
+`Rewrite`. This changes how the model proposes a repair. It leaves the
+initial rewrite and local callbacks unchanged. It works with the stock
+runner in both staged and combined execution.
+
+```python
+import anonymizer as a
+
+strategy = a.Rewrite(
+    targeted_repair=True,
+    evaluator=a.check_source_names,
+    repair=a.mask_source_names,
+)
+```
+
+The optional callbacks above handle local masks. You can also use
+`a.Rewrite(targeted_repair=True)` alone. For a model repair, the model
+quotes each affected phrase from the current draft and supplies a replacement.
+It can delete a phrase. Each quote must be unique, exact and disjoint from
+the others. Edits stay on a single line and must leave a complete word
+untouched (a run of letters or numbers). Text outside the quotes stays verbatim. The whole set of edits
+applies together or fails together. Repeated lines, very short drafts and
+languages without spaces can make a valid edit difficult.
+
+A rejected response uses the existing correction allowance. If corrections
+run out, the repair fails and the draft stays withheld. Each successful
+repair still needs a fresh evaluation. No extra repair rounds are granted.
+A set of valid edits can delete most facts and still pass evaluation.
+Apply a separate retention floor and verify required facts. Repairs cannot reliably recover details
+already missing from the initial draft. Check key facts against the source
+and inspect review flags before exporting.
+
 ### Privacy goal
 
 `PrivacyGoal` tells the rewriter what matters. Defaults work for general-purpose data. Override for domain-specific needs:

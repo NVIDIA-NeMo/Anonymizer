@@ -166,3 +166,31 @@ def test_supplied_empty_value_routes_without_becoming_a_claim() -> None:
     )
     assert row.routes_to_rewrite and row.effective == (("", ()),)
     assert not row.claims.listed and not row.reported
+
+
+@pytest.mark.parametrize("rewrite", [True, False])
+def test_detection_stage_preserves_source_identity_before_effects(rewrite: bool) -> None:
+    from anonymizer.engine.errors import InvalidInputError
+
+    scope = GraphScope()
+    left, right = scope.datum("same"), scope.datum("same")
+    graph = ProtectionGraph(scope, (left, right))
+    frame = pd.DataFrame({COL_TEXT: ["same", "same"], RECORD_ID_COLUMN: ["a", "b"]})
+    calls = []
+
+    def detect(data: pd.DataFrame) -> DetectionFrame:
+        calls.append(len(data))
+        found = data.iloc[::-1].copy()
+        found[COL_FINAL_ENTITIES] = [[], []]
+        return DetectionFrame(found, [], (1, 0))
+
+    mode = RepeatHandling.RELEASE if rewrite else RepeatHandling.FAIL
+    with pytest.raises(InvalidInputError):
+        step.DetectionStage.bind(frame.iloc[:1], detect, graph, repeats=mode, rewrite=rewrite)
+    stage = step.DetectionStage.bind(frame, detect, graph, repeats=mode, rewrite=rewrite)
+    assert stage.graph is graph
+    assert not calls
+    protect(prepare(stage.graph, Workflow("observe", (stage.operation,))))
+    assert calls == [2]
+    assert stage.state.detection.owners == (right, left)
+    assert [row.record_id for row in stage.state.detection.rows] == ["b", "a"]
