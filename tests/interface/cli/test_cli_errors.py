@@ -314,6 +314,7 @@ def test_the_fallback_location_drops_the_validator_tag() -> None:
     [
         ["--validator", '{"kind":"llm","max_entities_per_call":5}'],
         ['--validator={"kind":"LLM"}'],
+        ["--validator", '{"kind":"custom"}'],
     ],
 )
 def test_validator_json_with_kind_is_a_usage_error(

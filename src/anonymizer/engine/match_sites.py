@@ -16,11 +16,12 @@ from enum import StrEnum
 
 
 class Rule(StrEnum):
-    """How a call matches or keys a value. The first three mirror ``MatchMode`` member for member."""
+    """How a call matches or keys a value. The first four mirror ``MatchMode`` member for member."""
 
     EXACT = "exact"  # ``MatchMode.EXACT``: as spelled, whole words
     FOLDED = "folded"  # ``MatchMode.FOLDED``, and ``normalized``: case and accents folded, whole words
     CASELESS = "caseless"  # ``MatchMode.CASELESS``: casefold and collapsed whitespace, whole words
+    NARROW = "narrow"  # ``MatchMode.NARROW``: case kept, NFC and whitespace runs collapsed, whole words
     PLAIN = "plain"  # plain substring, no word edges
     BY_MODE = "by_mode"  # the mode the caller passes in
     VALUE_KEY = "value_key"  # ``folds.value_key``: casefold and collapsed whitespace
@@ -31,6 +32,8 @@ class Rule(StrEnum):
     SLICE = "slice"  # the exact source slice of a span (``entity_spans``)
     LONGEST_FIRST = "longest_first"  # longest span first, then earliest start
     GEOMETRY = "geometry"  # span geometry: containment, overlap, straddle
+    LOCATE = "locate"  # ``value_matching.locate``: the first of EXACT, the start of a longer word, NARROW
+    ATTACHED = "attached"  # ``value_matching.is_attached_occurrence``: plain occurrences with a short particle attached
 
 
 class MatchSite(StrEnum):
@@ -158,7 +161,7 @@ CHECKS: dict[MatchSite, Check] = {
             ),
         ),
     ),
-    S.GROUNDING: Check(frozenset({R.PLAIN})),
+    S.GROUNDING: Check(frozenset({R.LOCATE, R.ATTACHED})),
     S.VALUE_IDENTITY: Check(
         frozenset({R.VALUE_KEY}),
         (
@@ -213,10 +216,11 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("Hash.replace", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("names_the_key", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),
     ),
-    "engine/detection/augmentation.py": (("_ground_item", "_find_exact_occurrences", R.PLAIN, S.GROUNDING),),
-    "engine/detection/backend.py": (
-        ("_GlinerDetectionBackend.to_detection_result", ".casefold", R.CASEFOLD, S.DETECTOR_ECHO),
+    "engine/detection/augmentation.py": (
+        ("place_proposals", "locate", R.LOCATE, S.GROUNDING),
+        ("place_proposals", "attached_spans", R.ATTACHED, S.GROUNDING),
     ),
+    "engine/detection/backend.py": (("screen_raw_entity", ".casefold", R.CASEFOLD, S.DETECTOR_ECHO),),
     "engine/detection/candidates.py": (
         ("reconcile_candidates", "_rank_candidates", R.LONGEST_FIRST, S.OVERLAP_RECONCILE),
         ("reconcile_candidates", ".overlaps", R.GEOMETRY, S.OVERLAP_RECONCILE),
@@ -260,6 +264,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("spread", "plain_outside", R.PLAIN, S.REPEAT),
         ("spread", "straddlers", R.GEOMETRY, S.REPEAT),
     ),
+    "engine/detection/views.py": (("merge_view_entities", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),),
     "engine/edits.py": (("Edits.admit", "group_overlapping_spans", R.GEOMETRY, S.EDIT_CONFLICTS),),
     "engine/evaluation/entity_coverage_judge.py": (
         ("<module>", "re.compile", R.WORD_REGEX, S.JUDGE_LITERAL),

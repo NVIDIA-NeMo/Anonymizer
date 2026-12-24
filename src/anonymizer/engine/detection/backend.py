@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from typing import Any, SupportsFloat, SupportsIndex, SupportsInt
 
 from anonymizer.config.entity_labels import normalize_entity_label
-from anonymizer.engine.constants import COL_REGEX_DETECTION_RESULTS, COL_SEED_DETECTION_RESULT
+from anonymizer.engine.constants import (
+    COL_AUGMENTATION_DETECTION_RESULT,
+    COL_REGEX_DETECTION_RESULTS,
+    COL_SEED_DETECTION_RESULT,
+)
 from anonymizer.engine.schemas import (
     AdmissionRoute,
     DetectionResult,
@@ -24,11 +28,14 @@ logger = logging.getLogger(__name__)
 
 
 def load_seed_detection_results(row: dict[str, Any]) -> DetectionResultBatch:
-    """Load the initial detector and independent per-rule regex results."""
+    """Load the initial detector's and the per-rule regex results, and the augmenter's once it has run: every
+    observation the validator and admission see."""
+    augmenter = row.get(COL_AUGMENTATION_DETECTION_RESULT)
     return DetectionResultBatch(
         results=(
             DetectionResult.model_validate(row[COL_SEED_DETECTION_RESULT]),
             *(DetectionResult.model_validate(result) for result in row.get(COL_REGEX_DETECTION_RESULTS, [])),
+            *((DetectionResult.model_validate(augmenter),) if isinstance(augmenter, dict) else ()),
         )
     )
 
@@ -47,9 +54,11 @@ class _GlinerDetectionBackend:
         source_view: SourceView,
         canonical_text: str,
         raw_output: object,
+        raw_indices: list[int] | None = None,
     ) -> DetectionResult:
         """Convert raw output to observations, rejecting source-text mismatches.
 
+        When supplied, raw_indices receives the parsed reply index for each output observation.
         Whitespace is trimmed from source bounds before publishing each value.
         GLiNER derives text and offsets from the same span, so a text mismatch
         indicates inconsistent source text or offset mapping at the integration
@@ -61,40 +70,17 @@ class _GlinerDetectionBackend:
                 f"source view end {source_view.end_position} exceeds canonical text length {len(canonical_text)}"
             )
 
-        view_text = canonical_text[source_view.span.slice]
         raw_entities = _extract_raw_entities(raw_output)
         candidates: list[tuple[Span, str, float | None, int]] = []
         for raw_index, raw_entity in enumerate(raw_entities):
-            raw_text = raw_entity.get("text")
-            raw_label = raw_entity.get("label")
-            detector_text = raw_text.strip() if isinstance(raw_text, str) else ""
-            label = raw_label.strip() if isinstance(raw_label, str) else ""
-            view_relative_start = _coerce_int(raw_entity.get("start"))
-            view_relative_end = _coerce_int(raw_entity.get("end"))
-            score = _coerce_finite_float(raw_entity.get("score"))
-            if not detector_text or not label:
-                continue
-            if (
-                view_relative_start is None
-                or view_relative_end is None
-                or view_relative_start < 0
-                or view_relative_end <= view_relative_start
-            ):
-                continue
-            if view_relative_end > len(view_text):
-                raise ValueError(
-                    f"Detector entity span [{view_relative_start}, {view_relative_end}) "
-                    f"ends past the source text of length {len(view_text)}"
-                )
-            span = Span(view_relative_start, view_relative_end).shifted(source_view.start_position)
-            source_value = canonical_text[span.slice]
-            if detector_text.casefold() != source_value.strip().casefold():
-                raise ValueError(
-                    f"Detector entity text does not match the source span at offsets [{span.start}, {span.end})"
-                )
-            leading = len(source_value) - len(source_value.lstrip())
-            trailing = len(source_value) - len(source_value.rstrip())
-            candidates.append((Span(span.start + leading, span.end - trailing), label, score, raw_index))
+            screened = screen_raw_entity(
+                raw_entity,
+                canonical_text,
+                start_position=source_view.start_position,
+                end_position=source_view.end_position,
+            )
+            if screened is not None:
+                candidates.append((*screened, raw_index))
 
         sorted_candidates = sorted(
             candidates,
@@ -106,6 +92,8 @@ class _GlinerDetectionBackend:
                 item[3],
             ),
         )
+        if raw_indices is not None:
+            raw_indices.extend(index for *_, index in sorted_candidates)
         observations = tuple(
             Observation(
                 detection_result_id=detection_result_id,
@@ -132,6 +120,52 @@ class _GlinerDetectionBackend:
             source_instance=self.source_instance,
             observations=observations,
         )
+
+
+def screen_raw_entity(
+    raw_entity: dict[str, Any] | dict[str, object],
+    canonical_text: str,
+    *,
+    start_position: int = 0,
+    end_position: int | None = None,
+) -> tuple[Span, str, float | None] | None:
+    """One raw detector item's eligibility: its trimmed source span, label and score, or ``None`` when it is skipped.
+
+    Offsets are relative to ``canonical_text[start_position:end_position]`` (the whole text by default). An item
+    with blank text, a blank label or unusable offsets is skipped. An item that ends past that text, or whose text
+    does not match the source span, raises: the error names offsets only, never source text. Every step that ranks
+    or folds raw items runs this first, so an item the backend would skip or reject never displaces a usable one.
+    """
+    end = len(canonical_text) if end_position is None else end_position
+    view_length = end - start_position
+    raw_text = raw_entity.get("text")
+    raw_label = raw_entity.get("label")
+    detector_text = raw_text.strip() if isinstance(raw_text, str) else ""
+    label = raw_label.strip() if isinstance(raw_label, str) else ""
+    view_relative_start = _coerce_int(raw_entity.get("start"))
+    view_relative_end = _coerce_int(raw_entity.get("end"))
+    score = _coerce_finite_float(raw_entity.get("score"))
+    if not detector_text or not label:
+        return None
+    if (
+        view_relative_start is None
+        or view_relative_end is None
+        or view_relative_start < 0
+        or view_relative_end <= view_relative_start
+    ):
+        return None
+    if view_relative_end > view_length:
+        raise ValueError(
+            f"Detector entity span [{view_relative_start}, {view_relative_end}) "
+            f"ends past the source text of length {view_length}"
+        )
+    span = Span(view_relative_start, view_relative_end).shifted(start_position)
+    source_value = canonical_text[span.slice]
+    if detector_text.casefold() != source_value.strip().casefold():
+        raise ValueError(f"Detector entity text does not match the source span at offsets [{span.start}, {span.end})")
+    leading = len(source_value) - len(source_value.lstrip())
+    trailing = len(source_value) - len(source_value.rstrip())
+    return Span(span.start + leading, span.end - trailing), label, score
 
 
 def _extract_raw_entities(raw_output: object) -> list[dict[str, object]]:

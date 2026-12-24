@@ -6,9 +6,39 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
+from fractions import Fraction
 
 logger = logging.getLogger("anonymizer.prompt_utils")
+
+PROMPT_BYTES_PER_TOKEN = Fraction(27, 10)
+"""UTF-8 bytes of a rendered prompt per estimated token, the divisor of :func:`estimate_prompt_tokens`."""
+
+
+def estimate_prompt_tokens(text: str) -> int:
+    """Estimate the tokens a model counts for ``text``: its UTF-8 bytes divided by 2.7, rounded up.
+
+    The library has no tokenizer for an arbitrary model, so a request bound is a byte count in token units. Bytes,
+    not characters, because scripts such as Chinese, Japanese, Korean and Thai take more tokens per character than
+    English (0.4 to 0.8 measured on synthetic text) but three bytes per character, so a character count under-counts
+    them.
+
+    Where 2.7 came from (2026-12-16, rendered validator prompts, no model calls):
+
+    - English: 106 validator requests (48 distinct prompts) to one served model (Nemotron 3.5 Lightning), compared
+      with the server's reported prompt tokens: 2.71 to 2.94 bytes per token. At 2.7 the estimate is at or above the
+      reported count on all of them, by 0.5% to 8.8%.
+    - Other scripts: synthetic prompts in Korean, Japanese, Chinese, Arabic, Hebrew, Hindi, Thai, Russian and
+      Turkish, plus code, counted with the Nemotron 3.5 and gpt-oss-120b tokenizer files: 2.83 bytes per token or
+      more, dense digits excluded, so the estimate is at or above the count on every one.
+
+    Known limit: text that is mostly digits can be under-counted, by up to about half, on a model that tokenizes one
+    digit at a time (Nemotron 3.5 does); each ASCII digit is one byte. A request of mostly digits can still exceed a
+    window the estimate says it fits.
+    """
+    return math.ceil(len(text.encode("utf-8")) / PROMPT_BYTES_PER_TOKEN)
+
 
 # \w+ matches [a-zA-Z0-9_] only; hyphens in placeholder names are not supported.
 _PLACEHOLDER_RE = re.compile(r"<<\w+>>")

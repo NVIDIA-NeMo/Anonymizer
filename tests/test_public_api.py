@@ -36,6 +36,7 @@ PUBLIC_NAMES = {
     "AnonymizerInput",
     "AnonymizerIOError",
     "Annotate",
+    "AugmenterValues",
     "BUILTIN_REGEX_LABELS",
     "BuiltinRegex",
     "DEFAULT_ENTITY_LABELS",
@@ -50,7 +51,10 @@ PUBLIC_NAMES = {
     "InvalidConfigError",
     "InvalidDetectorResultError",
     "InvalidInputError",
+    "EntityDecision",
+    "EntityValidator",
     "LLMValidator",
+    "ValidationCandidate",
     "Leftover",
     "LoggingConfig",
     "MatchKey",
@@ -83,3 +87,12 @@ def test_all_is_exactly_the_public_names() -> None:
     assert len(anonymizer.__all__) == len(PUBLIC_NAMES)
     for name in PUBLIC_NAMES:
         getattr(anonymizer, name)
+
+
+def test_augmenter_values_is_a_public_reexport_unset_by_default() -> None:
+    from anonymizer import AugmenterValues, Detect
+
+    assert "AugmenterValues" in anonymizer.__all__
+    assert [member.value for member in AugmenterValues] == ["protect", "validate"]
+    assert Detect().augmenter_values is None
+    assert Detect().resolve().augmenter_values is AugmenterValues.PROTECT

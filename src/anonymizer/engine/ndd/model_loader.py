@@ -332,7 +332,7 @@ def validate_model_alias_references(
     detection_roles = selected_models.detection.model_dump()
 
     roles_to_check: dict[str, str] = {}
-    for role in ("entity_detector", "entity_validator", "entity_augmenter"):
+    for role in ("entity_detector", "entity_validator", "entity_augmenter", "additional_entity_detectors"):
         _collect_role(roles_to_check, f"detection.{role}", detection_roles[role])
     if check_rewrite:
         _collect_role(roles_to_check, "detection.latent_detector", detection_roles["latent_detector"])

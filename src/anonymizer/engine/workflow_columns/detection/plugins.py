@@ -28,3 +28,15 @@ regex_detection_plugin = Plugin(
     impl_qualified_name="anonymizer.engine.workflow_columns.detection.impl.RegexDetectionGenerator",
     plugin_type=PluginType.COLUMN_GENERATOR,
 )
+
+view_detection_plugin = Plugin(
+    config_qualified_name="anonymizer.engine.workflow_columns.detection.config.ViewDetectionConfig",
+    impl_qualified_name="anonymizer.engine.workflow_columns.detection.impl.ViewDetectionGenerator",
+    plugin_type=PluginType.COLUMN_GENERATOR,
+)
+
+caller_validation_plugin = Plugin(
+    config_qualified_name="anonymizer.engine.workflow_columns.detection.config.CallerValidationConfig",
+    impl_qualified_name="anonymizer.engine.workflow_columns.detection.impl.CallerValidationGenerator",
+    plugin_type=PluginType.COLUMN_GENERATOR,
+)

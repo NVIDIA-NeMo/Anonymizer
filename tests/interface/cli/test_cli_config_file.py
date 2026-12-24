@@ -17,6 +17,7 @@ import yaml
 from anonymizer.config.anonymizer_config import Detect
 from anonymizer.config.replace_strategies import Hash
 from anonymizer.config.rewrite import DEFAULT_PRESERVE_TEXT, RiskTolerance
+from anonymizer.config.validator import LLMValidator
 from anonymizer.interface.cli.app import app
 from anonymizer.interface.cli.config_file import _given, _model_of
 
@@ -547,9 +548,23 @@ def test_a_removed_detect_key_in_the_file_names_the_validator(
 
 
 def test_the_cli_helpers_see_the_validator_model() -> None:
-    """Tripwire: a second validator kind makes the field a union, which ``_model_of`` does not see; that PR must teach
-    the helpers (``_model_of``, ``_drop_replaced``, ``_check_file_fields``) to pick the member by kind."""
-    assert _model_of(Detect.model_fields["validator"].annotation) is not None
+    """Tripwire: exactly one validator kind has a file or CLI form. ``_model_of`` skips a caller's EntityValidator, so
+    the helpers (``_drop_replaced``, ``_check_file_fields``) see ``LLMValidator``; a second kind with a file form must
+    teach them to pick the member by kind."""
+    assert _model_of(Detect.model_fields["validator"].annotation) is LLMValidator
+
+
+@pytest.mark.parametrize("kind", ["custom", "Custom"])
+def test_a_file_cannot_select_a_caller_validator(
+    csv_file: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    config_path = _write(tmp_path, {"detect": {"validator": {"kind": kind}}, "replace": {"kind": "redact"}})
+    code, config = _validated(["redact", "--config", str(config_path), "--source", str(csv_file)])
+    assert code == 2 and config is None
+    assert _error(capsys) == (
+        f"Error: {config_path}: detect.validator.kind custom has no file form; pass an EntityValidator instance from "
+        "Python"
+    )
 
 
 @pytest.mark.parametrize(

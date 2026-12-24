@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+from copy import deepcopy
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any
@@ -22,7 +23,7 @@ from anonymizer.config.entity_labels import (
     normalize_entity_label_examples,
     reject_reserved_entity_label,
 )
-from anonymizer.config.options import DetectionOptions
+from anonymizer.config.options import AugmenterValues, DetectionOptions
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 from anonymizer.config.replace_strategies import HASH_KEY_REQUIRED_MESSAGE, Hash, ReplaceMethod
 from anonymizer.config.rewrite import (
@@ -32,6 +33,7 @@ from anonymizer.config.rewrite import (
 )
 from anonymizer.config.validator import (
     REMOVED_DETECT_FIELDS,
+    EntityValidator,
     LLMValidator,
     Validator,
     removed_detect_fields_message,
@@ -169,6 +171,9 @@ class DetectionScope(FrozenConfig):
     )
     excluded_labels: tuple[str, ...] = Field(description="Configured exclusions (normalized).")
     gliner_threshold: float = Field(description="GLiNER detection confidence threshold.")
+    augmenter_values: AugmenterValues = Field(
+        default=AugmenterValues.PROTECT, description="What a validator drop did to augmenter values."
+    )
 
     @classmethod
     def of(cls, options: DetectionOptions) -> DetectionScope:
@@ -179,6 +184,7 @@ class DetectionScope(FrozenConfig):
             allowed_labels=labels if options.strict_labels else None,
             excluded_labels=options.excluded_labels,
             gliner_threshold=options.gliner_threshold,
+            augmenter_values=options.augmenter_values,
         )
 
 
@@ -187,6 +193,17 @@ def _decode_json(text: str, field: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"{field} given as text must be JSON: {exc}") from exc
+
+
+DEFAULT_DETECTOR_VIEW_CHARS = 8000
+MIN_DETECTOR_VIEW_CHARS = 1000
+
+
+def resolve_augmenter_values(detect: Detect) -> AugmenterValues:
+    """Honor an explicit policy. By default, let a caller's validator decide every augmenter value."""
+    if detect.augmenter_values is not None:
+        return detect.augmenter_values
+    return AugmenterValues.VALIDATE if isinstance(detect.validator, EntityValidator) else AugmenterValues.PROTECT
 
 
 class Detect(FrozenConfig):
@@ -225,11 +242,38 @@ class Detect(FrozenConfig):
     )
     validator: Validator = Field(
         default_factory=LLMValidator,
-        description="The validator that judges each detection candidate. One kind today: LLMValidator.",
+        description=(
+            "The validator that judges each detection candidate: LLMValidator, or an instance of a caller's "
+            "EntityValidator subclass (Python only)."
+        ),
+    )
+    detector_view_chars: int | None = Field(
+        default=DEFAULT_DETECTOR_VIEW_CHARS,
+        ge=MIN_DETECTOR_VIEW_CHARS,
+        description=(
+            "Longest text, in characters, the entity detector and the entity augmenter each read in one call (at "
+            "least 1000). A longer record is read in views of at most this many characters, one detector call and "
+            "one augmenter call each; neighbouring views overlap by a "
+            "tenth of this size, rounded up, so a value shorter than a fifth of it is read whole by at least one "
+            "view. A record at or under this size makes one call of each, as before. None never splits: every "
+            "record goes to the detector whole, and the detector's own input limits apply."
+        ),
     )
     builtin_regexes: bool = Field(
         default=True,
         description="Run built-in regex recognizers for labels in the effective detection scope.",
+    )
+    augmenter_values: AugmenterValues | None = Field(
+        default=None,
+        description=(
+            "What a validator drop does to a value the augmenter proposed. Unset (the default) means 'protect' "
+            "with the LLM validator and 'validate' with a caller's EntityValidator. 'protect' keeps an exact "
+            "match with a configured label under the augmenter's label when the context in the reply matches "
+            "one of its occurrences. 'validate' lets the validator decide every augmenter value. A correct value "
+            "the validator drops is then released with no advisory. Under both settings, values found "
+            "by word snapping or normalization, occurrences with a particle attached, values whose context matches "
+            "none of their occurrences, and labels the augmenter made up, are decided by the validator."
+        ),
     )
     regex_rules: Annotated[list[BuiltinRegex | RegexRule], cyclopts.Parameter(accepts_keys=False, n_tokens=-1)] = Field(
         default_factory=list,
@@ -245,6 +289,17 @@ class Detect(FrozenConfig):
             "for all regex rules."
         ),
     )
+
+    def _snapshot(self) -> Detect:
+        """Copy mutable settings while retaining the identity of in-process validators."""
+        validators: dict[int, object] = {
+            id(rule.validator): rule.validator
+            for rule in self.regex_rules
+            if isinstance(rule, RegexRule) and callable(rule.validator)
+        }
+        if isinstance(self.validator, EntityValidator):
+            validators[id(self.validator)] = self.validator
+        return deepcopy(self, validators)
 
     def resolve(self) -> DetectionOptions:
         """Resolve this configuration into the values detection reads for one call.
@@ -271,7 +326,9 @@ class Detect(FrozenConfig):
             augmenter_examples=MappingProxyType(augmenter_examples),
             gliner_threshold=detect.gliner_threshold,
             validator=detect.validator,
+            detector_view_chars=detect.detector_view_chars,
             builtin_regexes=detect.builtin_regexes,
+            augmenter_values=resolve_augmenter_values(detect),
             regex_rules=tuple(detect.regex_rules),
             regex_limits=detect.regex_limits,
         )

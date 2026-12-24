@@ -18,6 +18,7 @@ from anonymizer.config.models import EvaluateModelSelection, ReplaceModelSelecti
 from anonymizer.config.rewrite import EvaluationCriteria, PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
+    COL_AUGMENTED_ENTITIES,
     COL_DETECTION_INVALID_ENTITIES,
     COL_DETECTION_VALID,
     COL_ENTITIES_BY_VALUE,
@@ -40,7 +41,14 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
-from anonymizer.engine.detection.detect_step import DetectState, NormalizedDetection, detect_step
+from anonymizer.engine.detection.detect_step import (
+    DetectState,
+    NormalizedDetection,
+    UnlocatedCount,
+    detect_step,
+    has_entries,
+    with_unlocated_advisory,
+)
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
@@ -85,6 +93,7 @@ from anonymizer.engine.row_partitioning import (
     merge_and_reorder,
     resolve_source_positions,
     restore_diagnostic_columns,
+    source_positions,
     split_rows,
 )
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema
@@ -148,22 +157,12 @@ def _detection_valid_fraction(row: pd.Series) -> float | None:
 
 def _has_entities(entities_by_value: object) -> bool:
     """Return True if this record has at least one detected entity."""
-    entities_by_value = normalize_payload(entities_by_value)
-    if entities_by_value is pd.NA or not entities_by_value or not isinstance(entities_by_value, dict):
-        return False
-    items = entities_by_value.get("entities_by_value")
-    if not isinstance(items, list):
-        return False
-    return len(items) > 0
+    return has_entries(entities_by_value, "entities_by_value")
 
 
 def _has_latent_entities(latent: object) -> bool:
     """Return True if this record has at least one latent entity; a missing or malformed cell has none."""
-    latent = normalize_payload(latent)
-    if not isinstance(latent, dict):
-        return False
-    items = latent.get("latent_entities")
-    return isinstance(items, list) and len(items) > 0
+    return has_entries(latent, "latent_entities")
 
 
 def routes_to_rewrite(entities_by_value: object, latent: object = None) -> bool:
@@ -181,12 +180,14 @@ _ROUTE_COL = "_anonymizer_routes_to_rewrite"
 def _split_detection(normalized: NormalizedDetection, keep: set[Datum]) -> tuple[pd.DataFrame, pd.DataFrame]:
     """The (model-route, passthrough) rows of ``normalized`` whose owner is in ``keep``.
 
-    The route still reads the frame's cells (``routes_to_rewrite``), not the normalized rows: a row with no spans
-    keeps the detector's own view, which can list pairs its ``extra_values`` do not, so routing on the normalization
-    would move rows."""
-    halves = _split_rewrite_rows(normalized.frame.dataframe)
-    owned = [f[f[ROW_ORDER_COL].map(lambda o: normalized.owners[o] in keep).astype(bool)] for f in halves]
-    return owned[0], owned[1]
+    Preserve detector order for the merge, even when detection reordered or omitted input rows."""
+    routed: list[int] = []
+    passed: list[int] = []
+    for position, (owner, row) in enumerate(zip(normalized.owners, normalized.rows)):
+        if owner in keep:
+            (routed if row.routes_to_rewrite else passed).append(position)
+    frame = normalized.frame.dataframe.assign(**{ROW_ORDER_COL: range(len(normalized.rows))})
+    return frame.iloc[routed].copy(), frame.iloc[passed].copy()
 
 
 def _split_rewrite_rows(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -262,11 +263,40 @@ def _apply_passthrough_defaults(
     text_col: str = COL_TEXT,
     defaults: dict[str, object] | None = None,
 ) -> pd.DataFrame:
-    """Set default output columns on passthrough (no-entity) rows."""
+    """Set default output columns on passthrough (no-entity) rows. A row whose augmenter proposed a value not found in
+    the text (``UnlocatedCount``) needs human review: its only proposals may all have been unlocated."""
     df[COL_REWRITTEN_TEXT] = df[text_col]
     for col, default in (defaults or _PASSTHROUGH_DEFAULTS).items():
         df[col] = default
+    if COL_NEEDS_HUMAN_REVIEW in df.columns and COL_AUGMENTED_ENTITIES in df.columns:
+        unlocated = df[COL_AUGMENTED_ENTITIES].map(_has_unlocated).astype(bool)
+        df[COL_NEEDS_HUMAN_REVIEW] = df[COL_NEEDS_HUMAN_REVIEW].astype(bool) | unlocated
     return df
+
+
+def _has_unlocated(cell: object) -> bool:
+    """Whether an ``_augmented_entities`` cell holds an augmenter value that could not be found in the text."""
+    return UnlocatedCount.of(cell) is not None
+
+
+def flag_unlocated(frame: pd.DataFrame, detected: pd.DataFrame) -> pd.DataFrame:
+    """``frame`` with ``needs_human_review`` set on each row whose record has an ``UnlocatedCount`` in ``detected``.
+
+    Rows are matched by record id (``source_positions``), so a runner may drop or reorder rows. Only flagged rows
+    change; the column is added (``False`` elsewhere) only when some row is flagged. The built-in runner already sets
+    the flag, so applying this to its output changes nothing; it covers a custom runner that does not forward to it."""
+    if COL_AUGMENTED_ENTITIES not in detected.columns:
+        return frame
+    cells = detected[COL_AUGMENTED_ENTITIES].tolist()
+    flagged = pd.Series(
+        [p is not None and _has_unlocated(cells[p]) for p in source_positions(detected, frame)],
+        index=frame.index,
+        dtype=bool,
+    )
+    if not flagged.any():
+        return frame
+    current = frame[COL_NEEDS_HUMAN_REVIEW] if COL_NEEDS_HUMAN_REVIEW in frame.columns else False
+    return frame.assign(**{COL_NEEDS_HUMAN_REVIEW: pd.Series(current, index=frame.index).mask(flagged, True)})
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +384,7 @@ def _rewrite_entry(row: dict[str, object]) -> dict[str, object] | RewriteUnavail
         "placeholder_in_text": placeholder_in_text(text, row.get(COL_REPLACEMENT_MAP)),
         # The final evaluation left a privacy question unanswered; False when it was not asked (passthrough rows).
         "privacy_items_omitted": _set(row.get(COL_PRIVACY_ITEMS_OMITTED)),
+        ReviewFlag.AUGMENTER_UNLOCATED.value: _has_unlocated(row.get(COL_AUGMENTED_ENTITIES)),
     }
     return {"text": text, "metrics": metrics}
 
@@ -372,12 +403,13 @@ def _rewrite_entries(
         # After a partial repair the frame is passing rows then repaired rows: key on the row order, not position.
         rows.frame = rows.frame.sort_values(ROW_ORDER_COL).reset_index(drop=True)
     entries = {owner(record[ROW_ORDER_COL]): _rewrite_entry(record) for record in rows.frame.to_dict("records")}
-    for order in passthrough_rows[ROW_ORDER_COL]:
-        target = owner(order)
+    for record in passthrough_rows.to_dict("records"):
+        target = owner(record[ROW_ORDER_COL])
         entries[target] = _rewrite_entry(
             {
                 COL_REWRITTEN_TEXT: target.text,
                 COL_SENSITIVITY_DISPOSITION: {"sensitivity_disposition": []},
+                COL_AUGMENTED_ENTITIES: record.get(COL_AUGMENTED_ENTITIES),
                 **_PASSTHROUGH_DEFAULTS,
             }
         )
@@ -789,7 +821,10 @@ class RewriteWorkflow:
         positions = tuple(sorted([*frame[ROW_ORDER_COL], *passthrough_rows[ROW_ORDER_COL]]))
         withheld = set() if entity_rows.empty else set(frame.loc[frame[COL_REWRITTEN_TEXT].isna(), ROW_ORDER_COL])
         outcomes = tuple(
-            _unavailable_if(_named_step(result.outcome(normalized.owners[order])), order in withheld)
+            with_unlocated_advisory(
+                _unavailable_if(_named_step(result.outcome(normalized.owners[order])), order in withheld),
+                normalized.rows[order],
+            )
             for order in positions
         )
         failed = [*state.failures, *rows.failed]

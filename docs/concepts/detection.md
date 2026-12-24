@@ -9,7 +9,7 @@ Entity detection is the first stage of every Anonymizer pipeline. Both replace a
 
 ## How it works
 
-Detection combines local regex recognizers, a lightweight GLiNER2 PII model, and LLM-based refinement. Regex and GLiNER2 findings retain independent source identities and admission routes. An LLM keeps, reclassifies, or drops candidates requiring contextual validation; locally accepted regex matches bypass that call but still obey label exclusions. An augmenter then independently finds sensitive entities in the canonical plain source text. It receives no detector tags or seed-entity list. Grounded findings, including rediscoveries of existing detections, use the shared admission and final reconciliation policy and are not independently revalidated.
+Detection combines local regex recognizers, a lightweight GLiNER2 PII model, and LLM-based refinement. Regex and GLiNER2 findings retain independent source identities and admission routes. An augmenter reads the canonical plain source text, with no detector tags or seed-entity list, and proposes sensitive values with labels. Anonymizer finds each proposed value in the text itself, and the located occurrences join the detector's candidates in one validation pass: the LLM validator or your own validator keeps, reclassifies, or drops them together, and locally accepted regex matches bypass that call but still obey label exclusions. The shared admission and final reconciliation policy then applies to all of them.
 
 After admission, identical label/span candidates are combined with their accepted
 provenance intact. Overlaps are resolved once: longer spans win first; source
@@ -18,9 +18,9 @@ A rejected claim never removes an independently accepted match at the same span.
 Detections are occurrence-specific: accepting one occurrence does not copy its
 label to every occurrence of the same text.
 
-Augmenter suggestions must match the source text and their supplied context exactly. If some do not, Anonymizer keeps the matching suggestions and asks the augmenter to correct only the others once. Suggestions that still do not match are dropped; the record and its other detections are retained. Transport errors or responses that do not match the required schema still fail the record.
+The augmenter returns values and labels, each with the text right before and after one occurrence of the value (`{"entities": [{"value": ..., "context_before": ..., "context_after": ..., "label": ...}]}`), each distinct pair once. The context does not choose which occurrences are found; it is a check on the value. Anonymizer finds every occurrence of a value by the first of three rules that finds one: the value exactly as written, as a whole word; the start of a slightly longer word, which is then taken whole ("Ann" in "Anna", never "Jon" in "Jonathan"); or the value up to Unicode normalization form and the kind of space (NFC against NFD text, a narrow no-break space against a space). Case, accents and other spellings are never folded. When a value is found as a whole word, its other occurrences with a particle attached (a prefix or suffix of one to three characters, shorter than the value, as in "Aysenin" or "ודני") are found too, and the span covers the value only, not the particle. Two known effects follow: because the particle stays outside the span, a replacement such as a redaction token can end up glued to letters ("[REDACTED_FIRST_NAME]nin"), and on the default model a word is occasionally cut partly, leaving part of it outside the span. A value none of these finds is not located and not corrected; it causes no extra request. A row with such a value is not failed: it is reported as the advisory `augmenter_unlocated` (Replace) or flagged for review (Rewrite), with the count and labels and never the value. A value found exactly as written is context-verified when the context of one of its items is exactly the text right before and right after one of its occurrences; both contexts empty verify only a value that is the whole text. A value whose context matches none of its occurrences, such as a lowercase "will" given the context of a capitalized "Will", is still placed and goes to the validator; it is not asked for again. Transport errors or responses that do not match the required schema still fail the record.
 
-Unknown fields in augmentation responses are ignored, but required fields and their types are still checked. Passing those checks does not guarantee that a suggestion is grounded in the source or correctly classified.
+Unknown fields in augmentation responses are ignored, and an item with an empty value, or with a label that is reserved, excluded, regex-only, outside `entity_labels` in strict mode, or (when you did not configure it) not made of letters, digits and underscores, is dropped rather than failing the response. An item with an empty label makes the whole response malformed: it is retried like a response that cannot be parsed, and if the retries fail too, the record fails at entity detection (`failed_records`) rather than being released with fewer augmenter values. Passing those checks does not guarantee that a suggestion is correctly classified. Before those checks, a person-name label the augmenter writes outside your labels is mapped to a name class: `full_name`, `person_name`, `personal_name`, `person`, `korean_name`, `given_name` and `forename` become `first_name`, and `family_name` and `surname` become `last_name` (spaces and hyphens in a label read as underscores). A label you configure, allow or exclude, or a regex-only label, is never mapped, and a label is mapped only to a name class in your labels. This widens what counts as a known class: under `"protect"`, a value with one of these labels that is found exactly as written and context-verified is now protected as `first_name` or `last_name`, so a validator drop no longer releases it; with `"validate"` the validator still decides, and sees `first_name` or `last_name`. The mapping applies to every script, so a two-word Latin name the augmenter labels `full_name` becomes one `first_name` span, and Redact, Annotate and Hash write its label as `first_name` (Redact's default token is `[REDACTED_FIRST_NAME]`).
 
 On OpenAI-compatible providers, the augmenter requests schema-constrained output: each request carries a `response_format` with the response JSON schema, and the prompt still asks for a fenced code block, which a backend that applies the schema cannot write. It is not sent to Anthropic providers. Setting `response_format` in an alias's or provider's `extra_body`, even to `null`, turns this off and your setting is sent instead. Setting it to `{type: text}` in one alias's `extra_body` turns the schema off for that model alone; see [Models](models.md#custom-models). If the provider rejects the field (an HTTP 400 or 422 that names `response_format`, `json_schema`, `guided`, or `grammar`), Anonymizer retries that request once without it; when the retry succeeds, later augmenter requests in the same run omit it. Any other error is raised as before, and a failed retry raises the original error.
 
@@ -170,6 +170,70 @@ as above, and a record with a straddling pair fails at the `detect` step with `o
 runner whose `run()` forwards to `super().run()` fails a record whose spans break the contract at the `replace` step
 with the same reasons. In both, the other records proceed.
 
+### Your own validator
+
+`Detect.validator` also takes an instance of your own `EntityValidator` subclass, in place of the LLM validator. It
+receives the detector's candidates and located augmenter occurrences together in one call per record. Locally
+accepted regex matches bypass this call. Only Python supports a custom validator. Config files, CLI flags and
+exported detection workflows cannot use one.
+
+With your own validator, `augmenter_values` defaults to `"validate"`. A drop applies even when the augmenter
+proposes the same span and label as the detector. Set `augmenter_values="protect"` to keep exact, context-verified
+augmenter values with configured labels even when you drop them. A retained value can still protect other
+occurrences through repeat matching.
+
+```python
+from anonymizer import Detect, EntityDecision, EntityValidator, ValidationCandidate
+
+PRODUCT_NAMES = frozenset({"Aurora", "Jasper"})
+
+
+class AllowProductNames(EntityValidator):
+    """Keep every candidate, except a known product name detected as a person's name."""
+
+    def validate_candidates(self, text: str, candidates: tuple[ValidationCandidate, ...]) -> list[EntityDecision]:
+        return [
+            EntityDecision(
+                id=candidate.id,
+                decision="drop" if candidate.value in PRODUCT_NAMES and candidate.label == "first_name" else "keep",
+            )
+            for candidate in candidates
+        ]
+
+
+detect = Detect(validator=AllowProductNames())
+```
+
+Each candidate gets its own decision, even when two candidates share a value. `EntityValidator` is a frozen pydantic
+model, so a validator that keeps state needs a `PrivateAttr` or a mutable object of its own.
+
+The contract, per record:
+
+- **What it is given.** The whole record text and every candidate requiring validation. `start` and `end` are Python
+  string indices into that text (Unicode code points, end exclusive), so `text[start:end] == value`. A record with no
+  candidates requiring validation makes no call.
+- **Source.** `candidate.source` identifies the source kind, such as `initial_detector` for GLiNER or `augmenter`
+  for an added occurrence. When the augmenter proposes the same span and label as a detector or regex candidate,
+  that candidate's decision covers both. You receive no duplicate from the augmenter.
+- **Ids.** Each candidate has an opaque `id`, local to this one call. Answer with it. Two candidates can share a value,
+  a label or a range, so never identify a candidate by them.
+- **Answers.** One `EntityDecision` per id: `keep`, `drop`, or `reclass` with a new `label`, and an optional `score`
+  in [0, 1]. A `reclass` without a label keeps the candidate protected. A `reclass` to an excluded, out-of-scope or
+  reserved label releases the candidate unless `"protect"` keeps it under the augmenter's original label.
+- **An omitted answer** keeps the candidate protected, as detected.
+- **An answer for an id it was not given** is ignored with a warning. The candidate it may have meant has no answer, so
+  it stays protected.
+- **Two answers for one id**, an exception, or a return value that is not a sequence of `EntityDecision` fail the
+  record. No text from that record is released. The validator is not retried and its exception text is omitted.
+  For tabular output, `failed_records` reports a fixed reason. For bound input, inspect the affected field's
+  `observation.failure` on the result. If Data Designer stops the workflow early or cannot account for every
+  dropped row when all rows fail, the workflow raises an error instead.
+
+A `drop` decision applies to one candidate. It does not guarantee that the text at that site stays unchanged.
+For example, if you keep another occurrence of the same value, exact repeat matching can also mask the dropped site.
+
+`validate_candidates` is synchronous and may run on several records at once, so it must be thread-safe.
+
 ### Which matching rule each check uses
 
 Each check that looks for a detected value in text, or decides that two values are the same value, uses one rule.
@@ -259,7 +323,8 @@ records use the same caller-provided IDs in `result.failed_records`. Use
 | `gliner_threshold` | `0.3` | GLiNER confidence threshold (0.0--1.0). Lower values detect more entities but may increase false positives. |
 | `builtin_regexes` | `True` | Enable built-in recognizers for supported labels in the effective detection scope. |
 | `regex_rules` | `[]` | Custom `RegexRule` patterns and per-label `BuiltinRegex` settings. |
-| `validator` | `LLMValidator()` | The validator that judges each detected candidate, chosen by its `kind`. `LLMValidator` (`kind: llm`, the only kind) has `max_entities_per_call` (default `100`): the number of detected entities to validate per LLM call, which may be exceeded to keep detections covering the same text together (see [Chunked validation](#chunked-validation)); and `excerpt_window_chars` (default `500`): characters of context included before and after a chunk's entity spans in the validator prompt, which bounds per-chunk prompt size and is not the model's context-window limit. In YAML, `detect: {validator: {max_entities_per_call: 50}}`; on the CLI, `--validator.max-entities-per-call 50`. |
+| `validator` | `LLMValidator()` | The validator that judges each detected candidate, chosen by its `kind`. `LLMValidator` (`kind: llm`, the one kind a file or flag can select) has `max_entities_per_call` (default `100`): the number of detected entities to validate per LLM call, which may be exceeded to keep detections covering the same text together (see [Chunked validation](#chunked-validation)); and `excerpt_window_chars` (default `500`): characters of context included before and after a chunk's entity spans in the validator prompt, which bounds per-chunk prompt size and is not the model's context-window limit. In YAML, `detect: {validator: {max_entities_per_call: 50}}`; on the CLI, `--validator.max-entities-per-call 50`. From Python, an instance of your own `EntityValidator` subclass also works; see [Your own validator](#your-own-validator). |
+| `detector_view_chars` | `8000` | The detector and augmenter read longer text in overlapping views. Set this to at least 1,000 characters or to `None` to disable automatic splitting. A malformed detector reply gets one retry even on a short record. A failed required view fails its record. |
 
 ---
 
@@ -441,16 +506,16 @@ validator code.
 
 When a row has many detected entities, Anonymizer splits validation across LLM calls using `validator.max_entities_per_call`. Detections that cover some of the same text stay together so the validator can compare them—for example, `San Diego` detected as a city and `Diego` detected as a first name. If keeping related detections together requires exceeding the limit, Anonymizer sends them in a separate call and logs a warning. The call must still fit the model's context window.
 
-Each response is bound to its request inventory. Multi-chunk requests receive a source excerpt with `validator.excerpt_window_chars` before and after the assigned spans. Only candidates assigned to that request are tagged; neighboring detections remain plain text. Single-chunk requests receive the full text supplied to detection by default (currently the whole document).
+Each response is bound to its request inventory. Only the assigned candidates are tagged. The planner uses the whole text for a single chunk when it fits. Otherwise it uses excerpts around the assigned spans with up to `validator.excerpt_window_chars` on each side. The excerpt can include untagged text between distant spans.
 
-The chunked path is always on; if a row has fewer candidates than the limit, it runs as a single call and is exactly equivalent to the unchunked behavior. Tuning guidance:
+The LLM validator uses a single chunk when the count and rendered prompt fit. A deployment limit can require smaller chunks even on a short record.
 
 - **Raise `validator.max_entities_per_call`** if your validator has a large context window and you want fewer, larger calls.
 - **Lower it** if you hit provider rate limits or want more uniform per-call latency.
 - **Raise `validator.excerpt_window_chars`** when short windows hide the context needed to disambiguate entities (e.g., `"John"` as first name vs. last name depends on surrounding text).
 - **Lower it** to reduce per-chunk prompt tokens, at the risk of lower validation quality on context-sensitive labels.
 
-Each validator call includes the full resolved label/example pairs. Lowering `validator.max_entities_per_call` reduces the candidates in each call, but repeats that complete label/example section across more calls, which can increase total input tokens and cost—especially when many examples are configured.
+Each LLM validator call includes the full resolved label/example pairs. Lowering `validator.max_entities_per_call` reduces the candidates in each call, but repeats that complete label/example section across more calls, which can increase total input tokens and cost—especially when many examples are configured.
 
 ### Validator pools
 
@@ -458,7 +523,7 @@ Each validator call includes the full resolved label/example pairs. Lowering `va
 
 Pools also act as **failover**. If a chunk's assigned alias can't complete the call (an unrecoverable rate limit, a 5xx that didn't clear on retry, a malformed response), the same chunk is automatically retried against the other aliases in your pool before the row is given up on. A chunk only fails once every alias in the pool has failed for it. This is a cheap way to harden validation against any one endpoint having a bad day, on top of the load-spreading role.
 
-Validation aliases identify observations only within one request. Decisions are consumed once and cannot veto independently admitted augmenter findings. Unknown response aliases are ignored. Returning an assigned alias more than once invalidates the response, even if the decisions agree: a single-alias pool gets one bounded retry, while a multi-alias pool moves to the next member. Unresolved duplicate aliases fail the record rather than becoming fallback protection.
+A lone LLM validator retries a failed chunk once except for non-retryable refusals. Each alias identifies one candidate within its request. Unknown aliases are ignored. Matching repeated answers count once. Conflicting decisions or proposed labels for the same alias preserve the detected label as a fallback, including a matching augmenter occurrence. A parsed answer with an omitted or conflicting decision does not trigger another request. A caller validator has a separate duplicate-answer contract described above.
 
 In an otherwise successful response, a missing/unusable decision or an empty reclassification label can retain an eligible candidate's original exact span and label as `fallback_protected`. This is a conservative protection measure, not explicit model acceptance, and grants no accepted provenance. It does not override an explicit drop or configured label exclusions.
 
@@ -466,7 +531,7 @@ In an otherwise successful response, a missing/unusable decision or an empty rec
 
 If every alias fails on any required validation chunk, the row is **dropped from the output** rather than returned as a successful partial result. This differs from an omitted decision in a successful response, which can use the exact-span fallback described above. Transport failures, invalid required response fields, and unresolved duplicate assigned aliases are failures, not omissions.
 
-A detector text/source mismatch also fails the record instead of silently skipping the observation. This check allows case-folded comparison and surrounding-whitespace normalization of detector-echoed text, then publishes the actual source substring. It does not mean every malformed detector payload is rejected: malformed entries and unusable bounds can still be ignored by the parser. A detector span that ends past the text also fails the record.
+An invalid detector envelope gets one retry. A detector text/source mismatch also fails the record instead of silently skipping the observation. This check allows case-folded comparison and surrounding-whitespace normalization of detector-echoed text, then publishes the actual source substring. It does not mean every malformed detector payload is rejected: malformed entries and unusable bounds can still be ignored by the parser. A detector span that ends past the text also fails the record.
 
 Dropped rows show up on `result.failed_records` with `step="entity-detection"`, so you can tell which inputs didn't make it through by comparing input IDs against output IDs and reprocess those on a follow-up pass.
 
@@ -511,6 +576,19 @@ The following terms distinguish label scope from example origin:
 - An **explicit label set** is any set supplied through `entity_labels` and may contain default labels, non-default labels, or both.
 - **Built-in examples** ship with Anonymizer in `ENTITY_LABEL_EXAMPLES`.
 - **Configured examples** are values you supply through `entity_label_examples`.
+
+### How validation treats augmenter values
+
+`Detect(augmenter_values=...)` decides what a validator drop does to a value the augmenter proposed. When unset, it resolves to `"protect"` with the LLM validator and `"validate"` with your own `EntityValidator`. An explicit setting takes precedence with either validator.
+
+- `"protect"`: a value found exactly as written and context-verified, with one of the effective labels, stays protected under the augmenter's label even when the validator drops it; a relabel still applies, and a relabel to a label outside the scope keeps the augmenter's label. Names stay protected. The cost: an ordinary word the augmenter proposes ("May", "will") is redacted everywhere it occurs, so `protect` redacts more than when every value is validated. With a validator that often drops correct values, configuring `date_of_birth` without `date` can also redact other dates, such as meeting dates or deadlines, as `date_of_birth`.
+- `"validate"`: the validator decides every augmenter value, as it decides the detector's. This trades coverage for precision: the validator can drop a correct augmenter value, and that value is then released with no advisory.
+
+Under both, a value found only by the longer-word or normalization rule, an occurrence with a particle attached, a value whose context matched none of its occurrences, and a label the augmenter made up in permissive mode, are decided by the validator, and a value whose own label is out of scope is never kept.
+
+```python
+Detect(augmenter_values="validate")
+```
 
 ### Label scope
 

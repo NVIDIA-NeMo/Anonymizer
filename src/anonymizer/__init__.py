@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from anonymizer.config.anonymizer_config import (
         AnonymizerConfig,
         AnonymizerInput,
+        AugmenterValues,
         Detect,
         EvaluateConfig,
         Rewrite,
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     )
     from anonymizer.config.replace_strategies import Annotate, Hash, Redact, Substitute
     from anonymizer.config.rewrite import PrivacyGoal
-    from anonymizer.config.validator import LLMValidator
+    from anonymizer.config.validator import EntityDecision, EntityValidator, LLMValidator, ValidationCandidate
     from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
     from anonymizer.engine.ndd.failed_record import FailedRecord
     from anonymizer.engine.protection_policy import ReviewFinding
@@ -65,6 +66,7 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "AnonymizerConfig": "anonymizer.config.anonymizer_config",
     "AnonymizerInput": "anonymizer.config.anonymizer_config",
+    "AugmenterValues": "anonymizer.config.anonymizer_config",
     "Detect": "anonymizer.config.anonymizer_config",
     "EvaluateConfig": "anonymizer.config.anonymizer_config",
     "Rewrite": "anonymizer.config.anonymizer_config",
@@ -82,7 +84,10 @@ _EXPORTS = {
     "Redact": "anonymizer.config.replace_strategies",
     "Substitute": "anonymizer.config.replace_strategies",
     "PrivacyGoal": "anonymizer.config.rewrite",
+    "EntityDecision": "anonymizer.config.validator",
+    "EntityValidator": "anonymizer.config.validator",
     "LLMValidator": "anonymizer.config.validator",
+    "ValidationCandidate": "anonymizer.config.validator",
     "AnonymizerError": "anonymizer.interface.errors",
     "AnonymizerIOError": "anonymizer.interface.errors",
     "InvalidConfigError": "anonymizer.interface.errors",
@@ -130,6 +135,7 @@ __all__ = [
     "AnonymizerInput",
     "AnonymizerIOError",
     "Annotate",
+    "AugmenterValues",
     "BUILTIN_REGEX_LABELS",
     "BuiltinRegex",
     "DEFAULT_ENTITY_LABELS",
@@ -144,7 +150,10 @@ __all__ = [
     "InvalidConfigError",
     "InvalidDetectorResultError",
     "InvalidInputError",
+    "EntityDecision",
+    "EntityValidator",
     "LLMValidator",
+    "ValidationCandidate",
     "Leftover",
     "LoggingConfig",
     "MatchKey",

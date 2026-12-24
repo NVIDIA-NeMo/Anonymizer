@@ -18,6 +18,7 @@ from anonymizer.engine.constants import (
     COL_AUGMENTATION_DETECTION_RESULT,
     COL_AUGMENTATION_RESPONSE_FORMAT,
     COL_AUGMENTED_CANDIDATES,
+    COL_DETECTOR_ORIGINS,
     COL_INITIAL_TAGGED_TEXT,
     COL_RAW_DETECTED,
     COL_RECONCILED_CANDIDATES,
@@ -39,6 +40,39 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.regex_detection import ResolvedRegexRule
 
 
+class ViewDetectionConfig(SingleColumnConfig):
+    """The detector called once per view of the Record text, inside one cell; publishes one raw reply.
+
+    A Record at or under ``view_chars`` is one view and its reply is published unchanged.
+    """
+
+    column_type: Literal["anonymizer-view-detection"] = "anonymizer-view-detection"  # ty: ignore[invalid-mutable-override]
+    model_alias: str = Field(min_length=1)
+    view_chars: int | None = Field(default=None, gt=0)
+    """None never splits: the whole text is one view."""
+    attempts_column: str = Field(min_length=1)
+    enabled: bool = True
+
+    @staticmethod
+    def get_column_emoji() -> str:
+        return "D"
+
+    @property
+    def required_columns(self) -> list[str]:
+        return [COL_TEXT]
+
+    @property
+    def reads_column(self) -> str:
+        return f"{self.attempts_column}__reads__raw"
+
+    @property
+    def side_effect_columns(self) -> list[str]:
+        return [self.attempts_column, self.reads_column]
+
+    def get_model_aliases(self) -> list[str]:
+        return [self.model_alias] if self.enabled else []
+
+
 class AugmentationConfig(SingleColumnConfig):
     """Model-backed occurrence-specific augmentation column."""
 
@@ -50,6 +84,10 @@ class AugmentationConfig(SingleColumnConfig):
     excluded_entity_labels: list[str] = Field(default_factory=list)
     enabled: bool = True
     regex_constrained_entity_labels: list[str] = Field(default_factory=list)
+    configured_entity_labels: list[str] = Field(default_factory=list)
+    """The effective configured labels (entity labels and regex rule labels): exempt from the label-shape check."""
+    view_chars: int | None = Field(default=None, gt=0)
+    """A longer Record text is read in views, one augmenter call each; None never splits."""
 
     @staticmethod
     def get_column_emoji() -> str:
@@ -60,17 +98,15 @@ class AugmentationConfig(SingleColumnConfig):
         return [
             RECORD_ID_COLUMN,
             COL_TEXT,
-            COL_ADMITTED_CANDIDATES,
+            COL_SEED_DETECTION_RESULT,
         ]
 
     @property
     def side_effect_columns(self) -> list[str]:
         return [
             COL_AUGMENTATION_DETECTION_RESULT,
-            COL_AUGMENTATION_ADMISSION_RESULTS,
-            COL_AUGMENTATION_ATTEMPTS,
-            COL_AUGMENTED_CANDIDATES,
             COL_AUGMENTATION_RESPONSE_FORMAT,
+            COL_AUGMENTATION_ATTEMPTS,
         ]
 
     def get_model_aliases(self) -> list[str]:
@@ -79,6 +115,7 @@ class AugmentationConfig(SingleColumnConfig):
 
 class DetectionTransformOperation(StrEnum):
     PREPARE_DETECTOR_SOURCE = auto()
+    COMBINE_DETECTOR_OUTPUTS = auto()
     PARSE_DETECTED_ENTITIES = auto()
     PREPARE_VALIDATION_INPUTS = auto()
     ADMIT_VALIDATION_DECISIONS = auto()
@@ -95,9 +132,17 @@ class DetectionTransformConfig(SingleColumnConfig):
     regex_constrained_entity_labels: list[str] = Field(default_factory=list)
     detection_result_id: str = SEED_DETECTION_RESULT_ID
     source_instance: str = "gliner"
+    reads_columns: list[str] = Field(default_factory=list)
+    detector_raw_columns: list[str] = Field(default_factory=list)
+    """COMBINE_DETECTOR_OUTPUTS only: each detector's raw output column, main detector first."""
+    augmenter_protected_labels: list[str] | None = None
+    """For ADMIT_VALIDATION_DECISIONS: labels whose context-verified tier-1 augmenter observations a validator drop keeps. None keeps
+    none, which is `AugmenterValues.VALIDATE`; the workflow passes the configured labels for the user default,
+    `PROTECT`."""
 
     _REQUIRED_COLUMNS: ClassVar[dict[DetectionTransformOperation, list[str]]] = {
         DetectionTransformOperation.PREPARE_DETECTOR_SOURCE: [COL_TEXT],
+        DetectionTransformOperation.COMBINE_DETECTOR_OUTPUTS: [],
         DetectionTransformOperation.PARSE_DETECTED_ENTITIES: [
             RECORD_ID_COLUMN,
             COL_TEXT,
@@ -107,6 +152,7 @@ class DetectionTransformConfig(SingleColumnConfig):
         DetectionTransformOperation.PREPARE_VALIDATION_INPUTS: [COL_TEXT, COL_SEED_ENTITIES],
         DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS: [
             COL_SEED_DETECTION_RESULT,
+            COL_AUGMENTATION_DETECTION_RESULT,
             COL_VALIDATION_DECISIONS,
             COL_VALIDATION_INVENTORIES,
             COL_REGEX_DETECTION_RESULTS,
@@ -114,6 +160,7 @@ class DetectionTransformConfig(SingleColumnConfig):
         DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES: [
             COL_TEXT,
             COL_SEED_DETECTION_RESULT,
+            COL_AUGMENTATION_DETECTION_RESULT,
             COL_ADMISSION_RESULTS,
             COL_REGEX_DETECTION_RESULTS,
         ],
@@ -129,14 +176,16 @@ class DetectionTransformConfig(SingleColumnConfig):
     }
     _SIDE_EFFECT_COLUMNS: ClassVar[dict[DetectionTransformOperation, list[str]]] = {
         DetectionTransformOperation.PREPARE_DETECTOR_SOURCE: [],
+        DetectionTransformOperation.COMBINE_DETECTOR_OUTPUTS: [COL_DETECTOR_ORIGINS],
         DetectionTransformOperation.PARSE_DETECTED_ENTITIES: [
             COL_SEED_DETECTION_RESULT,
             COL_TAG_NOTATION,
         ],
         DetectionTransformOperation.PREPARE_VALIDATION_INPUTS: [],
-        DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS: [],
+        DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS: [COL_AUGMENTATION_ADMISSION_RESULTS],
         DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES: [
             COL_ADMITTED_CANDIDATES,
+            COL_AUGMENTED_CANDIDATES,
             COL_INITIAL_TAGGED_TEXT,
             COL_SEED_ENTITIES_JSON,
         ],
@@ -153,11 +202,17 @@ class DetectionTransformConfig(SingleColumnConfig):
 
     @property
     def required_columns(self) -> list[str]:
-        return self._REQUIRED_COLUMNS[DetectionTransformOperation(self.operation)]
+        operation = DetectionTransformOperation(self.operation)
+        if operation == DetectionTransformOperation.COMBINE_DETECTOR_OUTPUTS:
+            return [COL_TEXT, *self.detector_raw_columns]
+        if operation == DetectionTransformOperation.PARSE_DETECTED_ENTITIES:
+            extra = [COL_DETECTOR_ORIGINS] if len(self.reads_columns) > 1 else []
+            return [*self._REQUIRED_COLUMNS[operation], *extra, *(f"{c}__raw" for c in self.reads_columns)]
+        return self._REQUIRED_COLUMNS[operation]
 
     @property
     def side_effect_columns(self) -> list[str]:
-        return self._SIDE_EFFECT_COLUMNS[DetectionTransformOperation(self.operation)]
+        return [*self._SIDE_EFFECT_COLUMNS[DetectionTransformOperation(self.operation)], *self.reads_columns]
 
 
 class ChunkedValidationConfig(SingleColumnConfig):
@@ -181,6 +236,7 @@ class ChunkedValidationConfig(SingleColumnConfig):
         return [
             COL_TEXT,
             COL_SEED_DETECTION_RESULT,
+            COL_AUGMENTATION_DETECTION_RESULT,
             COL_TAG_NOTATION,
             COL_REGEX_DETECTION_RESULTS,
         ]
@@ -220,3 +276,27 @@ class RegexDetectionConfig(SingleColumnConfig):
     @property
     def side_effect_columns(self) -> list[str]:
         return [COL_REGEX_ACCEPTED_ENTITIES, COL_REGEX_VALIDATION_TRACE, COL_REGEX_DETECTION_RESULTS]
+
+
+class CallerValidationConfig(SingleColumnConfig):
+    """A caller's own EntityValidator, carried by an in-process id. It calls no model."""
+
+    column_type: Literal["anonymizer-caller-validation"] = "anonymizer-caller-validation"  # ty: ignore[invalid-mutable-override]
+    validator_id: str
+    allowed_entity_labels: list[str] | None = None
+    excluded_entity_labels: list[str] = Field(default_factory=list)
+
+    @staticmethod
+    def get_column_emoji() -> str:
+        return "A"
+
+    @property
+    def required_columns(self) -> list[str]:
+        return [COL_TEXT, COL_SEED_DETECTION_RESULT, COL_AUGMENTATION_DETECTION_RESULT, COL_REGEX_DETECTION_RESULTS]
+
+    @property
+    def side_effect_columns(self) -> list[str]:
+        return [COL_VALIDATION_INVENTORIES]
+
+    def get_model_aliases(self) -> list[str]:
+        return []
