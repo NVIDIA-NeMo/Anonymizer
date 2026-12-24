@@ -391,6 +391,33 @@ def _seconds(value: float, kind: str = "") -> str:
     return f"{value:g} {kind}second{'' if value == 1 else 's'}"
 
 
+def _first_possible_start(text: str, label: str) -> int:
+    """Earliest possible start from necessary literals, or len(text) if absent."""
+
+    def before(literal: str, width: int) -> int:
+        at = text.find(literal)
+        return len(text) if at < 0 else max(0, at - width)
+
+    if label == "ipv6":
+        return before(":", 4)
+    if label == "url":
+        # Every URL needs a scheme delimiter or the end of a case-insensitive www.
+        return min(before("://", max(map(len, _URL_SCHEMES))), before("w.", 2), before("W.", 2))
+
+    # A MAC has two hex digits before a colon/hyphen or four before the
+    # first of two dots five positions apart. Bound the Python work on
+    # punctuation-heavy inputs and give the untouched suffix to the matcher.
+    start = min(before(":", 2), before("-", 2))
+    dot = -1
+    for _ in range(1024):
+        dot = text.find(".", dot + 1, start + 4)
+        if dot < 0:
+            return start
+        if text.startswith(".", dot + 5):
+            break
+    return max(0, dot - 4)
+
+
 def _iter_rule_matches(
     pattern: Any, text: str, rule: ResolvedRegexRule, timeout: float, batch_size: int
 ) -> Iterator[Any]:
@@ -398,16 +425,31 @@ def _iter_rule_matches(
     # the accepted-match cap. Do not release the GIL during regex scans.
     budget = _RuleBudget(timeout)
     position = 0
+    stock = (
+        type(text) is str
+        and rule.source == "regex_builtin"
+        and (rule.rule_id, rule.label, rule.pattern) in _STOCK_PATTERNS
+    )
+    if stock and rule.label in {"ipv6", "mac_address", "url"}:
+        started = _rule_cpu_time()
+        position = _first_possible_start(text, rule.label)
+        budget.charge(started)
+        if position == len(text):
+            return
     overlapped = rule.source == "regex_builtin" and rule.label == "credit_debit_card"
     email = rule.source == "regex_builtin" and rule.label == "email"
     while position <= len(text):
         if email:
-            batch = list(islice(_iter_email_matches(pattern, text, budget, position), batch_size))
+            batch = list(islice(_iter_email_matches(pattern, text, budget, position, stock=stock), batch_size))
         else:
             batch = budget.call(partial(_scan_batch, budget, pattern, text, position, overlapped, batch_size))
         if not batch:
             return
         yield from budget.suspended(batch)
+        # A short batch exhausted the forward scanner, including the tail
+        # after its last match. Custom patterns can choose other directions.
+        if stock and len(batch) < batch_size:
+            return
         position = batch[-1].start() + 1 if overlapped else batch[-1].end()
 
 
@@ -454,13 +496,25 @@ def _rule_cpu_time() -> float:
     return thread_time() - _THREAD_GC_TIME.total
 
 
-def _iter_email_matches(pattern: Any, text: str, budget: _RuleBudget, position: int = 0) -> Iterator[Any]:
+def _iter_email_matches(
+    pattern: Any, text: str, budget: _RuleBudget, position: int = 0, *, stock: bool
+) -> Iterator[Any]:
     mark = _rule_cpu_time()
     while (at := text.find("@", position)) >= 0:
+        if stock:
+            # A domain must contain a dot and cannot cross another @. Only
+            # the last @ before that dot can start a domain.
+            dot = text.find(".", at + 1)
+            if dot < 0:
+                break
+            at = text.rfind("@", at, dot)
+            if at == position or dot == at + 1 or text[at - 1] in ".@":
+                position = at + 1
+                budget.charge(mark)
+                mark = _rule_cpu_time()
+                continue
         budget.charge(mark)
-        # Anchor to the complete local token rather than retrying every start
-        # in the record. Do not truncate either side: even a rejected overlong
-        # address must consume its domain before looking for the next match.
+        # Anchor to the complete local token rather than retrying every start.
         local = budget.call(partial(_EMAIL_LOCAL_PART.match, text, position, at, concurrent=False))
         position = at + 1
         if local is not None:
@@ -780,11 +834,13 @@ _BUILTIN_RULES: tuple[ResolvedRegexRule, ...] = (
     ResolvedRegexRule(
         rule_id="nemo-anonymizer.credit-debit-card.v1",
         label="credit_debit_card",
+        # Expose the common digit prefix to the scanner so it can skip long runs
+        # of prose without trying the lookbehind and alternatives at each offset.
         pattern=(
-            r"(?<![0-9])(?:"
-            r"[0-9]{13,19}"
-            r"|[0-9]{4}(?P<sep>[ -])[0-9]{4}(?P=sep)[0-9]{4}(?P=sep)[0-9]{1,7}"
-            r"|[0-9]{4}(?P<amex_sep>[ -])[0-9]{6}(?P=amex_sep)[0-9]{4,5}"
+            r"(?<![0-9])[0-9]{4}(?:"
+            r"[0-9]{9,15}"
+            r"|(?P<sep>[ -])[0-9]{4}(?P=sep)[0-9]{4}(?P=sep)[0-9]{1,7}"
+            r"|(?P<amex_sep>[ -])[0-9]{6}(?P=amex_sep)[0-9]{4,5}"
             r")(?![0-9])"
         ),
         validator_id="nemo-anonymizer.credit-card-luhn.v1",
@@ -846,3 +902,7 @@ _BUILTIN_RULES: tuple[ResolvedRegexRule, ...] = (
         source="regex_builtin",
     ),
 )
+
+# Resolved rules can be deserialized. Apply the literal assumptions only to
+# the current built-in patterns, never to a caller's rule with the same label.
+_STOCK_PATTERNS = frozenset((r.rule_id, r.label, r.pattern) for r in _BUILTIN_RULES)

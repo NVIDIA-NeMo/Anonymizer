@@ -13,9 +13,10 @@ Text-matching rules in the package, one place each:
   leak count, the display's map fallback for originals, ``unspanned_pairs``), and for Substitute's check that a
   substitute holds no identifier from another record of the call (``FoldedValues``, with ``word_runs`` for the scope
   rule in ``engine/replace/llm_replace_workflow.py``). ``engine/match_sites.py`` lists every call site and its rule.
-- Value identity (``anonymizer.folds.value_key``, casefold and collapsed whitespace): Session slots, the Hash digest,
-  the labels of detection repeats (``engine/detection/ledger.py``).
-  ``MatchMode.CASELESS`` searches under the same fold, as whole words: the coverage judge's literal filter.
+- Value identity (``anonymizer.folds.value_key``, casefold with the dotless ı as "i", and collapsed whitespace):
+  Session slots, the Hash digest, the labels of detection repeats (``engine/detection/ledger.py``).
+  ``MatchMode.CASELESS`` searches under the same fold, as whole words, except that it keeps the dotless ı apart from
+  "i": the coverage judge's literal filter.
 - Detector-span text (``engine/detection/backend.py``): the detector text and its source span compare under
   ``strip().casefold()``, stricter than ``value_key`` (inner whitespace must match).
 - Label identity (``anonymizer.folds.label_key``, stripped and casefolded): label scope, label examples and spans.
@@ -63,8 +64,8 @@ class MatchMode(StrEnum):
 
     ``CASELESS``: case folded and whitespace collapsed, whole words, nothing else normalized (no NFKD, no mark
     stripping, no ignorable dropping), so "Jose" does not match "José"; short codes keep their case as in ``FOLDED``.
-    Its normalization is ``anonymizer.folds.value_key`` up to case (``test_folds`` checks it); it is the literal test
-    for the coverage judge's candidates.
+    Its normalization is ``anonymizer.folds.value_key`` up to case (``test_folds`` checks it), except that it keeps
+    the dotless ı apart from "i"; it is the literal test for the coverage judge's candidates.
 
     ``FOLDED``'s consumers: the Replace verifiers (``no_detected_value_added``, ``undetected_value_kept``) and
     Rewrite's ``rewrite_leftovers``, ``AnonymizerResult.leftovers()``, the measured leak count

@@ -33,6 +33,8 @@ from anonymizer.engine.constants import (
     COL_MERGED_ENTITIES,
     COL_RAW_DETECTED,
     COL_REGEX_ENTITIES,
+    COL_REPEAT_CASE_COPIES,
+    COL_SEED_DETECTION_RESULT,
     COL_SEED_ENTITIES,
     COL_SEED_ENTITIES_JSON,
     COL_SEED_VALIDATION_CANDIDATES,
@@ -54,7 +56,7 @@ from anonymizer.engine.detection.regex_detection import (
     resolve_regex_rules,
     validate_exportable_regex_rules,
 )
-from anonymizer.engine.detection.repeat_spans import repeat_spans
+from anonymizer.engine.detection.repeat_spans import spread
 from anonymizer.engine.detection.result import (
     DetectedSpan,
     DetectionFrame,
@@ -69,11 +71,16 @@ from anonymizer.engine.ndd.backend import raise_if_cancelled
 from anonymizer.engine.ndd.model_loader import resolve_model_alias, resolve_model_aliases
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions, try_resolve_source_positions
 from anonymizer.engine.schemas import (
+    AdmissionReason,
+    AdmissionResults,
+    DetectionResult,
     EntitiesByValueSchema,
     EntitiesSchema,
+    EntitySchema,
     LatentEntitiesSchema,
     LatentEntitySchema,
 )
+from anonymizer.engine.spans import Span
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
     ChunkedValidationConfig,
@@ -610,18 +617,21 @@ def builtin_detector_result(source: pd.DataFrame, result: DetectionFrame) -> Det
         raise AnonymizerWorkflowError("The detection result's record ids disagree with the rows it is placed at")
     frame = result.dataframe.reset_index(drop=True).assign(**{RECORD_ID_COLUMN: record_ids})
     texts = [cell_text(source[COL_TEXT].iloc[position]) for position in positions] if COL_TEXT in source else []
-    rows = tuple(
+    built_rows = [
         _builtin_row(record_id, cells, texts[row] if texts else "")
         for row, (record_id, (_, cells)) in enumerate(zip(record_ids, frame.iterrows()))
-    )
+    ]
+    rows = tuple(row for row, _ in built_rows)
+    frame[COL_REPEAT_CASE_COPIES] = [{"case_copies": copies} for _, copies in built_rows]
     built = DetectorResult(rows=rows, failed=tuple(result.failed_records))
     object.__setattr__(built, "_diagnostics", frame)  # private and not a constructor argument
     return built
 
 
-def _builtin_row(record_id: str, cells: pd.Series, text: str) -> DetectorRow:
+def _builtin_row(record_id: str, cells: pd.Series, text: str) -> tuple[DetectorRow, list[dict[str, object]]]:
     """One returned row as a ``DetectorRow``, with a span (``source="repeat"``) at each missed repeat of a value it
-    reports, in Replace and Rewrite alike (``repeat_spans``)."""
+    reports, in Replace and Rewrite alike (``spread``), and the evidence of its upper-case copies
+    (``_case_copy_evidence``)."""
     entities = EntitiesSchema.from_raw(cells.get(COL_FINAL_ENTITIES)).entities
     listed = cells.get(COL_ENTITIES_BY_VALUE)
     pairs = [
@@ -629,7 +639,10 @@ def _builtin_row(record_id: str, cells: pd.Series, text: str) -> DetectorRow:
         for item in (EntitiesByValueSchema.from_raw(listed).entities_by_value if _present(listed) else [])
         if item.value
     ]
-    added = repeat_spans(text, EntitiesSchema(entities=entities), build_ledger(entities, pairs))
+    found = spread(
+        text, EntitiesSchema(entities=entities), build_ledger(entities, pairs), copies_at=_validator_drops(cells)
+    )
+    added = found.added
     spans = tuple(
         DetectedSpan(
             start=e.start_position, end=e.end_position, label=e.label, value=e.value, score=e.score, source=e.source
@@ -642,7 +655,47 @@ def _builtin_row(record_id: str, cells: pd.Series, text: str) -> DetectorRow:
     )
     latent_cell = cells.get(COL_LATENT_ENTITIES)
     latent = tuple(_latent_entities(latent_cell)) if _present(latent_cell) else ()
-    return DetectorRow(record_id=record_id, spans=spans, extra_values=extra, latent=latent)
+    row = DetectorRow(record_id=record_id, spans=spans, extra_values=extra, latent=latent)
+    return row, _case_copy_evidence(text, found.case_copies, added)
+
+
+def _case_copy_evidence(text: str, copies: tuple[Span, ...], added: list[EntitySchema]) -> list[dict[str, object]]:
+    """One entry per upper-case copy the repeat step spanned, each at an extent the validator dropped
+    (``_validator_drops``): its text and the label it was written with. A copy inside a larger added span takes the
+    label of the outermost span that covers it (the longest; between equal lengths, the earliest), the one the collapse
+    keeps, whichever was added first."""
+    evidence: list[dict[str, object]] = []
+    for copy in copies:
+        covers = [a for a in added if a.start_position <= copy.start and copy.end <= a.end_position]
+        cover = min(covers, key=lambda a: (a.start_position - a.end_position, a.start_position), default=None)
+        evidence.append(
+            {
+                "value": text[copy.start : copy.end],
+                "label": cover.label if cover is not None else "",
+                "start_position": copy.start,
+                "end_position": copy.end,
+            }
+        )
+    return evidence
+
+
+def _validator_drops(cells: pd.Series) -> frozenset[Span]:
+    """The extents of the row's detector observations the validator dropped; none when the row has no admission
+    trace (a frame without the columns, or a cell that does not parse)."""
+    observations_cell, admissions_cell = cells.get(COL_SEED_DETECTION_RESULT), cells.get(COL_ADMISSION_RESULTS)
+    if not _present(observations_cell) or not _present(admissions_cell):
+        return frozenset()
+    try:
+        observations = DetectionResult.model_validate(_json_cell(observations_cell)).observations
+        admissions = AdmissionResults.model_validate(_json_cell(admissions_cell)).results
+    except (ValueError, TypeError):
+        return frozenset()
+    dropped = {a.observation_ref for a in admissions if a.reason is AdmissionReason.validator_drop}
+    return frozenset(Span(o.start_position, o.end_position) for o in observations if o.ref in dropped)
+
+
+def _json_cell(cell: object) -> object:
+    return json.loads(cell) if isinstance(cell, str) else cell
 
 
 def _latent_entities(cell: object) -> list[LatentEntitySchema]:

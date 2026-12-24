@@ -107,12 +107,12 @@ _CASES = {
         ["Bob met BOB."],
         1,
     ),
-    # Upper-casing the substitute changes its normalized value (dotless i), so it is emitted as assigned.
+    # A substitute with a dotless ı is re-cased like any other: its upper case is the same value under the value key.
     "dotless-i": (
         _ONE_ROW,
         {_ONE_ROW[0]: [("Alice", "first_name"), ("ALICE", "first_name")]},
         [("Alice", "first_name", "Işıl"), ("ALICE", "first_name", "Luna")],
-        ["Işıl met Işıl."],
+        ["Işıl met IŞIL."],
         1,
     ),
     # The same value under two labels, each holding Işıl: the first label's upper-case spelling must not reserve a
@@ -121,7 +121,7 @@ _CASES = {
         ["Alice met ALICE, Alice."],
         {"Alice met ALICE, Alice.": [("Alice", "first_name"), ("ALICE", "first_name"), ("Alice", "last_name")]},
         [("Alice", "first_name", "Işıl"), ("ALICE", "first_name", "Işıl"), ("Alice", "last_name", "Işıl")],
-        ["Işıl met Işıl, Işıl."],
+        ["Işıl met IŞIL, Işıl."],
         2,
     ),
     # The spellings in two rows: target order, not the detector's row order, picks the casing reference.

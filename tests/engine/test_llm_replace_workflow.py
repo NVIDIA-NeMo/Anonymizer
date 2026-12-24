@@ -458,6 +458,14 @@ _SELF_FOLDED = _maps([("city", "Paris", "[SUBSTITUTE_CITY_1]")])
 _UNMAPPED = _maps([("first_name", "Alice", "Maya")])
 _UNMAPPED_FOLDED = _maps([("first_name", "Alice", "[SUBSTITUTE_FIRST_NAME_1]")])
 _DOTLESS = _maps([("first_name", "Ayşe", "Yıldız"), ("first_name", "AYŞE", "Can"), ("first_name", "YILDIZ", "Deniz")])
+# "Yıldız" is the record's value "YILDIZ" under the value key (the dotless ı folds to "i"), so it is refused.
+_DOTLESS_FOLDED = _maps(
+    [
+        ("first_name", "Ayşe", "[SUBSTITUTE_FIRST_NAME_1]"),
+        ("first_name", "AYŞE", "[SUBSTITUTE_FIRST_NAME_1]"),
+        ("first_name", "YILDIZ", "Deniz"),
+    ]
+)
 _RUN_VARIANT = _maps(
     [("first_name", "Alice", "Maya")],
     [("first_name", "Ann", "Mia"), ("first_name", "ALICE", "NORA"), ("first_name", "MAYA", "LENA")],
@@ -479,7 +487,7 @@ _RUN_VARIANT = _maps(
             (_SINGLE, _SINGLE, _SINGLE),
             (_VARIANT, *[_VARIANT_FOLDED] * 2),
             (_RUN_VARIANT, _RUN_VARIANT, _RUN_VARIANT),
-            (_DOTLESS, _DOTLESS, _DOTLESS),
+            (_DOTLESS, _DOTLESS_FOLDED, _DOTLESS_FOLDED),
             (_SAME_OWN, _SAME_OWN, _SAME_OWN_FOLDED),
             (_NEWCOMER_FIRST, _NEWCOMER_FIRST, _NEWCOMER_FIRST_RUN),
             (_HOLDER_AFTER, _HOLDER_AFTER, _HOLDER_AFTER_FOLDED),

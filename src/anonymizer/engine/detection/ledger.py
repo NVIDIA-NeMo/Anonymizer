@@ -4,9 +4,9 @@
 """One record's reported values as a ledger: an entry per value identity (``value_key``), holding the value's
 spellings, its kept occurrences and the one label its repeat spans are written with.
 
-The repeat step (``repeat_spans``) searches every spelling of an entry that ``spreads`` and labels each occurrence it
-adds with the entry's ``label``. The ledger is a pure function of the record's kept spans and by-value pairs and does
-not depend on their order.
+The repeat step (``repeat_spans``) searches every spelling of an entry that ``spreads``, and its upper-case spellings
+(``LedgerEntry.upper_spellings``), and labels each occurrence it adds with the entry's ``label``. The ledger is a
+pure function of the record's kept spans and by-value pairs and does not depend on their order.
 """
 
 from __future__ import annotations
@@ -22,6 +22,11 @@ from anonymizer.engine.spans import Span, first_label
 from anonymizer.folds import label_key, value_key
 
 Decision = Literal["kept", "released"]
+
+# The labels whose title-case spellings also spread to their all-upper-case copy (``LedgerEntry.upper_spellings``).
+UPPER_COPY_LABELS = frozenset({"first_name", "last_name"})
+# The fewest letters (``str.isalpha``) a spelling needs to gain an upper-case copy.
+UPPER_COPY_MIN_LETTERS = 3
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,21 @@ class LedgerEntry:
     occurrences: tuple[Occurrence, ...]
     labels: tuple[str, ...]
     label: str | None
+
+    @cached_property
+    def upper_spellings(self) -> tuple[str, ...]:
+        """The entry's second spellings: the all-upper-case copy (``str.upper``, no locale) of each spelling in title
+        case (``str.istitle``) with at least ``UPPER_COPY_MIN_LETTERS`` letters, when the entry's ``label`` is
+        ``first_name`` or ``last_name``; a copy that is already a spelling is left out. Letters are counted with
+        ``str.isalpha``, so a combining mark, an apostrophe or a hyphen is not one. Forward only: an upper-case
+        spelling gains no copy in another case, and a script without case has no title-case spelling, so it gains
+        none."""
+        if self.label is None or label_key(self.label) not in UPPER_COPY_LABELS:
+            return ()
+        copies = (
+            s.upper() for s in self.spellings if s.istitle() and sum(c.isalpha() for c in s) >= UPPER_COPY_MIN_LETTERS
+        )
+        return tuple(dict.fromkeys(c for c in copies if c not in self.spellings))
 
     @cached_property
     def released(self) -> frozenset[Span]:

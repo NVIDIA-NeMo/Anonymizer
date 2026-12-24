@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import repeat
-from typing import cast
+from typing import Any, cast
 
 import pandas as pd
 from data_designer.config.models import ModelConfig
@@ -85,6 +85,21 @@ def _drop_malformed_entities(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, lis
     return (dataframe[keep] if failed else dataframe), failed
 
 
+def _dropped_from(original: pd.DataFrame, kept: pd.DataFrame) -> tuple[list[int], list[Any]]:
+    """``kept``'s rows' positions in ``original`` and the rows of ``original`` the two drops removed, as the replace
+    route's ``DroppedRow``s: they fail, but they restrict Substitute's call. The drops are repeated by position only
+    when a row was dropped, so labels need not be unique."""
+    from anonymizer.engine.replace.route import dropped_rows
+
+    if len(kept) == len(original):
+        return list(range(len(original))), []
+    returned = original.reset_index(drop=True)
+    survivors, _ = _drop_malformed_entities(returned)
+    survivors, _ = _drop_unsound_spans(survivors)
+    positions = [int(position) for position in survivors.index]
+    return positions, dropped_rows(returned, returned, tuple(range(len(returned))), positions)
+
+
 def _drop_unsound_spans(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
     """Split off rows whose spans break the mention contract once nested spans are collapsed (a straddling pair, a span
     out of range): each fails its own record at ``replace`` with the reason the detect step gives, instead of failing
@@ -144,6 +159,7 @@ class ReplacementWorkflow:
         strategy = type(replace_method).__name__
         with stage_timer("ReplacementWorkflow.run", strategy=strategy, input_row_count=len(dataframe)) as measurement:
             logger.debug("replacement starting on %d records", len(dataframe))
+            original = dataframe
             dataframe, failed_records = _drop_malformed_entities(dataframe)
             dataframe, unsound = _drop_unsound_spans(dataframe)
             failed_records.extend(unsound)
@@ -155,6 +171,7 @@ class ReplacementWorkflow:
                     raise ValueError("Substitute requires an llm_workflow, but none was provided.")
                 from anonymizer.engine.replace.route import run_substitute_route
 
+                positions, dropped = _dropped_from(original, dataframe)
                 substituted = run_substitute_route(
                     dataframe,
                     llm_workflow=self._llm_workflow,
@@ -165,6 +182,8 @@ class ReplacementWorkflow:
                         preview_num_records=preview_num_records,
                     ),
                     session=session,
+                    positions=positions,
+                    dropped=dropped,
                 )
                 local_df, changes = substituted.dataframe, substituted.session_changes
                 placeholders = substituted.placeholder_counts
