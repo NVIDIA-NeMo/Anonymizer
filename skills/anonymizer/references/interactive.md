@@ -1,47 +1,114 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Interactive Workflow
+# Interactive workflow
 
-Iterative design with the user. Do not disengage from the loop until the user says they're satisfied.
+For a question, answer the question first. For a script, work through the steps below with the user.
+Use decisions already supplied. Ask only for missing choices, grouping related questions together.
+Do not inspect the workspace or sample records just to answer a strategy question.
 
-1. **Verify environment**
-   - **Install**: run `python -c "import anonymizer; print(anonymizer.__version__)"`. If the import fails, STOP and follow the Troubleshooting section in `SKILL.md`.
-   - **Model providers**: plain `Anonymizer()` loads bundled providers from `src/anonymizer/config/default_model_configs/providers.yaml`. Before going further, confirm the API key for those defaults is set (`OPENROUTER_API_KEY` for OpenRouter). Only ask for a custom `providers.yaml` when the user targets a non-default endpoint. If the key is missing, STOP and walk the user through [`docs/concepts/models.md`](../../../docs/concepts/models.md) or the [published models guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/models/).
+## 1. Establish the scope
 
-2. **Inspect the data** — Read the first few rows of the source file with pandas. You need to know:
-   - Path, format, encoding.
-   - The column that holds the text to anonymize.
-   - The shape of the text (one sentence vs paragraphs vs multi-page; structured vs prose).
-   - Any obvious entities you can see (names, IDs, dates, etc.) — useful as a sanity check later.
+- Ask what the output is for, what must be removed or preserved, who may see it and where
+  it can be processed. Confirm the authorized source, approved model endpoints, review location
+  and export destination. Prefer schema, aggregate lengths and a synthetic example over raw rows.
+  Inspect the minimum authorized sample locally. Never paste source or diagnostics into chat.
+- Identify the selected fields and format. CSV and Parquet support one text column on the
+  file route. Use independent in-memory text records for separate documents, or bind selected
+  fields with an opaque row ID. Ask which fields and rows must release together, in what order,
+  and whether a failed group blocks the entire delivery.
+- For traces ask for the schema, paths to process or drop, JSON-encoded strings, preserved
+  keys and required links. Repeated masks can destroy distinct references. Do not assume that
+  all unselected fields, key names or numeric IDs are safe.
+- Confirm whether the same value can link separate Records, including across runs. Ask how to
+  tell homonyms apart. Do not infer identity from spelling. Choose fresh history when linking
+  is forbidden and avoid deterministic cross-record joins.
 
-3. **Clarify** — Ask the user the questions you need to write a config. Keep the set short; batch related questions; provide concrete options where possible. Common things to make precise:
-   - **Goal**: scrub PII for retention/sharing? produce training data? demos? compliance?
-   - **Mode**: ask the user, describing both options:
-     - **Replace** — detect entities and replace each in place. Faster, cheaper, keeps document structure. Best for structured records, logs, or single-cell PII.
-     - **Rewrite** — transform the full text to also remove inferable identifiers (e.g. "during her third round of chemo" implies cancer treatment). More expensive, may shorten or restructure. Best for free-text with implicit identifiers (clinical notes, biographies, depositions).
-   - **For Replace**: which strategy? Default to `Substitute` if the user hasn't specified. (`Substitute` for realistic-looking, `Redact` for explicit `[REDACTED_…]` markers, `Hash` for stable cross-row identifiers, with its required key read from the environment as `Hash(key=os.environ["ANONYMIZER_HASH_KEY"])`, never written into the script, `Annotate` for inspection only).
-   - **For Rewrite**: what must be protected? what must be preserved? how strict (`risk_tolerance`)? Read sections 5–6 of [`docs/concepts/choosing-a-strategy.md`](../../../docs/concepts/choosing-a-strategy.md), or the [published strategy guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/choosing-a-strategy/), with the user's answers in mind.
-   - **Domain-specific entity labels** the defaults won't cover (e.g. `"clinical_facility"`, `"case_number"`, `"internal_project_codename"`). If yes, read section 2 of [`docs/concepts/choosing-a-strategy.md`](../../../docs/concepts/choosing-a-strategy.md) or the [published strategy guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/choosing-a-strategy/).
-   - **Cross-record consistency requirement** (does the same person/ID need the same replacement everywhere)? If yes, use `Hash` (key from the environment, as above), or `Substitute(consistency="session")` when linking records across the output is acceptable; default `Substitute` is per-row only.
-   - **Model providers**: use shipped defaults (`Anonymizer()` — calls OpenRouter via `OPENROUTER_API_KEY`) or a custom `providers.yaml`? Defaults are right for most cases; only ask for a path if the user has a non-OpenRouter endpoint or a specific deployment to target. If custom, capture the path now so the script can pass it via `Anonymizer(model_providers="path/to/providers.yaml")`.
+## 2. Agree on the policy
 
-4. **Plan** — Briefly state the config you intend to write (mode, strategy, key fields, any non-default detection knobs). Confirm with the user before writing the script.
+Explain Replace (edit identified spans while keeping structure) and Rewrite (also address
+inferable information, with greater cost and possible changes to facts). Logs can favor Replace.
+Clinical prose may need Rewrite. Let the user choose. See
+[choosing a strategy](../../../docs/concepts/choosing-a-strategy.md) or the
+[published guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/choosing-a-strategy/).
 
-5. **Build** — Write the Python script to the current directory using the Output Template in `SKILL.md`. Name the file after the dataset (e.g. `anonymize_clinical_notes.py`).
+- For Replace, offer Substitute for plausible alternatives, Redact for visible masks, and keyed
+  Hash for approved deterministic joins. Keep the key in an environment variable. Verify eligible
+  spans, normalized values, stable labels and matching key, digest length and format. Default tokens
+  include the label. Use `format_template="{digest}"` only if cross-label linkage is authorized.
+  Check for collisions and missed detections. A token alone cannot establish identity. Annotate
+  exposes originals. It is suitable only for private inspection. Default Substitute works within
+  a Record, which can contain several fields and ordered rows. For stable eligible assignments
+  across batches, discuss Session linkage, snapshot custody and collision exceptions first.
+- For Rewrite, get the user's protection goal, preservation goal and risk tolerance, even when
+  asked to choose everything. Discuss retention requirements, review flags and repair cost.
+  Use bound fields for groups. Trace inputs support only Redact and Substitute.
+- Confirm domain labels, exclusions and examples. Explain scope limits and use synthetic examples
+  even in prompts and configuration. Summarize the intended script, providers, review criteria
+  and cost boundaries. Confirm any unresolved choices before writing it.
 
-6. **Preview** — Run `python <script>.py` (no flags = preview 5 rows).
-   - **First check `failed_records`.** If non-empty, inspect each failure's `step` and `reason` before quality tuning. The script's failure-first guard already exits non-zero. Failures can indicate model/provider/infra issues or invalid or incomplete substitution maps. Read "Did the run actually complete cleanly?" in [`docs/troubleshooting.md`](../../../docs/troubleshooting.md) or the [published troubleshooting guide](https://nvidia-nemo.github.io/Anonymizer/dev/troubleshooting/), diagnose the reported failure, then re-preview before a full run.
-   - For Rewrite, read the leakage / utility summary the script prints. For Replace, eyeball the output rows directly.
-   - For deeper inspection: the script saves `preview.parquet` (the user-facing columns) and `preview_trace.pkl` (the trace dataframe, a superset of those columns). Load the trace with `pd.read_pickle("preview_trace.pkl")` to inspect per-entity validation decisions, sensitivity dispositions, and other trace columns.
+## 3. Check the environment and build
 
-7. **Iterate**
-   - Ask the user how the preview looks.
-   - If quality is off, consult the relevant symptom in [`docs/troubleshooting.md`](../../../docs/troubleshooting.md) or the [published troubleshooting guide](https://nvidia-nemo.github.io/Anonymizer/dev/troubleshooting/). Apply the suggested setting change to the script, then re-preview.
-   - Loop until the user is satisfied.
+Run `python -c "import anonymizer; print(anonymizer.__version__)"` in the target environment.
+If unavailable, follow the installation guidance in the skill. Check the installed API against
+the selected example. A released package may differ from the source checkout.
 
-8. **Finalize** — Tell the user they can run the full pipeline with:
-   - `python <script>.py --full`
-   - Caution that wall-clock and cost depend heavily on dataset size, model choice, and (for Rewrite) `max_repair_iterations`. Suggest they start by running on a larger sample (e.g. `--num-records 100`) before committing to the full dataset.
-   - Remind them: Anonymizer is best-effort. Rewrite outputs with `needs_human_review=True` should be reviewed.
-   - Do not run `--full` yourself unless the user explicitly asks. The user controls when expensive work runs.
+Ask separately whether aggregate run telemetry (such as counts and timing) and its destination
+are authorized. The SDK defaults to NVIDIA's `events.telemetry.data.nvidia.com`. Check for a
+`NEMO_TELEMETRY_ENDPOINT` override privately. The file template sets `emit_telemetry=False`.
+For restricted jobs set `NEMO_TELEMETRY_ENABLED=false` before starting Python, including previews.
+This does not disable model calls or change provider policies.
+
+A local-only regex policy with Redact needs no model credentials. Follow the offline examples
+in the skill and disable telemetry before Python starts. For the default model-backed path,
+confirm a compatible local GLiNER2 detector and check that `OPENROUTER_API_KEY` is present
+without printing it. Moving only GLiNER does not move validation, augmentation, generation,
+repair or judges. Confirm each active destination. See
+[model configuration](../../../docs/concepts/models.md) or the
+[published guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/models/).
+
+Write a single script named for the task, for example `anonymize_tickets.py`.
+Choose the matching recipe from `SKILL.md`. Keep private inputs, working artifacts, logs and
+snapshots in a restricted location outside source control. Keep raw message tracing off.
+For repeated execution, separate preview history from production history.
+
+## 4. Preview, diagnose and iterate
+
+Run a small authorized preview first. For the file template, `python anonymize_tickets.py`
+previews up to five rows. For bound data or traces, use `sdk.preview(..., num_records=...)`
+on whole Records or traces. A custom stock verifier needs its own execution on a small complete
+binding. A plain config preview does not include that verifier.
+
+1. For tables, inspect `failed_records` first. Read each `step` and `reason` privately. Check provider,
+   model, malformed output and incomplete map failures before changing strategy. Reconcile counts
+   with the expected input. Consult [troubleshooting](../../../docs/troubleshooting.md) or the
+   [published guide](https://nvidia-nemo.github.io/Anonymizer/dev/troubleshooting/).
+2. Check `result.outcome(i).protected`, availability and qualification by output position. For
+   Replace inspect `result.findings(i)` where supported. Check the original source cells privately
+   for missing or blank text, even when a replacement appears nonempty. For Rewrite check missing text,
+   `needs_human_review`, leakage, utility, partial leaks and lost facts. For optional
+   `--evaluate`, budget separate judge calls and inspect per-row scores privately.
+   Treat missing evidence as unresolved. A scored judge supplies a score, not clearance.
+3. For groups, compare expected row IDs and fields to `result.released`. Inspect
+   `result.field(row_id, name)`, coverage, observation failures, checks and withholding causes
+   privately. For traces, inspect `result.withheld`, original positions, structure and references.
+   Do not export candidates or copy withheld values out of diagnostics.
+4. Have the user review in a private terminal or approved review system. Discuss only sanitized
+   counts and issues. Adjust choices with the user and preview again after changes. Never relax
+   the privacy goal or remove a required check just to get a result.
+
+## 5. Run and export separately
+
+Do not start the full job without explicit authorization. Discuss sample size, provider cost and
+repair limits. `--full` processes the full file and reports a summary. It writes no result file.
+For actual delivery the user can run the template once with
+`--full --review --export reviewed.parquet` in a private terminal, optionally adding `--evaluate`.
+Choose a trusted, owner-only POSIX directory (mode 0700) and a new filename. Check the
+displayed destination and every row against policy before approval. Do not type approval for the user.
+Each invocation creates a new result and requires fresh review. Keep the exact reviewed text in
+memory through export. Never rerun to reproduce approval or save a full dataframe, preview or pickle.
+
+For grouped or trace scripts, implement the equivalent review on the exact approved projection
+of released groups or reconstructed traces. Verify that each output field, row ID and copied value
+is authorized. Leave unresolved Records on hold. Report failures, held groups and release counts
+separately and remind the user that undetected identifiers can survive.

@@ -49,25 +49,31 @@ no shared enum base class: the `__new__` is a few lines, and repeating it keeps 
 
 ## Error Handling
 
-Wrap exceptions from NDD and other third-party calls at module boundaries into canonical types from `interface/errors.py`. Callers should never see raw NDD exceptions.
+Wrap exceptions from NDD and other third-party calls at module boundaries in the canonical
+types defined in `engine/errors.py` and re-exported by `interface/errors.py`. Keep direct NDD
+execution inside `NddAdapter`.
 
 Preserve the traceback:
 
 ```python
 # Good
 try:
-    run_results = self._data_designer.create(...)
+    run_results = self._adapter.run_workflow(...)
 except Exception as exc:
-    raise AnonymizerWorkflowError(f"Workflow failed: {exc}") from exc
+    raise AnonymizerWorkflowError("Detection workflow failed") from exc
 
 # Bad — swallows the traceback
 except Exception as exc:
     raise AnonymizerWorkflowError("Workflow failed")
 ```
 
-Don't use defensive `try/except` on trusted internal calls that shouldn't fail — only catch at module boundaries. `RewriteWorkflow._run_final_judge` is the intentional exception: it's explicitly non-critical and catches broadly, logging with `exc_info=True` and substituting safe defaults.
+Catch exceptions at module boundaries. The optional `RewriteWorkflow._run_final_judge` catches
+broadly, logs only the exception type and affected row count, and marks the score unavailable.
+Keep the exception message and traceback out of that warning.
 
-**Error messages** must identify the actual bad value. Use `!r` to make interpolated values unambiguous:
+**Error messages** should identify the affected field, step or safe configuration value.
+Use `!r` for non-sensitive values from a known set. Keep source text, IDs, paths containing data,
+credentials, raw provider messages and callback exceptions out of public summaries and logs.
 
 ```python
 # Good
@@ -92,7 +98,7 @@ assert isinstance(config, AnonymizerConfig)
 
 ## Column Names
 
-All column names are constants in `engine/constants.py`. Never use string literals for column names.
+Use constants in `engine/constants.py` for shared pipeline columns. Public examples use documented result names and caller-defined fields without importing engine internals.
 
 ```python
 # Good
@@ -102,7 +108,23 @@ df[COL_DETECTED_ENTITIES]
 df["_detected_entities"]
 ```
 
-Internal (intermediate) columns are prefixed with `_`. User-facing output columns use clean names (`final_entities`, `utility_score`). The input text column is always `COL_TEXT` internally and renamed to the user's original column name in `Anonymizer._rename_output_columns()`.
+Internal (intermediate) columns are prefixed with `_`. User-facing output columns use clean names (`final_entities`, `utility_score`). The input text column is always `COL_TEXT` internally and renamed on output by `_rename_output_columns()` in `interface/anonymizer.py`. Read `result.resolved_text_column` to handle collisions.
+
+---
+
+## Public workflows and examples
+
+- Import from `anonymizer` and `anonymizer.graph` in application examples. Show the ordinary
+  task first. Use a bound plan for selected fields, checks or release dependencies. Keep graph
+  handles typed and declare each input, output and verifier subject explicitly. Callback keyword
+  names must match their handles. See [typed examples](examples/graph_sdk/typed_workflows.py).
+- Use field handles, original half-open character offsets and typed row IDs to locate evidence.
+  Equal text does not identify a source. Treat request aliases as local to one proposal.
+- Read outcomes and projections produced by the workflow. Avoid a second implementation of
+  eligibility, grouping or release in a display helper. A verifier can execute successfully
+  and deny its check. Keep advisory results distinct from required checks.
+- Use synthetic inputs. Show a withheld case alongside a released one. Avoid printing raw
+  diagnostics. Only demonstrate exporting the exact reviewed, released projection.
 
 ---
 

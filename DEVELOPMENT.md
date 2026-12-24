@@ -154,7 +154,7 @@ uv run --group dev pytest tests/engine/test_detection_workflow.py
 Run a specific test:
 
 ```bash
-uv run --group dev pytest tests/engine/test_detection_workflow.py::test_name
+uv run --group dev pytest tests/interface/test_restore_workflows.py::test_only_released_assignments_reach_the_next_batch
 ```
 
 Run coverage:
@@ -170,6 +170,51 @@ Testing expectations:
 - Tests should use fabricated data and must not introduce real PII.
 - Prefer behavior-focused tests over assertions that depend on private implementation details.
 - Mock external model, network, and file-system boundaries rather than internal helpers.
+
+### Public workflows and the bundled skill
+
+Start with a synthetic caller using only `anonymizer` and `anonymizer.graph`.
+From a checkout with the development environment installed, try these examples.
+They use local rules or callbacks and need no provider credentials.
+
+```bash
+NEMO_TELEMETRY_ENABLED=false uv run --locked python examples/graph_sdk/local_contacts.py
+NEMO_TELEMETRY_ENABLED=false uv run --locked python examples/graph_sdk/restore_workflows.py
+NEMO_TELEMETRY_ENABLED=false uv run --locked python examples/graph_sdk/account_links.py
+```
+
+The first example masks email and IP addresses. The second withholds a note, saves only
+the released assignment and requests the missing name after restore. The third compares
+partial and complete account links. Inspect synthetic results locally. Keep real observation
+data, trace paths, failure details and Session snapshots out of fixtures and review reports.
+
+Choose focused tests by boundary. The skill tests run the Markdown template against a
+loopback provider and execute the local field and serialized trace examples. A loopback stub
+alone does not guarantee an offline run. For disconnected testing, stage the dependencies and
+tokenizer caches first. DataDesigner token counting can request `cl100k_base` on a cold cache.
+Point `TIKTOKEN_CACHE_DIR` at a populated local cache and keep external network access blocked.
+
+```bash
+uv run --locked --group dev pytest tests/skills
+uv run --locked --group dev pytest tests/interface/test_bound_workflows.py tests/interface/test_observation_reuse.py
+uv run --locked --group dev pytest tests/interface/test_restore_workflows.py tests/interface/test_identity_requirement.py
+uv run --locked --group dev pytest tests/interface/test_trace_structured.py tests/interface/test_structured_trace_guide.py
+uv run --locked --group dev pytest tests/graph
+```
+
+For shared execution changes, compare equivalent task and composed calls. Include an independent
+successful Record beside a withheld one. Check typed row and field placement, release and current
+Session effects, including after restore. Count detector and proposer calls separately from graph
+attempts. Exercise both staged and combined Rewrite when changing their shared checks.
+
+For skill changes, keep [SKILL.md](skills/anonymizer/SKILL.md), the
+[interactive workflow](skills/anonymizer/references/interactive.md) and
+[activation cases](skills/anonymizer/evals/evals.json) consistent. Check both preview and full
+execution, optional judges, a denied export and approval of the exact reviewed projection.
+Local tests check the examples and case format. They do not run an agent benchmark or attest
+a release. The existing `BENCHMARK.md`, generated `skill-card.md` and `skill.oms.sig` describe
+an earlier artifact. Before distributing the changed skill, arrange a fresh evaluation, generated
+card and signature for the reviewed contents through the maintainers.
 
 ## Code Quality
 
@@ -199,7 +244,7 @@ Run the blocking type checker:
 mise run check:type
 ```
 
-`ty` checks `src`, `tests`, `tests_e2e`, `docs`, `scripts`, and `tools`. Errors and warnings fail locally and in CI.
+`ty` checks `src`, `tests`, `tests_e2e`, `docs`, `scripts`, `tools`, and `examples`. Errors and warnings fail locally and in CI.
 
 Check that `uv.lock` and the serving runtime's `tools/inference-service-runtime/uv.lock` are current:
 
