@@ -27,6 +27,8 @@ from anonymizer.interface.anonymizer import Anonymizer
 WIDE, SHORT = "credit card ending in 1065", "1065"
 TEXT = f"Paid with your {WIDE}. Receipt: refund to {WIDE} today."
 
+from tests.engine.slot_answers import by_id
+
 
 def _detect(self: object, frame: pd.DataFrame, **_: object) -> DetectionFrame:
     first = TEXT.index(WIDE)
@@ -57,7 +59,7 @@ def _map_model(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResul
             entries.append({"original": SHORT, "label": "card_last_four", "synthetic": "4492"})
         maps.append({"replacements": entries})
     out[COL_REPLACEMENT_MAP] = maps
-    return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+    return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
 
 def test_a_repeat_span_that_absorbs_a_kept_span_keeps_its_value_in_the_map_request() -> None:

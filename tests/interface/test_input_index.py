@@ -19,6 +19,7 @@ from anonymizer.engine.detection.result import DetectionFrame, _build_entities_b
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.interface.anonymizer import Anonymizer
 from tests.detector_results import builtin_stub
+from tests.engine.slot_answers import by_id
 
 TEXTS = ["Alice wrote one.", "Alice wrote two.", "Alice wrote three."]
 CONFIGS = {
@@ -55,7 +56,7 @@ def _fake_run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> Workflow
     out[COL_REPLACEMENT_MAP] = [
         {"replacements": [{"original": "Alice", "label": "first_name", "synthetic": "Carol"}]}
     ] * len(out)
-    return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+    return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
 
 def _input(tmp_path: Path, index: pd.Index | None) -> AnonymizerInput:

@@ -226,7 +226,9 @@ Substitute compares the schema-valid, filtered map with the unique `(entity valu
 label)` pairs supplied before generation. It retains accepted substitutions and
 retries only missing pairs once. If the map is still incomplete, the record is
 excluded from successful output and reported at `step="replace-map-generation"`
-with `Replacement map incomplete after one retry` in its reason.
+with `Replacement map incomplete after one retry` in its reason. In `"record"`, a value the
+retry still answers twice, with different substitutes, takes its first answer and does not
+fail the record.
 
 Check the missing-label counts in the reason, the requested entities, and the
 `replacement_generator` model and `Substitute.instructions`. A copied original

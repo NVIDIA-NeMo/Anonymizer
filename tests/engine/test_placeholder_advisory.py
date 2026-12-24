@@ -14,6 +14,7 @@ import pytest
 
 from anonymizer import ReviewFinding
 from anonymizer.config.replace_strategies import Redact
+from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult, LlmReplaceWorkflow
 from tests.engine.test_replace_session import _protect
 
@@ -74,7 +75,8 @@ def test_a_later_record_proposing_an_earlier_records_placeholder_is_not_placed(t
 def test_a_map_result_without_a_placeholder_record_could_not_assess(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A map workflow that returns no placeholder record leaves the advisory undecided, never passed."""
+    """A map workflow that returns no placeholder record leaves the advisory undecided, never passed. Only the stable
+    Session's pair map calls ``generate_validated_maps``; record mode's slot step always keeps the record."""
     original = LlmReplaceWorkflow.generate_validated_maps
 
     def without_record(self: LlmReplaceWorkflow, *args: Any, **kwargs: Any) -> LlmReplaceResult:
@@ -82,7 +84,8 @@ def test_a_map_result_without_a_placeholder_record_could_not_assess(
 
     monkeypatch.setattr(LlmReplaceWorkflow, "generate_validated_maps", without_record)
     kept: list[Any] = []
-    _protect(tmp_path, ["Alice met Bob."], {"Alice": "Bob", "Bob": "Zed"}, kept=kept)
+    session = Session(stable_replacements=True)
+    _protect(tmp_path, ["Alice met Bob."], {"Alice": "Bob", "Bob": "Zed"}, session=session, kept=kept)
     (result,) = kept
 
     advisory = next(a for a in result.outcome(0).advisories if a.check == "placeholder_in_text")

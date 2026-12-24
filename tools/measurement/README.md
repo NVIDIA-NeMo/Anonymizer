@@ -735,7 +735,9 @@ Safety and replacement:
   `replacement_skipped_span_count`: direct offset-application outcomes. The
   skipped label counts contain labels only, never original or synthetic text.
 - `replacement_missing_final_entity_count`: final entity occurrences whose
-  original value has no replacement-map entry.
+  original value has no replacement-map entry. Under Substitute's record mode
+  the map lists only applied mentions, so a value found only inside a longer
+  detected span counts as missing.
 - `replacement_missing_final_value_count`: unique final entity values with no
   replacement-map entry.
 - `replacement_synthetic_original_collision_count`: final entity occurrences

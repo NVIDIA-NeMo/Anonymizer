@@ -19,6 +19,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from tests.engine.slot_answers import wire_answers
+
 # Synthetic PII shared with the test's input rows.
 VOCAB = [
     ("Alice Smith", "first_name"),
@@ -180,6 +182,8 @@ def _disposition(text: str) -> list[dict[str, Any]]:
 def _structured_payload(schema: dict[str, Any], text: str) -> Any:
     props = set((schema.get("properties") or {}).keys())
     names = [value for value, _ in VOCAB if value in text]
+    if props == {"replacements"} and (by_id := wire_answers(text, _synthetic)) is not None:
+        return by_id
     if props == {"replacements"}:
         return {
             "replacements": [

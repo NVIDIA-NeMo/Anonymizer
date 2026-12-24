@@ -43,6 +43,7 @@ class MatchSite(StrEnum):
     FORWARDER = "forwarder"
     REPLACE_ADVISORY = "replace_advisory"
     SUBSTITUTE_IDENTIFIERS = "substitute_identifiers"
+    SUBSTITUTE_IDENTIFIER_OVERLAP = "substitute_identifier_overlap"
     REWRITE_LEFTOVERS = "rewrite_leftovers"
     REWRITE_BASELINE = "rewrite_baseline"
     LEFTOVERS_REPORT = "leftovers_report"
@@ -111,11 +112,13 @@ CHECKS: dict[MatchSite, Check] = {
             (
                 "Another record's identifier in a substitute",
                 "Replace (Substitute)",
-                "folded",
+                "folded; labels compared stripped and casefolded",
                 "the mention falls back to its own proposal, and to a placeholder when that holds one too",
             ),
         ),
     ),
+    # Which placed substitute an identifier match in the rendered record overlaps (record mode).
+    S.SUBSTITUTE_IDENTIFIER_OVERLAP: Check(frozenset({R.GEOMETRY})),
     S.REWRITE_LEFTOVERS: Check(
         frozenset({R.FOLDED, R.SLICE}),
         (("`replacements_applied`", "Rewrite", "folded", "fails the check; the text is withheld"),),
@@ -295,12 +298,40 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_name_like", "label_key", R.LABEL_KEY, S.SUBSTITUTE_IDENTIFIERS),
         ("_placeholder_pattern", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
         ("_placeholder_pattern", "re.compile", R.WORD_REGEX, S.PLACEHOLDER),
-        ("_with_case_copies", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("is_placeholder", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
         ("placeholder_in_text", ".casefold", R.CASEFOLD, S.PLACEHOLDER),
     ),
     "engine/replace/inserted_labels.py": (("_placeholder_spans", "occurrences", R.PLAIN, S.INSERTED_LABEL),),
-    "engine/replace/route.py": (("_leftovers", "count_values", R.FOLDED, S.REPLACE_ADVISORY),),
+    "engine/replace/occurrence_plan.py": (
+        ("_name_pairs", "label_key", R.LABEL_KEY, S.SUBSTITUTE_IDENTIFIERS),
+        ("_refusal", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_render_value", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_still_held", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("adjacent_refusals", ".overlaps", R.GEOMETRY, S.SUBSTITUTE_IDENTIFIER_OVERLAP),
+        ("adjacent_refusals", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("check", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("check_answers", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("check_answers", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("identifier_hits", ".overlaps", R.GEOMETRY, S.SUBSTITUTE_IDENTIFIER_OVERLAP),
+        ("identifier_hits", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("plan_uses", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("render_copy", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("slot_of", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("values_in", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+    ),
+    "engine/replace/route.py": (
+        ("_adjacent_placeholders", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_adjacent_placeholders.mint", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_answer_identifiers", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_protect_rows.merged_inventory", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_record_identifiers", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_record_outputs", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_record_outputs.mint", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_slot_map_step.generate_uses", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_substitute_map_step.generate_maps", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_verify_patches", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_leftovers", "count_values", R.FOLDED, S.REPLACE_ADVISORY),
+    ),
     "engine/rewrite/rewrite_workflow.py": (
         ("rewrite_leftovers", "count_values", R.FOLDED, S.REWRITE_LEFTOVERS),
         ("rewrite_leftovers", "entity_spans", R.SLICE, S.REWRITE_LEFTOVERS),
@@ -317,6 +348,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
     ),
     "interface/results.py": (
         ("_DisplayMixin.leftovers", "count_values", R.FOLDED, S.LEFTOVERS_REPORT),
+        ("_DisplayMixin.replacement_map", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_DisplayMixin.leftovers", "entity_spans", R.SLICE, S.LEFTOVERS_REPORT),
     ),
     "measurement/metrics/entities.py": (("_entities_match_relaxed", ".overlaps", R.GEOMETRY, S.ENTITY_METRIC),),

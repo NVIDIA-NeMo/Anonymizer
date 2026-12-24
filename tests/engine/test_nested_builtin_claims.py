@@ -80,6 +80,22 @@ def _reply(alias: str, request: ChatCompletionRequest) -> str:
         return json.dumps({"decisions": decisions})
     if "context_before" in messages:
         return '{"entities": []}'
+    bodies = []  # the messages' raw text: the per-slot request is read line by line, unescaped
+    for message in request.messages:
+        body = message.get("content") if isinstance(message, dict) else getattr(message, "content", "")
+        if isinstance(body, list):
+            body = "".join(part.get("text", "") for part in body if isinstance(part, dict))
+        bodies.append(str(body or ""))
+    content = "\n".join(bodies)
+    if "answer each one by its id" in content:  # record mode's per-slot request (#513)
+        block = content[content.find("answer each one by its id") :]
+        parts = re.split(r'\n- (c\d+) "', block)
+        answers = []
+        for i in range(1, len(parts), 2):
+            line = parts[i + 1].split("\n", 1)[0]
+            value = line[: line.rfind('" (')]
+            answers.append({"id": parts[i], "synthetic": _SYNTHETIC.get(value, "Q" + value)})
+        return json.dumps({"replacements": answers}, ensure_ascii=False)
     replacements = [
         {"original": value, "label": label, "synthetic": _SYNTHETIC[value]}
         for spans in _DETECTED.values()
