@@ -270,6 +270,10 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("SessionView.assigned_to_other_value", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("SessionView.is_original", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
     ),
+    "engine/graph_core/span.py": (
+        ("Spans.crossing", "straddlers", R.GEOMETRY, S.REPEAT),
+        ("Spans.uncovered", ".container_of", R.GEOMETRY, S.REPEAT),
+    ),
     "engine/ndd/model_loader.py": (
         ("_quotes_any", "re.search", R.WORD_REGEX, S.ERROR_REDACTION),
         ("_quotes_any", "value_key", R.VALUE_KEY, S.ERROR_REDACTION),

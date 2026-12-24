@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import contextvars
 import secrets
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple, TypeVar
+from typing import Any, Literal, NamedTuple
 
+from anonymizer.engine.graph_core.components import components as components
 from anonymizer.engine.graph_core.observe import activation
 from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, kind
 
@@ -175,33 +176,6 @@ def resolve(row: KRow, source: KSource | KChoice) -> KSource | None:
             return None
         source = found[0]
     return source
-
-
-_H = TypeVar("_H", bound=Hashable)
-
-
-def components(sets: Sequence[Iterable[_H]]) -> list[list[int]]:
-    """The indices of ``sets`` in connected components, two sets being connected when they share a member.
-
-    Each component lists its indices in ascending order, and the components are ordered by their lowest index.
-    """
-    parent = list(range(len(sets)))
-
-    def root(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]  # path halving
-            i = parent[i]
-        return i
-
-    owner: dict[_H, int] = {}
-    for i, members in enumerate(sets):
-        for m in members:
-            if (j := owner.setdefault(m, i)) != i:
-                parent[root(i)] = root(j)
-    by_root: dict[int, list[int]] = {}
-    for i in range(len(sets)):
-        by_root.setdefault(root(i), []).append(i)
-    return list(by_root.values())
 
 
 # ---------------------------------------------------------------- sequential executor

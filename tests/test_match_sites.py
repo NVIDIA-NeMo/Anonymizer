@@ -95,7 +95,7 @@ PRIMITIVES: dict[str, Rule] = {
     "anonymizer.engine.detection.detect_step.covered_spans": Rule.GEOMETRY,
     "anonymizer.engine.spans.relation": Rule.GEOMETRY,
     "anonymizer.engine.spans.group_overlapping_spans": Rule.GEOMETRY,
-    "anonymizer.engine.spans.straddlers": Rule.GEOMETRY,
+    "anonymizer.engine.graph_core.span.straddlers": Rule.GEOMETRY,
     "unicodedata.normalize": Rule.NFC,
 }
 
@@ -139,8 +139,8 @@ NOT_PRIMITIVES = frozenset(
         "anonymizer.engine.value_matching.word_runs",
         "anonymizer.engine.spans.geometry_problem",
         "anonymizer.engine.spans.within",
-        "anonymizer.engine.spans.Spans.merged",
-        "anonymizer.engine.spans.Spans.outermost",
+        "anonymizer.engine.graph_core.span.Spans.merged",
+        "anonymizer.engine.graph_core.span.Spans.outermost",
     }
 )
 
@@ -351,13 +351,14 @@ def scan(src: Path = SRC) -> list[Site]:
 
 def _public(src: Path = SRC) -> Iterator[str]:
     """The public names the defining modules introduce: every top-level name of ``value_matching`` and ``folds``,
-    and the top-level functions of ``spans`` and the public methods of its ``Spans``."""
-    for rel in ("engine/value_matching.py", "folds.py", "engine/spans.py"):
+    and the top-level functions of the span modules and the public methods of ``Spans``."""
+    span_modules = ("engine/spans.py", "engine/graph_core/span.py")
+    for rel in ("engine/value_matching.py", "folds.py", *span_modules):
         tree = ast.parse((src / rel).read_text(encoding="utf-8"))
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = node.name
-            elif rel == "engine/spans.py":
+            elif rel in span_modules:
                 if isinstance(node, ast.ClassDef) and node.name == "Spans":
                     yield from (
                         f"{_dotted(rel)}.Spans.{item.name}"
@@ -446,7 +447,7 @@ def test_every_public_matching_name_is_classified() -> None:
     methods = {name for name in _public() if name.rpartition(".")[2] in METHODS and ".Spans." in name}
     unclassified = sorted(set(_public()) - PRIMITIVES.keys() - MODE_PRIMITIVES.keys() - NOT_PRIMITIVES - methods)
     assert not unclassified, (
-        f"New public names in value_matching.py, folds.py or spans.py: {', '.join(unclassified)}. "
+        f"New public names in value_matching.py, folds.py or the span modules: {', '.join(unclassified)}. "
         "Add a function to PRIMITIVES or MODE_PRIMITIVES in this test, a Spans method to METHODS, with its call sites "
         "in SITE_RULES, or either to NOT_PRIMITIVES."
     )
