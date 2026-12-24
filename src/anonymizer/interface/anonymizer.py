@@ -72,7 +72,6 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
-from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectionFrame, render_detector_result, validate_detector_result
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
@@ -112,12 +111,13 @@ from anonymizer.engine.ndd.model_loader import (
 )
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, advisory_checks_ran, findings_of
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
-from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
+from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.resolved_input import ResolvedInput
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import REWRITE_METRICS, RewriteWorkflow, routes_to_rewrite
-from anonymizer.engine.row_partitioning import placed_output, record_ids, source_positions, with_record_ids
+from anonymizer.engine.row_partitioning import record_ids, source_positions, with_record_ids
 from anonymizer.interface.errors import InvalidConfigError
+from anonymizer.interface.execution import execute_protection
 from anonymizer.interface.results import AnonymizerResult, PreviewResult, SessionCallChanges
 from anonymizer.interface.workflows import DetectionWorkflow
 from anonymizer.logging import LOG_INDENT, configure_logging, reapply_log_levels
@@ -1111,121 +1111,34 @@ class Anonymizer:
             )
             return render_detector_result(frame, validate_detector_result(frame, returned))
 
-        def detect_then_announce(frame: pd.DataFrame) -> DetectionFrame:
-            result = detect(frame)
-            logger.info("🔄 Running replacement" if config.replace is not None else "✏️ Running rewrite pipeline")
-            return result
-
         t0 = time.perf_counter()
-        session_changes: SessionCallChanges | None = None
-        declared_checks: tuple[str, ...] | None = None  # the advisory checks a Replace workflow declares
-        if config.replace is not None and self._replace_runner.__class__.run is not ReplacementWorkflow.run:
-            # A caller's runner overrides run(): detect, then call that override with the detection frame.
-            detection_result = detect(input_df)
-            detection_elapsed = time.perf_counter() - t0
-            detected_df, detection_failures = detection_result.dataframe, list(detection_result.failed_records)
-            t0 = time.perf_counter()
-            logger.info("🔄 Running replacement")
-            # The runner gets a copy: its rows are placed by record id against ``detected_df``, which it cannot change.
-            replace_result = self._replace_runner.run(
-                detected_df.copy(),
-                replace_method=config.replace,
-                model_configs=self._model_configs,
-                selected_models=self._selected_models.replace,
-                preview_num_records=preview_num_records,
-            )
-            final_df, post_detection_failures = placed_output(
-                detected_df,
-                replace_result.dataframe,
-                detection_failures,
-                list(replace_result.failed_records),
-                "replace",
-            )
-            replacement_elapsed = time.perf_counter() - t0
-            outcomes = None
-        elif config.replace is not None:
-            # Only a stable Session is passed: without one, an override with the signature before ``session`` is
-            # called exactly as before.
-            stable: dict[str, Any] = (
-                {"session": session} if session is not None and session.mode.stable_replacements else {}
-            )
-            replace_result = self._replace_runner.run_with_detection(
-                input_df,
-                detect=detect_then_announce,
-                replace_method=config.replace,
-                model_configs=self._model_configs,
-                selected_models=self._selected_models.replace,
-                preview_num_records=preview_num_records,
-                **stable,
-            )
-            assert replace_result.detection is not None
-            detected_df, detection_failures = (
-                replace_result.detection.dataframe,
-                list(replace_result.detection.failed_records),
-            )
-            detection_elapsed = replace_result.detection_elapsed
-            replacement_elapsed = time.perf_counter() - t0 - detection_elapsed
-            final_df = replace_result.dataframe
-            post_detection_failures = replace_result.failed_records[len(detection_failures) :]
-            outcomes = replace_result.outcomes
-            declared_checks = replace_result.advisory_checks
+        run = execute_protection(
+            input_df,
+            detect=detect,
+            config=config,
+            context=run_context,
+            replace_runner=self._replace_runner,
+            rewrite_runner=(
+                self._combined_rewrite_runner
+                if config.rewrite is not None and config.rewrite.use_combined_graph
+                else self._rewrite_runner
+            ),
+            session=session,
+        )
+        assert run.detection is not None
+        detected_df = run.detection.dataframe
+        detection_failures = run.detection.failed_records
+        detection_elapsed = run.detection_elapsed
+        replacement_elapsed = time.perf_counter() - t0 - detection_elapsed
+        post_detection_failures = run.failed_records[len(detection_failures) :]
+        outcomes = run.outcomes
+        final_df = run.dataframe
+        session_changes = None
+        declared_checks = None
+        if isinstance(run, ReplacementResult):
+            declared_checks = run.advisory_checks
             if session is not None and session.mode.stable_replacements:
-                session_changes = SessionCallChanges._of(
-                    replace_result.session_changes, replace_result.placeholder_counts
-                )
-        else:
-            assert config.rewrite is not None
-            rewrite_runner = (
-                self._combined_rewrite_runner if config.rewrite.use_combined_graph else self._rewrite_runner
-            )
-            rewrite_options: dict[str, Any] = dict(
-                model_configs=self._model_configs,
-                selected_models=self._selected_models.rewrite,
-                replace_model_selection=self._selected_models.replace,
-                privacy_goal=config.rewrite.privacy_goal,
-                evaluation=config.rewrite.evaluation,
-                data_summary=data.data_summary,
-                preview_num_records=preview_num_records,
-                strict_entity_protection=config.rewrite.strict_entity_protection,
-            )
-            if config.rewrite.instructions:
-                # Only when set, so a caller's runner whose run() predates the option keeps working.
-                rewrite_options["instructions"] = config.rewrite.instructions
-            if rewrite_runner.__class__.run not in (RewriteWorkflow.run, CombinedRewriteWorkflow.run):
-                # A caller's runner overrides run(): detect, fold the spans as the detect step does (a straddling pair
-                # fails its record), then call that override with the detection frame.
-                detection_result = detect(input_df)
-                detection_elapsed = time.perf_counter() - t0
-                detected_df, straddling = fold_detection_frame(detection_result.dataframe)
-                detection_failures = [*detection_result.failed_records, *straddling]
-                t0 = time.perf_counter()
-                logger.info("✏️ Running rewrite pipeline")
-                # A copy, as for Replace: placement reads ``detected_df`` as detection left it.
-                rewrite_result = rewrite_runner.run(detected_df.copy(), **rewrite_options)
-                placed_df, post_detection_failures = placed_output(
-                    detected_df,
-                    rewrite_result.dataframe,
-                    detection_failures,
-                    list(rewrite_result.failed_records),
-                    "rewrite",
-                )
-                final_df = placed_df
-                replacement_elapsed = time.perf_counter() - t0
-                outcomes = None
-            else:
-                rewrite_result = rewrite_runner.run_with_detection(
-                    input_df, detect=detect_then_announce, **rewrite_options
-                )
-                assert rewrite_result.detection is not None
-                detected_df, detection_failures = (
-                    rewrite_result.detection.dataframe,
-                    list(rewrite_result.detection.failed_records),
-                )
-                detection_elapsed = rewrite_result.detection_elapsed
-                replacement_elapsed = time.perf_counter() - t0 - detection_elapsed
-                post_detection_failures = rewrite_result.failed_records[len(detection_failures) :]
-                outcomes = rewrite_result.outcomes
-                final_df = rewrite_result.dataframe
+                session_changes = SessionCallChanges._of(run.session_changes, run.placeholder_counts)
         entity_count = _count_entities(detected_df)
         # Rows the graph rejects at its ``detect`` step come back with the later steps' failures; count them here.
         rejected_at_detect = sum(f.step == "detect" for f in post_detection_failures)
