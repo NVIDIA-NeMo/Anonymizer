@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -12,7 +13,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -362,49 +363,15 @@ def _log_unavailable_scores(
         logger.warning("%s scores unavailable — %s.", group_label, details)
 
 
-def _reject_runner_without_session(runner: ReplacementWorkflow, config: AnonymizerConfig) -> None:
-    """Reject a replace runner that a stable Session cannot be shown to reach: one whose ``run()`` or
-    ``run_with_detection()``, or under Substitute whose map workflow's ``generate_validated_maps()``, is not the stock
-    method bound to its own object (the runner, or the runner's ``_llm_workflow``). The check compares the bound
-    method's function and the object it is bound to, so an override set on the instance counts, and so does the stock
-    function bound to another object or to the class. It does not read signatures: a ``**kwargs`` override that drops
-    ``session`` would otherwise run without it."""
-    hooks: list[tuple[str, object, Callable[..., object], object]] = [
-        ("run()", runner.run, ReplacementWorkflow.run, runner),
-        ("run_with_detection()", runner.run_with_detection, ReplacementWorkflow.run_with_detection, runner),
-    ]
-    llm_workflow = getattr(runner, "_llm_workflow", None)
-    if isinstance(config.replace, Substitute) and llm_workflow is not None:
-        name = "generate_validated_maps() on its replacement map workflow"
-        stock = LlmReplaceWorkflow.generate_validated_maps
-        hooks.append((name, llm_workflow.generate_validated_maps, stock, llm_workflow))
-    for name, method, stock, owner in hooks:
-        if getattr(method, "__func__", None) is not stock or getattr(method, "__self__", None) is not owner:
-            raise InvalidConfigError(
-                f"A custom replace runner that overrides {name} cannot take part in a stable Session: Anonymizer "
-                "cannot verify that an override passes the Session on, and one that does not would give substitutes "
-                "the Session never records. This includes an override that forwards **kwargs. To change the replace "
-                "model, set it through model_configs; to keep a custom runner, pass no stable Session and, for "
-                "Substitute, use consistency 'record'."
-            )
-
-
-def _reject_map_override(runner: ReplacementWorkflow, config: AnonymizerConfig) -> None:
-    """Reject, under Substitute without a stable Session, a replace runner whose map workflow's
-    ``generate_validated_maps()`` is not the stock method bound to that workflow, by the comparison
-    ``_reject_runner_without_session`` makes. Record mode does not call that method, so an override would be skipped
-    without a word."""
-    llm_workflow = getattr(runner, "_llm_workflow", None)
-    if not isinstance(config.replace, Substitute) or llm_workflow is None:
+@contextlib.contextmanager
+def _session_changes_deferred(session: Session | None) -> Generator[None]:
+    """The public call's boundary for a stable Session: the assignments the call decides reach the Session only when
+    the block ends without raising, after the result is built. A call that raises leaves the Session as it was."""
+    if session is None or not session.mode.stable_replacements:
+        yield
         return
-    method = llm_workflow.generate_validated_maps
-    stock = LlmReplaceWorkflow.generate_validated_maps
-    if getattr(method, "__func__", None) is not stock or getattr(method, "__self__", None) is not llm_workflow:
-        raise InvalidConfigError(
-            "A custom replace runner whose map workflow overrides generate_validated_maps() cannot run Substitute in "
-            "record mode: a custom replacement-map workflow is not supported in record mode on this route. To change "
-            "the replace model, set it through model_configs."
-        )
+    with session._deferred():
+        yield
 
 
 def _override(owner: object, expected: type, names: Sequence[str]) -> str | None:
@@ -417,6 +384,66 @@ def _override(owner: object, expected: type, names: Sequence[str]) -> str | None
         ):
             return name
     return None
+
+
+def _replacement_override(runner: ReplacementWorkflow) -> str | None:
+    return _override(runner, ReplacementWorkflow, ("run", "run_with_detection"))
+
+
+def _require_stock_replacement(runner: ReplacementWorkflow) -> None:
+    if _replacement_override(runner):
+        raise InvalidConfigError(
+            "Binding declarations require the stock Substitute runner or a built-in local strategy."
+        )
+
+
+def _admit_runner(runner: ReplacementWorkflow, config: AnonymizerConfig, *, stable: bool) -> None:
+    """A stable Session needs every hook. Record mode would silently skip a custom map hook."""
+    hook = _replacement_override(runner) if stable else None
+    workflow = getattr(runner, "_llm_workflow", None)
+    if hook:
+        name = f"{hook}()"
+    elif (
+        isinstance(config.replace, Substitute)
+        and workflow is not None
+        and _override(workflow, LlmReplaceWorkflow, ("generate_validated_maps",))
+    ):
+        name = "generate_validated_maps() on its replacement map workflow"
+    else:
+        return
+    if stable:
+        raise InvalidConfigError(
+            f"A custom replace runner that overrides {name} cannot take part in a stable Session: Anonymizer "
+            "cannot verify that an override passes the Session on, and one that does not would give substitutes "
+            "the Session never records. This includes an override that forwards **kwargs. To change the replace "
+            "model, set it through model_configs; to keep a custom runner, pass no stable Session and, for "
+            "Substitute, use consistency 'record'."
+        )
+    else:
+        raise InvalidConfigError(
+            "A custom replace runner whose map workflow overrides generate_validated_maps() cannot run Substitute in "
+            "record mode: a custom replacement-map workflow is not supported in record mode on this route. To change "
+            "the replace model, set it through model_configs."
+        )
+
+
+def resolve_session(config: AnonymizerConfig, session: object) -> Session | None:
+    """Resolve the effective Session independently of the selected runner."""
+    if session is not None and not isinstance(session, Session):
+        raise InvalidConfigError(f"session must be a Session from anonymizer.graph, not {type(session).__name__}.")
+    if isinstance(config.replace, Substitute) and config.replace.consistency == "session":
+        if session is None:
+            return Session(stable_replacements=True)
+        if not session.mode.stable_replacements:
+            raise InvalidConfigError(
+                "replace.consistency is 'session', but the session passed has stable_replacements off; pass "
+                "Session(stable_replacements=True), or no session for a fresh one."
+            )
+    if session is not None and session.mode.stable_replacements and config.replace is None:
+        raise InvalidConfigError(
+            "Rewrite cannot take a stable Session. Use a replace strategy, or run Rewrite without a stable Session."
+        )
+    return session
 
 
 def _detection_options(config: AnonymizerConfig) -> DetectionOptions:
@@ -584,18 +611,19 @@ class Anonymizer:
             raise InvalidConfigError("Bound inputs require the built-in replacement runner.")
         self._validate_preflight_config(plan.config)
         session = self._resolve_session(plan.config, session)
-        bound = BoundCall(plan.data, plan.config, session, plan.detector, plan.proposer)
-        data = TextRecordsInput(records=bound.records)
-        with bound.collecting():
-            result = self._run_internal(
-                config=plan.config,
-                data=data,
-                resolved=read_input(data),
-                preview_num_records=None,
-                bound=bound,
-                session=session,
-            )
-        return bound.finish(result)
+        with _session_changes_deferred(session):
+            bound = BoundCall(plan.data, plan.config, session, plan.detector, plan.proposer)
+            data = TextRecordsInput(records=bound.records)
+            with bound.collecting():
+                result = self._run_internal(
+                    config=plan.config,
+                    data=data,
+                    resolved=read_input(data),
+                    preview_num_records=None,
+                    bound=bound,
+                    session=session,
+                )
+            return bound.finish(result)
 
     @_in_copied_context
     def run(
@@ -627,32 +655,33 @@ class Anonymizer:
         """
         self._validate_preflight_config(config)
         session = self._resolve_session(config, session)
-        resolved = read_input(data)
-        input_df = resolved.dataframe
-        t_start = time.perf_counter()
-        status = TaskStatusEnum.COMPLETED
-        result: AnonymizerResult | None = None
-        try:
-            result = self._run_internal(
-                config=config, data=data, resolved=resolved, preview_num_records=None, session=session
-            )
-            return result
-        except KeyboardInterrupt:
-            status = TaskStatusEnum.CANCELED
-            raise
-        except Exception:
-            status = TaskStatusEnum.ERROR
-            raise
-        finally:
-            self._maybe_emit_telemetry(
-                task=TaskEnum.BATCH,
-                status=status,
-                config=config,
-                data=data,
-                input_df=input_df,
-                result=result,
-                duration_sec=time.perf_counter() - t_start,
-            )
+        with _session_changes_deferred(session):
+            resolved = read_input(data)
+            input_df = resolved.dataframe
+            t_start = time.perf_counter()
+            status = TaskStatusEnum.COMPLETED
+            result: AnonymizerResult | None = None
+            try:
+                result = self._run_internal(
+                    config=config, data=data, resolved=resolved, preview_num_records=None, session=session
+                )
+                return result
+            except KeyboardInterrupt:
+                status = TaskStatusEnum.CANCELED
+                raise
+            except Exception:
+                status = TaskStatusEnum.ERROR
+                raise
+            finally:
+                self._maybe_emit_telemetry(
+                    task=TaskEnum.BATCH,
+                    status=status,
+                    config=config,
+                    data=data,
+                    input_df=input_df,
+                    result=result,
+                    duration_sec=time.perf_counter() - t_start,
+                )
 
     def export_detection_config(
         self,
@@ -752,53 +781,54 @@ class Anonymizer:
         """
         self._validate_preflight_config(config)
         session = self._resolve_session(config, session)
-        resolved = read_input(data, nrows=num_records)
-        input_df = resolved.dataframe
-        t_start = time.perf_counter()
-        status = TaskStatusEnum.COMPLETED
-        result: AnonymizerResult | None = None
-        try:
-            result = self._run_internal(
-                config=config, data=data, resolved=resolved, preview_num_records=num_records, session=session
-            )
-            preview = PreviewResult(
-                dataframe=result.dataframe,
-                trace_dataframe=result.trace_dataframe,
-                resolved_text_column=result.resolved_text_column,
-                failed_records=result.failed_records,
-                preview_num_records=num_records,
-                effective_entity_labels=result.effective_entity_labels,
-                id_column=result.id_column,
-                replace_method=config.replace,
-                rewrite_config=result.rewrite_config,
-                entity_labels=result.entity_labels,
-                excluded_entity_labels=result.excluded_entity_labels,
-                detection_scope=result.detection_scope,
-                data_summary=result.data_summary,
-                _outcomes=result._outcomes,
-                session_changes=result.session_changes,
-                _outcome_ids=result._outcome_ids,
-                _advisory_checks=result._advisory_checks,
-            )
-            preview._shaping_labels = result._shaping_labels
-            preview._occurrence_edits = result._occurrence_edits
-            return preview
-        except KeyboardInterrupt:
-            status = TaskStatusEnum.CANCELED
-            raise
-        except Exception:
-            status = TaskStatusEnum.ERROR
-            raise
-        finally:
-            self._maybe_emit_telemetry(
-                task=TaskEnum.PREVIEW,
-                status=status,
-                config=config,
-                data=data,
-                input_df=input_df,
-                result=result,
-                duration_sec=time.perf_counter() - t_start,
-            )
+        with _session_changes_deferred(session):
+            resolved = read_input(data, nrows=num_records)
+            input_df = resolved.dataframe
+            t_start = time.perf_counter()
+            status = TaskStatusEnum.COMPLETED
+            result: AnonymizerResult | None = None
+            try:
+                result = self._run_internal(
+                    config=config, data=data, resolved=resolved, preview_num_records=num_records, session=session
+                )
+                preview = PreviewResult(
+                    dataframe=result.dataframe,
+                    trace_dataframe=result.trace_dataframe,
+                    resolved_text_column=result.resolved_text_column,
+                    failed_records=result.failed_records,
+                    preview_num_records=num_records,
+                    effective_entity_labels=result.effective_entity_labels,
+                    id_column=result.id_column,
+                    replace_method=config.replace,
+                    rewrite_config=result.rewrite_config,
+                    entity_labels=result.entity_labels,
+                    excluded_entity_labels=result.excluded_entity_labels,
+                    detection_scope=result.detection_scope,
+                    data_summary=result.data_summary,
+                    _outcomes=result._outcomes,
+                    session_changes=result.session_changes,
+                    _outcome_ids=result._outcome_ids,
+                    _advisory_checks=result._advisory_checks,
+                )
+                preview._shaping_labels = result._shaping_labels
+                preview._occurrence_edits = result._occurrence_edits
+                return preview
+            except KeyboardInterrupt:
+                status = TaskStatusEnum.CANCELED
+                raise
+            except Exception:
+                status = TaskStatusEnum.ERROR
+                raise
+            finally:
+                self._maybe_emit_telemetry(
+                    task=TaskEnum.PREVIEW,
+                    status=status,
+                    config=config,
+                    data=data,
+                    input_df=input_df,
+                    result=result,
+                    duration_sec=time.perf_counter() - t_start,
+                )
 
     @_in_copied_context
     def evaluate(
@@ -1332,26 +1362,9 @@ class Anonymizer:
         """The Session this call uses, resolved once before any input is read: under Substitute's
         ``consistency="session"``, the caller's stable Session or else a fresh one; otherwise the caller's Session,
         if any. A Session this call cannot take is rejected here, before detection or any model call."""
-        if session is not None and not isinstance(session, Session):
-            raise InvalidConfigError(f"session must be a Session from anonymizer.graph, not {type(session).__name__}.")
-        if isinstance(config.replace, Substitute) and config.replace.consistency == "session":
-            if session is None:
-                session = Session(stable_replacements=True)
-            elif not session.mode.stable_replacements:
-                raise InvalidConfigError(
-                    "replace.consistency is 'session', but the session passed has stable_replacements off; pass "
-                    "Session(stable_replacements=True), or no session for a fresh one."
-                )
-        if session is None or not session.mode.stable_replacements:
-            _reject_map_override(self._replace_runner, config)
-            return session
-        if config.replace is not None:
-            _reject_runner_without_session(self._replace_runner, config)
-            return session
-        # Rewrite takes no Session yet, whatever its runner, so a custom rewrite runner needs no runner check.
-        raise InvalidConfigError(
-            "Rewrite cannot take a stable Session. Use a replace strategy, or run Rewrite without a stable Session."
-        )
+        resolved = resolve_session(config, session)
+        _admit_runner(self._replace_runner, config, stable=resolved is not None and resolved.mode.stable_replacements)
+        return resolved
 
     def _require_stock_rewrite(self, strategy: Rewrite) -> None:
         """An opaque runner can silently ignore a required evaluator or split a Record."""

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -67,7 +68,7 @@ def _prompt_text(prompt: str) -> str:
 
 
 def _inventory(text: str) -> str:
-    return text.split("Entities to replace:", 1)[1].split("Examples:", 1)[0]
+    return text.split("Entities to replace (answer each one by its id):", 1)[1].split("Examples:", 1)[0]
 
 
 def _run(
@@ -85,8 +86,9 @@ def _run(
         prompts.append(text)
         answer = answers[len(prompts) - 1]
         inventory = _inventory(text)
+        aliases = {value: alias for alias, value in re.findall(r'- (c\d+) "([^"]+)"', inventory)}
         entries = [
-            {"original": value, "label": "first_name", "synthetic": synthetic}
+            {"id": aliases[value], "synthetic": synthetic}
             for value, synthetic in answer.items()
             if f'"{value}"' in inventory
         ]
@@ -136,10 +138,10 @@ def test_real_adapter_retries_only_the_pair_the_session_does_not_hold(
 
     assert len(prompts) == 2
     assert _RETRY not in prompts[0] and _RETRY in prompts[1]
-    assert '"Alice"' in _inventory(prompts[0])
+    assert '"Alice"' not in _inventory(prompts[0])
     assert '"Alice"' not in _inventory(prompts[1]) and '"Dave"' in _inventory(prompts[1])
     retry_block = prompts[1].split(_RETRY, 1)[1]
-    assert "{'original': 'Alice', 'label': 'first_name', 'synthetic': 'Maya'}" in retry_block
+    assert "Maya" not in retry_block and "Lena" in retry_block
     assert all('"Eve"' not in _inventory(prompt) for prompt in prompts)
     assert result.failed_records == []
     assert result.dataframe[COL_REPLACED_TEXT].tolist()[0] == "Maya meets Lena and Omar."
