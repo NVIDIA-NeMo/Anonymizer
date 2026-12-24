@@ -57,8 +57,25 @@ if TYPE_CHECKING:
     from anonymizer.engine.protection_policy import ReviewFinding
     from anonymizer.engine.value_matching import Leftover, MatchKey
     from anonymizer.interface.anonymizer import Anonymizer as Anonymizer
-    from anonymizer.interface.binding import BoundInput, DetectionPlan, DetectorInput, FieldSource, Plan, bind
-    from anonymizer.interface.bound_run import BoundResult, CheckResult, FieldResult
+    from anonymizer.interface.binding import (
+        BoundInput,
+        DetectionPlan,
+        DetectorInput,
+        FieldSource,
+        Plan,
+        Proposal,
+        ProposalEntry,
+        Proposer,
+        bind,
+    )
+    from anonymizer.interface.bound_run import (
+        Association,
+        BoundResult,
+        CheckResult,
+        FieldOccurrence,
+        FieldResult,
+        Substitution,
+    )
     from anonymizer.interface.errors import (
         AnonymizerError,
         AnonymizerIOError,
@@ -116,6 +133,12 @@ _EXPORTS = {
     "BoundResult": "anonymizer.interface.bound_run",
     "FieldResult": "anonymizer.interface.bound_run",
     "CheckResult": "anonymizer.interface.bound_run",
+    "Association": "anonymizer.interface.bound_run",
+    "Substitution": "anonymizer.interface.bound_run",
+    "FieldOccurrence": "anonymizer.interface.bound_run",
+    "Proposal": "anonymizer.interface.binding",
+    "ProposalEntry": "anonymizer.interface.binding",
+    "Proposer": "anonymizer.interface.binding",
     "LLMValidator": "anonymizer.config.validator",
     "ValidationCandidate": "anonymizer.config.validator",
     "AnonymizerError": "anonymizer.interface.errors",
@@ -200,6 +223,12 @@ __all__ = [
     "BoundResult",
     "FieldResult",
     "CheckResult",
+    "Association",
+    "Substitution",
+    "FieldOccurrence",
+    "Proposal",
+    "ProposalEntry",
+    "Proposer",
     "LLMValidator",
     "ValidationCandidate",
     "Leftover",

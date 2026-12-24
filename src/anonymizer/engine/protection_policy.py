@@ -84,6 +84,7 @@ class FailureStep(StrEnum):
     ENTITY_DETECTION = "entity-detection", "entity_detection"
     LATENT_ENTITY_DETECTION = "latent-entity-detection", "latent_detection"
     # Replace, Rewrite and the verifiers' steps have no run-summary field of their own, so they count as unknown.
+    IDENTITY_RESOLUTION = "identity-resolution", "unknown"
     REPLACE = "replace", "unknown"
     REPLACE_MAP_GENERATION = "replace-map-generation", "replace_map_generation"
     SUBSTITUTE_MAP = "substitute-map", "replace_map_generation"

@@ -85,6 +85,7 @@ from anonymizer.engine.graph_core.authoring import (
     Assessor,
     Limits,
     Operation,
+    ProtectionGraph,
     Requests,
     Workflow,
 )
@@ -569,24 +570,30 @@ class Anonymizer:
         self._combined_rewrite_runner = combined_rewrite_runner or CombinedRewriteWorkflow(adapter=self._adapter)
 
     @_in_copied_context
-    def execute(self, plan: Plan[BoundInput]) -> BoundResult:
-        """Apply local Redact or Hash to every selected field in its Record."""
+    def execute(self, plan: Plan[BoundInput], *, session: Session | None = None) -> BoundResult:
+        """Apply Redact, Hash or Substitute to every selected field in its Record."""
         if (
             not isinstance(plan, Plan)
             or not isinstance(plan.data, BoundInput)
             or not isinstance(plan.config, AnonymizerConfig)
-            or not isinstance(plan.config.replace, (Redact, Hash))
+            or not isinstance(plan.config.replace, (Redact, Hash, Substitute))
             or plan.check is not None
         ):
-            raise InvalidConfigError("Expected bound fields with Redact or Hash.")
+            raise InvalidConfigError("Expected bound fields with Redact, Hash or Substitute.")
         if _override(self._replace_runner, ReplacementWorkflow, ("run", "run_with_detection")):
             raise InvalidConfigError("Bound inputs require the built-in replacement runner.")
         self._validate_preflight_config(plan.config)
-        bound = BoundCall(plan.data, plan.detector)
+        session = self._resolve_session(plan.config, session)
+        bound = BoundCall(plan.data, plan.config, session, plan.detector, plan.proposer)
         data = TextRecordsInput(records=bound.records)
         with bound.collecting():
             result = self._run_internal(
-                config=plan.config, data=data, resolved=read_input(data), preview_num_records=None, bound=bound
+                config=plan.config,
+                data=data,
+                resolved=read_input(data),
+                preview_num_records=None,
+                bound=bound,
+                session=session,
             )
         return bound.finish(result)
 
@@ -754,7 +761,7 @@ class Anonymizer:
             result = self._run_internal(
                 config=config, data=data, resolved=resolved, preview_num_records=num_records, session=session
             )
-            return PreviewResult(
+            preview = PreviewResult(
                 dataframe=result.dataframe,
                 trace_dataframe=result.trace_dataframe,
                 resolved_text_column=result.resolved_text_column,
@@ -773,6 +780,9 @@ class Anonymizer:
                 _outcome_ids=result._outcome_ids,
                 _advisory_checks=result._advisory_checks,
             )
+            preview._shaping_labels = result._shaping_labels
+            preview._occurrence_edits = result._occurrence_edits
+            return preview
         except KeyboardInterrupt:
             status = TaskStatusEnum.CANCELED
             raise
@@ -1088,6 +1098,7 @@ class Anonymizer:
         preview_num_records: int | None,
         session: Session | None = None,
         bound: BoundCall | None = None,
+        binding_graph: ProtectionGraph | None = None,
     ) -> AnonymizerResult:
         input_df = resolved.dataframe
         mode = "replace" if config.replace is not None else "rewrite"
@@ -1109,6 +1120,7 @@ class Anonymizer:
                 model_configs=self._model_configs,
             )
             result = self._run_internal_impl(
+                binding_graph=binding_graph,
                 config=config,
                 data=data,
                 resolved=resolved,
@@ -1131,6 +1143,7 @@ class Anonymizer:
         preview_num_records: int | None,
         session: Session | None = None,
         bound: BoundCall | None = None,
+        binding_graph: ProtectionGraph | None = None,
     ) -> AnonymizerResult:
         input_df = with_record_ids(resolved.dataframe)
         num_records = len(input_df)
@@ -1195,13 +1208,14 @@ class Anonymizer:
                 )
             )
             rendered = render_detector_result(frame, validate_detector_result(frame, returned))
-            return dataclasses.replace(rendered, labels=detection.ordered_labels)
+            return dataclasses.replace(rendered, labels=detection.ordered_labels, include_origins=bound is not None)
 
         t0 = time.perf_counter()
         run = execute_protection(
             input_df,
             detect=detect,
-            graph=bound.graph if bound else None,
+            graph=bound.graph if bound else binding_graph,
+            bound=bound,
             config=config,
             context=run_context,
             replace_runner=self._replace_runner,
@@ -1284,7 +1298,7 @@ class Anonymizer:
             text_column=COL_TEXT,
             validation_max_entities_per_call=getattr(detection.validator, "max_entities_per_call", None),
         )
-        return AnonymizerResult(
+        result = AnonymizerResult(
             dataframe=_build_user_dataframe(
                 renamed_trace,
                 resolved_text_column=text_col,
@@ -1306,6 +1320,13 @@ class Anonymizer:
             _advisory_checks=advisory_checks,
             effective_entity_labels=list(detection.ordered_labels),
         )
+
+        if isinstance(run, ReplacementResult):
+            if session_changes is not None:
+                result._shaping_labels = run.shaping_labels
+            if bound is not None or binding_graph is not None:
+                result._occurrence_edits = run.occurrence_edits
+        return result
 
     def _resolve_session(self, config: AnonymizerConfig, session: object) -> Session | None:
         """The Session this call uses, resolved once before any input is read: under Substitute's

@@ -19,9 +19,8 @@ over the whole frame (DataDesigner batches it); a row DataDesigner dropped gets 
   (``generate_slot_assignments``), plans each mention's use (``occurrence_plan``) and emits the ``uses`` with their
   projection as the row's ``replacement_map``. A refused proposal gets a placeholder. ``replace`` applies the uses per
   mention, and ``verify-patches`` checks them with ``occurrence_plan.check`` and ``check_answers``.
-- Under a stable Session (``consistency="session"`` included): the step returns each row's folded pair map from
-  ``generate_validated_maps``, ``replace`` reads it from its ``replacement_map`` input, and the patch verifier reads
-  that map, as for the local strategies.
+- Stable Sessions first determine per-use coverage against the current guard. The map step requests
+  only unresolved slots. Each target publishes the exact dependencies of its final edits.
 """
 
 from __future__ import annotations
@@ -33,13 +32,14 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from itertools import repeat
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
 
-from anonymizer.config.replace_strategies import Annotate, LocalReplaceMethod, Substitute
+from anonymizer.config.replace_strategies import Annotate, LocalReplaceMethod, ReplaceMethod, Substitute
+from anonymizer.engine.constants import COL_DETECTED_CLAIMS as COL_DETECTED_CLAIMS
 from anonymizer.engine.constants import (
-    COL_DETECTED_CLAIMS,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_PLACEHOLDER_IN_TEXT,
@@ -51,58 +51,64 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detect_step import (
-    DetectState,
+    DetectionClaims,
+    DetectionStage,
+    NormalizedDetection,
     accepted_mentions,
-    detect_step,
-    dropped_claims,
+    dropped_row_claims,
     missing,
+    with_unlocated_advisory,
 )
 from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
-from anonymizer.engine.edits import Edit, Edits
-from anonymizer.engine.errors import AnonymizerWorkflowError
+from anonymizer.engine.edits import Edits
+from anonymizer.engine.errors import AnonymizerWorkflowError, InvalidConfigError
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
     Datum,
     GraphScope,
-    Limits,
     Mention,
     Operation,
     ProtectionGraph,
     Requests,
     Workflow,
 )
-from anonymizer.engine.graph_core.execution import ProtectionResult
-from anonymizer.engine.graph_core.ports import DECISIONS, MENTIONS, SESSION, SOURCE, TARGET, TEXT, OperationIO, Ports
+from anonymizer.engine.graph_core.execution import ProtectionResult, _Projection, frame_limits
+from anonymizer.engine.graph_core.ports import DECISIONS, MENTIONS, SESSION, SOURCE, TARGET, TEXT, OperationIO
 from anonymizer.engine.graph_core.public_kernel import register_kind
-from anonymizer.engine.graph_core.session import BY_VALUE, Decision, Session, SessionView, Slot
+from anonymizer.engine.graph_core.session import BY_VALUE, Session, SessionView, Slot
 from anonymizer.engine.graph_core.session import normalize as _fold
+from anonymizer.engine.graph_core.stock import unbound
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import (
-    call_on_empty_input,
-    per_target,
     register_plain_kind,
     run_invocation,
 )
-from anonymizer.engine.protection_policy import FailureReason, FailureStep, ReviewFlag, missed_repeat
-from anonymizer.engine.replace.inserted_labels import LabelRule, label_rule, label_spans
+from anonymizer.engine.protection_policy import FailureStep, ReviewFlag, missed_repeat
+from anonymizer.engine.replace.edit_evidence import EditEvidence, LeftoverChecks, OccurrenceEdit, assess_leftovers
+from anonymizer.engine.replace.inserted_labels import LabelRule, label_rule
 from anonymizer.engine.replace.llm_replace_workflow import (
+    REDRAW_ATTEMPT,
     REPLACEMENT_MAP_SOURCE_LLM,
-    LlmReplaceResult,
+    SUBSTITUTE_COUNT_FIELDS,
     LlmReplaceWorkflow,
-    _AssignedElsewhere,
-    _call_identifiers,
     _case_copies,
     _collision_safe_synthetic,
+    _frame_claims,
+    _identifier_values,
+    _IdentifierRow,
     _requested_values,
-    answered_positions,
-    is_placeholder,
+    entity_pairs,
     placeholder_in_text,
 )
 from anonymizer.engine.replace.occurrence_plan import (
-    Basis,
     Binding,
+    OccurrencePlan,
     ProposalRequest,
+    ServedSlots,
+    SessionReads,
+    Settlement,
+    TextRule,
     Use,
     adjacent_refusals,
     bind,
@@ -111,22 +117,25 @@ from anonymizer.engine.replace.occurrence_plan import (
     first_label,
     identifier_hits,
     mention_text,
+    missing_texts,
+    own_text,
     plan_uses,
     slot_of,
     values_in,
 )
 from anonymizer.engine.replace.replace_runner import ReplacementResult, _drop_malformed_entities
-from anonymizer.engine.replace.strategies import (
-    ReplacementApplication,
-    _build_local_replacement_map,
-    _parse_replacements,
-    apply_replacements_to_spans,
-)
+from anonymizer.engine.replace.session_use import SessionPlan, decisions_for_uses
+from anonymizer.engine.replace.strategies import _build_local_replacement_map
 from anonymizer.engine.replace.substitute_text import _recase
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntitySchema
-from anonymizer.engine.value_matching import FoldedValues, Leftover, MatchMode, count_values, format_cause
-from anonymizer.interface.errors import InvalidInputError
+from anonymizer.engine.spans import Span
+from anonymizer.engine.value_matching import (
+    FoldedValues,
+    MatchMode,
+    TextOccurrences,
+    count_values,
+)
 from anonymizer.logging import ProgressTracker
 from anonymizer.measurement import record_stage, stage_timer
 
@@ -140,6 +149,8 @@ SLOT_USES = OperationIO("uses", register_plain_kind("slot-uses"))
 _PLACEHOLDER_CAUSES = {
     "original_value": "protected",
     "foreign_identifier": "protected",
+    "own_text": "protected",
+    "missing_row": "protected",
     "substitute_taken": "taken",
     "held_elsewhere": "session",
     "adjacent_identifier": "composed",
@@ -173,19 +184,64 @@ def run_local_route(
         return _build_local_replacement_map(entities=entities, strategy=strategy)
 
     graph = _lower(output_df, text_column, entities_column)
-    result = _protect_rows(
-        graph,
-        type(strategy).__name__.lower(),
-        build_map,
-        isinstance(strategy, Annotate),
-        label_rule=label_rule(strategy),
-    )
+    result = _protect_rows(graph, ReplacementRoute.stock(strategy), build_map, label_rule=label_rule(strategy))
     output_df[COL_REPLACEMENT_MAP] = [result.value(d, REPLACEMENT_MAP) for d in graph.targets]
     _log_stats(output_df[COL_REPLACEMENT_MAP])
     output_df[COL_REPLACED_TEXT] = [result.value(d) for d in graph.targets]
     output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, REPLACEMENT_APPLICATION) for d in graph.targets]
     tracker.log_final()
     return output_df
+
+
+@dataclasses.dataclass(frozen=True)
+class _Guard:
+    """One host-side projection for the map phase and final checks. No other Record enters a request."""
+
+    identifiers: FoldedValues
+    absent: TextOccurrences | None = None
+    revision: object = dataclasses.field(default_factory=object, init=False, repr=False)
+
+
+_EMPTY_GUARD = _Guard(FoldedValues(()))
+
+
+def _standalone_map_frame(dataframe: pd.DataFrame, graph: ProtectionGraph) -> pd.DataFrame:
+    """Supply missing accepted pairs on the map copy only. Existing entries keep their order and
+    values reported only in discarded or covered spans acquire no request authority.
+    """
+    views = list(dataframe.get(COL_ENTITIES_BY_VALUE, repeat(None, len(dataframe))))
+    accepted: dict[Datum, list[Mention]] = {}
+    for mention in graph.mentions:
+        accepted.setdefault(mention.datum, []).append(mention)
+    changed = COL_ENTITIES_BY_VALUE not in dataframe
+    for i, owner in enumerate(graph.targets):
+        if owner not in accepted:
+            continue
+        parsed = EntitiesByValueSchema.from_raw(views[i])
+        existing = entity_pairs(parsed)
+        additions: dict[str, list[str]] = {}
+        for mention in accepted[owner]:
+            pair = (mention_text(mention), mention.label)
+            if pair not in existing:
+                existing.add(pair)
+                additions.setdefault(pair[0], []).append(pair[1])
+        if additions:
+            payload = parsed.model_dump()
+            payload["entities_by_value"].extend({"value": v, "labels": labels} for v, labels in additions.items())
+            views[i] = payload
+            changed = True
+    return dataframe.assign(**{COL_ENTITIES_BY_VALUE: views}) if changed else dataframe
+
+
+def _pool_session(strategy: Substitute, session: Session | None) -> Session | None:
+    """Direct engine callers can enter without the facade's Session admission."""
+    if not strategy.fallback_pool:
+        return session
+    if session is None:
+        return Session(stable_replacements=True)
+    if not isinstance(session, Session) or not session.mode.stable_replacements:
+        raise InvalidConfigError("A fallback pool requires a stable Session.")
+    return session
 
 
 def run_substitute_route(
@@ -202,31 +258,36 @@ def run_substitute_route(
 
     ``positions`` are ``dataframe``'s rows' input positions (its order by default) and ``dropped`` the rows dropped
     from the input before it (``dropped_rows``): they are never offered but restrict the call's substitutes."""
+    session = _pool_session(replace_method, session)
     failures: list[FailedRecord] = []
     placeholders: Counter[str] = Counter()
     at = list(range(len(dataframe))) if positions is None else list(positions)
     every = [True] * len(dataframe)
-    inventory: list[FoldedValues] = []
-    map_step = _map_step(session)(
+    graph = _lower(dataframe, COL_TEXT, COL_FINAL_ENTITIES)
+    source = _standalone_map_frame(dataframe, graph)
+    guard = _project_guard(dataframe, at, every, dropped)
+    call = _BoundCall(graph)
+    if replace_method.fallback_pool:
+        # Pre-detected rows can be dropped before lowering. Keep their text out of the pool too.
+        call.dropped_sources = tuple(cell_text(text) for _, text, _ in dropped)
+    generate_uses = _slot_generator(
         llm_workflow,
         replace_method,
         map_arguments,
         failures,
-        lambda target: (dataframe, target),
+        lambda target: (source, target, guard),
         placeholders,
-        inventory,
-        lambda target: _call_inventory(dataframe, at, every, dropped),
+        call=call,
     )
-    graph = _lower(dataframe, COL_TEXT, COL_FINAL_ENTITIES)
     result = _protect_rows(
         graph,
         "substitute",
         None,
-        False,
-        map_step,
+        map_step=_slot_operation(generate_uses),
         session=session,
-        inventory=inventory,
-        label_rule=label_rule(Substitute()),
+        bound=call,
+        guard=lambda: guard,
+        label_rule=label_rule(replace_method),
     )
     kept = [position for position, target in enumerate(graph.targets) if result.outcome(target).available]
     output_df = dataframe.iloc[kept].reset_index(drop=True)
@@ -235,191 +296,409 @@ def run_substitute_route(
     output_df[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
     output_df[COL_REPLACED_TEXT] = [result.value(d) for d in targets]
     output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, REPLACEMENT_APPLICATION) for d in targets]
-    _flag_placeholders(output_df)
+    labels = _shaping_labels(result, targets) if call.session else ()
+    _flag_placeholders(output_df, labels)
     return ReplacementResult(
-        output_df, failures, session_changes=result.session_changes, placeholder_counts=dict(placeholders)
+        output_df,
+        failures,
+        session_changes=result.session_changes,
+        placeholder_counts=dict(placeholders),
+        shaping_labels=labels,
     )
 
 
-def _flag_placeholders(output_df: pd.DataFrame) -> None:
+def _slot_uses(result: ProtectionResult, target: Datum) -> dict:
+    uses = result.value(target, SLOT_USES)
+    if uses is None:
+        raise AnonymizerWorkflowError("Missing slot uses for a projected Substitute result")
+    return uses
+
+
+def _shaping_labels(result: ProtectionResult, targets: Sequence[Datum]) -> tuple[tuple[str, ...], ...]:
+    """The shaping labels retained on each stable projection, without slot keys."""
+    return tuple(tuple(_slot_uses(result, d).get("shaping_labels", ())) for d in targets)
+
+
+def _flag_placeholders(output_df: pd.DataFrame, labels: tuple[tuple[str, ...], ...] = ()) -> None:
     """Set ``placeholder_in_text`` on every Substitute output row: whether its replaced text keeps a placeholder of its
     own map. It flags the row and the row stays met. Every Substitute route calls it once."""
     output_df[COL_PLACEHOLDER_IN_TEXT] = [
-        placeholder_in_text(str(text), rmap)
-        for text, rmap in zip(output_df[COL_REPLACED_TEXT], output_df[COL_REPLACEMENT_MAP])
+        placeholder_in_text(str(text), rmap, shaping_labels=labels[i] if labels else ())
+        for i, (text, rmap) in enumerate(zip(output_df[COL_REPLACED_TEXT], output_df[COL_REPLACEMENT_MAP]))
     ]
 
 
-def _unrepeated(
-    result: LlmReplaceResult,
-) -> tuple[pd.DataFrame, Sequence[tuple[Decision, ...]], Sequence[tuple[str, ...]] | None]:
-    """``result``'s rows, decisions and placed placeholders less every row whose record id repeats, when rows are
-    placed by id: such a row cannot be told from its copy, so its record gets no map and fails as unanswered."""
-    frame = result.dataframe
-    if result.source_positions is not None or RECORD_ID_COLUMN not in frame.columns:
-        return frame, result.decisions, result.placeholders
-    ids = frame[RECORD_ID_COLUMN].astype(str).tolist()
-    counts = Counter(ids)
-    keep = [row for row, record_id in enumerate(ids) if counts[record_id] == 1]
-    if len(keep) == len(ids):
-        return frame, result.decisions, result.placeholders
-    decisions = [result.decisions[row] for row in keep] if result.decisions else ()
-    placeholders = None if result.placeholders is None else [result.placeholders[row] for row in keep]
-    return frame.iloc[keep].reset_index(drop=True), decisions, placeholders
+@dataclasses.dataclass
+class _BoundCall:
+    """Host-side evidence shared by the map step, application and verifier for one invocation."""
+
+    graph: ProtectionGraph
+    collect_edits: bool = False
+    bindings: dict[Mention, Binding] = dataclasses.field(default_factory=dict)
+    resolver: Callable[[Mention, Binding], Binding] | None = None
+    settlement: Settlement = dataclasses.field(default_factory=Settlement)
+
+    session: SessionPlan | None = None
+    dropped_sources: tuple[str, ...] = dataclasses.field(default=(), repr=False)
+    edits: dict[Datum, EditEvidence] = dataclasses.field(default_factory=dict, repr=False)
 
 
-def _unanswered(
-    source: pd.DataFrame, due: set[int], positions: Sequence[int], failed: list[FailedRecord]
-) -> list[FailedRecord]:
-    """A ``dropped_output`` failure at the map step for each ``source`` record at a ``due`` position that no placed
-    row answers and no failure names."""
-    if RECORD_ID_COLUMN not in source.columns:
-        return []
-    ids = [str(i) for i in source[RECORD_ID_COLUMN]]
-    named = {f.record_id for f in failed} | {ids[p] for p in positions}
-    return [
-        FailedRecord(ids[p], FailureStep.SUBSTITUTE_MAP, FailureReason.DROPPED_OUTPUT)
-        for p in sorted(due)
-        if ids[p] not in named
-    ]
-
-
-def _map_step(session: Session | None) -> Callable[..., Operation]:
-    """The Substitute map step for ``session``: the pair map under a stable Session, else record mode's slot step."""
-    return _substitute_map_step if session is not None and session.mode.stable_replacements else _slot_map_step
-
-
-def _slot_map_step(
+def _slot_generator(
     llm_workflow: LlmReplaceWorkflow,
     replace_method: Substitute,
     map_arguments: dict[str, Any],
     failures: list[FailedRecord],
-    frame: Callable[[tuple[Datum, ...]], tuple[pd.DataFrame, Sequence[Datum]]],
+    frame: Callable[[tuple[Datum, ...]], tuple[pd.DataFrame, Sequence[Datum], _Guard]],
     placeholders: Counter[str],
-    inventory: list[FoldedValues] | None = None,
-    restrict: Callable[[tuple[Datum, ...]], tuple[str, ...]] | None = None,
-) -> Operation:
-    """Record mode's map step: one ``generate_slot_assignments`` call over ``frame(target)``'s rows, with each row's
-    mentions bound to no identity (record scope), then ``plan_uses`` over the rows it answered, under the call's
-    identifier set (``_call_identifiers`` over every row of the frame, as the pair fold builds it). Each answered row's
-    outputs are its ``uses`` and their projection as its ``replacement_map``; a row it did not answer gets none. The
-    identifier set is appended to ``inventory``, which the patch verifier reads in the host."""
+    *,
+    call: _BoundCall,
+) -> Callable[..., Any]:
+    """Bind the detected mentions to the graph before asking for any substitutes, then run
+    ``plan_uses`` over answered targets in input order, under the call's
+    identifiers and each Record's text rule. The same guard reaches final verification."""
 
-    def generate_uses(target: tuple[Datum, ...], mentions: tuple[tuple[Mention, ...], ...]) -> list[Any]:
-        source, owners = frame(target)
+    def generate_uses(
+        target: tuple[Datum, ...], mentions: tuple[tuple[Mention, ...], ...], session: tuple[SessionView, ...]
+    ) -> list[Any]:
+        source, owners, guard = frame(target)
         by_datum = dict(zip(target, mentions))
-        by_value = _entities_by_value(source)
         planned = [m for owner in owners for m in by_datum.get(owner, ())]
-        bindings = bind(planned, (), "record")
+        view = session[0] if session and session[0].mode.stable_replacements else None
+        bindings = bind(planned, call.graph.identities, "session" if view else "record", record_of=call.graph.record_of)
+        if call.resolver is not None:
+            bindings = {m: call.resolver(m, binding) for m, binding in bindings.items()}
+        call.bindings = bindings
+        # Canonical ownership and transport follow input order even for a reversed detector.
+        rows = {owner: i for i, owner in enumerate(owners)}
+        # Refuse unresolved targets before grouping, retaining all original claims in the guard.
+        # Strict coverage scopes the refusal to a Record. Skip even its covered siblings, which
+        # cannot release, so they never own a proposal needed by another Record.
+        blocked = {}
+        records = set()
+        for mention, binding in bindings.items():
+            if binding.status == "unresolved":
+                blocked[mention.datum] = binding
+                if binding.record is not None:
+                    records.add(binding.record)
+        for datum in call.graph.targets:
+            if datum in blocked:
+                cause = blocked[datum]
+                step = (
+                    FailureStep.IDENTITY_RESOLUTION if cause.record is not None else FailureStep.REPLACE_MAP_GENERATION
+                )
+                failures.append(FailedRecord(str(source[RECORD_ID_COLUMN].iloc[rows[datum]]), step, cause.reason))
+        # Count each directly unresolved field once. Its covered siblings share the hold.
+        for record in records:
+            for member in record.members:
+                rows.pop(member, None)
+        owners = [d for d in call.graph.targets if d in rows and d not in blocked]
+        source = source.iloc[[rows[d] for d in owners]]
+        planned = [m for d in owners for m in by_datum.get(d, ())]
+        by_value = _entities_by_value(source)
         if COL_FINAL_ENTITIES in source:
             for owner, entities, raw in zip(owners, by_value, source[COL_FINAL_ENTITIES]):
                 copies = _case_copies(entities, raw)
                 for m in by_datum.get(owner, ()):
                     if (mention_text(m), m.label) in copies:
                         bindings[m] = dataclasses.replace(bindings[m], case_copy=True)
-        result = llm_workflow.generate_slot_assignments(
-            source.copy(),
-            targets=owners,
-            mentions=planned,
-            bindings=bindings,
-            instructions=replace_method.instructions,
-            **map_arguments,
-        )
-        failures.extend(result.failed_records)
-        # The call's one inventory (``_call_inventory``): rows withheld or dropped before this step restrict it too.
-        identifiers = FoldedValues(restrict(target) if restrict is not None else _call_identifiers(source, by_value))
-        if inventory is not None:
-            inventory.append(identifiers)
-        # Each Record's values as the pair fold reads them (``_requested_values``), mentioned or not.
+        identifiers = guard.identifiers
         listed = {owner: _requested_values(cell) for owner, cell in zip(owners, by_value)}
-        kept = [owners[position] for position in result.source_positions]
-        planned = [m for datum in kept for m in by_datum.get(datum, ())]
-        uses, unresolved, _ = plan_uses(
-            kept, planned, bindings, result.answered, call_identifiers=identifiers, listed=listed
-        )
-        tally: Counter[tuple[str, str]] = Counter()
-        with stage_timer("LlmReplaceWorkflow.fold", consistency="record", input_row_count=len(kept)) as fields:
-            outputs = {
-                datum: _record_outputs(
-                    by_datum.get(datum, ()), bindings, uses, unresolved, answered, tally, identifiers, listed[datum]
+        texts = {d: TextRule(own_text(d.text, by_datum[d]), guard.absent) for d in owners}
+        occurrences = OccurrencePlan.prepare(owners, by_datum, bindings)
+        if view is not None:
+            pool = replace_method.fallback_pool
+            call.session = SessionPlan(
+                SessionReads(view),
+                bindings,
+                identifiers,
+                texts,
+                occurrences=occurrences,
+                fallback_pool=pool,
+                sources=tuple(d.text for d in call.graph.targets) + call.dropped_sources if pool else (),
+            )
+            call.session.prepare(owners, listed)
+        requests = occurrences.requests(stable=call.session is not None)
+        rows = {owner: i for i, owner in enumerate(owners)}
+        dropped: set[Datum] = set()
+        answered: list[tuple[ProposalRequest, dict[str, str]]] = []
+        if requests:
+            requested = [r.target for r in requests]
+            result = llm_workflow.generate_slot_assignments(
+                source.iloc[[rows[d] for d in requested]].copy(),
+                targets=requested,
+                mentions=planned,
+                bindings=bindings,
+                requests=requests,
+                instructions=replace_method.instructions,
+                **map_arguments,
+            )
+            failures.extend(result.failed_records)
+            dropped = set(requested) - {requested[i] for i in result.source_positions}
+            answered = sorted((*result.answered, *result.partial), key=lambda pair: rows[pair[0].target])
+            for request, answers in answered:
+                occurrences.receive(request, answers, result.retried)
+
+        kept: list[Datum] = []
+        for d in owners:
+            if d in dropped:
+                continue
+            if occurrences.complete(d):
+                kept.append(d)
+                continue
+            failures.append(
+                FailedRecord(
+                    str(source[RECORD_ID_COLUMN].iloc[rows[d]]),
+                    FailureStep.REPLACE_MAP_GENERATION,
+                    "A required shared slot was unanswered after generation",
                 )
-                for datum, answered in zip(kept, result.answered)
-            }
-            fields["entry_count"] = sum(
-                len(o["replacement_map"]["replacements"]) for o in outputs.values() if isinstance(o, dict)
             )
-            fields["records_with_placeholder"] = sum(
-                any(u["basis"] == "placeholder" for u in o["uses"]["uses"])
-                for o in outputs.values()
-                if isinstance(o, dict)
+
+        if call.session is not None:
+            plan = call.session
+            stable_outputs: dict[Datum, dict[str, Any]] = {}
+            counts: Counter[str] = Counter()
+            with stage_timer("LlmReplaceWorkflow.fold", consistency="session", input_row_count=len(owners)) as fields:
+                for d in kept:
+                    uses = plan.settle(d, counts)
+                    ordered = sorted(uses, key=lambda m: m.span.start)
+                    stable_outputs[d] = _use_output(
+                        ordered,
+                        uses,
+                        bindings,
+                        tuple(dict.fromkeys(v for _, v, basis in uses.values() if basis == "placeholder")),
+                    )
+                    stable_outputs[d]["uses"].update(_receipt_starts(plan, ordered))
+                    if any(plan.receipts[m].label != m.label for m in ordered):
+                        # Keep the projection order for reporting, including homonyms.
+                        shaped = {(mention_text(m), m.label, uses[m][1]): plan.receipts[m].label for m in ordered}
+                        stable_outputs[d]["uses"]["shaping_labels"] = list(shaped.values())
+                for reason, n in counts.items():
+                    placeholders[_PLACEHOLDER_CAUSES[reason]] += n
+                fields.update(dict.fromkeys(SUBSTITUTE_COUNT_FIELDS, 0))
+                fields.update({key[-1]: n for key, n in plan.metrics.items()})
+                fields["entry_count"] = sum(len(o["replacement_map"]["replacements"]) for o in stable_outputs.values())
+                fields["records_with_placeholder"] = sum(bool(o["placeholders"]) for o in stable_outputs.values())
+                fallbacks: dict[str, dict[str, int]] = {}
+                for (label, reason), n in plan.fallbacks.items():
+                    step = (
+                        reason
+                        if reason in ("own", "pool", "pool_fallback")
+                        else "placeholder_" + _PLACEHOLDER_CAUSES[reason]
+                    )
+                    entry = fallbacks.setdefault(label, {})
+                    entry[step] = entry.get(step, 0) + n
+                fields["fallback_counts"] = fallbacks
+            return [stable_outputs.get(d) for d in target]
+        served = [occurrences.served(d) for d in kept]
+
+        fold_seconds = 0.0
+
+        def settle() -> _RecordFold:
+            nonlocal fold_seconds
+            started = time.perf_counter()
+            call.settlement = Settlement()
+            try:
+                return _settle_records(kept, by_datum, bindings, served, identifiers, listed, texts, call.settlement)
+            except BaseException:
+                record_stage(
+                    "LlmReplaceWorkflow.fold",
+                    consistency="record",
+                    elapsed_sec=fold_seconds + (time.perf_counter() - started),
+                    status="error",
+                    input_row_count=len(kept),
+                )
+                raise
+            finally:
+                fold_seconds += time.perf_counter() - started
+
+        fold = settle()
+        refused = fold.refused
+        # Each Record's refused mentions and reasons, grouped once: the two passes below read one Record at a time.
+        reasons_of: dict[Datum, list[tuple[Mention, str]]] = {}
+        for m, reason in fold.unresolved.items():
+            reasons_of.setdefault(m.datum, []).append((m, reason))
+        counts = _refusal_counts(kept, served, refused, reasons_of, bindings, identifiers, texts)
+        # Redraw the winning alias once even when only a later use refused it. Recheck every use below.
+        redrawn = {datum: _redrawn_slots(refused[datum], reasons_of.get(datum, ()), bindings) for datum in kept}
+        redraw_aliases: dict[Datum, set[str]] = {}
+        for local_slots, _ in served:
+            for slot, ms, _ in local_slots.entries.values():
+                if slot in redrawn[local_slots.target]:
+                    winner = call.settlement.answers[ms[0]]
+                    redraw_aliases.setdefault(winner.target, set()).add(winner.alias)
+        asked = [i for i, (owner, _) in enumerate(answered) if owner.target in redraw_aliases]
+        if asked and hasattr(llm_workflow, "redraw_slots"):
+            requests, forbidden = [], []
+            for i in asked:
+                request, ans = answered[i]
+                aliases = [a for a in request.entries if a in redraw_aliases[request.target]]
+                requests.append(request.subset(aliases, REDRAW_ATTEMPT))
+                forbidden.append([ans[alias] for alias in aliases if alias in ans])
+            redraw = llm_workflow.redraw_slots(
+                source.iloc[[rows[answered[i][0].target] for i in asked]].copy(),
+                requests=requests,
+                forbidden=forbidden,
+                model_configs=map_arguments["model_configs"],
+                selected_models=map_arguments["selected_models"],
+                instructions=replace_method.instructions,
+                preview_num_records=map_arguments.get("preview_num_records"),
             )
-            fallbacks: dict[str, dict[str, int]] = {}
-            for (label, step), n in sorted(tally.items()):
-                fallbacks.setdefault(label, {})[step] = n
-                placeholders[step.removeprefix("placeholder_")] += n
-            fields["fallback_counts"] = fallbacks
+            for retried, given, status in zip(requests, redraw.answers, redraw.status):
+                counts["substitute_redraw_requests"] += status != "over_limit"
+                counts["substitute_redraw_skipped_over_limit"] += status == "over_limit"
+                counts["substitute_redraw_failed"] += status == "failed"
+                occurrences.receive(retried, given)
+            served = [occurrences.served(d) for d in kept]
+            fold = settle()
+        outputs, final, tally = fold.outputs, fold.refused, fold.tally
+        counts["substitute_placeholders_after_redraw"] = sum(len(slots) for slots in final.values())
+        if asked:
+            counts["substitute_redraw_recovered"] = sum(len(redrawn[d] - final[d]) for d in kept)
+        fallbacks: dict[str, dict[str, int]] = {}
+        for (label, step), n in sorted(tally.items()):
+            fallbacks.setdefault(label, {})[step] = n
+            placeholders[step.removeprefix("placeholder_")] += n
+        record_stage(
+            "LlmReplaceWorkflow.fold",
+            consistency="record",
+            elapsed_sec=fold_seconds,
+            status="completed",
+            input_row_count=len(kept),
+            entry_count=sum(len(o["replacement_map"]["replacements"]) for o in outputs.values() if isinstance(o, dict)),
+            records_with_placeholder=sum(bool(slots) for slots in final.values()),
+            fallback_counts=fallbacks,
+            **counts,
+        )
         return [outputs.get(datum) for datum in target]
 
+    return generate_uses
+
+
+def _slot_operation(generate_uses: Callable[..., Any]) -> Operation:
     return Operation.phase_scoped(
         "substitute-map",
         generate_uses,
-        (TARGET, MENTIONS),
+        (TARGET, MENTIONS, SESSION),
         (REPLACEMENT_MAP, SLOT_USES, PLACEHOLDERS),
         Requests.opaque(),
     )
 
 
-def _adjacent_placeholders(
-    replacement_map: dict[str, Any], mentions: Sequence[Mention], identifiers: FoldedValues, view: SessionView | None
-) -> tuple[str, ...]:
-    """Under a stable Session, give a row's map entry a placeholder when its substitute, beside another substitute or
-    kept text, spells a call identifier (``adjacent_refusals``, keyed by the entry's original and label). The entry is
-    changed in ``replacement_map`` only: the row's decisions keep the Session's assignment, so the refusal stays local
-    to this Record. Returns the placeholders minted, one per refused entry, counted under the cause ``composed``."""
-    entries = replacement_map.get("replacements", [])
-    # A key is the entry's value as the Session folds it and its label, so every spelling of a refused value takes the
-    # one placeholder (a map keeps one entry per spelling, each with the value's substitute recased).
-    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for e in entries:
-        by_key.setdefault((_fold(e["original"]), e["label"]), []).append(e)
-    by_text = {_fold(e["original"]): (_fold(e["original"]), e["label"]) for e in entries}
-    ordered = sorted(mentions, key=lambda m: m.span.start)
-    values: dict[Mention, str] = {}
-    keys: dict[Mention, tuple[str, str]] = {}
-    for m in ordered:
-        key = (_fold(mention_text(m)), m.label)
-        key = key if key in by_key else by_text.get(key[0])
-        if key is not None:
-            original = mention_text(m)
-            group = by_key[key]
-            entry = next((e for e in group if e["original"] == original), group[0])
-            values[m], keys[m] = entry["synthetic"], key
-    fixed = {key for key, group in by_key.items() if any(is_placeholder(key[1], e["synthetic"]) for e in group)}
-    protected: set[str] = {_fold(e["original"]) for e in entries} | {_fold(e["synthetic"]) for e in entries}
+# Record-mode refusals a different answer could pass: these slots go to the redraw. ``held_elsewhere`` (the Session's
+# assignment) and the binding reasons are not about the answer, and record mode makes neither.
+_REDRAWN = frozenset(
+    {"original_value", "foreign_identifier", "adjacent_identifier", "own_text", "missing_row", "substitute_taken"}
+)
 
-    def mint(key: tuple[str, str]) -> str:
-        label = key[1]
-        index = 1 + len(
-            {e["synthetic"] for e in entries if e["label"] == label and is_placeholder(label, e["synthetic"])}
+
+@dataclasses.dataclass
+class _RecordFold:
+    outputs: dict[Datum, dict[str, Any] | Exception] = dataclasses.field(default_factory=dict)
+    refused: dict[Datum, set[Slot]] = dataclasses.field(default_factory=dict)
+    tally: Counter[tuple[str, str]] = dataclasses.field(default_factory=Counter)
+    unresolved: dict[Mention, str] = dataclasses.field(default_factory=dict)
+
+
+def _settle_records(
+    targets: Sequence[Datum],
+    by_datum: Mapping[Datum, Sequence[Mention]],
+    bindings: Mapping[Mention, Binding],
+    served: Sequence[tuple[ServedSlots, Mapping[str, str]]],
+    identifiers: FoldedValues,
+    listed: Mapping[Datum, set[str]],
+    texts: Mapping[Datum, TextRule],
+    settlement: Settlement,
+) -> _RecordFold:
+    """Render each target once, retaining reservations only for its surviving proposals."""
+    fold = _RecordFold()
+    answers = dict(zip(targets, served, strict=True))
+
+    def masked_slots(datum: Datum, uses: Mapping[Mention, Use], unresolved: Mapping[Mention, str]) -> set[Slot]:
+        mentions = by_datum[datum]
+        output = _record_outputs(
+            mentions, bindings, uses, unresolved, answers[datum], fold.tally, identifiers, listed[datum]
         )
-        guards: tuple[Any, ...] = (protected,)
-        if view is not None:
-            guards = (*guards, _AssignedElsewhere(view, (BY_VALUE, label, key[0])))
-        token = _collision_safe_synthetic(label, index=index, protected_original_values=guards)
-        protected.add(_fold(token))
-        for entry in by_key[key]:
-            entry["synthetic"] = token
-        return token
+        fold.outputs[datum] = output
+        fold.refused[datum] = _placeholder_slots(output, mentions, bindings)
+        if isinstance(output, Exception):
+            return {uses[m][0] for m in mentions if m in uses}
+        return fold.refused[datum]
 
-    source = ordered[0].datum.text if ordered else ""
-    minted: list[str] = []
+    _, fold.unresolved, _ = plan_uses(
+        targets,
+        (m for datum in targets for m in by_datum[datum]),
+        bindings,
+        served,
+        call_identifiers=identifiers,
+        listed=listed,
+        texts=texts,
+        settlement=settlement,
+        masked_slots=masked_slots,
+    )
+    return fold
 
-    def mint_and_record(key: tuple[str, str]) -> str:
-        minted.append(mint(key))
-        return minted[-1]
 
-    adjacent_refusals(source, ordered, values, keys, identifiers, mint_and_record, fixed)
-    return tuple(minted)
+def _placeholder_slots(output: object, mentions: Sequence[Mention], bindings: Mapping[Mention, Binding]) -> set[Slot]:
+    """The slots a Record's map-step output gives a placeholder (``_record_outputs``); none for a failed output."""
+    if not isinstance(output, dict):
+        return set()
+    by_span = {(m.span.start, m.span.end): m for m in mentions}
+    slots: set[Slot] = set()
+    for use in output["uses"]["uses"]:
+        if not isinstance(use, Mapping) or use.get("basis") != "placeholder":
+            continue
+        if type(use.get("start")) is not int or type(use.get("end")) is not int:
+            continue
+        m = by_span.get((use["start"], use["end"]))
+        if m is not None and (slot := slot_of(m, bindings[m])) is not None:
+            slots.add(slot)
+    return slots
+
+
+def _redrawn_slots(
+    refused: set[Slot], reasons: Iterable[tuple[Mention, str]], bindings: Mapping[Mention, Binding]
+) -> set[Slot]:
+    """The refused slots of one Record that go to the redraw: each whose refusals (``reasons``, that Record's
+    unresolved mentions) are all ones a different answer could pass (``_REDRAWN``). An adjacent-identifier refusal
+    leaves no reason there."""
+    kept_back = {slot_of(m, bindings[m]) for m, reason in reasons if reason not in _REDRAWN}
+    return {slot for slot in refused if slot not in kept_back}
+
+
+def _refusal_counts(
+    kept: Sequence[Datum],
+    answered: Sequence[tuple[ServedSlots, Mapping[str, str]]],
+    refused: Mapping[Datum, set[Slot]],
+    reasons_of: Mapping[Datum, Sequence[tuple[Mention, str]]],
+    bindings: Mapping[Mention, Binding],
+    identifiers: FoldedValues,
+    texts: Mapping[Datum, TextRule],
+) -> Counter[str]:
+    """The count-only refusal fields of the fold stage, before any redraw: each refused slot once, by its first cause
+    in the order claims (the call-identifier and adjacent-identifier rules), own_text, missing_row, else other; a slot
+    with more than one of the first three causes also counts once as overlap. The redraw fields start at zero."""
+    counts: Counter[str] = Counter({field: 0 for field in SUBSTITUTE_COUNT_FIELDS})
+    for datum, (request, answers) in zip(kept, answered):
+        slots = refused.get(datum, set())
+        if not slots:
+            continue
+        reasons: dict[Slot, set[str]] = {}
+        for m, reason in reasons_of.get(datum, ()):
+            if (slot := slot_of(m, bindings[m])) is not None:
+                reasons.setdefault(slot, set()).add(reason)
+        rule = texts.get(datum, TextRule())
+        for alias, (slot, _, _) in request.entries.items():
+            if slot not in slots:
+                continue
+            candidate = answers.get(alias, "")
+            why = reasons.get(slot, {"adjacent_identifier"})
+            claims = bool(why & {"foreign_identifier", "adjacent_identifier"}) or identifiers.holds(candidate)
+            own = rule.own is not None and rule.own.outside(candidate)
+            missing = rule.missing is not None and rule.missing.outside(candidate)
+            first = "claims" if claims else "own_text" if own else "missing_row" if missing else "other"
+            counts[f"substitute_refusals_{first}"] += 1
+            counts["substitute_refusals_overlap"] += claims + own + missing > 1
+    return counts
 
 
 def _record_outputs(
@@ -427,7 +706,7 @@ def _record_outputs(
     bindings: Mapping[Mention, Binding],
     uses: Mapping[Mention, Use],
     unresolved: Mapping[Mention, str],
-    answered: tuple[ProposalRequest, Mapping[str, str]],
+    answered: tuple[ProposalRequest | ServedSlots, Mapping[str, str]],
     tally: Counter[tuple[str, str]],
     identifiers: FoldedValues,
     listed: Iterable[str],
@@ -460,7 +739,6 @@ def _record_outputs(
     for m in ordered:
         slot = slot_of(m, bindings[m])
         if slot is None:
-            # The map step binds every mention to no identity, so each has a by-value slot; this fails the target.
             return AnonymizerWorkflowError("A Record the map step answered has a mention without a slot")
         slot_mentions.setdefault(slot, []).append(m)
     refused = {slot: unresolved[m] for slot, ms in slot_mentions.items() for m in ms if m in unresolved}
@@ -492,6 +770,51 @@ def _record_outputs(
         lambda slot: mint(slot, "adjacent_identifier"),
         refused.keys(),
     )
+    output = _use_output(
+        ordered, record, bindings, tuple(dict.fromkeys(record[m][1] for m in ordered if record[m][2] == "placeholder"))
+    )
+    output["uses"].update(
+        {
+            "answers": [
+                {"id": alias, "slot": slot[2], "shown": shown, "answer": answers[alias]}
+                for alias, (slot, _, shown) in request.entries.items()
+                if alias in answers
+            ],
+            "identifiers": _answer_identifiers(forms, identifiers),
+            "listed": [form for form in forms if _fold(form) in listed_folds],
+        }
+    )
+    return output
+
+
+def _receipt_starts(plan: SessionPlan, ordered: Sequence[Mention]) -> dict[str, tuple[int, ...]]:
+    """Publish local and composed provenance by occurrence, without exposing the Session slot."""
+    starts = {
+        "local_starts": tuple(m.span.start for m in ordered if plan.receipts[m].local),
+        "composed_starts": tuple(m.span.start for m in ordered if plan.receipts[m].composed),
+    }
+    return {key: positions for key, positions in starts.items() if positions}
+
+
+def _matches_scope(plan: SessionPlan, ordered: Sequence[Mention], uses: Mapping[str, Any]) -> bool:
+    expected = _receipt_starts(plan, ordered)
+    for key in ("local_starts", "composed_starts"):
+        offsets = uses.get(key, ())
+        if (
+            not isinstance(offsets, (tuple, list))
+            or any(type(offset) is not int for offset in offsets)
+            or tuple(offsets) != expected.get(key, ())
+        ):
+            return False
+    return True
+
+
+def _use_output(
+    ordered: Sequence[Mention],
+    record: Mapping[Mention, Use],
+    bindings: Mapping[Mention, Binding],
+    placeholders: tuple[str, ...],
+) -> dict[str, Any]:
     copies = [m.span.start for m in ordered if bindings[m].case_copy]
     return {
         "replacement_map": _projection(ordered, record),
@@ -507,21 +830,13 @@ def _record_outputs(
                 }
                 for m in ordered
             ],
-            "answers": [
-                {"id": alias, "slot": slot[2], "shown": shown, "answer": answers[alias]}
-                for alias, (slot, _, shown) in request.entries.items()
-                if alias in answers
-            ],
             **({"case_copies": copies} if copies else {}),
-            "identifiers": _answer_identifiers(forms, identifiers),
-            "listed": [form for form in forms if _fold(form) in listed_folds],
         },
-        # Every placeholder placed in this Record, refused or adjacent: the record ``placeholder_in_text`` reads.
-        "placeholders": tuple(dict.fromkeys(record[m][1] for m in ordered if record[m][2] == "placeholder")),
+        "placeholders": placeholders,
     }
 
 
-def _answer_forms(request: ProposalRequest, answers: Mapping[str, str]) -> list[str]:
+def _answer_forms(request: ProposalRequest | ServedSlots, answers: Mapping[str, str]) -> list[str]:
     """Each rendered form of the Record's answers, in request order: the answer as given and recased to each of its
     slot's mentions."""
     return list(
@@ -566,19 +881,45 @@ def _projection(mentions: Sequence[Mention], uses: Mapping[Mention, Use]) -> dic
 
 
 def _record_plan(
-    mentions: Sequence[Mention], payload: object
+    mentions: Sequence[Mention],
+    payload: object,
+    bound: _BoundCall | None = None,
 ) -> tuple[dict[Mention, Use], dict[Slot, tuple[str, str]]]:
-    """A Record's uses and answers as the map step emitted them, keyed by mention and by slot. A use naming no mention,
-    or with a basis record mode does not make, is left out; its mention then has no use. ``_record_identifiers``
-    reads the payload's call identifiers."""
+    """Place each use once against a source mention, independent of receipt order.
+
+    Missing uses retain their per-label skipped counts. An invalid or duplicate
+    receipt makes the plan ambiguous and cannot supply any Session decision.
+    """
     raw = payload if isinstance(payload, Mapping) else {}
     by_span = {(m.span.start, m.span.end, m.label): m for m in mentions}
     uses: dict[Mention, Use] = {}
-    for u in raw.get("uses", ()):
-        m = by_span.get((u.get("start"), u.get("end"), u.get("label")))
-        if m is not None and u.get("basis") in _RECORD_BASES:
-            basis: Basis = u["basis"]
-            uses[m] = ((BY_VALUE, "", str(u.get("slot"))), str(u.get("value")), basis)
+    bases = _RECORD_BASES
+    if bound is not None and bound.session is not None:
+        bases = bases.union(("by_value", "held", "fallback", "pool", "pool_fallback"))
+    entries = raw.get("uses")
+    if not isinstance(entries, (tuple, list)) or len(entries) > len(mentions):
+        return {}, {}
+    for u in entries:
+        if (
+            not isinstance(u, Mapping)
+            or type(u.get("start")) is not int
+            or type(u.get("end")) is not int
+            or any(type(u.get(field)) is not str for field in ("label", "basis", "slot", "value"))
+        ):
+            return {}, {}
+        m = by_span.get((u["start"], u["end"], u["label"]))
+        if m is None or m in uses or u["basis"] not in bases:
+            return {}, {}
+        slot = (BY_VALUE, "", u["slot"]) if bound is None else slot_of(m, bound.bindings[m])
+        if slot is None or slot[2] != u["slot"]:
+            return {}, {}
+        uses[m] = (slot, u["value"], u["basis"])
+    if bound is not None:
+        return uses, {
+            use[0]: (answer.value, answer.shown)
+            for m, use in uses.items()
+            if (answer := bound.settlement.answers.get(m)) is not None
+        }
     answers = {
         (BY_VALUE, "", str(a.get("slot"))): (str(a.get("answer")), str(a.get("shown"))) for a in raw.get("answers", ())
     }
@@ -598,91 +939,6 @@ def _record_listed(payload: object) -> list[str]:
     return [str(value) for value in raw]
 
 
-def _substitute_map_step(
-    llm_workflow: LlmReplaceWorkflow,
-    replace_method: Substitute,
-    map_arguments: dict[str, Any],
-    failures: list[FailedRecord],
-    frame: Callable[[tuple[Datum, ...]], tuple[pd.DataFrame, Sequence[Datum]]],
-    placeholders: Counter[str],
-    inventory: list[FoldedValues] | None = None,
-    restrict: Callable[[tuple[Datum, ...]], tuple[str, ...]] | None = None,
-) -> Operation:
-    """One ``generate_validated_maps`` call over ``frame(target)``'s frame and the target each of its rows belongs to.
-
-    ``restrict(target)`` is the call's identifiers (``_call_inventory``): rows withheld or dropped before this step
-    are never offered, but they still restrict the call's substitutes; the set is appended to ``inventory``. Under a
-    stable Session, each row's decisions go out on its target's ``decisions`` output. Each row's placed placeholders
-    (``LlmReplaceResult.placeholders``) go out on its ``placeholders`` output."""
-
-    def generate_maps(
-        target: tuple[Datum, ...], session: tuple[SessionView, ...], mentions: tuple[tuple[Mention, ...], ...]
-    ) -> list[dict[str, Any] | None]:
-        source, owners = frame(target)
-        if session and session[0].mode.stable_replacements:
-            # The fold reads rows in order and the first spelling of a value fixes its casing, so a stable Session
-            # sees the rows in target order, whatever order the detector returned them in.
-            order = {datum: i for i, datum in enumerate(target)}
-            rows = sorted(range(len(owners)), key=lambda row: order[owners[row]])
-            source, owners = source.iloc[rows], [owners[row] for row in rows]
-        # Only a stable view is passed: without one, an override with the signature before ``session`` is called
-        # exactly as before. ``consistency="session"`` arrives as that view, which the Anonymizer resolves in
-        # preflight, so the fold reads no public consistency value.
-        stable: dict[str, Any] = {"session": session[0]} if session and session[0].mode.stable_replacements else {}
-        identifiers = FoldedValues(
-            restrict(target) if restrict is not None else _call_identifiers(source, _entities_by_value(source))
-        )
-        if _stock_maps(llm_workflow):
-            stable["identifiers"] = identifiers
-        # The map workflow gets a copy: rows are placed by id against ``source``, which it cannot reorder or drop.
-        result = llm_workflow.generate_validated_maps(
-            source.copy(),
-            instructions=replace_method.instructions,
-            **stable,
-            **map_arguments,
-        )
-        failures.extend(result.failed_records)
-        placeholders.update(result.placeholder_counts)
-        returned, decisions, placed = _unrepeated(result)
-        positions = resolve_source_positions(source, returned, result.source_positions)
-        due = answered_positions(source, map_arguments.get("preview_num_records"))  # a preview answers its first rows
-        failures.extend(_unanswered(source, due, positions, result.failed_records))
-        maps = returned[COL_REPLACEMENT_MAP] if COL_REPLACEMENT_MAP in returned.columns else repeat({}, len(positions))
-        decisions = decisions or repeat((), len(positions))
-        # Without a record of one per returned row, no row's advisory can be assessed.
-        placed = placed if placed is not None and len(placed) == len(positions) else [None] * len(positions)
-        entries: list[dict[str, Any]] = [
-            {
-                "replacement_map": {"replacements": [dict(vars(r)) for r in _parse_replacements(rmap)]},
-                "decisions": d,
-                "placeholders": p,
-            }
-            for rmap, d, p in zip(maps, decisions, placed)
-        ]
-        by_owner = dict(zip(owners, per_target(entries, positions, len(owners))))
-        if inventory is not None:
-            inventory.append(identifiers)
-        view = session[0] if session and session[0].mode.stable_replacements else None
-        by_datum = dict(zip(target, mentions))
-        for datum, entry in by_owner.items():
-            if isinstance(entry, dict):
-                minted = _adjacent_placeholders(entry["replacement_map"], by_datum.get(datum, ()), identifiers, view)
-                if minted:
-                    placeholders["composed"] += len(minted)
-                if minted and entry["placeholders"] is not None:
-                    # The row's record of placed placeholders holds these too, so ``placeholder_in_text`` sees them.
-                    entry["placeholders"] = tuple(dict.fromkeys((*entry["placeholders"], *minted)))
-        return [by_owner.get(datum) for datum in target]
-
-    return Operation.phase_scoped(
-        "substitute-map",
-        generate_maps,
-        (TARGET, SESSION, MENTIONS),
-        (REPLACEMENT_MAP, DECISIONS, PLACEHOLDERS),
-        Requests.opaque(),
-    )
-
-
 def run_replace_pipeline(
     dataframe: pd.DataFrame,
     *,
@@ -692,6 +948,7 @@ def run_replace_pipeline(
     map_arguments: dict[str, Any],
     session: Session | None = None,
     binding_graph: ProtectionGraph | None = None,
+    resolver: Callable[[Mention, Binding], Binding] | None = None,
 ) -> ReplacementResult:
     """Run ``detect``, the Substitute map step and the per-target replace and verify as one invocation.
 
@@ -699,18 +956,16 @@ def run_replace_pipeline(
     rows for the targets that reached the end; a row that fails at a step for any reason other than missing output
     (which that step's workflow already reports) is returned as a failed record naming the step and the reason.
     """
-    scope = GraphScope()
-    graph = binding_graph or ProtectionGraph(scope, tuple(scope.datum(cell_text(text)) for text in dataframe[COL_TEXT]))
-    if binding_graph is not None and tuple(d.text for d in graph.targets) != tuple(
-        cell_text(t) for t in dataframe[COL_TEXT]
+    if (
+        binding_graph is not None
+        and (binding_graph.identities or resolver is not None)
+        and not isinstance(replace_method, Substitute)
     ):
-        raise InvalidInputError("Expected bound fields in source order.")
-    state = DetectState()
-    failures, elapsed = state.failures, state.elapsed
+        raise InvalidConfigError("Binding declarations require Substitute")
     malformed: list[FailedRecord] = []
     dropped: list[DroppedRow] = []
     placeholders: Counter[str] = Counter()
-    inventory: list[FoldedValues] = []
+    guard = _EMPTY_GUARD
 
     def detect_replaceable(frame: pd.DataFrame) -> DetectionFrame:
         """``detect``, less the rows whose entity payload is malformed; those fail at ``replace`` and their claims are
@@ -725,27 +980,51 @@ def run_replace_pipeline(
         positions = result.source_positions and tuple(result.source_positions[i] for i in kept.index)
         return dataclasses.replace(result, dataframe=kept.reset_index(drop=True), source_positions=positions)
 
-    detect_op = detect_step(dataframe, detect_replaceable, state, repeats=missed_repeat("replace"))
-    position_of = {datum: position for position, datum in enumerate(graph.targets)}
+    stage = DetectionStage.bind(dataframe, detect_replaceable, binding_graph, repeats=missed_repeat("replace"))
+    graph = stage.graph
+    failures, elapsed = stage.state.failures, stage.state.elapsed
+    call = _BoundCall(
+        graph,
+        resolver=resolver,
+        collect_edits=bool(
+            graph.identities
+            or resolver
+            or _Projection.collecting_for(graph, edits=True)
+            or (binding_graph is not None and not isinstance(replace_method, Substitute))
+        ),
+    )
+
+    def prepare_map(target: tuple[Datum, ...]) -> tuple[pd.DataFrame, list[Datum], _Guard]:
+        nonlocal guard
+        detection = stage.state.detection
+        frame, owners = detection.frame.dataframe, detection.owners
+        ready = _ready_mask(owners, target)
+        guard = _project_guard(
+            frame,
+            detection.positions,
+            ready,
+            dropped,
+            graph.targets,
+            map_arguments.get("preview_num_records"),
+            normalized=detection,
+        )
+        return frame.iloc[ready], [owner for owner, ok in zip(owners, ready) if ok], guard
+
     tracker = ProgressTracker(total=len(graph.targets), label="Replacement")
-    map_step = build_map = None
+    generate_uses = unbound
+    build_map = None
     if isinstance(replace_method, Substitute):
+        session = _pool_session(replace_method, session)
         if llm_workflow is None:
             raise ValueError("Substitute requires an llm_workflow, but none was provided.")
-        map_step = _map_step(session)(
+        generate_uses = _slot_generator(
             llm_workflow,
             replace_method,
             map_arguments,
             failures,
-            lambda target: _ready_rows(state.detection.frame.dataframe, state.detection.owners, target),
+            prepare_map,
             placeholders,
-            inventory,
-            lambda target: _call_inventory(
-                state.detection.frame.dataframe,
-                [position_of[owner] for owner in state.detection.owners],
-                _ready_mask(state.detection.owners, target),
-                dropped,
-            ),
+            call=call,
         )
     else:
 
@@ -753,24 +1032,23 @@ def run_replace_pipeline(
             tracker.record_success()
             return _build_local_replacement_map(entities=entities, strategy=replace_method)
 
+    route = ReplacementRoute.stock(replace_method, generate_uses)
     started = time.perf_counter()
     result = _protect_rows(
         graph,
-        type(replace_method).__name__.lower(),
+        route,
         build_map,
-        isinstance(replace_method, Annotate),
-        map_step,
-        detect_op,
-        session,
-        inventory,
+        stage=stage,
+        session=session,
+        bound=call,
+        guard=lambda: guard,
         label_rule=label_rule(replace_method),
     )
     replace_elapsed = time.perf_counter() - started - sum(elapsed)  # detection records its own stage
     failures.extend(malformed)
-    call_on_empty_input(graph, detect_op)
+    detection = stage.state.detection
     targets = [d for d in graph.targets if result.outcome(d).available]
     available = set(targets)
-    detection = state.detection
     row_of = {datum: row for row, datum in enumerate(detection.owners)}
     frame = detection.frame.dataframe
     # A returned row with no output is a failed record; ``missing_output`` rows were reported by their own step.
@@ -779,7 +1057,7 @@ def run_replace_pipeline(
             failures.append(FailedRecord(detection.rows[row_of[a.target]].record_id, a.operation, a.reason))
     output_df = frame.iloc[[row_of[d] for d in targets]].reset_index(drop=True)
     output_df[COL_REPLACEMENT_MAP] = [result.value(d, REPLACEMENT_MAP) for d in targets]
-    if map_step:
+    if route.map_step is not None:
         output_df[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
     else:
         _log_stats(output_df[COL_REPLACEMENT_MAP])
@@ -787,8 +1065,9 @@ def run_replace_pipeline(
     # A row whose detected text is missing keeps the detection frame's own stringification (``<NA>`` for ``pd.NA``).
     output_df[COL_REPLACED_TEXT] = [str(text) if missing(text) else result.value(d) for d, text in zip(targets, shown)]
     output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, REPLACEMENT_APPLICATION) for d in targets]
-    if map_step:  # only Substitute mints placeholders
-        _flag_placeholders(output_df)
+    labels = _shaping_labels(result, targets) if call.session else ()
+    if route.map_step is not None:  # only Substitute mints placeholders
+        _flag_placeholders(output_df, labels)
     tracker.log_final()
     record_stage(
         "ReplacementWorkflow.run",
@@ -798,7 +1077,7 @@ def run_replace_pipeline(
         output_row_count=len(output_df),
         failed_record_count=len(failures) - len(detection.frame.failed_records),
     )
-    outcomes = tuple(result.outcome(d) for d in targets)
+    outcomes = tuple(with_unlocated_advisory(result.outcome(d), detection.rows[row_of[d]]) for d in targets)
     return ReplacementResult(
         dataframe=output_df,
         failed_records=failures,
@@ -808,30 +1087,13 @@ def run_replace_pipeline(
         session_changes=result.session_changes,
         placeholder_counts=dict(placeholders),
         advisory_checks=declared_advisory_checks(result.prepared.workflow),
+        shaping_labels=labels,
+        occurrence_edits=tuple(tuple(call.edits[d].edits) for d in targets) if call.collect_edits else (),
     )
 
 
-def _ready_rows(
-    frame: pd.DataFrame, owners: Sequence[Datum], target: tuple[Datum, ...]
-) -> tuple[pd.DataFrame, list[Datum]]:
-    """``frame``'s rows (index kept) and their owners, for the owners in ``target``; rows that failed earlier drop."""
-    ready = set(target)
-    rows = [row for row, owner in enumerate(owners) if owner in ready]
-    return frame.iloc[rows], [owners[row] for row in rows]
-
-
-def _stock_maps(llm_workflow: LlmReplaceWorkflow) -> bool:
-    """Whether ``llm_workflow.generate_validated_maps`` is the stock method bound to ``llm_workflow``: only that one is
-    known to take ``identifiers``. An override written before it existed is called as before."""
-    method = llm_workflow.generate_validated_maps
-    return (
-        getattr(method, "__func__", None) is LlmReplaceWorkflow.generate_validated_maps
-        and getattr(method, "__self__", None) is llm_workflow
-    )
-
-
-# A row dropped from the input before the detect step: its input position, its text and its claims (``dropped_claims``).
-DroppedRow = tuple[int, object, dict[str, list[dict[str, object]]]]
+# A row dropped from the input before the detect step: its input position, its text and its claims (``dropped_row_claims``).
+DroppedRow = tuple[int, object, DetectionClaims]
 
 
 def dropped_rows(
@@ -851,7 +1113,7 @@ def dropped_rows(
         placed = range(len(source), len(source) + len(returned))
     rows = returned.iloc[gone]
     texts = list(rows[COL_TEXT]) if COL_TEXT in rows.columns else [source[COL_TEXT].iloc[placed[row]] for row in gone]
-    return [(placed[row], text, claims) for row, text, claims in zip(gone, texts, dropped_claims(rows))]
+    return [(placed[row], text, claims) for row, text, claims in zip(gone, texts, dropped_row_claims(rows))]
 
 
 def _ready_mask(owners: Sequence[Datum], target: tuple[Datum, ...]) -> list[bool]:
@@ -860,34 +1122,54 @@ def _ready_mask(owners: Sequence[Datum], target: tuple[Datum, ...]) -> list[bool
     return [owner in ready for owner in owners]
 
 
-def _call_inventory(
-    frame: pd.DataFrame, positions: Sequence[int], ready: Sequence[bool], dropped: Sequence[DroppedRow]
-) -> tuple[str, ...]:
-    """The call's identifiers, built once by ``_call_identifiers`` over every row detection returned, in input order:
-    ``frame``'s rows at ``positions`` and the ``dropped`` rows. A ``ready`` row adds its by-value view, its claims
-    (``COL_DETECTED_CLAIMS``) and composed names; a row withheld before the map step adds its claims and composed names;
-    a dropped row its claims only, never its raw cells. A record absent from the detector's output contributes nothing.
+def _project_guard(
+    frame: pd.DataFrame,
+    positions: Sequence[int],
+    ready: Sequence[bool],
+    dropped: Sequence[DroppedRow],
+    targets: Sequence[Datum] = (),
+    preview: int | None = None,
+    *,
+    normalized: NormalizedDetection | None = None,
+) -> _Guard:
+    """Place all returned claims in source order, including withheld rows and salvaged drops.
+    Only a due target absent from detector output contributes its entire text.
     """
-    n = len(frame)
-    texts = frame[COL_TEXT] if COL_TEXT in frame.columns else repeat("", n)
-    finals = frame[COL_FINAL_ENTITIES] if COL_FINAL_ENTITIES in frame.columns else repeat(None, n)
-    claims = frame[COL_DETECTED_CLAIMS] if COL_DETECTED_CLAIMS in frame.columns else repeat(None, n)
-    views = frame[COL_ENTITIES_BY_VALUE] if COL_ENTITIES_BY_VALUE in frame.columns else repeat(None, n)
-    rows = [
-        (position, text, final, claim, view if is_ready else None)
-        for position, text, final, claim, view, is_ready in zip(positions, texts, finals, claims, views, ready)
-    ]
-    rows += [(position, text, None, claim, None) for position, text, claim in dropped]
-    rows.sort(key=lambda row: row[0])
-    inventory = pd.DataFrame(
-        {
-            COL_TEXT: [row[1] for row in rows],
-            COL_FINAL_ENTITIES: [row[2] for row in rows],
-            COL_DETECTED_CLAIMS: [row[3] for row in rows],
-        },
-        dtype=object,
-    )
-    return _call_identifiers(inventory, [EntitiesByValueSchema.from_raw(row[4]) for row in rows])
+    if len(positions) != len(frame) or len(ready) != len(frame):
+        raise AnonymizerWorkflowError("Substitute evidence does not align with its input positions")
+    evidence: Iterable[_IdentifierRow]
+    if normalized is None:
+        views = frame.get(COL_ENTITIES_BY_VALUE, repeat(None, len(frame)))
+        evidence = _frame_claims(frame, (view if ok else None for view, ok in zip(views, ready)))
+    else:
+        evidence = (
+            _IdentifierRow(owner.text, (row.claims,), row.effective if ok else (), tuple(row.entities.entities))
+            for owner, row, ok in zip(normalized.owners, normalized.rows, ready, strict=True)
+        )
+    rows: dict[int, _IdentifierRow | None] = dict.fromkeys(range(len(targets)))
+
+    def place(pos: int, item: _IdentifierRow) -> None:
+        if type(pos) is not int or pos < 0 or (targets and pos >= len(targets)) or rows.get(pos) is not None:
+            raise AnonymizerWorkflowError("Invalid Substitute evidence position")
+        rows[pos] = item
+
+    for pos, item in zip(positions, evidence, strict=True):
+        place(pos, item)
+    for pos, text, cell in dropped:
+        claims = cell if isinstance(cell, DetectionClaims) else DetectionClaims.from_claim_cell(cell)
+        place(pos, _IdentifierRow(cell_text(text), (claims,)))
+    absent = [d.text for i, d in enumerate(targets[:preview]) if rows[i] is None]
+    # An unanswered leaf still restricts its entire text. Its explicit identifiers may
+    # also be substrings inside a longer token, beyond the whole-word missing-row check.
+    if normalized is not None:
+        for pos, contributions in normalized.frame.contributions.items():
+            if rows[pos] is None:
+                raw = {"entities": [span._to_entity() for span in contributions.declared]}
+                place(pos, _IdentifierRow(targets[pos].text, (DetectionClaims.from_cells(raw, None),)))
+    # Pre-detected frames have no target ledger. Their positions can include gaps after drops.
+    order = rows if len(rows) == len(targets) else sorted(rows)
+    identifiers = _identifier_values(row for i in order if (row := rows[i]) is not None)
+    return _Guard(FoldedValues(identifiers), missing_texts(absent) if absent else None)
 
 
 def _lower(dataframe: pd.DataFrame, text_column: str, entities_column: str) -> ProtectionGraph:
@@ -904,174 +1186,371 @@ def _lower(dataframe: pd.DataFrame, text_column: str, entities_column: str) -> P
     return ProtectionGraph(scope, tuple(targets), tuple(mentions))
 
 
+def _apply_uses(text: str, edits: Edits) -> str:
+    if edits.source != text:
+        raise ValueError("Edits belong to another source")
+    return edits.apply()
+
+
+def _version(value: object) -> object:
+    """Snapshot only plain port values, preserving scalar types and order.
+
+    Admission may convert a custom value to a different spelling, e.g. bytes to text.
+    Leave that conversion to the graph and decode the normalized version independently.
+    """
+    try:
+        return _snapshot(value)
+    except RecursionError:
+        # Never reuse a partial snapshot. The port still validates the original payload,
+        # including cyclic or excessively nested custom metadata.
+        return object()
+
+
+def _snapshot(value: object) -> object:
+    if type(value) is str:
+        return value
+    if type(value) is dict:
+        return dict, tuple((_snapshot(k), _snapshot(v)) for k, v in value.items())
+    if type(value) is list:
+        return list, tuple(_snapshot(v) for v in value)
+    if value is None or type(value) in (int, float, bool):
+        return type(value), str(value)
+    return object()
+
+
+@dataclasses.dataclass(frozen=True, repr=False, eq=False)
+class _Candidate:
+    """Host-only evidence for one replacement operation. Graph ports copy the map and uses.
+
+    Compare the copies by their plain contents, including scalar types (a numeric replacement can
+    be significant). Only this operation creates a new candidate revision, even on equal text.
+    """
+
+    evidence: EditEvidence
+    mentions: tuple[Mention, ...]
+    version: object
+    plan: Mapping[Mention, Use]
+    answers: Mapping[Slot, tuple[str, str]]
+
+    def matches(self, source: str, mentions: tuple[Mention, ...], payload: object) -> bool:
+        return self.evidence.edits.source == source and self.mentions == mentions and self.version == _version(payload)
+
+
+def _observed_labels(text: str, claims: DetectionClaims) -> dict[Span, list[str]]:
+    """Additional labels require the exact same source interval. A nested claim keeps its own span."""
+    labels: dict[Span, list[str]] = {}
+    for entity in (*claims.spans, *claims.reconciled, *claims.discarded):
+        span = Span.in_text(entity.start_position, entity.end_position, text)
+        if span is not None and entity.label and text[span.slice] == entity.value:
+            labels.setdefault(span, []).append(entity.label)
+    return labels
+
+
+def _slot_evidence(
+    source: str,
+    mentions: tuple[Mention, ...],
+    uses: dict,
+    plan: Mapping[Mention, Use],
+    bound: _BoundCall | None,
+    labels: Mapping[Span, Sequence[str]],
+) -> EditEvidence:
+    """Keep producer attribution off the public map, including when a different target supplied an answer."""
+    sites = []
+    for mention in mentions:
+        use = plan.get(mention)
+        winner = bound.settlement.answers.get(mention) if bound else None
+        if bound and bound.session and (receipt := bound.session.receipts.get(mention)):
+            winner = receipt.answer
+        producer = (winner.request_id, winner.attempt, winner.alias) if winner else None
+        sites.append(
+            OccurrenceEdit(
+                mention.span,
+                mention.label,
+                use[1] if use else None,
+                use[2] if use else "missing",
+                tuple(labels.get(mention.span, ())),
+                producer,
+            )
+        )
+    return EditEvidence.from_occurrences(source, sites, shaping_labels=uses.get("shaping_labels", ()))
+
+
 def _protect_rows(
     graph: ProtectionGraph,
-    name: str,
+    name: str | ReplacementRoute,
     build_map: Callable[[int, EntitiesSchema], dict[str, Any]] | None,
-    annotate: bool,
+    annotate: bool = False,
     map_step: Operation | None = None,
-    detect_op: Operation | None = None,
+    stage: DetectionStage | None = None,
     session: Session | None = None,
-    inventory: Sequence[FoldedValues] = (),
     *,
+    bound: _BoundCall | None = None,
     label_rule: LabelRule | None = None,
+    guard: Callable[[], _Guard] = lambda: _EMPTY_GUARD,
 ) -> ProtectionResult:
     """Run ``replace`` then the patch verifier over every lowered row.
 
-    ``replace`` applies the row's accepted ``mentions``. Each row's map comes from ``map_step``'s
-    ``replacement_map`` input when there is one, else from ``build_map`` over those mentions; ``detect_op``, when
-    given, runs first and supplies the mentions the graph does not declare. ``inventory`` holds the call identifier
-    sets record mode's map step built; the patch verifier reads them in the host, and no row's outputs carry them.
+    ``replace`` applies the row's accepted ``mentions``. Each row's map comes from the map operation's
+    ``replacement_map`` input when there is one, else from ``build_map`` over those mentions; ``stage``, when
+    given, runs first and supplies the mentions the graph does not declare. The map phase seals one guard for the
+    entire invocation. Verifiers read that same projection, even for a Record whose neighbour failed.
     ``session`` goes to ``prepare`` and ``protect``; under a stable one, a local ``build_map`` decides nothing, so
     ``replace`` returns no decisions.
     ``label_rule`` names the patches whose label spelling the added-value advisories skip (``label_spans``); without
     it nothing is skipped.
     """
     positions = {target: position for position, target in enumerate(graph.targets)}
-    local_under_session = map_step is None and session is not None and session.mode.stable_replacements
-    by_uses = map_step is not None and SLOT_USES in map_step.outputs  # record-mode Substitute
+    route = name if isinstance(name, ReplacementRoute) else ReplacementRoute(name, annotate, map_step)
+    decisions = route.decisions(session)
 
-    def replace_uses(
-        text: str, target: Datum, mentions: tuple[Mention, ...], replacement_map: dict[str, Any], uses: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Apply each mention's use: one edit per mention, on its own span."""
-        plan, _ = _record_plan(mentions, uses)
-        edits = [Edit(m.span, plan[m][1], m.label) for m in mentions if m in plan]
-        skipped = Counter(m.label or "unknown" for m in mentions if m not in plan)
-        application = ReplacementApplication(
-            len(mentions), len(edits), sum(skipped.values()), dict(sorted(skipped.items()))
-        )
-        return {
-            "text": Edits(text, edits).apply(),
-            "replacement_map": replacement_map,
-            "application": application.to_metrics(),
-        }
+    # TARGET identifies the candidate even when two rows have no mentions and equal source text.
+    candidates: dict[Datum, _Candidate] = {}
+    counts: dict[Datum, LeftoverChecks] = {}
+    claims: dict[Datum, DetectionClaims] = {}
+
+    def decode(
+        source: str,
+        target: Datum,
+        mentions: tuple[Mention, ...],
+        replacement_map: dict | None,
+        uses: dict | None = None,
+    ) -> _Candidate:
+        if stage is not None and not claims:
+            detection = stage.state.detection
+            claims.update((d, row.claims) for d, row in zip(detection.owners, detection.rows))
+        labels = _observed_labels(source, claims[target]) if target in claims else {}
+        if uses is None:
+            evidence = EditEvidence.from_map(
+                source,
+                ((m.span, m.label) for m in mentions),
+                replacement_map,
+                basis=route.name,
+                observed_labels=labels,
+                claimed_values={m.span: m.text or "" for m in mentions},
+            )
+            return _Candidate(evidence, mentions, _version(replacement_map), {}, {})
+        plan, answers = _record_plan(mentions, uses, bound)
+        evidence = _slot_evidence(source, mentions, uses, plan, bound, labels)
+        return _Candidate(evidence, mentions, _version(uses), MappingProxyType(plan), MappingProxyType(answers))
+
+    def current(
+        source: str, target: Datum, mentions: tuple[Mention, ...], replacement_map: dict, uses: dict | None = None
+    ) -> _Candidate:
+        row = candidates[target]
+        if not row.matches(source, mentions, replacement_map if uses is None else uses):
+            # A changed payload must pass admission on its own. Do not let it inherit the candidate's counts.
+            row = decode(source, target, mentions, replacement_map, uses)
+            candidates[target] = row
+        return row
 
     def replace(
-        text: str, target: Datum, mentions: tuple[Mention, ...], replacement_map: dict[str, Any] | None = None
+        text: str,
+        target: Datum,
+        mentions: tuple[Mention, ...],
+        replacement_map: dict[str, Any] | None = None,
+        uses: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        entities = EntitiesSchema(
-            entities=[
-                EntitySchema(value=m.text or "", label=m.label, start_position=m.span.start, end_position=m.span.end)
-                for m in mentions
-            ]
-        )
-        if map_step is None:
+        if route.map_step is None:
             assert build_map is not None, "a workflow without a map step needs build_map"
-            rmap = build_map(positions[target], entities)
-        else:
-            rmap = replacement_map
-        replaced, application = apply_replacements_to_spans(
-            text=text, entities=entities, replacements=_parse_replacements(rmap), allow_value_fallback=True
-        )
-        out = {"text": replaced, "replacement_map": rmap, "application": application.to_metrics()}
-        return {**out, "decisions": ()} if local_under_session else out
+            entities = EntitiesSchema(
+                entities=[
+                    EntitySchema(
+                        value=m.text or "", label=m.label, start_position=m.span.start, end_position=m.span.end
+                    )
+                    for m in mentions
+                ]
+            )
+            replacement_map = build_map(positions[target], entities)
+        row = candidates[target] = decode(text, target, mentions, replacement_map, uses)
+        if bound is not None and bound.collect_edits:
+            bound.edits[target] = row.evidence
+        edits = row.evidence.edits
+        out = {
+            "text": _apply_uses(text, edits),
+            "replacement_map": replacement_map,
+            "application": row.evidence.application.to_metrics(),
+        }
+        if decisions and route.map_step is not None:
+            assert bound is not None and bound.session is not None
+            stable = bound.session
+            exact = all(m in row.plan and stable.receipts[m].render(m, stable) == row.plan[m] for m in mentions)
+            # Only the receipt of the actual candidate may authorize a Session update.
+            exact = (
+                exact
+                and edits.apply() == out["text"]
+                and uses is not None
+                and _matches_scope(stable, sorted(mentions, key=lambda m: m.span.start), uses)
+            )
+            out["decisions"] = decisions_for_uses(stable, row.plan) if exact else ()
+        elif decisions:
+            out["decisions"] = ()
+        return out
 
     def verify_patches(
         text: str,
         source: str,
+        target: Datum,
         mentions: tuple[Mention, ...],
         replacement_map: dict,
         application: dict,
         assess: Assessor,
+        uses: dict | None = None,
     ) -> Assessment:
-        return _verify_patches(text, source, mentions, replacement_map, application, assess, merged_inventory())
+        row = current(source, target, mentions, replacement_map, uses)
+        projection = guard()
+        if uses is None:
+            return _verify_patches(
+                text,
+                source,
+                mentions,
+                replacement_map,
+                application,
+                assess,
+                projection.identifiers,
+                evidence=row.evidence,
+            )
+        return _verify_slot_uses(
+            text,
+            source,
+            mentions,
+            replacement_map,
+            uses,
+            application,
+            assess,
+            projection.identifiers,
+            projection.absent,
+            bound=bound,
+            candidate=row,
+        )
 
-    def verify_slot_uses(
+    def advisory(
         text: str,
         source: str,
+        target: Datum,
         mentions: tuple[Mention, ...],
         replacement_map: dict,
-        uses: dict,
-        application: dict,
         assess: Assessor,
+        *,
+        kept: bool,
+        uses: dict | None = None,
     ) -> Assessment:
-        return _verify_slot_uses(text, source, mentions, replacement_map, uses, application, assess, merged_inventory())
+        try:
+            row = current(source, target, mentions, replacement_map, uses)
+            checks = counts[target] = assess_leftovers(
+                row.evidence,
+                text,
+                label_rule,
+                guard_revision=guard().revision,
+                candidate_revision=row,
+                previous=counts.get(target),
+            )
+            return assess(*(checks.kept if kept else checks.added))
+        except Exception:
+            return assess(None, "check_error")
 
-    merged: dict[int, FoldedValues] = {}  # keyed by how many sets the map step had added
+    def placeholder_in_output(
+        text: str,
+        source: str,
+        target: Datum,
+        mentions: tuple[Mention, ...],
+        replacement_map: dict,
+        placeholders: object,
+        assess: Assessor,
+        uses: dict | None = None,
+    ) -> Assessment:
+        if not isinstance(placeholders, tuple):
+            return assess(None, "no_placeholder_record")
+        try:
+            row = current(source, target, mentions, replacement_map, uses)
+            return _verify_placeholder_in_text(row.evidence, placeholders, assess, by_uses=uses is not None)
+        except Exception:
+            return assess(None, "check_error")
 
-    def merged_inventory() -> FoldedValues:
-        """Every identifier set the map step built, as one; rebuilt only when the map step adds one."""
-        if len(inventory) == 1:
-            return inventory[0]
-        if len(inventory) not in merged:
-            merged.clear()
-            merged[len(inventory)] = FoldedValues(v for identifiers in inventory for v in identifiers.values)
-        return merged[len(inventory)]
-
-    replace_outputs: Ports = (TEXT, REPLACEMENT_MAP, REPLACEMENT_APPLICATION)
-    if local_under_session:
-        replace_outputs += (DECISIONS,)
-    replace_inputs: Ports = (TEXT, TARGET, MENTIONS)
-    if map_step is not None:
-        replace_inputs += (REPLACEMENT_MAP,)
-    advisory_inputs: Ports = (TEXT, SOURCE, MENTIONS, REPLACEMENT_MAP)
-    verify_inputs = (*advisory_inputs, REPLACEMENT_APPLICATION)
-    if by_uses:
-        replace_inputs += (SLOT_USES,)
-        verify_inputs += (SLOT_USES,)
-    operations = (
-        Operation("replace", replace_uses if by_uses else replace, replace_inputs, replace_outputs),
-        Operation.verifier(
-            "verify-patches",
-            verify_slot_uses if by_uses else verify_patches,
-            verify_inputs,
-            checks=("replacements_applied",),
-            subject=(TEXT,),
-        ),
+    detect_op = stage.operation if stage else None
+    workflow = route.workflow(
+        detect_op,
+        session,
+        replace=replace,
+        verify_patches=verify_patches,
+        advisory=advisory,
+        placeholder_in_output=placeholder_in_output,
     )
-    if not annotate:  # Annotate keeps each original inside its label by design
-        no_original = Operation.verifier(
-            "verify-no-original",
-            partial(_verify_no_original, rule=label_rule),
-            (
-                TEXT,
-                SOURCE,
-                MENTIONS,
-                REPLACEMENT_MAP,
-            ),
-            checks=("no_detected_value_added",),
-            subject=(TEXT,),
-        )
-        kept = Operation.verifier(
-            "verify-undetected-kept",
-            partial(_verify_undetected_kept, rule=label_rule),
-            (
-                TEXT,
-                SOURCE,
-                MENTIONS,
-                REPLACEMENT_MAP,
-            ),
-            checks=(ReviewFlag.UNDETECTED_VALUE_KEPT.value,),
-            subject=(TEXT,),
-        )
-        operations = (*operations, no_original, kept)
-    if map_step is not None:  # only Substitute mints placeholders
-        placeholder = Operation.verifier(
-            "verify-placeholder-in-text",
-            _verify_placeholder_in_text,
-            (
-                TEXT,
-                SOURCE,
-                MENTIONS,
-                REPLACEMENT_MAP,
-                PLACEHOLDERS,
-            ),
-            checks=(ReviewFlag.PLACEHOLDER_IN_TEXT.value,),
-            subject=(TEXT,),
-        )
-        operations = (*operations, placeholder)
-    operations = (*(s for s in (detect_op, map_step) if s is not None), *operations)
-    release = "annotation" if annotate else "protected"
-    workflow = Workflow(name, operations, release=release, requires=("replacements_applied",))
+    workflow = _Projection.compose(graph, workflow)
     # The facade admits the workload it was given, as 0.4.0 did: its limits are sized to the input.
-    limits = Limits(
-        max_operations=len(operations),
-        max_targets=len(graph.targets),
-        max_mentions=sum(len(d.text) for d in graph.targets),
-        max_context_items=0,
-    )
-    return run_invocation(graph, workflow, limits, session=session)
+    limits = frame_limits(graph, workflow)
+    return run_invocation(graph, workflow, limits, session=session, on_empty=(detect_op,) if detect_op else ())
+
+
+@dataclasses.dataclass(frozen=True)
+class ReplacementRoute:
+    """Bind the same operations and Session decision ports for inspection and execution."""
+
+    name: str
+    annotate: bool
+    map_step: Operation | None
+
+    @classmethod
+    def stock(cls, strategy: ReplaceMethod, generate_uses: Callable[..., Any] = unbound) -> ReplacementRoute:
+        step = _slot_operation(generate_uses) if isinstance(strategy, Substitute) else None
+        return cls(type(strategy).__name__.lower(), isinstance(strategy, Annotate), step)
+
+    @property
+    def by_uses(self) -> bool:
+        return self.map_step is not None and SLOT_USES in self.map_step.outputs
+
+    def decisions(self, session: Session | None) -> bool:
+        return session is not None and session.mode.stable_replacements and (self.map_step is None or self.by_uses)
+
+    def workflow(
+        self,
+        detect_op: Operation | None,
+        session: Session | None,
+        *,
+        replace: Callable[..., Any] = unbound,
+        verify_patches: Callable[..., Any] = unbound,
+        advisory: Callable[..., Any] = unbound,
+        placeholder_in_output: Callable[..., Any] = unbound,
+    ) -> Workflow:
+        map_step = self.map_step
+        decisions = (DECISIONS,) if self.decisions(session) else ()
+        mapped = (REPLACEMENT_MAP,) if map_step is not None else ()
+        uses = (SLOT_USES,) if self.by_uses else ()
+        replace_outputs = (TEXT, REPLACEMENT_MAP, REPLACEMENT_APPLICATION, *decisions)
+        replace_inputs = (TEXT, TARGET, MENTIONS, *mapped, *uses)
+        evidence = (TEXT, SOURCE, MENTIONS, REPLACEMENT_MAP)
+        advisory_inputs = (*evidence, *uses, TARGET)
+        operations = (
+            Operation("replace", replace, replace_inputs, replace_outputs),
+            Operation.verifier(
+                "verify-patches",
+                verify_patches,
+                (*evidence, REPLACEMENT_APPLICATION, *uses, TARGET),
+                checks=("replacements_applied",),
+                subject=(TEXT,),
+            ),
+        )
+        if not self.annotate:  # Annotate keeps each original inside its label by design
+            for name, kept, check in (
+                ("verify-no-original", False, "no_detected_value_added"),
+                ("verify-undetected-kept", True, ReviewFlag.UNDETECTED_VALUE_KEPT.value),
+            ):
+                operations += (
+                    Operation.verifier(
+                        name, partial(advisory, kept=kept), advisory_inputs, checks=(check,), subject=(TEXT,)
+                    ),
+                )
+        if map_step is not None:  # only Substitute mints placeholders
+            placeholder = Operation.verifier(
+                "verify-placeholder-in-text",
+                placeholder_in_output,
+                (*advisory_inputs, PLACEHOLDERS),
+                checks=(ReviewFlag.PLACEHOLDER_IN_TEXT.value,),
+                subject=(TEXT,),
+            )
+            operations = (*operations, placeholder)
+        operations = (*(s for s in (detect_op, map_step) if s is not None), *operations)
+        release = "annotation" if self.annotate else "protected"
+        return Workflow(self.name, operations, release=release, requires=("replacements_applied",))
 
 
 def _verify_patches(
@@ -1081,17 +1560,21 @@ def _verify_patches(
     replacement_map: dict,
     application: dict,
     assess: Assessor,
-    inventory: FoldedValues = FoldedValues(()),
+    inventory: FoldedValues = _EMPTY_GUARD.identifiers,
+    *,
+    evidence: EditEvidence | None = None,
 ) -> Assessment:
     """Reconstruct source-plus-patches, one patch per accepted mention, and compare with the candidate. With
     ``inventory`` (a Substitute call's identifier set, held in the host), the candidate must not spell one of its
     values across a placed edit (``identifier_in_output``)."""
-    patches = _patches(source, mentions, replacement_map)
-    if any(synthetic is None for synthetic in patches):
+    if evidence is None:
+        evidence = EditEvidence.from_map(source, ((m.span, m.label) for m in mentions), replacement_map)
+    edits = evidence.exact
+    if len(edits) != len(mentions):
         return assess(False, "unpatched_mention")
-    # The kernel admits only in-range mentions that do not overlap, so these edits always stand together.
-    edits = Edits(source, (Edit(m.span, p, m.label) for m, p in zip(mentions, patches) if p is not None))
-    satisfied = edits.apply() == text and application.get("skipped_span_count") == 0
+    satisfied = (
+        edits.apply() == text and len(evidence.edits) == len(mentions) and application.get("skipped_span_count") == 0
+    )
     if satisfied and _spells_identifier(source, mentions, edits, text, inventory):
         return assess(False, "identifier_in_output")
     return assess(satisfied, "" if satisfied else "reconstruction_mismatch")
@@ -1120,35 +1603,88 @@ def _verify_slot_uses(
     application: dict,
     assess: Assessor,
     inventory: FoldedValues | None = None,
+    missing: TextOccurrences | None = None,
+    *,
+    bound: _BoundCall | None = None,
+    candidate: _Candidate | None = None,
 ) -> Assessment:
     """Record-mode Substitute's ``replacements_applied``, the sibling of ``_verify_patches``: every mention has a
     use (``unpatched_mention``), the uses pass ``occurrence_plan.check`` (coverage, slots, refusals, reconstruction)
     and ``check_answers`` (each proposal is its slot's answer; each placeholder replaces a refused answer and
-    carries the slot's first label). ``replacement_map`` is their projection (``projection_mismatch``). Both checks use
-    the full call index, or the identifiers recorded for the Record's answers if called in isolation without that
-    index. ``inventory`` is the call's identifier
+    carries the slot's first label), both under the call identifiers. The replacement map must match their
+    projection (``projection_mismatch``). ``inventory`` is the call's identifier
     set, handed over in the host and never part of a row's outputs: ``check`` reads it as its identifiers, so final
     text that spells one across a placed edit is ``identifier_in_output`` whether or not the map step saw it, and
     ``check_answers`` re-renders the answers under it and must find the same slots refused. When no editable slot is
     left under such a match, the finding stands and the row fails ``replacements_applied``. The reason names the
     first finding, never record text."""
-    plan, answers = _record_plan(mentions, uses)
-    if len(plan) != len(mentions):
+    if candidate is None:
+        plan, answers = _record_plan(mentions, uses, bound)
+        evidence = _slot_evidence(source, mentions, uses, plan, bound, {})
+    else:
+        plan, answers, evidence = candidate.plan, candidate.answers, candidate.evidence
+    if len(plan) != len(mentions) or (not mentions and uses.get("uses") not in ([], ())):
         return assess(False, "unpatched_mention")
     ordered = sorted(mentions, key=lambda m: m.span.start)
-    bindings = bind(ordered, (), "record")
-    copies = set(uses.get("case_copies", ()))
-    for m in ordered:
-        if m.span.start in copies:
-            bindings[m] = dataclasses.replace(bindings[m], case_copy=True)
-    edits = {m: Edit(m.span, plan[m][1], m.label) for m in ordered}
-    inventory = _record_identifiers(uses) if inventory is None else inventory
+    if bound is None:
+        copies = set(uses.get("case_copies", ()))
+        bindings = {m: Binding("unbound", scope="record", case_copy=m.span.start in copies) for m in ordered}
+    else:
+        bindings = bound.bindings
+    edits = dict(zip(ordered, evidence.edits, strict=True))
+    # A standalone verifier can only reconstruct the answer-local restrictions in the payload.
+    # The route always supplies the original index, even when empty.
+    identifiers = _record_identifiers(uses) if inventory is None else inventory
     listed = _record_listed(uses)
+    if inventory is None:
+        inventory = _EMPTY_GUARD.identifiers
     near = values_in(inventory, text)
-    findings = check(source, ordered, bindings, plan, edits, text, near, call_identifiers=inventory, listed=listed)
-    findings += check_answers(
-        ordered, bindings, plan, answers, call_identifiers=inventory, listed=listed, identifiers=inventory
+    texts = TextRule(own_text(source, ordered), missing)
+    stable = bound.session if bound is not None else None
+    if stable and ordered:
+        listed = list(stable.originals[ordered[0].datum])
+        references: dict[Slot, tuple[str, str]] = {}
+        for m, (slot, _, _) in plan.items():
+            if (receipt := stable.receipts.get(m)) and receipt.pool:
+                references[slot] = (receipt.value, receipt.shown)
+            elif winner := stable.answers.get(slot):
+                references[slot] = (winner.value, winner.shown)
+        answers = references
+    findings = check(
+        source,
+        ordered,
+        bindings,
+        plan,
+        edits,
+        text,
+        near,
+        view=stable.reads if stable else None,
+        references=answers if bound is not None else None,
+        call_identifiers=identifiers,
+        listed=listed,
+        texts=texts,
     )
+    if stable:
+        for m in ordered:
+            receipt = stable.receipts.get(m)
+            if receipt is None or plan[m] != receipt.render(m, stable):
+                findings.append(("answer_mismatch", m))
+            elif receipt.pool and not stable.valid_pool(receipt, m):
+                findings.append(("pool_mismatch", m))
+        if not findings and not _matches_scope(stable, ordered, uses):
+            findings.append(("receipt_mismatch", None))
+    else:
+        findings += check_answers(
+            ordered,
+            bindings,
+            plan,
+            answers,
+            call_identifiers=identifiers,
+            listed=listed,
+            identifiers=inventory,
+            texts=texts,
+            reserved=bound.settlement.taken if bound is not None else (),
+        )
     if replacement_map != _projection(ordered, plan):
         findings.append(("projection_mismatch", None))
     if application.get("skipped_span_count") != 0:
@@ -1156,84 +1692,20 @@ def _verify_slot_uses(
     return assess(not findings, findings[0][0] if findings else "")
 
 
-def _patches(source: str, mentions: tuple[Mention, ...], replacement_map: dict) -> list[str | None]:
-    """Each mention's substitute in ``replacement_map`` (``None`` when the map has none): the verifiers' one read of
-    the map."""
-    patches = {(r.original, r.label): r.synthetic for r in _parse_replacements(replacement_map)}
-    return [patches.get((source[m.span.start : m.span.end], m.label)) for m in mentions]
-
-
-def _leftovers(
-    text: str, source: str, mentions: tuple[Mention, ...], replacement_map: dict, rule: LabelRule | None
-) -> tuple[Leftover, ...]:
-    """``count_values`` over the row, folded, less the output matches inside a label a patch spells (``label_spans``):
-    a detected "Court" is not added by ``[REDACTED_COURT_NAME]``."""
-    entities = [(m.span, m.label) for m in sorted(mentions, key=lambda m: m.span.start)]
-    skip = label_spans(source, entities, replacement_map, text, rule)
-    return count_values(source, entities, text, mode=MatchMode.FOLDED, skip_output=skip)
-
-
-def _verify_no_original(
-    text: str,
-    source: str,
-    mentions: tuple[Mention, ...],
-    replacement_map: dict,
-    assess: Assessor,
-    *,
-    rule: LabelRule | None = None,
-) -> Assessment:
-    """Whether the replaced text, substitutes included, holds no accepted mention's value more often than the source
-    holds it outside every mention (``count_values``, the rule Rewrite's ``replacements_applied`` uses); the reason
-    names each value over that bound. Never raises: an error could not be assessed."""
-    try:
-        leftovers = _leftovers(text, source, mentions, replacement_map, rule)
-        over = [x for x in leftovers if x.over_bound]
-        return assess(not over, format_cause(over))
-    except Exception:
-        return assess(None, "check_error")
-
-
-def _verify_undetected_kept(
-    text: str,
-    source: str,
-    mentions: tuple[Mention, ...],
-    replacement_map: dict,
-    assess: Assessor,
-    *,
-    rule: LabelRule | None = None,
-) -> Assessment:
-    """Whether the replaced text keeps no detected value that the source also holds outside every mention, counted
-    folded (``count_values``, ``MatchMode.FOLDED``): a case or accent variant ("may" after a detected ``May``) that
-    no span replaced fails this advisory, as Rewrite's ``undetected_value_kept`` flags it. Edits nothing. Never
-    raises: an error could not be assessed."""
-    try:
-        leftovers = _leftovers(text, source, mentions, replacement_map, rule)
-        kept = [x for x in leftovers if x.undetected_kept]
-        return assess(not kept, format_cause(kept))
-    except Exception:
-        return assess(None, "check_error")
-
-
 def _verify_placeholder_in_text(
-    text: str,
-    source: str,
-    mentions: tuple[Mention, ...],
-    replacement_map: dict,
-    placeholders: object,
-    assess: Assessor,
+    evidence: EditEvidence, placeholders: tuple[str, ...], assess: Assessor, *, by_uses: bool
 ) -> Assessment:
-    """Whether no accepted mention's substitute is a placeholder the map step placed in the row (``placeholders``, the
-    fold's record). It reads that record and the patches, never ``text``, the rendered candidate, so a
-    placeholder-shaped string the input already holds, or one the model proposed, does not fail it. Without that record it could not assess. Edits
-    nothing; the cause counts the mentions. Never raises: an error could not be assessed."""
-    if not isinstance(placeholders, tuple):
-        return assess(None, "no_placeholder_record")
-    try:
-        placed = set(placeholders)
-        count = sum(1 for patch in _patches(source, mentions, replacement_map) if patch in placed)
-        return assess(not count, f"placeholders:{count}" if count else "")
-    except Exception:
-        return assess(None, "check_error")
+    """Count each occurrence of a placeholder minted and applied on this row.
+
+    Neither a literal placeholder in the input nor a proposal that happens to look like one
+    counts. A held mask is also distinct from a placeholder minted during this call.
+    """
+    placed = set(placeholders)
+    if by_uses:
+        count = sum(item.basis == "placeholder" and item.patch in placed for item in evidence.occurrences)
+    else:
+        count = sum(edit.replacement in placed for edit in evidence.exact)
+    return assess(not count, f"placeholders:{count}" if count else "")
 
 
 def _log_stats(maps: pd.Series) -> None:

@@ -15,11 +15,15 @@ from typing import ClassVar
 
 import pandas as pd
 
-from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, COL_TEXT
+from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_REPLACED_TEXT, COL_REPLACEMENT_MAP, COL_TEXT
+from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
 from anonymizer.engine.replace.strategies import _parse_replacements, replacement_edits
 from anonymizer.engine.row_partitioning import cell_text
 from anonymizer.engine.schemas import EntitiesSchema, EntityReplacementMapSchema
+from anonymizer.engine.value_matching import entity_spans
+
+OccurrenceEdits = tuple[tuple[Edit, ...] | None, ...]
 
 
 def replacement_pairs(raw_map: object) -> list[dict[str, str]]:
@@ -34,17 +38,31 @@ def replacement_pairs(raw_map: object) -> list[dict[str, str]]:
     ]
 
 
-def applied_pairs(raw_map: object, text: object, raw_entities: object) -> list[dict[str, str]]:
+def applied_pairs(
+    raw_map: object,
+    text: object,
+    raw_entities: object,
+    *,
+    occurrence_edits: tuple[Edit, ...] | None = None,
+    output: object = None,
+) -> list[dict[str, str]]:
     """``replacement_pairs(raw_map)`` less the pairs Replace did not apply to ``text`` at ``raw_entities``' spans.
 
-    Replace's own rule decides (``replacement_edits``, with the value-only fallback Replace allows): a pair is
-    applied when some edit replaced its original with its synthetic.
+    A bound result can have multiple synthetics for one (original, label). Use its exact occurrence edits
+    when they still reconstruct this row. Other rows use the pair route's ``replacement_edits`` rule.
     """
     pairs = replacement_pairs(raw_map)
     if not pairs:
         return pairs
     source = cell_text(text)
     entities = EntitiesSchema.from_raw(raw_entities).entities
+    if (
+        occurrence_edits is not None
+        and [(e.span, e.label) for e in occurrence_edits] == entity_spans(source, entities)
+        and Edits(source, occurrence_edits).apply() == cell_text(output)
+    ):
+        triples = {(source[e.span.slice], e.label, e.replacement) for e in occurrence_edits}
+        return [p for p in pairs if (p["original"], p["label"], p["synthetic"]) in triples]
     spans = tuple((e.start_position, e.end_position, e.value, e.label) for e in entities)
     # Over-counts toward including: these are all final entities, without Replace's covered-span collapse
     # (``accepted_mentions``), so an inner pair under an outer span that has no substitute can stand as an edit here
@@ -61,13 +79,19 @@ class _ReplaceJudgeWorkflow(_BaseJudgeWorkflow):
     PAIRS_COL: ClassVar[str]
     MIN_PAIRS: ClassVar[int] = 1
 
-    def prepare(self, dataframe: pd.DataFrame) -> pd.DataFrame:
+    def prepare(self, dataframe: pd.DataFrame, *, occurrence_edits: OccurrenceEdits = ()) -> pd.DataFrame:
         working_df = dataframe.copy()
         if COL_TEXT in working_df.columns and COL_FINAL_ENTITIES in working_df.columns:
             working_df[self.PAIRS_COL] = [
-                applied_pairs(raw_map, text, entities)
-                for raw_map, text, entities in zip(
-                    working_df[COL_REPLACEMENT_MAP], working_df[COL_TEXT], working_df[COL_FINAL_ENTITIES]
+                applied_pairs(
+                    raw_map,
+                    text,
+                    entities,
+                    occurrence_edits=occurrence_edits[i] if occurrence_edits else None,
+                    output=working_df[COL_REPLACED_TEXT].iloc[i] if occurrence_edits else None,
+                )
+                for i, (raw_map, text, entities) in enumerate(
+                    zip(working_df[COL_REPLACEMENT_MAP], working_df[COL_TEXT], working_df[COL_FINAL_ENTITIES])
                 )
             ]
         else:

@@ -66,7 +66,6 @@ def _run(tmp_path: Path, dataframe: pd.DataFrame, script: Script, preview_num_re
         )
         return ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter=NddAdapter(designer))).run(
             dataframe,
-            # The pair request now serves only consistency="session"; record mode asks once per value, by id.
             replace_method=Substitute(consistency="session"),
             session=Session(stable_replacements=True),
             model_configs=[ModelConfig(alias="m", model="stub-model", provider="stub", skip_health_check=True)],
@@ -87,7 +86,9 @@ def test_real_adapter_recovers_unicode_original_without_retry_or_source_changes(
         prompts.append(prompt)
         return (
             200,
-            json.dumps({"replacements": [{"original": _THIN, "label": "company_name", "synthetic": "Nova Labs"}]}),
+            json.dumps(
+                {"replacements": [{"id": "c1", "original": _THIN, "label": "company_name", "synthetic": "Nova Labs"}]}
+            ),
             "stop",
         )
 
@@ -117,7 +118,7 @@ def test_real_adapter_fills_every_whitespace_variant_of_a_value_from_one_entry(
 ) -> None:
     prompts: list[str] = []
     dataframe = _input([_NARROW, _PLAIN])
-    entry = {"original": _THIN, "label": "company_name", "synthetic": "Nova Labs"}
+    entry = {"id": "c1", "original": _THIN, "label": "company_name", "synthetic": "Nova Labs"}
 
     def reply(_model: str, prompt: str, _earlier: int) -> tuple[int, str, str]:
         prompts.append(prompt)

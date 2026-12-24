@@ -153,6 +153,52 @@ class BoundInput:
     def detect(self, config: Detect, *, detector: Detector | None = None) -> DetectionPlan[BoundInput]:
         return DetectionPlan(self, config._snapshot(), detector)
 
+    def resolve(
+        self,
+        *,
+        declarations: Sequence[Identity] = (),
+        accepted: Sequence[Identity] = (),
+        directory: Directory | None = None,
+        require_bound: bool = False,
+        infer_cross_record_identity: bool = False,
+    ) -> BoundInput:
+        """Declare identities or use exact authorized directory matches. Ambiguity withholds the Record.
+
+        With require_bound, every Substitute mention must have a subject. A gap withholds
+        the Record before proposals. Later resolve calls retain this requirement.
+
+        Directory and about keys share the SubjectKey text domain. An integer key is its decimal
+        spelling, so 42, "42" and SubjectKey("42") identify the same subject across calls. Row IDs
+        keep their original type. Two entries with the same canonical subject key are invalid.
+        """
+        if infer_cross_record_identity is not False:
+            raise InvalidConfigError("Automatic cross-record identity inference is unavailable.")
+        if type(require_bound) is not bool:
+            raise InvalidConfigError("require_bound must be a boolean.")
+        require_bound = require_bound or self._require_bound
+        identities = (*self.graph.identities, *declarations, *accepted)
+        if require_bound and self._directory is not None and directory is None and not identities:
+            return replace(self, _require_bound=True)
+        if self._directory is not None or (directory is not None and (identities or not self._about)):
+            raise InvalidConfigError("A directory requires about metadata and cannot be mixed with declarations.")
+        if directory is None:
+            graph = replace(self.graph, identities=identities)
+            return replace(self, graph=graph, _accepted=(*self._accepted, *accepted), _require_bound=require_bound)
+        if not isinstance(directory, Mapping):
+            raise InvalidInputError("Expected labeled directory entries by subject key.")
+        index: dict[tuple[str, str], set[SubjectKey]] = {}
+        subjects: set[str] = set()
+        for who, attributes in directory.items():
+            subject = SubjectKey(str(_key(who)))
+            if subject.value in subjects or not isinstance(attributes, Mapping):
+                raise InvalidInputError("Expected distinct subjects and a mapping of labeled values.")
+            subjects.add(subject.value)
+            for label, value in attributes.items():
+                if not isinstance(label, str) or not label.strip() or not isinstance(value, str) or not value.strip():
+                    raise InvalidInputError("Directory labels and values must be nonempty strings.")
+                index.setdefault((label, value), set()).add(subject)
+        return replace(self, _directory={k: frozenset(v) for k, v in index.items()}, _require_bound=require_bound)
+
     def _preview(self, limit: int) -> BoundInput:
         if type(limit) is not int or limit < 1:
             raise InvalidInputError("Preview requires a positive Record count.")
@@ -306,6 +352,7 @@ class Plan(Generic[_Source]):
     detect: Detect
     detector: Detector | None
     config: AnonymizerConfig | None = None
+    proposer: Proposer | None = None
     check: Check | None = None
 
 
@@ -315,6 +362,24 @@ class DetectionPlan(Generic[_D]):
     config: Detect
     detector: Detector | None = None
 
-    def replace(self, strategy: ReplaceMethod) -> Plan[_D]:
+    def resolve(
+        self: DetectionPlan[BoundInput],
+        *,
+        declarations: Sequence[Identity] = (),
+        accepted: Sequence[Identity] = (),
+        directory: Directory | None = None,
+        require_bound: bool = False,
+        infer_cross_record_identity: bool = False,
+    ) -> DetectionPlan[BoundInput]:
+        data = self.data.resolve(
+            declarations=declarations,
+            accepted=accepted,
+            directory=directory,
+            require_bound=require_bound,
+            infer_cross_record_identity=infer_cross_record_identity,
+        )
+        return DetectionPlan(data, self.config, self.detector)
+
+    def replace(self, strategy: ReplaceMethod, *, proposer: Proposer | None = None) -> Plan[_D]:
         config = AnonymizerConfig(detect=self.config, replace=strategy)
-        return Plan(self.data, self.config, self.detector, config)
+        return Plan(self.data, self.config, self.detector, config, proposer)

@@ -113,6 +113,17 @@ class StageMeasurement(_MeasurementEnvelope):
         ]
         | None
     ) = None
+    # Substitute's count-only refusal and redraw fields (``LlmReplaceWorkflow.fold``).
+    substitute_refusals_claims: NonNegativeInt | None = None
+    substitute_refusals_own_text: NonNegativeInt | None = None
+    substitute_refusals_missing_row: NonNegativeInt | None = None
+    substitute_refusals_other: NonNegativeInt | None = None
+    substitute_refusals_overlap: NonNegativeInt | None = None
+    substitute_redraw_requests: NonNegativeInt | None = None
+    substitute_redraw_recovered: NonNegativeInt | None = None
+    substitute_placeholders_after_redraw: NonNegativeInt | None = None
+    substitute_redraw_skipped_over_limit: NonNegativeInt | None = None
+    substitute_redraw_failed: NonNegativeInt | None = None
 
 
 class _WorkflowMeasurement(_MeasurementEnvelope):

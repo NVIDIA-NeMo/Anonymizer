@@ -61,7 +61,8 @@ def test_a_record_withheld_at_detect_still_refuses_its_value_to_another_record(s
     assert failed == {"A": "detect:unspanned_value"}
     b_output, b_placeholder = out["B"]
     assert b_placeholder and b_output.startswith("[SUBSTITUTE_ACCOUNT_NUMBER")
-    assert backend.offered == [[["QR3344"]]]  # the withheld record is never offered
+    # The withheld record is never offered; record mode's redraw asks again for B's refused slot alone.
+    assert backend.offered == [[["QR3344"]]] + ([] if stable else [[["QR3344"]]])
 
 
 @pytest.mark.parametrize("stable", [False, True], ids=["record", "stable"])

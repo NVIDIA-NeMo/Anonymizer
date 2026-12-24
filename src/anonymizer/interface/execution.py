@@ -16,15 +16,20 @@ import pandas as pd
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, Rewrite
 from anonymizer.config.options import RunContext
+from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import RECORD_ID_COLUMN
 from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.result import DetectionFrame
-from anonymizer.engine.graph_core.authoring import ProtectionGraph
+from anonymizer.engine.graph_core.authoring import Mention, ProtectionGraph
 from anonymizer.engine.graph_core.session import Session
+from anonymizer.engine.ndd.backend import check_cancelled
+from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
+from anonymizer.engine.replace.occurrence_plan import Binding
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
 from anonymizer.engine.row_partitioning import placed_output
+from anonymizer.interface.bound_run import BoundCall
 
 logger = logging.getLogger("anonymizer")
 _Detect = Callable[[pd.DataFrame], DetectionFrame]
@@ -35,6 +40,7 @@ def _after_detection(
     run: Callable[[pd.DataFrame], _Result], frame: pd.DataFrame, *, detect: _Detect, rewrite: bool
 ) -> _Result:
     """Only the legacy run() override consumes a ready detection frame and needs placement by record ID."""
+    check_cancelled()
     start = time.perf_counter()
     detected = detect(frame)
     elapsed = time.perf_counter() - start
@@ -57,7 +63,9 @@ def _after_detection(
         )
 
     # The override can edit its copy. Placement uses the original IDs and never trusts an override's outcomes.
+    check_cancelled()
     result = run(detected.dataframe.copy())
+    check_cancelled()
     placed, later = placed_output(
         detected.dataframe,
         result.dataframe,
@@ -77,11 +85,14 @@ def _after_detection(
 class _ReplacementOptions(TypedDict, total=False):
     session: Session
     binding_graph: ProtectionGraph
+    resolver: Callable[[Mention, Binding], Binding]
+    proposal_workflow: LlmReplaceWorkflow | None
 
 
 class _RewriteOptions(TypedDict, total=False):
     instructions: str
     rewrite_config: Rewrite
+    binding_graph: ProtectionGraph
 
 
 def execute_protection(
@@ -93,12 +104,15 @@ def execute_protection(
     replace_runner: ReplacementWorkflow,
     rewrite_runner: RewriteWorkflow,
     session: Session | None,
-    graph: ProtectionGraph | None = None,
+    graph: ProtectionGraph | None,
+    bound: BoundCall | None,
 ) -> _Result:
     """Execute exactly one selected workflow. Stock runners own detection inside their graph."""
 
     def detect_and_announce(source: pd.DataFrame) -> DetectionFrame:
         result = detect(source)
+        if bound is not None:
+            bound.record_detection(source, result)
         logger.info("🔄 Running replacement" if config.replace is not None else "✏️ Running rewrite pipeline")
         return result
 
@@ -110,6 +124,8 @@ def execute_protection(
             options["session"] = session
         if graph is not None:
             options["binding_graph"] = graph
+        if bound is not None and isinstance(config.replace, Substitute):
+            options.update(resolver=bound.resolve, proposal_workflow=bound.workflow)
         override = replace_runner.__class__.run is not ReplacementWorkflow.run
         invoke = partial(
             replace_runner.run if override else replace_runner.run_with_detection,
@@ -125,8 +141,10 @@ def execute_protection(
         extra: _RewriteOptions = {}
         if rewrite.instructions:
             extra["instructions"] = rewrite.instructions
-        if rewrite.evaluator is not None or rewrite.targeted_repair:
+        if rewrite.evaluator is not None or rewrite.targeted_repair or graph is not None:
             extra["rewrite_config"] = rewrite
+        if graph is not None:
+            extra["binding_graph"] = graph
         override = rewrite_runner.__class__.run not in (RewriteWorkflow.run, CombinedRewriteWorkflow.run)
         invoke = partial(
             rewrite_runner.run if override else rewrite_runner.run_with_detection,

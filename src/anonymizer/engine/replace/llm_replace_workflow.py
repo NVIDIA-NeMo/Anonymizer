@@ -7,9 +7,10 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Container, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from enum import StrEnum, auto
+from itertools import repeat
 from math import inf
 from typing import TYPE_CHECKING, Literal, assert_never
 
@@ -31,6 +32,7 @@ from anonymizer.engine.constants import (
     COL_REPLACEMENT_MAP,
     COL_REPLACEMENT_MAP_SOURCE,
     COL_REPLACEMENT_RETRY_CONTEXT,
+    COL_SLOT_REDRAW_FORBIDDEN,
     COL_SLOT_REQUEST_ATTEMPT,
     COL_SLOT_REQUEST_ID,
     COL_SLOTS_FOR_REPLACE,
@@ -40,29 +42,33 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
     _jinja,
 )
+from anonymizer.engine.detection.detect_step import DetectionClaims, ValuePairs, candidate_evidence
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.session import BY_VALUE, FALLBACK, Decision, SessionView, Slot
 from anonymizer.engine.graph_core.session import normalize as _fold
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import BackendRun, DataDesignerBackend
+from anonymizer.engine.ndd.context_budget import can_measure
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
 from anonymizer.engine.ndd.prompt_size import PROMPT_CHAR_LIMIT, prompt_char_limit, rendered_prompt_chars
+from anonymizer.engine.ndd.slot_column import SlotColumn, slot_column
 from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholders
 from anonymizer.engine.protection_policy import FailureStep
 from anonymizer.engine.replace.occurrence_plan import (
     Binding,
     Key,
     ProposalRequest,
+    TextRule,
     bind,
     build_request,
-    match_answers,
     render_copy,
 )
+from anonymizer.engine.replace.slot_batch import SlotBatch, SlotInput, prepare_batch
 from anonymizer.engine.replace.substitute_text import _label_token, _recase
-from anonymizer.engine.row_partitioning import ROW_ORDER_COL, merge_and_reorder, split_rows
-from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntityReplacementMapSchema
+from anonymizer.engine.row_partitioning import ROW_ORDER_COL, cell_text, merge_and_reorder, split_rows
+from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntityReplacementMapSchema, EntitySchema
 from anonymizer.engine.schemas.replace import SlotReplacementMap
-from anonymizer.engine.value_matching import FoldedValues, normalized, word_runs
+from anonymizer.engine.value_matching import FoldedValues, TextOccurrences, entity_spans, normalized, word_runs
 from anonymizer.folds import label_key
 from anonymizer.measurement import record_stage, stage_timer
 
@@ -119,6 +125,43 @@ class SlotAssignmentResult:
     problem_counts: dict[str, int] = field(default_factory=dict)
     decisions: tuple[tuple[Decision, ...], ...] = ()
     placeholder_counts: dict[str, int] = field(default_factory=dict)
+    # Aliases supplied by the completeness retry, keyed by (request id, alias).
+    retried: frozenset[tuple[str, str]] = frozenset()
+    # A complete alias may serve another target even if its owner lacked a different answer.
+    partial: tuple[tuple[ProposalRequest, dict[str, str]], ...] = ()
+
+
+# The count-only fields the fold stage records (``LlmReplaceWorkflow.fold``), per call: refused slots by first cause
+# (claims, own_text, missing_row, other) and the overlap of the first three; then the redraw (record mode only). Record
+# mode counts per slot; the Session's pair fold counts per fold key (label, folded value) that took a placeholder, and
+# leaves out the composed placeholders minted after the fold.
+SUBSTITUTE_COUNT_FIELDS = (
+    "substitute_refusals_claims",
+    "substitute_refusals_own_text",
+    "substitute_refusals_missing_row",
+    "substitute_refusals_other",
+    "substitute_refusals_overlap",
+    "substitute_redraw_requests",
+    "substitute_redraw_recovered",
+    "substitute_placeholders_after_redraw",
+    "substitute_redraw_skipped_over_limit",
+    "substitute_redraw_failed",
+)
+
+# The attempt number of a redraw request (``LlmReplaceWorkflow.redraw_slots``): after the first request (0) and the
+# retry of unanswered slots (1).
+REDRAW_ATTEMPT = 2
+
+
+@dataclass(frozen=True)
+class RedrawResult:
+    """``redraw_slots``' outcome per requested row: ``answers`` holds the substitute each alias was given (empty for a
+    row that got none), and ``status`` is ``answered`` (the reply was read), ``over_limit`` (the size guard kept the
+    request back) or ``failed`` (the request was sent and no reply could be read: dropped, refused for context width,
+    or not a map)."""
+
+    answers: tuple[dict[str, str], ...]
+    status: tuple[Literal["answered", "over_limit", "failed"], ...]
 
 
 def _pending(missing: Sequence[object], preview_num_records: int | None) -> list[int]:
@@ -161,7 +204,8 @@ class LlmReplaceWorkflow:
         preview_num_records: int | None = None,
         consistency: Literal["record", "run"] = "record",
         session: SessionView | None = None,
-        identifiers: FoldedValues | Sequence[str] | None = None,
+        identifiers: Sequence[str] | FoldedValues | None = None,
+        absent: TextOccurrences | None = None,
     ) -> LlmReplaceResult:
         """Generate complete Substitute maps, retrying missing pairs once.
 
@@ -180,8 +224,11 @@ class LlmReplaceWorkflow:
         substitute, is not retried and cannot fail its record.
 
         ``identifiers`` are the values no substitute of the call may hold, used as given: the replace route builds
-        them with ``_call_identifiers`` over every row detection returned, rows withheld before this step included.
+        them with ``_identifier_values`` over every row detection returned, rows withheld before this step included.
         Without them the same builder runs over ``dataframe``. They reach the fold and its checks, never a request.
+
+        The fold refuses a substitute that a row's own text holds outside its detected spans, or that ``absent`` (the
+        texts of the call's Records missing from detector output, ``occurrence_plan.missing_texts``) holds.
         """
         view = session if session is not None and session.mode.stable_replacements else None
         if view is not None:
@@ -191,7 +238,7 @@ class LlmReplaceWorkflow:
         if RECORD_ID_COLUMN not in source and not source.empty:
             raise AnonymizerWorkflowError(f"The Substitute map step's input has no {RECORD_ID_COLUMN} column")
         expected = [EntitiesByValueSchema.from_raw(raw) for raw in source[entities_column]]
-        identifier_index = (
+        protected = (
             identifiers
             if isinstance(identifiers, FoldedValues)
             else FoldedValues(_call_identifiers(source, expected) if identifiers is None else identifiers)
@@ -309,11 +356,15 @@ class LlmReplaceWorkflow:
         output = source.iloc[kept].drop(columns=[ROW_ORDER_COL]).copy().reset_index(drop=True)
         output[COL_REPLACEMENT_MAP] = pd.Series([accepted[position] for position in kept], dtype=object)
         output[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
+        texts = _own_texts(output)
         folded, decisions, placeholder_counts, placeholders = _fold_frame(
-            output, entities_column, consistency, view, identifier_index
+            output, entities_column, consistency, view, protected, texts=texts, absent=absent
         )
         output[COL_REPLACEMENT_MAP] = pd.Series(
-            [_with_case_copies(m, copies[position], identifier_index) for m, position in zip(folded, kept)],
+            [
+                _with_case_copies(m, copies[position], protected, TextRule(texts[i] if texts else None, absent))
+                for i, (m, position) in enumerate(zip(folded, kept))
+            ],
             dtype=object,
         )
         return LlmReplaceResult(
@@ -338,16 +389,17 @@ class LlmReplaceWorkflow:
         bindings: Mapping[Mention, Binding] | None = None,
         key: Key = "value",
         view: SessionView | None = None,
+        requests: Sequence[ProposalRequest] | None = None,
     ) -> SlotAssignmentResult:
         """Ask for one substitute per slot of each row's mentions, by alias, retrying unanswered aliases once.
 
         Row ``i`` is ``targets[i]``. Each row's request is ``occurrence_plan.build_request`` over its mentions, under
         ``bindings`` (default: every mention unbound, record scope) and ``view``. A slot ``view`` holds keeps its line,
-        marked held: its answer is optional, and it is never retried and never fails its record. The prompt is the pair request's with the entity heading and
-        entity line changed, and the response is read by ``match_answers`` against the row's own request id and
-        attempt, which travel as row columns. An alias left without an answer (missing, a duplicate, or a row whose
-        response is stale or malformed) is asked again once, alone, with the answers accepted so far shown by
-        spelling; accepted answers survive the retry. An alias the retry still answers more than once, differently,
+        marked held: its answer is optional, and it is never retried and never fails its record. The stock route
+        supplies only unresolved owners. Each logical request can use several reads. Match each reply against the
+        physical request id and attempt, which travel as row columns. An alias left without an answer (missing, a
+        duplicate, or a row whose response is stale or malformed) is asked again once, with only answers from its
+        own part shown by spelling. Accepted answers survive the retry. An alias the retry still answers more than once, differently,
         takes its first answer in response order while ``SURVIVING_DUPLICATE_TAKES_FIRST_ANSWER`` is on, and is
         counted as ``duplicate_first_answer``. A row still unanswered after the retry, or dropped by the workflow,
         is a failed record at ``REPLACE_MAP_GENERATION``; a failed first call raises, a failed retry fails only the
@@ -358,16 +410,21 @@ class LlmReplaceWorkflow:
         source = dataframe.copy()
         if RECORD_ID_COLUMN not in source and not source.empty:
             raise AnonymizerWorkflowError(f"The Substitute map step's input has no {RECORD_ID_COLUMN} column")
-        by_target: dict[Datum, list[Mention]] = {}
-        for mention in mentions:
-            by_target.setdefault(mention.datum, []).append(mention)
-        if bindings is None:
-            bindings = bind((m for ms in by_target.values() for m in ms), (), "record")
-        requests = [
-            build_request(str(position), 0, target, by_target.get(target, ()), bindings, key=key, view=view)
-            for position, target in enumerate(targets)
-        ]
+        if requests is None:
+            by_target: dict[Datum, list[Mention]] = {}
+            for mention in mentions:
+                by_target.setdefault(mention.datum, []).append(mention)
+            if bindings is None:
+                bindings = bind((m for ms in by_target.values() for m in ms), (), "record")
+            requests = [
+                build_request(str(position), 0, target, by_target.get(target, ()), bindings, key=key, view=view)
+                for position, target in enumerate(targets)
+            ]
+        elif len(requests) != len(targets) or any(r.target != t for r, t in zip(requests, targets)):
+            raise ValueError("Expected one request for each supplied target in order")
+        requests = list(requests)  # Keep physical read choices for redraw without mutating caller requests.
         answers: list[dict[str, str]] = [{} for _ in requests]
+        retried: set[tuple[str, str]] = set()
         missing = [list(request.entries) for request in requests]
         pending = _pending(missing, preview_num_records)
         due = {position for position, aliases in enumerate(missing) if not aliases} | set(pending)
@@ -377,37 +434,23 @@ class LlmReplaceWorkflow:
         duplicates: dict[int, int] = {}
         first_answered: dict[int, int] = {}  # per retried row, the duplicated aliases that took their first answer
 
+        # Only the aliases answered in a slice remain restricted on redraw. A sparse retry
+        # must not narrow unrelated aliases that were answered in the complete request.
+        windowed: dict[int, set[str]] = {}
+        attempts = [SlotInput(i, requests[i]) for i in pending]
         for attempt in range(2):
             if not pending:
                 break
-            asked = {
-                position: ProposalRequest(
-                    requests[position].request_id,
-                    attempt,
-                    requests[position].target,
-                    {alias: requests[position].entries[alias] for alias in missing[position]},
-                    requests[position].held & set(missing[position]),
-                )
-                for position in pending
-            }
-            batch = source.iloc[pending].copy()
-            batch[COL_SLOTS_FOR_REPLACE] = [_slot_lines(asked[position]) for position in pending]
-            batch[COL_ENTITY_EXAMPLES] = [_create_entity_examples(_slot_entities(asked[p])) for p in pending]
-            batch[COL_SLOT_REQUEST_ID] = [asked[position].request_id for position in pending]
-            batch[COL_SLOT_REQUEST_ATTEMPT] = attempt
-            batch[ROW_ORDER_COL] = pending
-            if attempt:
-                batch[COL_REPLACEMENT_RETRY_CONTEXT] = [
-                    json.dumps(_accepted_by_spelling(requests[position], answers[position])) for position in pending
-                ]
+            batch = self._slot_batch(source, attempts, model_configs, selected_models, instructions, attempt)
+            for part in batch.packed.parts:
+                position = attempts[part.parent].position
+                if part.shared_view is not None and not attempt:
+                    requests[position] = replace(requests[position], shared_view=part.shared_view)
+                if part.view.read_start or part.view.read_end < len(requests[position].target.text):
+                    windowed.setdefault(position, set()).update(part.aliases)
             try:
-                result = self._run_slot_generation(
-                    batch,
-                    model_configs=model_configs,
-                    selected_models=selected_models,
-                    instructions=instructions,
-                    preview_num_records=preview_num_records,
-                    retry=bool(attempt),
+                result = self._send_slots(
+                    batch, model_configs, selected_models, instructions, preview_num_records, attempt
                 )
             except AnonymizerWorkflowError:
                 if not attempt:
@@ -424,52 +467,72 @@ class LlmReplaceWorkflow:
                 dropped.update(pending)
                 pending = []
                 break
-            failed.extend(result.failed_records)
-            returned: set[int] = set()
-            for _, row in result.dataframe.iterrows():
-                position = int(row[ROW_ORDER_COL])
-                if position not in asked or position in returned:
-                    continue
-                returned.add(position)
-                response = _slot_response(row)
-                bound, found = match_answers(asked[position], response)
-                problems.update(kind for kind, _ in found)
-                firsts: dict[str, str] = {}
-                if attempt and SURVIVING_DUPLICATE_TAKES_FIRST_ANSWER:
-                    # The retry asks only unanswered aliases, never a held one.
-                    surviving = {alias for kind, alias in found if kind == "duplicate"}
-                    if firsts := _first_answers(response, surviving):
-                        bound = {**bound, **firsts}
-                        problems["duplicate_first_answer"] += len(firsts)
-                        first_answered[position] = len(firsts)
-                # The failure reason counts only duplicates still unanswered: one that took its first answer is not.
-                duplicates[position] = sum(kind == "duplicate" and alias not in firsts for kind, alias in found)
-                answers[position].update(bound)
-                # What match_answers reports unanswered is retried, a stale response leaving every alias asked; a held
-                # alias never is.
-                unanswered = (
-                    set(asked[position].entries)
-                    if any(kind == "stale" for kind, _ in found)
-                    else {alias for kind, alias in found if kind in ("missing", "duplicate")}
-                ) - requests[position].held
-                missing[position] = [a for a in missing[position] if a in unanswered and a not in answers[position]]
 
-            # Positional association survives duplicate record IDs and reordered workflow output. Do not retry rows
-            # already dropped by DataDesigner.
-            reported = Counter(failure.record_id for failure in result.failed_records)
-            for position in sorted(set(pending) - returned):
-                dropped.add(position)
+            # A physical omission cannot authorize a retry, but other complete aliases may serve independent targets.
+            gathered = batch.packed.gather(
+                _responses(result),
+                on_duplicate=_first_answers if attempt and SURVIVING_DUPLICATE_TAKES_FIRST_ANSWER else None,
+            )
+            absent = set(batch.refusals)
+            for item, reply in zip(attempts, gathered, strict=True):
+                position = item.position
+                if reply.missing_parts:
+                    absent.add(position)
+                found = [(kind, a) for kind, a in reply.problems if kind != "missing" or a not in item.request.held]
+                problems.update(kind for kind, _ in found)
+                answers[position].update(reply.answers)
+                if attempt:
+                    retried.update((requests[position].request_id, alias) for alias in reply.answers)
+                    firsts = sum(kind == "duplicate_first_answer" for kind, _ in found)
+                    if firsts:
+                        first_answered[position] = first_answered.get(position, 0) + firsts
+                    duplicates[position] = (
+                        duplicates.get(position, 0) + sum(kind == "duplicate" for kind, _ in found) - firsts
+                    )
+
+            reported: Counter[str] = Counter()
+            for failure in result.failed_records:
+                if failure.record_id in batch.split_ids:
+                    position = batch.split_ids[failure.record_id]
+                    if position in dropped:
+                        continue
+                    dropped.add(position)
+                    failure = replace(failure, record_id=str(source[RECORD_ID_COLUMN].iloc[position]))
+                else:
+                    reported[failure.record_id] += 1
+                failed.append(failure)
+            for position in sorted(absent - dropped):
                 record_id = str(source[RECORD_ID_COLUMN].iloc[position])
                 if reported[record_id]:
                     reported[record_id] -= 1
                 else:
-                    failed.append(
-                        FailedRecord(
-                            record_id, FailureStep.REPLACE_MAP_GENERATION, "Record missing from workflow output"
-                        )
-                    )
-            pending = [position for position in pending if position in returned and missing[position]]
+                    reason = batch.refusals.get(position, "Record missing from workflow output")
+                    failed.append(FailedRecord(record_id, FailureStep.REPLACE_MAP_GENERATION, reason))
+            dropped.update(absent)
+            for position in pending:
+                missing[position] = [
+                    a for a in missing[position] if a not in answers[position] and a not in requests[position].held
+                ]
+            pending = [p for p in pending if p not in dropped and missing[p]]
             if pending and attempt == 0:
+                # Retain only accepted context from the same physical prompt. Never combine separate parts on retry.
+                retries = []
+                for part in batch.packed.parts:
+                    position = attempts[part.parent].position
+                    if position not in pending:
+                        continue
+                    unanswered = [a for a in part.aliases if a in missing[position]]
+                    if unanswered:
+                        original = part.request
+                        retries.append(
+                            SlotInput(
+                                position,
+                                original.subset(unanswered, 1),
+                                windowed=position in windowed,
+                                accepted=json.dumps(_accepted_by_spelling(original, answers[position])),
+                            )
+                        )
+                attempts = retries
                 logger.warning(
                     "Slot answers incomplete in %d record(s); retrying %d unanswered slot(s) once",
                     len(pending),
@@ -494,14 +557,76 @@ class LlmReplaceWorkflow:
                 )
             )
         kept = sorted(due - dropped - set(pending))
+
+        def answered(i: int) -> tuple[ProposalRequest, dict[str, str]]:
+            # Redraw uses this same request's subset, including for a partially failed owner.
+            request = requests[i]
+            if i in windowed:
+                request = replace(request, windowed=frozenset(windowed[i]))
+            return request, answers[i]
+
         return SlotAssignmentResult(
             dataframe=source.iloc[kept].copy().reset_index(drop=True),
             failed_records=failed,
             source_positions=tuple(kept),
-            answered=tuple((requests[position], answers[position]) for position in kept),
+            answered=tuple(answered(i) for i in kept),
             due_positions=frozenset(due),
             problem_counts=dict(problems),
+            retried=frozenset(retried),
+            partial=tuple(answered(i) for i in sorted(due - set(kept)) if answers[i]),
         )
+
+    def redraw_slots(
+        self,
+        dataframe: pd.DataFrame,
+        *,
+        requests: Sequence[ProposalRequest],
+        forbidden: Sequence[Sequence[str]],
+        model_configs: list[ModelConfig],
+        selected_models: ReplaceModelSelection,
+        instructions: str | None = None,
+        preview_num_records: int | None = None,
+    ) -> RedrawResult:
+        """Ask once more for the slots of each row's ``requests[i]`` (the slots refused in that row's Record), naming
+        ``forbidden[i]`` (only that Record's refused candidates) as values not to use. Each part is read by
+        ``match_answers`` at ``REDRAW_ATTEMPT``; no retry follows. The request passes the size guard: a row over the
+        limit is not sent (``over_limit``). A row whose reply is dropped, refused or unreadable is ``failed``, and so is
+        every row of a request that raises a workflow error. A redraw never fails a Record: the caller places what
+        stays refused or unanswered. In a preview (``preview_num_records``), the redraw is a preview request, as the
+        first request and the retry are; its rows are all among the Records the preview reached."""
+        if len(requests) != len(dataframe) or len(forbidden) != len(dataframe):
+            raise ValueError("Expected one redraw request and one forbidden list per row")
+        answers: list[dict[str, str]] = [{} for _ in requests]
+        status: list[Literal["answered", "over_limit", "failed"]] = ["failed"] * len(requests)
+        if not requests:
+            return RedrawResult((), ())
+        inputs = [SlotInput(i, request, forbidden=tuple(forbidden[i])) for i, request in enumerate(requests)]
+        batch = self._slot_batch(dataframe, inputs, model_configs, selected_models, instructions, REDRAW_ATTEMPT)
+        sent = {part.parent for part in batch.packed.parts}
+        for i in set(batch.refusals) - sent:
+            status[i] = "over_limit"
+        try:
+            result = self._send_slots(
+                batch, model_configs, selected_models, instructions, preview_num_records, REDRAW_ATTEMPT
+            )
+        except AnonymizerWorkflowError:
+            logger.warning(
+                "A replacement redraw request failed for %d record(s); their slots take placeholders", len(sent)
+            )
+            return RedrawResult(tuple(answers), tuple(status))
+        # Keep every envelope until duplicate detection, including malformed cells at the same position.
+        replies = (
+            (
+                index,
+                response if response["replacements"] is not _NOT_A_MAP and response["replacements"] is not None else {},
+            )
+            for index, response in _responses(result)
+        )
+        for i, reply in enumerate(batch.packed.gather(replies)):
+            answers[i] = reply.answers
+            if i in sent and not reply.missing_parts and not any(kind == "stale" for kind, _ in reply.problems):
+                status[i] = "answered"
+        return RedrawResult(tuple(answers), tuple(status))
 
     def generate_map_only(
         self,
@@ -605,6 +730,80 @@ class LlmReplaceWorkflow:
             dataframe, column, model_configs=model_configs, preview_num_records=preview_num_records, retry=retry
         )
 
+    def _slot_batch(
+        self,
+        source: pd.DataFrame,
+        inputs: list[SlotInput],
+        model_configs: list[ModelConfig],
+        selected_models: ReplaceModelSelection,
+        instructions: str | None,
+        attempt: int,
+    ) -> SlotBatch:
+        adapter = getattr(self, "_adapter", None)
+        if adapter is None:
+            # A custom workflow can supply its own generation method without a DataDesigner adapter.
+            return prepare_batch(source, inputs, _slot_fields, lambda _: None)
+        column = _slot_column(selected_models, instructions, retry=attempt == 1, redraw=attempt == REDRAW_ATTEMPT)
+        config = getattr(adapter, "run_config", None)
+        config = config if isinstance(config, RunConfig) else None
+
+        limit = prompt_char_limit(config)
+        if limit is not None:
+            limit = min(limit, self._max_prompt_chars)
+
+        def too_long(record: dict[str, object]) -> str | None:
+            if limit is not None:
+                chars = rendered_prompt_chars(
+                    column.prompt, record, keep_scalar_strings=bool(config and config.keep_template_scalar_strings)
+                )
+                if chars is not None and chars > limit:
+                    return _too_long_reason(record.get(COL_TEXT), chars, limit, retry=attempt == 1)
+            return None
+
+        budget = getattr(type(adapter), "slot_budget", None)
+        if budget is not None:
+            with adapter.slot_budget(column, model_configs, self._max_prompt_chars) as fits:
+                # Stock sizing includes the renderer. A custom budget only decides deployment fit.
+                stock = budget is NddAdapter.slot_budget
+                batch = prepare_batch(
+                    source,
+                    inputs,
+                    _slot_fields,
+                    fits if stock else lambda r: False if too_long(r) else fits(r),
+                    too_long,
+                    probe_long=not stock or can_measure(column.model_alias),
+                    read_limit=limit,
+                )
+        else:
+            # An adapter without deployment information still observes the secure template limit.
+            batch = prepare_batch(
+                source, inputs, _slot_fields, lambda r: False if too_long(r) else None, too_long, read_limit=limit
+            )
+        column.retain(zip(batch.frame.get(COL_SLOT_REQUEST_ID, ()), batch.frame.get(COL_SLOT_REQUEST_ATTEMPT, ())))
+        return replace(batch, column=column)
+
+    def _send_slots(
+        self,
+        batch: SlotBatch,
+        model_configs: list[ModelConfig],
+        selected_models: ReplaceModelSelection,
+        instructions: str | None,
+        preview_num_records: int | None,
+        attempt: int,
+    ) -> BackendRun:
+        if not batch.packed.parts:
+            return BackendRun(batch.frame, [], (), 0)
+        return self._run_slot_generation(
+            batch.frame,
+            column=batch.column,
+            model_configs=model_configs,
+            selected_models=selected_models,
+            instructions=instructions,
+            preview_num_records=None if preview_num_records is None else len(batch.frame),
+            retry=attempt == 1,
+            redraw=attempt == REDRAW_ATTEMPT,
+        )
+
     def _run_slot_generation(
         self,
         dataframe: pd.DataFrame,
@@ -614,21 +813,19 @@ class LlmReplaceWorkflow:
         instructions: str | None,
         preview_num_records: int | None,
         retry: bool,
+        redraw: bool = False,
+        skipped: list[int] | None = None,
+        column: LLMStructuredColumnConfig | None = None,
     ) -> BackendRun:
-        column = LLMStructuredColumnConfig(
-            name=COL_REPLACEMENT_MAP,
-            prompt=_get_replacement_mapping_prompt(
-                entities_column=COL_SLOTS_FOR_REPLACE,
-                instructions=instructions,
-                retry=retry,
-                entity_heading=_SLOT_HEADING,
-                entity_line=_SLOT_LINE,
-            ),
-            model_alias=resolve_model_alias("replacement_generator", selected_models),
-            output_format=SlotReplacementMap,
-        )
+        if column is None:
+            column = _slot_column(selected_models, instructions, retry=retry, redraw=redraw)
         return self._run_request(
-            dataframe, column, model_configs=model_configs, preview_num_records=preview_num_records, retry=retry
+            dataframe,
+            column,
+            model_configs=model_configs,
+            preview_num_records=preview_num_records,
+            retry=retry,
+            skipped=skipped,
         )
 
     def _run_request(
@@ -639,10 +836,12 @@ class LlmReplaceWorkflow:
         model_configs: list[ModelConfig],
         preview_num_records: int | None,
         retry: bool,
+        skipped: list[int] | None = None,
     ) -> BackendRun:
         """Send one map request over ``dataframe``'s rows, less each row whose prompt renders longer than
-        ``self._max_prompt_chars``: that row is a failed record at ``REPLACE_MAP_GENERATION`` and is not sent. With no
-        row left, nothing is sent. A preview measures only the rows it runs, its first ``preview_num_records``. A run
+        ``self._max_prompt_chars``: that row is a failed record at ``REPLACE_MAP_GENERATION`` and is not sent, or, with
+        ``skipped``, its position goes there instead and it fails nothing (the redraw). With no row left, nothing is
+        sent. A preview measures only the rows it runs, its first ``preview_num_records``. A run
         under DataDesigner's native engine, which renders any length, is not measured; the adapter's run config also
         says how the row's columns are prepared (``keep_template_scalar_strings``)."""
         if preview_num_records is not None:
@@ -661,6 +860,9 @@ class LlmReplaceWorkflow:
             )
             if prompt_chars is None or prompt_chars <= self._max_prompt_chars:
                 sent.append(position)
+                continue
+            if skipped is not None:
+                skipped.append(position)
                 continue
             failed.append(
                 FailedRecord(
@@ -712,6 +914,49 @@ def entity_pairs(entities: EntitiesByValueSchema) -> set[tuple[str, str]]:
         for label in entity.labels
         if entity.value and label
     }
+
+
+def _responses(result: BackendRun) -> Iterable[tuple[int, dict[str, object]]]:
+    """Require agreement between transport position and the physical row's placement envelope."""
+    for index, (_, row) in zip(result.source_positions, result.dataframe.iterrows(), strict=True):
+        position = to_python(row.get(ROW_ORDER_COL))
+        if type(position) is int and position == index:
+            yield index, _slot_response(row)
+        else:
+            yield index, {"replacements": None}
+
+
+def _slot_fields(item: SlotInput, request: ProposalRequest) -> dict[str, object]:
+    row: dict[str, object] = {
+        COL_SLOTS_FOR_REPLACE: _slot_lines(request),
+        COL_ENTITY_EXAMPLES: _create_entity_examples(_slot_entities(request)),
+    }
+    if item.accepted is not None:
+        row[COL_REPLACEMENT_RETRY_CONTEXT] = item.accepted
+    if request.attempt == REDRAW_ATTEMPT:
+        values = item.forbidden
+        if len(values) == len(item.request.entries):
+            values = tuple(v for a, v in zip(item.request.entries, values) if a in request.entries)
+        row[COL_SLOT_REDRAW_FORBIDDEN] = list(dict.fromkeys(values))
+    return row
+
+
+def _slot_column(
+    selected_models: ReplaceModelSelection, instructions: str | None, *, retry: bool, redraw: bool
+) -> SlotColumn:
+    return slot_column(
+        name=COL_REPLACEMENT_MAP,
+        prompt=_get_replacement_mapping_prompt(
+            entities_column=COL_SLOTS_FOR_REPLACE,
+            instructions=instructions,
+            retry=retry,
+            entity_heading=_SLOT_HEADING,
+            entity_line=_SLOT_LINE,
+            redraw=redraw,
+        ),
+        model_alias=resolve_model_alias("replacement_generator", selected_models),
+        output_format=SlotReplacementMap,
+    )
 
 
 def _line_labels(line: Mapping[str, object]) -> list[str]:
@@ -767,7 +1012,12 @@ def _first_answers(response: Mapping[str, object], aliases: set[str]) -> dict[st
     firsts: dict[str, str] = {}
     items = response.get("replacements")
     for item in items if isinstance(items, list) else ():
-        if not isinstance(item, Mapping) or (alias := item.get("id")) not in aliases or alias in firsts:
+        if (
+            not isinstance(item, Mapping)
+            or not isinstance(alias := item.get("id"), str)
+            or alias not in aliases
+            or alias in firsts
+        ):
             continue
         if isinstance(synthetic := item.get("synthetic"), str) and synthetic.strip():
             firsts[alias] = synthetic
@@ -782,6 +1032,8 @@ def _case_copies(entities: EntitiesByValueSchema, final_entities: object) -> dic
     copy; it takes the copied value's substitute (``_with_case_copies``)."""
     spans = EntitiesSchema.from_raw(final_entities).entities
     repeated = {e.value for e in spans if e.source == "repeat"} - {e.value for e in spans if e.source != "repeat"}
+    if not repeated:
+        return {}
     pairs = entity_pairs(entities)
     titled = {
         (value.upper(), label): value for value, label in sorted(pairs) if value.istitle() and not value.isupper()
@@ -793,11 +1045,13 @@ def _case_copies(entities: EntitiesByValueSchema, final_entities: object) -> dic
     }
 
 
-def _with_case_copies(replacement_map: dict, copies: dict[tuple[str, str], str], identifiers: FoldedValues) -> dict:
+def _with_case_copies(
+    replacement_map: dict, copies: dict[tuple[str, str], str], identifiers: FoldedValues, texts: TextRule
+) -> dict:
     """``replacement_map`` with an entry for each copy in ``copies`` (``_case_copies``): the copied value's
     substitute under the same label, re-cased to the copy (``_recase``; a placeholder is kept as minted). The fold
     checked the substitute. The copy uses the re-cased form when it has the same value key and passes the same
-    call-wide identifier check. Otherwise it keeps the substitute the fold accepted."""
+    call-wide identifier and text checks. Otherwise it keeps the substitute the fold accepted."""
     if not copies:
         return replacement_map
     entries = replacement_map.get("replacements", [])
@@ -806,7 +1060,7 @@ def _with_case_copies(replacement_map: dict, copies: dict[tuple[str, str], str],
     for (copy, label), value in sorted(copies.items()):
         if (synthetic := by_pair.get((value, label))) is None:
             continue
-        synthetic = render_copy(synthetic, copy, value, identifiers)
+        synthetic = render_copy(synthetic, copy, value, identifiers, texts)
         added.append({"original": copy, "label": label, "synthetic": synthetic})
     return {**replacement_map, "replacements": [*entries, *added]} if added else replacement_map
 
@@ -828,10 +1082,16 @@ def _fold_frame(
     consistency: Literal["record", "run"],
     view: SessionView | None = None,
     identifiers: FoldedValues | None = None,
+    *,
+    texts: list[TextOccurrences] | None = None,
+    absent: TextOccurrences | None = None,
 ) -> tuple[list[dict], tuple[tuple[Decision, ...], ...], dict[str, int], tuple[tuple[str, ...], ...]]:
     """``_fold_replacement_maps`` over ``frame``'s maps, recorded as the ``LlmReplaceWorkflow.fold`` stage: the maps,
     each row's decisions under ``view``, the placeholders minted, by cause, and each row's placed placeholders (its
-    ``placed``). ``identifiers`` is the call's ``_call_identifiers``."""
+    ``placed``). ``identifiers`` is the call's ``_call_identifiers``. With ``texts`` (Substitute's pair path), each
+    row's text outside its detected spans (``COL_TEXT``, ``COL_FINAL_ENTITIES``) refuses the substitutes it holds;
+    ``absent`` (texts of the call's Records missing from detector output) refuses the substitutes it holds in every
+    row."""
     requested = [_requested_values(EntitiesByValueSchema.from_raw(v)) for v in frame[entities_column]]
     spans = None
     if view is not None and COL_FINAL_ENTITIES in frame.columns:
@@ -851,9 +1111,16 @@ def _fold_frame(
             spans,
             identifiers,
             placed,
+            texts,
+            absent,
         )
         fields["entry_count"] = sum(len(m.get("replacements", [])) for m in maps)
         fields["records_with_placeholder"] = tally.pop(("records_with_placeholder",), 0)
+        # The count-only refusal fields: placeholders by first cause; the pair path sends no redraw.
+        refusals = {f: 0 for f in SUBSTITUTE_COUNT_FIELDS}
+        for key in [k for k in tally if len(k) == len(_REFUSAL_KEY) + 1 and k[:-1] == _REFUSAL_KEY]:
+            refusals[key[-1]] += tally.pop(key)
+        fields.update(refusals)
         fallbacks: dict[str, dict[str, int]] = {}
         for (label, step), n in sorted(tally.items()):
             fallbacks.setdefault(label, {})[step] = n
@@ -930,70 +1197,78 @@ def _identifying(value: str, label: str) -> bool:
             assert_never(kind)
 
 
+@dataclass(frozen=True)
+class _IdentifierRow:
+    """A returned row's independent claim sets. Kept spans can compose a name after collapse."""
+
+    text: str
+    claims: tuple[DetectionClaims, ...]
+    effective: ValuePairs = ()
+    kept: tuple[EntitySchema, ...] = ()
+
+
+def _frame_claims(frame: pd.DataFrame, views: Iterable[object]) -> Iterable[_IdentifierRow]:
+    """Read pre-detected evidence before collapse. A partial view cannot erase a supplied span.
+    Keep a separate claims cell independent so its spans cannot join the final spans into a new name.
+    """
+    n = len(frame)
+    cells = zip(
+        frame.get(COL_TEXT, repeat("", n)),
+        frame.get(COL_FINAL_ENTITIES, repeat(None, n)),
+        frame.get(COL_DETECTED_CLAIMS, repeat(None, n)),
+        views,
+        candidate_evidence(frame),
+        strict=True,
+    )
+    for text, raw, cell, view, (_, discarded) in cells:
+        original = DetectionClaims.from_cells(raw, view)
+        if discarded:
+            original = replace(original, discarded=discarded)
+        claims = (original,) if cell is None else (original, DetectionClaims.from_claim_cell(cell))
+        yield _IdentifierRow(cell_text(text), claims)
+
+
 def _call_identifiers(frame: pd.DataFrame, entities: Sequence[EntitiesByValueSchema]) -> tuple[str, ...]:
-    """The values no substitute of the call may hold (``FoldedValues``), in first-seen order: every record's detected
-    values that are ``_identifying`` (``entities``, one per row of ``frame`` or none, and the claims in
-    ``COL_DETECTED_CLAIMS``, so a value the detector reported only inside a longer kept span counts too, as does a
-    built-in candidate reconciling discarded, under ``"discarded"``; a dropped Record's value with no usable label,
-    under ``"unlabelled"``, counts when it has two or more words or an ID-like token), row by row in
-    ``frame``'s order, and each composed full name, the source text of a ``first_name`` mention followed by a
-    ``last_name`` mention with only whitespace between (``COL_FINAL_ENTITIES`` and the claimed spans' offsets in
-    ``COL_TEXT``). Plain values, so the same set can go to ``count_values(..., values=...)``. It is the one builder of
-    the set: the replace route calls it over every row detection returned (``route._call_inventory``), and
-    ``generate_validated_maps`` over its own frame when given none."""
+    """Build the same restrictions for a map workflow called without a route guard."""
+    views = (entities[i] if i < len(entities) else None for i in range(len(frame)))
+    return _identifier_values(_frame_claims(frame, views))
+
+
+def _identifier_values(rows: Iterable[_IdentifierRow]) -> tuple[str, ...]:
+    """Direct identifiers in source order, then composed names in the same order. Discarded candidates
+    restrict as values only. Unlabelled salvage counts when it has two words or an ID-like token.
+    """
     values: dict[str, None] = {}
-    claims = list(frame[COL_DETECTED_CLAIMS]) if COL_DETECTED_CLAIMS in frame.columns else [None] * len(frame)
-    pairs: list[tuple[str, Sequence[str] | None]] = []  # ``None``: a dropped Record's value with no usable label
-    for row, cell in enumerate(claims):  # row by row, so the values keep the frame's order
-        if row < len(entities):
-            pairs.extend((e.value, e.labels) for e in entities[row].entities_by_value)
-        pairs.extend((e.value, e.labels) for e in EntitiesByValueSchema.from_raw(cell).entities_by_value)
-        pairs.extend((e.value, [e.label]) for e in EntitiesSchema.from_raw(cell).entities)
-        pairs.extend(
-            (e.value, e.labels)
-            for e in EntitiesByValueSchema.from_raw(
-                {"entities_by_value": _claim_part(cell, "discarded")}
-            ).entities_by_value
-        )
-        pairs.extend(
-            (e.value, None)
-            for e in EntitiesByValueSchema.from_raw(
-                {"entities_by_value": _claim_part(cell, "unlabelled")}
-            ).entities_by_value
-        )
-    for value, labels in pairs:
-        if not value:
-            continue
-        if labels is None:
-            counts = word_runs(value) >= 2 or _has_id_token(value)
-        else:
-            counts = any(_identifying(value, label) for label in labels)
-        if counts:
+    names: dict[str, None] = {}
+
+    def add(value: str, labels: Sequence[str]) -> None:
+        if value and any(_identifying(value, label) for label in labels):
             values.setdefault(value)
-    if COL_TEXT in frame.columns:
-        cells = [frame[c] for c in (COL_FINAL_ENTITIES, COL_DETECTED_CLAIMS) if c in frame.columns]
-        for text, *raws in zip(frame[COL_TEXT], *cells):
-            for raw in raws:
-                for name in _composed_names(str(text), raw):
-                    values.setdefault(name)
+
+    for row in rows:
+        for value, labels in row.effective:
+            add(value, labels)
+        for name in _composed_names(row.text, row.kept):
+            names.setdefault(name)
+        for claims in row.claims:
+            for value, labels in claims.listed:
+                add(value, labels)
+            for span in claims.spans:
+                add(span.value, (span.label,))
+            for value, labels in claims.discarded_pairs:
+                add(value, labels)
+            for value in claims.unlabelled:
+                if word_runs(value) >= 2 or _has_id_token(value):
+                    values.setdefault(value)
+            for name in _composed_names(row.text, claims.spans):
+                names.setdefault(name)
+    values.update(names)
     return tuple(values)
 
 
-def _claim_part(cell: object, key: str) -> list[object]:
-    """The list under ``key`` in a ``COL_DETECTED_CLAIMS`` cell, the cell a dict or its JSON text; none otherwise."""
-    if isinstance(cell, str):
-        try:
-            cell = json.loads(cell)
-        except ValueError:
-            return []
-    part = cell.get(key) if isinstance(cell, dict) else None
-    return part if isinstance(part, list) else []
-
-
-def _composed_names(text: str, raw: object) -> list[str]:
+def _composed_names(text: str, entities: Sequence[EntitySchema]) -> list[str]:
     """``text`` from each ``first_name`` mention's start to the end of a ``last_name`` mention that follows it with
     only whitespace between."""
-    entities = EntitiesSchema.from_raw(raw).entities
     # A shorter, covered surname can start at the same offset as a longer one. Neither claim
     # cancels the other. Keep each distinct interval once, in detector order.
     firsts: dict[tuple[int, int], None] = {}
@@ -1017,6 +1292,20 @@ def _composed_names(text: str, raw: object) -> list[str]:
     return names
 
 
+def _own_texts(frame: pd.DataFrame) -> list[TextOccurrences] | None:
+    """Each row's text for the text rule: ``COL_TEXT`` with the usable spans of its ``COL_FINAL_ENTITIES`` excluded
+    (``entity_spans``, as the advisories read them); None when the frame has no text column."""
+    if COL_TEXT not in frame.columns:
+        return None
+    finals = frame[COL_FINAL_ENTITIES] if COL_FINAL_ENTITIES in frame.columns else [None] * len(frame)
+    out = []
+    for text, raw in zip(frame[COL_TEXT], finals):
+        source = text if isinstance(text, str) else ""
+        spans = [span for span, _ in entity_spans(source, EntitiesSchema.from_raw(raw).entities) if span is not None]
+        out.append(TextOccurrences([(source, spans)]))
+    return out
+
+
 def _first_offsets(raw: object) -> dict[str, int]:
     """Each exact entity value of a row at its first accepted mention's start offset."""
     offsets: dict[str, int] = {}
@@ -1036,6 +1325,8 @@ def _fold_replacement_maps(
     spans: list[dict[str, int]] | None = None,
     identifiers: FoldedValues | None = None,
     placed: list[tuple[str, ...]] | None = None,
+    texts: Sequence[TextOccurrences] | None = None,
+    absent: TextOccurrences | None = None,
 ) -> list[dict]:
     """Give entries with the same (label, case- and whitespace-folded value) one substitute, re-cased to each original
     (a placeholder is never re-cased).
@@ -1088,6 +1379,12 @@ def _fold_replacement_maps(
     both modes, and its fallback becomes a placeholder with cause ``protected`` when it holds one too. This keeps a
     record from being given another record's full name or identifier.
 
+    ``texts`` (one per map, ``_own_texts``) apply the text rule: a substitute that occurs in its record's text outside
+    every detected span (``TextOccurrences.outside``) collides like a value of the record, in both modes, and a
+    fallback that occurs there too becomes a placeholder with cause ``protected``. ``absent`` (the texts of the call's
+    Records missing from detector output, nothing excluded) does the same for every record. Only a placeholder this
+    fold minted is exempt.
+
     When given, ``placed`` gets one tuple per map: the placeholders this fold minted that the map's entries hold, each
     once. In ``"run"`` mode (a stable Session's too) that is whichever record minted them; in ``"record"`` mode, where
     numbering restarts per record, only the record's own, so a later record's equal proposal is not placed. It is the record of where Substitute placed a placeholder; a placeholder-shaped
@@ -1135,6 +1432,15 @@ def _fold_replacement_maps(
         return any(other != key for other in (emitted_local if fixes else emitted_stable).get(value, ()))
 
     for index, raw in enumerate(maps):
+        text = texts[index] if texts is not None else None
+
+        def in_text(synthetic: str, text: TextOccurrences | None = text) -> bool:
+            """Whether the record's text holds ``synthetic`` outside every detected span, or a missing Record's text
+            holds it; a minted placeholder never."""
+            if synthetic in minted:
+                return False
+            return (text is not None and text.outside(synthetic)) or (absent is not None and absent.outside(synthetic))
+
         keyed = [((e["label"], _fold(e["original"])), e) for e in raw.get("replacements", [])]
         originals = {key[1] for key, _ in keyed} | {_fold(v) for v in (requested[index] if requested else ())}
         proposed: dict[str, set[tuple[str, str]]] = {}
@@ -1174,7 +1480,7 @@ def _fold_replacement_maps(
             first = key not in record
             source = record.setdefault(key, held(key, reference.get(key, own)))
             synthetic = render(source, entry)
-            if collides(_fold(synthetic), key, shared=True) or foreign(synthetic):
+            if collides(_fold(synthetic), key, shared=True) or foreign(synthetic) or in_text(synthetic):
                 step = "own" if entry["synthetic"] != synthetic else None
                 source = own
                 synthetic = entry["synthetic"]
@@ -1186,12 +1492,14 @@ def _fold_replacement_maps(
                 value = _fold(synthetic)
                 # The fallback becomes the key's run-wide substitute only when the key has none yet.
                 fixes = first and key not in run_wide
-                refused = value in originals or foreign(synthetic)
+                refused = value in originals or foreign(synthetic) or in_text(synthetic)
                 if refused or (consistency == "run" and collides(value, key, shared=False, fixes=fixes)):
                     rival = any(other[1] != key[1] for other in emitted.get(value, set()) | taken.get(value, set()))
                     rival = rival or (view is not None and across_labels(value, key, fixes=fixes))
                     cause = "protected" if refused else "taken" if rival else "session"
                     step = f"placeholder_{cause}"
+                    if tally is not None:
+                        _count_refusal(tally, synthetic, foreign, text, absent)
                     placeholders[entry["label"]] += 1
                     used += 1
                     protected: tuple[Container[str], ...] = (originals, proposed, emitted, taken)
@@ -1237,6 +1545,30 @@ def _fold_replacement_maps(
             placed.append(tuple(dict.fromkeys(e["synthetic"] for e in out if e["synthetic"] in ours)))
         folded.append({**raw, "replacements": out})
     return folded
+
+
+# The prefix of the fold tally's count keys: three items, so no (label, step) key of two can take one, whatever the
+# label.
+_REFUSAL_KEY = ("", "refusal")
+
+
+def _count_refusal(
+    tally: Counter[tuple[str, ...]],
+    candidate: str,
+    foreign: Callable[[str], bool],
+    text: TextOccurrences | None,
+    absent: TextOccurrences | None,
+) -> None:
+    """Count one placeholder of the pair fold by its candidate's first cause, claims (``foreign``), own_text,
+    missing_row, else other, and once as overlap when more than one of the first three hold; with
+    ``substitute_placeholders_after_redraw``, since the pair path sends no redraw."""
+    claims = foreign(candidate)
+    own = text is not None and text.outside(candidate)
+    missing = absent is not None and absent.outside(candidate)
+    first = "claims" if claims else "own_text" if own else "missing_row" if missing else "other"
+    tally[(*_REFUSAL_KEY, f"substitute_refusals_{first}")] += 1
+    tally[(*_REFUSAL_KEY, "substitute_refusals_overlap")] += claims + own + missing > 1
+    tally[(*_REFUSAL_KEY, "substitute_placeholders_after_redraw")] += 1
 
 
 def _requested_values(parsed: EntitiesByValueSchema) -> set[str]:
@@ -1382,7 +1714,7 @@ def is_placeholder(label: str, synthetic: str) -> bool:
     return folded.startswith(prefix) and folded.endswith("]") and folded[len(prefix) : -1].isdigit()
 
 
-def placeholder_in_text(text: str, replacement_map: object) -> bool:
+def placeholder_in_text(text: str, replacement_map: object, *, shaping_labels: tuple[str, ...] = ()) -> bool:
     """Whether ``text`` holds a placeholder substitute of the row's replacement map; ``False`` without a map.
 
     A placeholder stands in for a substitute that collided with a value in the record. It leaks nothing, so the row
@@ -1396,11 +1728,14 @@ def placeholder_in_text(text: str, replacement_map: object) -> bool:
     folded = text.casefold()
     return any(
         _placeholder_pattern(entry["synthetic"]).search(folded)
-        for entry in entries
+        for i, entry in enumerate(entries)
         if isinstance(entry, dict)
         and isinstance(entry.get("label"), str)
         and isinstance(entry.get("synthetic"), str)
-        and is_placeholder(entry["label"], entry["synthetic"])
+        and (
+            is_placeholder(entry["label"], entry["synthetic"])
+            or (i < len(shaping_labels) and is_placeholder(shaping_labels[i], entry["synthetic"]))
+        )
     )
 
 
@@ -1427,6 +1762,11 @@ _ENTITY_HEADING = "Entities to replace:"
 _ENTITY_LINE = '- "{{ entity.value }}" ({{ entity.labels_str }})'
 _SLOT_HEADING = "Entities to replace (answer each one by its id):"
 _SLOT_LINE = '- {{ entity.id }} "{{ entity.value }}" ({{ entity.labels_str }})'
+# The redraw's instruction: a new value for each listed entity, none of the named values.
+_REDRAW_BLOCK = (
+    "\nGenerate a new replacement for each entity listed below. Do not use any of these values, in any letter case:\n"
+    "{%- for value in " + COL_SLOT_REDRAW_FORBIDDEN + " %}\n- {{ value }}{%- endfor %}\n"
+)
 
 
 def _get_replacement_mapping_prompt(
@@ -1436,8 +1776,11 @@ def _get_replacement_mapping_prompt(
     retry: bool = False,
     entity_heading: str = _ENTITY_HEADING,
     entity_line: str = _ENTITY_LINE,
+    redraw: bool = False,
 ) -> str:
-    """The replacement-map prompt; the per-slot request changes only ``entity_heading`` and ``entity_line``."""
+    """The replacement-map prompt; the per-slot request changes only ``entity_heading`` and ``entity_line``. The
+    redraw (``redraw``, per-slot only) asks again for the listed entities and names the values it must not use
+    (``COL_SLOT_REDRAW_FORBIDDEN``); it says nothing of why."""
     # DataDesigner renders this prompt as Jinja; the user's text is wrapped so it is sent as written.
     instruction_block = f"\nAdditional instructions: {jinja_literal(instructions)}\n" if instructions else ""
     prompt = """Generate synthetic replacements for sensitive entities. ONE value per entity, used consistently.
@@ -1516,7 +1859,9 @@ Before generating replacements, verify:
         {
             "<<INSTRUCTION_BLOCK>>": instruction_block,
             "<<RETRY_BLOCK>>": (
-                "\nThis is the one retry for missing mappings. Generate mappings only for the entities listed below. "
+                _REDRAW_BLOCK
+                if redraw
+                else "\nThis is the one retry for missing mappings. Generate mappings only for the entities listed below. "
                 "Keep them consistent with these accepted mappings; do not change the accepted values:\n"
                 + _jinja(COL_REPLACEMENT_RETRY_CONTEXT)
                 + "\n"

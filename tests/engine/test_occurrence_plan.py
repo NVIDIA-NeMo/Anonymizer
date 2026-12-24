@@ -71,7 +71,9 @@ def build(*records: tuple[str, Marks, Declared]) -> ProtectionGraph:
             start = text.index(word, at)
             at = start + len(word)
             found.append(Mention(target, Span(start, at), label, word))
-        identities.extend(Identity(target, found[i].span, subject) for i, subject in declared)
+        identities.extend(
+            Identity(target, Span(found[i].span.start, found[i].span.end), subject) for i, subject in declared
+        )
         mentions.extend(found)
     return ProtectionGraph(scope, targets, tuple(mentions), identities=tuple(identities))
 
@@ -201,14 +203,14 @@ def pair_apply(
     target = g.targets[0]
     labels: dict[str, dict[str, None]] = {}
     for m in of(g, target):
-        labels.setdefault(target.text[m.span.start : m.span.end], {})[m.label] = None
+        labels.setdefault(target.text[m.span.slice], {})[m.label] = None
     parsed = EntitiesByValueSchema.model_validate(
         {"entities_by_value": [{"value": v, "labels": list(ls)} for v, ls in labels.items()]}
     )
     rmap: dict = _filter_replacement_map_to_input_entities(raw_map=raw, parsed_entities=parsed, retry_unfilled=True)
     if fold is not None:
         rmap = _fold_replacement_maps([rmap], fold)[0]
-    spans = tuple((m.span.start, m.span.end, target.text[m.span.start : m.span.end], m.label) for m in of(g, target))
+    spans = tuple((m.span.start, m.span.end, target.text[m.span.slice], m.label) for m in of(g, target))
     text, application = _apply_span_entries(target.text, spans, _parse_replacements(rmap), allow_value_fallback=True)
     return text, application, rmap
 
@@ -1512,3 +1514,48 @@ def test_adjacent_refusals_ends_within_one_round_per_slot() -> None:
 
     refused = occurrence_plan.adjacent_refusals(text, mentions, values, keys, ids, placeholder)
     assert refused == calls == [4, 3, 2, 1]
+
+
+def test_retry_keeps_the_original_homonym_inventory_off_the_wire() -> None:
+    graph = two_alices()
+    bindings = bind(graph.mentions, graph.identities, "record")
+    request = build_request("r", 0, graph.targets[0], graph.mentions, bindings)
+    retry = request.subset(["c2"], 1)
+    assert retry.lines() == [{"id": "c2", "value": "Alice", "labels": [FN]}]
+    answer, problems = match_answers(
+        retry, {"request_id": "r", "attempt": 1, "replacements": [echo("Alice", FN, "Nora")]}
+    )
+    assert answer == {}
+    assert problems == [("unmatched_echo", ""), ("missing", "c2")]
+
+
+def test_declared_record_and_bound_label_determine_the_winner() -> None:
+    scope = GraphScope()
+    first, second = scope.datum("Alice May"), scope.datum("ALICE May")
+    mentions = (
+        Mention(first, Span(0, 5), " FIRST_NAME "),
+        Mention(second, Span(0, 5), FN),
+        Mention(first, Span(6, 9), "city"),
+        Mention(second, Span(6, 9), "month"),
+    )
+    graph = ProtectionGraph(
+        scope,
+        (first, second),
+        mentions,
+        identities=tuple(Identity(t, Span(0, 5), S1) for t in (first, second)),
+        records=(scope.record((second, first)),),
+    )
+    bindings = bind(mentions, graph.identities, "record", record_of=graph.record_of)
+    assert [slot_of(m, bindings[m]) for m in mentions[:2]] == [(S1, FN, "alice")] * 2
+    requests = [build_request(str(i), 0, t, mentions, bindings) for i, t in enumerate(graph.targets)]
+    settlement = occurrence_plan.Settlement(attempts={("0", "c1"): 1})
+    uses, unresolved, _ = plan_uses(
+        graph.targets,
+        mentions,
+        bindings,
+        [(requests[1], {"c1": "Nora", "c2": "June"}), (requests[0], {"c1": "Maya", "c2": "April"})],
+        settlement=settlement,
+    )
+    assert not unresolved
+    assert [uses[m][1] for m in mentions] == ["Maya", "MAYA", "April", "April"]
+    assert settlement.answers[mentions[1]] == occurrence_plan.WinningAnswer(first, "0", 1, "c1", "Alice", "Maya")

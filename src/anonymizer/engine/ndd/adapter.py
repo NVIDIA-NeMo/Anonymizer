@@ -13,10 +13,10 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
@@ -437,6 +437,20 @@ class NddAdapter:
         """The DataDesigner run config this adapter's runs use; None for a stand-in designer without one."""
         run_config = getattr(self._data_designer, "run_config", None)
         return run_config if isinstance(run_config, RunConfig) else None
+
+    @contextmanager
+    def slot_budget(
+        self,
+        column: LLMStructuredColumnConfig,
+        model_configs: list[ModelConfig],
+        max_prompt_chars: int,
+    ) -> Generator[Callable[[dict[str, object]], bool | None]]:
+        """Size candidate rows with the selected deployment without submitting a workflow or sending requests."""
+        from anonymizer.engine.replace.packing import slot_fits
+
+        alias = column.model_alias
+        with closing(self._data_designer.get_models([alias], model_configs=model_configs)[alias]) as facade:
+            yield partial(slot_fits, facade, column, run_config=self.run_config, max_prompt_chars=max_prompt_chars)
 
     @property
     def total_input_tokens(self) -> int:

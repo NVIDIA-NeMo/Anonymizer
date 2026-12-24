@@ -857,6 +857,38 @@ def _boundary(needle: str) -> _Boundary | None:
     return _Boundary.SUBSTRING if len(needle) >= 2 else None
 
 
+def _term_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """Spans of nonblank terms that the matcher could find in this spelling.
+
+    Retain the original characters for a separate identity check. Use the same word,
+    cluster and unspaced-script edges as a literal matcher. A consumer can stop early
+    without constructing every pair of boundaries for a many-word alternative.
+    """
+    view = _View.identity(text)
+    words: list[int] = []
+    unspaced: list[int] = []
+    for i, char in enumerate(text):
+        if char.isspace():
+            continue
+        loose = not char.isascii() and _unspaced(char)
+        if _cluster_edge(text, i):
+            if _word_edges(text, i, len(text)):
+                words.append(i)
+            if loose:
+                unspaced.append(i)
+        end = i + 1
+        if not _end_edge(view, _ViewIndex(end)):
+            continue
+        if loose:
+            for start in unspaced:
+                if start < i:  # One character in an unspaced script is not judged.
+                    yield start, end
+        if _word_edges(text, 0, end):
+            for start in words:
+                if not (loose and _unspaced(text[start])):
+                    yield start, end
+
+
 @dataclass(frozen=True)
 class _KeyMatcher:
     """One key as the pipeline matches it."""
@@ -1038,3 +1070,46 @@ def _substrings(text: str, index: dict[str, list[str]], lengths: Sequence[int]) 
     for size in lengths:
         for start in range(len(text) - size + 1):
             yield from index.get(text[start : start + size], ())
+
+
+# --- A candidate searched in texts, outside the spans excluded in each ------------------------------------------------
+
+
+class TextOccurrences:
+    """Texts, each with spans excluded, in which a candidate value is searched under ``MatchMode.FOLDED``, the whole-word
+    rule of ``count_values`` and of the ``undetected_value_kept`` advisory: ``outside(candidate)`` says whether the
+    candidate occurs in some text where no excluded span of that text contains the match.
+
+    Each text is folded once; each distinct key is matched once and remembered. A candidate the matcher cannot judge (a
+    blank key, or one unspaced-script character) occurs nowhere: there is no raw-substring fallback."""
+
+    def __init__(self, texts: Iterable[tuple[str, Iterable[Span]]]) -> None:
+        pipeline = _PIPELINES[MatchMode.FOLDED]
+        self._texts = tuple((pipeline.views(text), Spans(excluded)) for text, excluded in texts if text)
+        self._seen: dict[MatchKey, bool] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._texts)
+
+    def outside(self, candidate: str) -> bool:
+        """Whether ``candidate`` occurs, as a whole word with case and accents folded, in some text outside every span
+        excluded from that text."""
+        if not self._texts:
+            return False
+        pipeline = _PIPELINES[MatchMode.FOLDED]
+        key = pipeline.key(candidate)
+        if key not in self._seen:
+            matchers = _matchers([key], pipeline)
+            found = False
+            if key in matchers:
+                matcher = matchers[key]
+                found = any(excluded.uncovered(matcher.spans(matcher.view(views))) for views, excluded in self._texts)
+            self._seen[key] = found
+        return self._seen[key]
+
+
+def occurs_outside(candidate: str, texts: Iterable[tuple[str, Iterable[Span]]]) -> bool:
+    """Whether ``candidate`` occurs in one of ``texts`` outside every span excluded from it (``TextOccurrences``): the
+    one rule for refusing a substitute that a text already holds, for a Record's own text (its detected spans
+    excluded) and for a text no detection covers (nothing excluded)."""
+    return TextOccurrences(texts).outside(candidate)

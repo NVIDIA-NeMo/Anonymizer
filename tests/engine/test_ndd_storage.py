@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -47,12 +48,12 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
+from anonymizer.engine.graph_core.span import Span
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.storage import prepare_json_storage_column, prepare_json_storage_seed
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.engine.schemas import EntitiesSchema
-from anonymizer.engine.spans import Span
 from anonymizer.graph import GraphScope, Mention
 from anonymizer.interface.errors import AnonymizerWorkflowError
 from tests.conftest import detection_context
@@ -520,7 +521,9 @@ def test_side_effect_storage_is_not_implied_by_producer() -> None:
     assert configured.storage_encoding == "json"
     assert configured.side_effect_columns == [_PLUGIN_DIAGNOSTIC]
     frame = prepare_json_storage_seed(pd.DataFrame({_PLUGIN_DIAGNOSTIC: [[{"empty": {}}]]}))
-    assert JSON_STORAGE_RUN_KEY not in frame.attrs
+    assert frame.attrs[JSON_STORAGE_RUN_KEY]["columns"] == {_PLUGIN_DIAGNOSTIC: [[]]}
+    scalar = prepare_json_storage_seed(pd.DataFrame({_PLUGIN_DIAGNOSTIC: ["{}"]}))
+    assert JSON_STORAGE_RUN_KEY not in scalar.attrs
 
 
 def test_dd010_all_failed_batch_still_raises_not_failed_records(tmp_path: Path) -> None:
@@ -539,3 +542,52 @@ def test_dd010_all_failed_batch_still_raises_not_failed_records(tmp_path: Path) 
             workflow_name="synthetic-all-failed",
         )
     assert isinstance(captured.value.__cause__, DataDesignerGenerationError)
+
+
+@pytest.mark.parametrize("nested", [{}, [{}], {"a": {}}])
+def test_nested_user_column_roundtrip(tmp_path: Path, nested: object) -> None:
+    frame = pd.DataFrame({"trace": [None, nested], "literal": ["{}", "[]"]})
+    source = LocalFileSeedSource.from_dataframe(prepare_json_storage_seed(frame), str(tmp_path / "seed.parquet"))
+    assert pd.read_parquet(source.path)["literal"].tolist() == ["{}", "[]"]
+    decoded = read_parquet_dataset(Path(source.path))
+    assert decoded["trace"].tolist() == [None, nested]
+    assert decoded["literal"].tolist() == ["{}", "[]"]
+
+
+def test_nested_date_keeps_native_storage(tmp_path: Path) -> None:
+    values = [{"date": date(2026, 12, 18)}]
+    frame = pd.DataFrame({"trace_timestamp": values, "trace": [{}]})
+    source = LocalFileSeedSource.from_dataframe(prepare_json_storage_seed(frame), str(tmp_path / "native.parquet"))
+    schema = pq.read_schema(source.path)
+    assert schema.field("trace_timestamp").type == pa.struct([("date", pa.date32())])
+    assert read_storage_plan(schema).columns == {"trace": [[]]}
+    assert pd.read_parquet(source.path)["trace_timestamp"].tolist() == values
+
+
+def test_nested_discovery_keeps_explicit_field_contract_and_scalar_literals(tmp_path: Path) -> None:
+    trace = [{"tool": {"input": [], "result": {}}}, '{"literal":1}']
+    frame = pd.DataFrame({"trace": trace, COL_VALIDATION_DECISIONS: [{"freeform": {}}, {"freeform": []}]})
+    contract = {COL_VALIDATION_DECISIONS: [["freeform"]]}
+    frame.attrs[JSON_STORAGE_RUN_KEY] = {"version": 1, "columns": contract}
+    prepared = prepare_json_storage_seed(frame)
+    assert prepared.attrs[JSON_STORAGE_RUN_KEY]["columns"] == {**contract, "trace": [[]]}
+    assert frame.attrs[JSON_STORAGE_RUN_KEY]["columns"] == contract
+    source = LocalFileSeedSource.from_dataframe(prepared, str(tmp_path / "mixed.parquet"))
+    assert read_parquet_dataset(Path(source.path))["trace"].tolist() == trace
+
+
+@pytest.mark.parametrize(
+    "native,expected",
+    [
+        (np.datetime64("2026-12-21", "ns"), pa.timestamp("ns")),
+        (np.timedelta64(6, "ns"), pa.duration("ns")),
+        (np.array(["2026-12-21"], dtype="datetime64[ns]"), pa.list_(pa.timestamp("ns"))),
+    ],
+)
+def test_nested_nanoseconds_keep_arrow_type(tmp_path: Path, native: object, expected: pa.DataType) -> None:
+    frame = pd.DataFrame({"event": [{"when": native}], "trace": [np.array([1, 2])]})
+    source = LocalFileSeedSource.from_dataframe(prepare_json_storage_seed(frame), str(tmp_path / "time.parquet"))
+    schema = pq.read_schema(source.path)
+    assert schema.field("event").type == pa.struct([("when", expected)])
+    assert read_storage_plan(schema).columns == {"trace": [[]]}
+    assert read_parquet_dataset(Path(source.path))["trace"].tolist() == [[1, 2]]

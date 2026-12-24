@@ -79,14 +79,31 @@ def test_one_substitute_beside_kept_text_spelling_another_records_name(
 def test_the_placeholder_stays_local_to_the_record_under_a_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The Session keeps the slot's own substitute; only the Record whose text composed the name shows the
-    placeholder."""
+    """Only the Record whose text composed the name shows the placeholder, and the Session does not store it. The
+    Session keeps the slot's own substitute when another returned Record renders it, and nothing for the slot when
+    none does."""
     session = Session(stable_replacements=True)
     labels = {"Erin": "first_name", "Quill": "last_name", "Stone": "last_name"}
     proposals = {"Erin": "Kim", "Quill": "Rowe", "Alice": "Erin", "Stone": "Quill"}
     texts = ["Erin Quill called.", "Alice Stone called."]
-    _run(tmp_path, monkeypatch, labels, texts, proposals, stable=True, other_first=True, session=session)
-    assert session._view().lookup((BY_VALUE, "last_name", "stone")) == "Quill"
+    out = _run(tmp_path, monkeypatch, labels, texts, proposals, stable=True, other_first=True, session=session)
+    placeholder = "[SUBSTITUTE_LAST_NAME_1]"
+    assert placeholder in "".join(out)
+    assert session._view().lookup((BY_VALUE, "", "stone")) is None
+    assert not session._view().assigned_elsewhere(placeholder, (BY_VALUE, "", "stone"))
+    # A Record that renders Stone's own substitute, in the same call, makes the Session keep it.
+    session = Session(stable_replacements=True)
+    _run(
+        tmp_path,
+        monkeypatch,
+        labels,
+        [*texts, "Stone left."],
+        proposals,
+        stable=True,
+        other_first=True,
+        session=session,
+    )
+    assert session._view().lookup((BY_VALUE, "", "stone")) == "Quill"
 
 
 def test_a_composed_name_placeholder_is_counted_under_its_own_cause(
@@ -102,17 +119,18 @@ def test_a_composed_name_placeholder_is_counted_under_its_own_cause(
 
 
 @MODES
+@pytest.mark.parametrize("surname", ["Stone", "Last"])
 def test_a_name_left_with_no_substitute_to_replace_is_not_released(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool, surname: str
 ) -> None:
-    """Stone's substitute spells "Erin Quill" beside kept "Erin", so it takes a placeholder; kept "Erin" beside that
-    placeholder spells another identifier, and no substitute is left under it. The row stays in the frame and is not
-    released."""
+    """The proposed surname spells "Erin Quill" beside kept "Erin", so it takes a placeholder. This completes
+    another protected identifier with no editable substitute left. The row fails the required check, even though
+    the added-value advisory and audit exclude "Last" inside the placeholder's LAST_NAME label."""
     token_name = f"Erin {P_LN}"
-    labels = {"Erin Quill": "first_name", token_name: "first_name", "Stone": "last_name"}
+    labels = {"Erin Quill": "first_name", token_name: "first_name", surname: "last_name"}
     monkeypatch.setattr(trs, "LABELS", {**trs.LABELS, **labels})
-    proposals = {"Erin Quill": "Kim Rowe", token_name: "Ann Lee", "Stone": "Quill"}
-    texts = ["Erin Quill called.", f"{token_name} called.", "Erin Stone called."]
+    proposals = {"Erin Quill": "Kim Rowe", token_name: "Ann Lee", surname: "Quill"}
+    texts = ["Erin Quill called.", f"{token_name} called.", f"Erin {surname} called."]
     kept: list[Any] = []
     session = Session(stable_replacements=True) if stable else None
     output = _protect(tmp_path, texts, proposals, session=session, kept=kept)
@@ -121,6 +139,11 @@ def test_a_name_left_with_no_substitute_to_replace_is_not_released(
     outcome = result.outcome(2)
     assert (outcome.qualification, outcome.protected) == ("not_met", False)
     assert [reason.cause for reason in outcome.reasons] == ["identifier_in_output"]
+    checks = {a.check: a.status for a in outcome.advisories}
+    assert checks["no_detected_value_added"] == "passed"
+    assert checks["placeholder_in_text"] == "failed"
+    (leftover,) = result.leftovers(2)
+    assert not leftover.output_spans
 
 
 SPELLINGS = pytest.mark.parametrize(

@@ -69,7 +69,7 @@ def _prompt_text(prompt: str) -> str:
 
 
 def _requested_inventory(prompt: str) -> str:
-    return _prompt_text(prompt).split("Entities to replace:", 1)[1].split("Examples:", 1)[0]
+    return _prompt_text(prompt).split("Entities to replace (answer each one by its id):", 1)[1].split("Examples:", 1)[0]
 
 
 def _run(tmp_path: Path, script: Script, preview_num_records: int | None) -> ReplacementResult:
@@ -82,7 +82,6 @@ def _run(tmp_path: Path, script: Script, preview_num_records: int | None) -> Rep
         )
         return ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter=NddAdapter(designer))).run(
             _inputs(),
-            # The pair request now serves only consistency="session"; record mode asks once per value, by id.
             replace_method=Substitute(consistency="session"),
             session=Session(stable_replacements=True),
             model_configs=[ModelConfig(alias="m", model="stub-model", provider="stub", skip_health_check=True)],
@@ -96,7 +95,7 @@ def _run(tmp_path: Path, script: Script, preview_num_records: int | None) -> Rep
     "extra_entry",
     [
         pytest.param(None, id="omitted"),
-        pytest.param({**_BOB, "label": "name"}, id="changed-label"),
+        pytest.param({**_BOB, "id": "c9"}, id="unknown-id"),
     ],
 )
 def test_real_adapter_retries_only_missing_pairs_and_keeps_accepted_values(
@@ -118,7 +117,8 @@ def test_real_adapter_retries_only_missing_pairs_and_keeps_accepted_values(
                 if len(partial_prompts) == 2
                 else [_ALICE, *([extra_entry] if extra_entry is not None else [])]
             )
-        return 200, json.dumps({"replacements": entries}), "stop"
+        by_id = [{"id": "c2" if e["original"] == "Bob" else "c1", **e} for e in entries]
+        return 200, json.dumps({"replacements": by_id}), "stop"
 
     result = _run(tmp_path, reply, preview_num_records)
 
@@ -150,7 +150,8 @@ def test_real_adapter_fails_only_the_record_that_cannot_complete_its_retry(
             entries = [{"original": "Bob", "label": "first_name", "synthetic": ""}]
         else:
             entries = [_ALICE]
-        return 200, json.dumps({"replacements": entries}), "stop"
+        by_id = [{"id": "c2" if e["original"] == "Bob" else "c1", **e} for e in entries]
+        return 200, json.dumps({"replacements": by_id}), "stop"
 
     result = _run(tmp_path, reply, preview_num_records)
 

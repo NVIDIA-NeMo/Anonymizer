@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pandas as pd
 
@@ -11,11 +11,12 @@ from anonymizer.config.anonymizer_config import DetectionScope
 from anonymizer.config.replace_strategies import Annotate, Hash, ReplaceMethod
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, COL_SENSITIVITY_DISPOSITION
+from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.graph_core.session import SessionChanges, normalize
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.protection_policy import ReviewFinding, findings_of
-from anonymizer.engine.replace.inserted_labels import label_rule, label_spans
+from anonymizer.engine.replace.inserted_labels import label_rule, label_spans, label_spans_for_edits
 from anonymizer.engine.replace.llm_replace_workflow import is_placeholder
 from anonymizer.engine.rewrite.rewrite_workflow import rewrite_leftovers
 from anonymizer.engine.row_partitioning import cell_text
@@ -38,6 +39,17 @@ class SessionCallChanges:
     placeholders_session: int = 0
     placeholders_composed: int = 0
 
+    def _projected(self, changes: SessionChanges) -> SessionCallChanges:
+        """Keep placeholder counts and report only the decisions used by the returned projection."""
+        return replace(
+            self,
+            added=changes.accepted - changes.fallbacks,
+            reused=changes.reused,
+            revised=changes.revised,
+            ignored=changes.ignored,
+            fallbacks=changes.fallbacks,
+        )
+
     @classmethod
     def _of(cls, changes: SessionChanges, placeholders: dict[str, int]) -> SessionCallChanges:
         added = changes.accepted - changes.fallbacks
@@ -49,7 +61,7 @@ class SessionCallChanges:
 class Replacement:
     """One replacement map entry. ``placeholder`` is a token-shape check tied to the labels of the entry's value: it is
     true when ``synthetic`` has the shape of a placeholder, such as ``[SUBSTITUTE_FIRST_NAME_1]`` for ``first_name``, in
-    any letter case, for any label among the row's entries with the same original and substitute (case and whitespace
+    any letter case, for its stable shaping label or any label of the row's entries with the same original and substitute (case and whitespace
     ignored). A value detected under two labels gets one placeholder, named for one of them, and every entry of it
     reads true; a token shaped for a label the value was not detected under reads false. It does not say who
     produced it: Anonymizer may have minted it in this call, the Session may have held it
@@ -74,6 +86,9 @@ class _DisplayMixin:
     resolved_text_column: str
     _display_cycle_index: int
     _outcomes: tuple[TargetOutcome, ...] | None
+    # Kept only on bound results. Older results and unplaced judge rows have no occurrence metadata.
+    _occurrence_edits: tuple[tuple[Edit, ...] | None, ...] = ()
+    _shaping_labels: tuple[tuple[str, ...], ...] = ()
 
     def outcome(self, row: int) -> TargetOutcome:
         """The protection outcome of output row ``row``: its ``qualification`` and the ``reasons`` behind it.
@@ -145,8 +160,12 @@ class _DisplayMixin:
         entries = _normalize_replacement_map(self.trace_dataframe[COL_REPLACEMENT_MAP].iloc[row])
         parts = [(str(e.get("original", "")), str(e.get("label", "")), str(e.get("synthetic", ""))) for e in entries]
         labels: dict[tuple[str, str], set[str]] = {}
-        for o, lb, s in parts:
-            labels.setdefault((normalize(o), normalize(s)), set()).add(lb)
+        shaped = self._shaping_labels[row] if row < len(self._shaping_labels) else ()
+        for i, (o, lb, s) in enumerate(parts):
+            known = labels.setdefault((normalize(o), normalize(s)), set())
+            known.add(lb)
+            if i < len(shaped):
+                known.add(shaped[i])
         return tuple(
             Replacement(o, lb, s, any(is_placeholder(other, s) for other in labels[(normalize(o), normalize(s))]))
             for o, lb, s in parts
@@ -197,7 +216,13 @@ class _DisplayMixin:
         source = cell_text(record[text])
         entities = EntitiesSchema.from_raw(record[COL_FINAL_ENTITIES]).entities
         spans, replaced = entity_spans(source, entities), str(record[output])
-        skip = label_spans(source, spans, record.get(COL_REPLACEMENT_MAP), replaced, label_rule(replace_method))
+        rule = label_rule(replace_method)
+        shaped = self._shaping_labels[row] if row < len(self._shaping_labels) else ()
+        edits = self._occurrence_edits[row] if row < len(self._occurrence_edits) else None
+        if rule is not None and edits is not None and [(e.span, e.label) for e in edits] == spans:
+            skip = label_spans_for_edits(Edits(source, edits), replaced, rule, shaping_labels=shaped)
+        else:
+            skip = label_spans(source, spans, record.get(COL_REPLACEMENT_MAP), replaced, rule, shaping_labels=shaped)
         return count_values(source, spans, replaced, mode=MatchMode.FOLDED, skip_output=skip)
 
     def display_record(self, index: int | None = None) -> None:
@@ -225,7 +250,45 @@ class _DisplayMixin:
 
 
 @dataclass
-class AnonymizerResult(_DisplayMixin):
+class _Rows(_DisplayMixin):
+    dataframe: pd.DataFrame
+    trace_dataframe: pd.DataFrame
+    resolved_text_column: str
+    failed_records: list[FailedRecord]
+
+
+@dataclass
+class _PreviewRows(_Rows):
+    preview_num_records: int
+
+
+@dataclass
+class _ResultMetadata:
+    """Shared optional fields follow the required positional arguments of each result."""
+
+    replace_method: ReplaceMethod | None = None
+    rewrite_config: PrivacyGoal | None = None
+    entity_labels: list[str] | None = None
+    data_summary: str | None = None
+    excluded_entity_labels: list[str] | None = None
+    id_column: str | None = None
+    effective_entity_labels: list[str] | None = None
+    detection_scope: DetectionScope | None = None
+    _display_cycle_index: int = field(default=0, init=False, repr=False)
+    _outcomes: tuple[TargetOutcome, ...] | None = field(default=None, repr=False, compare=False)
+    session_changes: SessionCallChanges | None = field(default=None, repr=False, compare=False)
+    _outcome_ids: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    # The advisory checks the run performed; a row without an advisory for one reads ``could_not_assess``. Empty when
+    # none ran (Annotate, a custom runner, an ``evaluate()`` of either): no ``review_findings`` column, and
+    # ``findings(row)`` raises. A result pickled before this field existed reads this empty default, the safe one.
+    _advisory_checks: tuple[str, ...] = field(default=(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.replace_method = _without_secrets(self.replace_method)
+
+
+@dataclass
+class AnonymizerResult(_ResultMetadata, _Rows):
     """Result returned by full anonymization runs.
 
     Attributes:
@@ -267,30 +330,6 @@ class AnonymizerResult(_DisplayMixin):
             exclusions, and GLiNER threshold. ``None`` on ``evaluate()`` and hand-built results.
     """
 
-    dataframe: pd.DataFrame
-    trace_dataframe: pd.DataFrame
-    resolved_text_column: str
-    failed_records: list[FailedRecord]
-    replace_method: ReplaceMethod | None = None
-    rewrite_config: PrivacyGoal | None = None
-    entity_labels: list[str] | None = None
-    data_summary: str | None = None
-    excluded_entity_labels: list[str] | None = None
-    id_column: str | None = None
-    effective_entity_labels: list[str] | None = None
-    detection_scope: DetectionScope | None = None
-    _display_cycle_index: int = field(default=0, init=False, repr=False)
-    _outcomes: tuple[TargetOutcome, ...] | None = field(default=None, repr=False, compare=False)
-    session_changes: SessionCallChanges | None = field(default=None, repr=False, compare=False)
-    _outcome_ids: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
-    # The advisory checks the run performed; a row without an advisory for one reads ``could_not_assess``. Empty when
-    # none ran (Annotate, a custom runner, an ``evaluate()`` of either): no ``review_findings`` column, and
-    # ``findings(row)`` raises. A result pickled before this field existed reads this empty default, the safe one.
-    _advisory_checks: tuple[str, ...] = field(default=(), repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        self.replace_method = _without_secrets(self.replace_method)
-
     def __repr__(self) -> str:
         return (
             "AnonymizerResult("
@@ -303,7 +342,7 @@ class AnonymizerResult(_DisplayMixin):
 
 
 @dataclass
-class PreviewResult(_DisplayMixin):
+class PreviewResult(_ResultMetadata, _PreviewRows):
     """Result returned by preview runs.
 
     Attributes:
@@ -344,31 +383,6 @@ class PreviewResult(_DisplayMixin):
             labels, allowed labels (``None`` when ``entity_labels`` is unset),
             exclusions, and GLiNER threshold. ``None`` on ``evaluate()`` and hand-built results.
     """
-
-    dataframe: pd.DataFrame
-    trace_dataframe: pd.DataFrame
-    resolved_text_column: str
-    failed_records: list[FailedRecord]
-    preview_num_records: int
-    replace_method: ReplaceMethod | None = None
-    rewrite_config: PrivacyGoal | None = None
-    entity_labels: list[str] | None = None
-    data_summary: str | None = None
-    excluded_entity_labels: list[str] | None = None
-    id_column: str | None = None
-    effective_entity_labels: list[str] | None = None
-    detection_scope: DetectionScope | None = None
-    _display_cycle_index: int = field(default=0, init=False, repr=False)
-    _outcomes: tuple[TargetOutcome, ...] | None = field(default=None, repr=False, compare=False)
-    session_changes: SessionCallChanges | None = field(default=None, repr=False, compare=False)
-    _outcome_ids: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
-    # The advisory checks the run performed; a row without an advisory for one reads ``could_not_assess``. Empty when
-    # none ran (Annotate, a custom runner, an ``evaluate()`` of either): no ``review_findings`` column, and
-    # ``findings(row)`` raises. A result pickled before this field existed reads this empty default, the safe one.
-    _advisory_checks: tuple[str, ...] = field(default=(), repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        self.replace_method = _without_secrets(self.replace_method)
 
     def __repr__(self) -> str:
         return (

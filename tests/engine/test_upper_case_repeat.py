@@ -23,7 +23,6 @@ from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInpu
 from anonymizer.config.replace_strategies import Redact, Substitute
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
-    COL_ENTITIES_FOR_REPLACE,
     COL_REPEAT_CASE_COPIES,
     COL_SEED_DETECTION_RESULT,
     COL_SLOTS_FOR_REPLACE,
@@ -328,8 +327,8 @@ def test_the_copy_is_not_requested_and_takes_the_kept_replacement(
     module = __import__(__name__, fromlist=["_"])
     monkeypatch.setattr(module, "_E2E_OMITTED", frozenset({"DANA"}))
     requested: list[list[str]] = []
-    method = "_run_generation" if stable else "_run_slot_generation"
-    column = COL_ENTITIES_FOR_REPLACE if stable else COL_SLOTS_FOR_REPLACE
+    method = "_run_slot_generation"
+    column = COL_SLOTS_FOR_REPLACE
     run_generation = getattr(LlmReplaceWorkflow, method)
 
     def spy(self: LlmReplaceWorkflow, dataframe: pd.DataFrame, **kwargs: Any) -> Any:

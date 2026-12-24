@@ -50,7 +50,7 @@ from anonymizer.engine.graph_core.authoring import (
     mention_problem,
     span_problem,
 )
-from anonymizer.engine.graph_core.execution import Advisory, TargetOutcome
+from anonymizer.engine.graph_core.execution import Advisory, TargetOutcome, _Projection
 from anonymizer.engine.graph_core.ports import MENTIONS, TARGET, OperationIO
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.ndd.adapter import FailedRecord
@@ -341,7 +341,13 @@ class DetectionStage:
         if graph is None:
             graph = rows_as_graph(frame[COL_TEXT])
         else:
-            extra = bool(graph.mentions or graph.context or graph.groups or graph.dependencies)
+            # A stock recipe can add release dependencies. They grant no additional detector inputs.
+            extra = bool(
+                graph.mentions
+                or graph.context
+                or graph.groups
+                or (graph.dependencies and _Projection.stock_for(graph) is None)
+            )
             if (
                 extra
                 or (rewrite and graph.identities)

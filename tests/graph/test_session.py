@@ -5,13 +5,12 @@
 
 from __future__ import annotations
 
-import contextvars
+import copy
 import dataclasses
 import json
 import pickle
 import subprocess
 import sys
-import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -19,7 +18,13 @@ import pytest
 
 import anonymizer.graph as graph
 from anonymizer.engine.graph_core.execution import _Projection
-from anonymizer.engine.graph_core.session import BY_VALUE, FALLBACK, SessionChanges
+from anonymizer.engine.graph_core.session import (
+    BY_VALUE,
+    FALLBACK,
+    CompositionDecision,
+    SessionChanges,
+    SubstituteDecision,
+)
 
 ORIGINAL = "Alice"
 SLOT = (graph.SubjectKey("subject-alice"), "first_name", "alice")
@@ -210,7 +215,10 @@ def test_incompatible_snapshot_is_rejected() -> None:
     good = json.loads(session.snapshot().to_bytes())
     (entry,) = good["slots"]
     variants = [
-        {**good, "version": 2},
+        {**good, "version": 1},
+        {**good, "version": 3},
+        {**good, "key_policy": "unknown"},
+        {**good, "table_version": "obsolete"},
         {**good, "format": "other"},
         {**good, "mode": {**good["mode"], "normalization": "unknown-v9"}},
         # The value key before the dotless ı was folded: its slots are keyed otherwise, so it does not load.
@@ -225,6 +233,25 @@ def test_incompatible_snapshot_is_rejected() -> None:
     for garbage in (b"\xff\x00", b"not json", b"[]", "text", b"[" * 200_000):
         assert rejection(lambda: graph.SessionSnapshot.from_bytes(garbage)) == "snapshot_incompatible"  # ty: ignore[invalid-argument-type]
     assert rejection(lambda: graph.Session.restore(b"{}")) == "snapshot_incompatible"  # ty: ignore[invalid-argument-type]
+
+
+def test_dotless_i_snapshot_restores_one_key_and_rejects_the_previous_normalization() -> None:
+    session = graph.Session(stable_replacements=True)
+    slot = (BY_VALUE, "first_name", "işik")
+    graph.protect(prepared(emit(lambda i: (graph.Decision(slot, "Ayla"),)), texts=("0",), session=session),
+                  session=session)  # fmt: skip
+    snapshot = session.snapshot()
+    restored = graph.Session.restore(graph.SessionSnapshot.from_bytes(snapshot.to_bytes()))
+    assert restored.mode.normalization == "casefold-dotless-i-whitespace-v2"
+    assert restored.size == 1
+    assert restored._view().lookup(slot) == "Ayla"
+    assert restored._view().is_original("Işık")
+    assert restored._view().is_original("IŞIK")
+
+    legacy_mode = dataclasses.replace(snapshot.mode, normalization="casefold-whitespace-v1")
+    legacy = dataclasses.replace(snapshot, mode=legacy_mode)
+    assert rejection(lambda: graph.SessionSnapshot.from_bytes(legacy.to_bytes())) == "snapshot_incompatible"
+    assert rejection(lambda: graph.Session.restore(legacy)) == "snapshot_incompatible"
 
 
 def test_reprs_and_errors_show_no_values() -> None:
@@ -291,12 +318,18 @@ def test_reserved_subject_keys_cannot_be_constructed_but_restore_from_a_snapshot
     for name in ("by-value", "substitute-fallback"):
         assert rejection(lambda: graph.SubjectKey(name)) == "reserved_subject_key"
     session = graph.Session(stable_replacements=True)
-    graph.protect(prepared(fold(), session=session), session=session)
-    doc = json.loads(session.snapshot().to_bytes())
-    doc["slots"] = [{**doc["slots"][0], "subject": "by-value"}, {**doc["slots"][0], "subject": "substitute-fallback"}]
-    data = json.dumps(doc).encode()
+    decisions = (
+        graph.Decision((BY_VALUE, "first_name", "alice"), "Bob"),
+        graph.Decision((FALLBACK, "first_name", "zed"), "zed"),
+    )
+    graph.protect(prepared(emit(lambda i: decisions), texts=("0",), session=session), session=session)
+    data = session.snapshot().to_bytes()
     restored = graph.Session.restore(graph.SessionSnapshot.from_bytes(data))
-    assert json.loads(restored.snapshot().to_bytes()) == json.loads(data)
+    assert restored.snapshot().to_bytes() == data
+    assert [slot[0] for slot, _ in restored.snapshot()._slots] == [BY_VALUE, FALLBACK]
+    doc = json.loads(data)
+    doc["slots"][1]["assignment"] = "Bob"
+    assert rejection(lambda: graph.SessionSnapshot.from_bytes(json.dumps(doc).encode())) == "snapshot_incompatible"
 
 
 def test_acceptance_survives_withholding_and_skips_cancel_and_inconsistency() -> None:
@@ -361,6 +394,7 @@ def test_an_ignored_decision_is_visible_only_as_a_count() -> None:
         "revised",
         "ignored",
         "fallbacks",
+        "observed",
     ]
     assert b"V1" not in session.snapshot().to_bytes() and b"V0" in session.snapshot().to_bytes()
     assert "V1" not in repr(result) + repr(session) + repr(session.snapshot())
@@ -513,21 +547,260 @@ def test_a_failure_while_accepting_leaves_the_session_as_it_was(monkeypatch: pyt
     graph.SessionSnapshot.from_bytes(session.snapshot().to_bytes())
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_copied_context_releases_a_projection_when_collection_ends(interrupt: bool) -> None:
+_VALUE_SLOT = (BY_VALUE, "", "alice")
+
+
+def _record(session: graph.Session, *decisions: graph.Decision) -> SessionChanges:
+    plan = prepared(emit(lambda i: decisions), texts=("0",), session=session)
+    return graph.protect(plan, session=session).session_changes
+
+
+def _clone(session: graph.Session) -> graph.Session:
+    data = session.snapshot().to_bytes()
+    clone = graph.Session.restore(graph.SessionSnapshot.from_bytes(data))
+    assert clone.snapshot().to_bytes() == data
+    return clone
+
+
+def test_served_labels_advance_once_without_reshaping_a_held_mask() -> None:
     session = graph.Session(stable_replacements=True)
-    plan = prepared(fold(), check(), session=session)
+    token = "[SUBSTITUTE_USER_NAME_1]"
+    initial = SubstituteDecision(_VALUE_SLOT, token, shaping_label=" USER_NAME ", labels=("user_name",))
+    assert _record(session, initial) == SessionChanges(accepted=1)
+    repeat = _clone(session)
+    original = session.snapshot().to_bytes()
+    assert _record(repeat, dataclasses.replace(initial, observe_only=True)) == SessionChanges()
+    assert repeat.snapshot().to_bytes() == original
+    new = dataclasses.replace(initial, labels=(" FIRST_NAME ", "first_name"), observe_only=True)
+    assert _record(session, new) == SessionChanges(observed=1)
+    assert (session.size, session.revision) == (1, 2)
+    assert session.snapshot().to_bytes() != original
+    restored = _clone(session)
+    held = restored._view().assignment(_VALUE_SLOT)
+    assert held is not None
+    assert (held.value, held.shaping_label, held.labels) == (token, "user_name", ("first_name", "user_name"))
+    assert restored.label_counts() == {"first_name": 1, "user_name": 1}
+    assert _record(restored, new) == SessionChanges()
+    assert restored.snapshot() == session.snapshot()
+    assert token not in repr(held) + repr(session.snapshot()) + repr(initial)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_bound_and_unbound_retain_distinct_reservations_across_restore(reverse: bool) -> None:
+    first = SubstituteDecision(_VALUE_SLOT, "Maya", shaping_label="first_name", labels=("first_name",))
+    second = SubstituteDecision(SLOT, "Taylor", shaping_label="first_name", labels=("first_name",))
+    if reverse:
+        first, second = second, first
+    session = graph.Session(stable_replacements=True)
+    _record(session, first)
+    session = _clone(session)
+    _record(session, second, graph.Decision((FALLBACK, "first_name", "kim"), "kim"))
+    view = _clone(session)._view()
+    assert (view.lookup(SLOT), view.lookup(_VALUE_SLOT)) == ("Taylor", "Maya")
+    assert view.assigned_to_other_value(" MAYA ", SLOT)
+    assert view.assigned_to_other_value("Taylor", _VALUE_SLOT)
+    assert not view.assigned_to_other_value("Maya", _VALUE_SLOT)
+    assert view.assigned_to_other_value("KIM", SLOT) and not view.is_original("Kim")
+
+
+def test_observed_compositions_publish_only_with_their_returned_uses() -> None:
+    session = graph.Session(stable_replacements=True)
+    initial = SubstituteDecision(_VALUE_SLOT, "Maya", shaping_label="first_name", labels=("first_name",))
+    _record(session, initial)
+    before = session.snapshot()
+    observed = dataclasses.replace(
+        initial, observe_only=True, labels=("user_name",), composed_originals=("  ALICE   MORENO ",)
+    )
+    with pytest.raises(KeyboardInterrupt), session._deferred():
+        _record(session, observed)
+        assert session.snapshot() == before
+        assert session._view().is_original("Alice Moreno")
+        raise KeyboardInterrupt
+    assert session.snapshot() == before and not session._view().is_original("Alice Moreno")
+
+    def render(text: str) -> str:
+        if text == "1":
+            raise RuntimeError("unavailable")
+        return text
+
+    withheld = dataclasses.replace(observed, labels=("account_number",), composed_originals=("Alice Stone",))
+    decide = emit(lambda i: (observed if i == 0 else withheld,))
+    rendering = graph.Operation("render", render, (graph.TEXT,), (graph.TEXT,))
+    result = graph.protect(prepared(decide, rendering, texts=("1", "0"), session=session), session=session)
+    assert [o.available for o in result.outcomes] == [False, True]
+    clone = _clone(session)
+    assert clone.label_counts() == {"first_name": 1, "user_name": 1}
+    assert clone._view().is_original("Alice Moreno")
+    assert not clone._view().is_original("Alice Stone")
+
+
+def test_metadata_and_reservations_required_for_bytes_and_direct_restore() -> None:
+    session = graph.Session(stable_replacements=True)
+    first = SubstituteDecision(_VALUE_SLOT, "Maya", shaping_label="first_name", labels=("first_name",))
+    second = dataclasses.replace(first, slot=SLOT, value="Taylor")
+    _record(session, first, second)
+    snapshot = session.snapshot()
+    (slot, entry), (other, bound) = snapshot._slots
+    for bad in (
+        dataclasses.replace(snapshot, version=1),
+        dataclasses.replace(snapshot, key_policy="obsolete"),
+        dataclasses.replace(snapshot, table_version="obsolete"),
+        dataclasses.replace(snapshot, _slots=((slot, entry), (slot, entry))),
+        dataclasses.replace(snapshot, _slots=((slot, entry), (other, dataclasses.replace(bound, assignment=" MAYA ")))),
+        *(
+            dataclasses.replace(snapshot, _slots=((slot, broken),))
+            for broken in (
+                dataclasses.replace(entry, labels=()),
+                dataclasses.replace(entry, shaping_label=""),
+                dataclasses.replace(entry, kind="bound"),
+                dataclasses.replace(entry, revision=snapshot.revision + 1),
+                dataclasses.replace(entry, superseded=(("previous", entry.revision, "emit"),)),
+            )
+        ),
+    ):
+        assert rejection(lambda: graph.Session.restore(bad)) == "snapshot_incompatible"
+        assert rejection(lambda: graph.SessionSnapshot.from_bytes(bad.to_bytes())) == "snapshot_incompatible"
+    for field in ("labels", "shaping_label", "kind", "composed_originals"):
+        doc = json.loads(snapshot.to_bytes())
+        del doc["slots"][0][field]
+        assert rejection(lambda: graph.SessionSnapshot.from_bytes(json.dumps(doc).encode())) == "snapshot_incompatible"
+
+
+def test_invalid_live_reservations_are_atomic_and_generic_slots_may_still_share() -> None:
+    session = graph.Session(stable_replacements=True)
+    generic = graph.Decision(SLOT, "Maya")
+    other = graph.Decision((graph.SubjectKey("bob"), "first_name", "bob"), "Maya")
+    _record(session, generic, other)
+    before = _clone(session).snapshot()
+    marker = graph.Decision((FALLBACK, "first_name", "maya"), "maya")
+    stock = SubstituteDecision(_VALUE_SLOT, " MAYA ", shaping_label="first_name", labels=("first_name",))
+    for conflict in stock, marker, dataclasses.replace(marker, value="wrong"):
+        with pytest.raises(graph.GraphRejection, match="invalid_decision"), session._deferred():
+            _record(session, dataclasses.replace(other, value="Nora", supersedes=True))
+            _record(session, conflict)
+        assert session.snapshot() == before
+    with pytest.raises(graph.GraphRejection, match="invalid_decision"):
+        _record(session, dataclasses.replace(generic, value="Nora", supersedes=True), stock)
+    assert session.snapshot() == before
+
+
+def test_explicit_revision_preserves_stock_metadata_and_history() -> None:
+    session = graph.Session(stable_replacements=True)
+    stock = SubstituteDecision(
+        SLOT, "Maya", shaping_label="first_name", labels=("first_name",), composed_originals=("Alice Moreno",)
+    )
+    _record(session, stock)
+    before = session.snapshot()
+    with pytest.raises(graph.GraphRejection, match="invalid_decision"):
+        _record(session, graph.Decision(_VALUE_SLOT, "maya"))
+    assert session.snapshot() == before
+    assert _record(session, graph.Decision(SLOT, "Taylor", supersedes=True)) == SessionChanges(revised=1)
+    view = _clone(session)._view()
+    assert view.lookup(SLOT) == "Taylor"
+    assert view.shaping_label(SLOT) == "first_name"
+    assert view.is_original("alice moreno")
+    assert session.snapshot()._slots[0][1].superseded == (("Maya", 1, "emit"),)
+
+
+def test_copied_marker_is_not_an_assignment_and_legacy_instances_cannot_inherit_version() -> None:
+    session = graph.Session(stable_replacements=True)
+    _record(session, graph.Decision((FALLBACK, "first_name", "kim"), "kim"))
+    snapshot = copy.deepcopy(session.snapshot())
+    clone = graph.Session.restore(snapshot)
+    assert clone.size == 0 and clone.label_counts() == {}
+    assert clone._view().assigned_to_other_value("Kim", SLOT)
+    assert clone.snapshot().to_bytes() == session.snapshot().to_bytes()
+    # A Python object loaded from v1 lacks actual instance fields, even though defaults exist on the class.
+    for old, attribute in ((snapshot, "version"), (snapshot._slots[0][1], "kind")):
+        vars(old).pop(attribute)
+        assert rejection(lambda: graph.Session.restore(snapshot)) == "snapshot_incompatible"
+        assert rejection(snapshot.to_bytes) == "snapshot_incompatible"
+        vars(old)[attribute] = getattr(old, attribute)
+
+
+@pytest.mark.parametrize("field", ["assignment", "by", "value", "label", "subject"])
+def test_unpaired_surrogates_cannot_make_a_restored_snapshot_unwritable(field: str) -> None:
+    session = graph.Session(stable_replacements=True)
+    _record(session, graph.Decision(SLOT, "Maya"))
+    doc = json.loads(session.snapshot().to_bytes())
+    doc["slots"][0][field] = "\ud800"
+    assert rejection(lambda: graph.SessionSnapshot.from_bytes(json.dumps(doc).encode())) == "snapshot_incompatible"
+
+
+def test_generic_composition_requires_held_value_and_survives_revision_without_a_shape() -> None:
+    session = graph.Session(stable_replacements=True)
+    observation = CompositionDecision(SLOT, "Maya", composed_originals=(" ALICE    MORENO ",))
+    assert rejection(lambda: _record(session, observation)) == "invalid_decision"
+    _record(session, graph.Decision(SLOT, "Maya"))
+    raw = graph.SessionView(session.mode, session.revision, {SLOT: "Maya"}).assignment(SLOT)
+    assert raw is not None and raw.kind == "generic" and not raw.labels and not raw.shaping_label
+    assert session._view().assignment(SLOT) == raw
+    assert rejection(lambda: _record(session, dataclasses.replace(observation, value="wrong"))) == "invalid_decision"
+    with pytest.raises(RuntimeError), session._deferred():
+        assert _record(session, observation) == SessionChanges(observed=1)
+        assert session._view().is_original("Alice Moreno")
+        raise RuntimeError("after rendering")
+    assert not session._view().is_original("Alice Moreno")
+    assert _record(session, observation) == SessionChanges(observed=1)
+    assert _record(session, observation) == SessionChanges()
+    _record(session, graph.Decision(SLOT, "Taylor", supersedes=True))
+    view = _clone(session)._view()
+    assert view.is_original("Alice Moreno") and view.lookup(SLOT) == "Taylor"
+    assert view.assignment(SLOT) == dataclasses.replace(raw, value="Taylor")
+    assert session.label_counts() == {"first_name": 1}
+    assert session.revision == 3
+
+
+def test_generic_composition_cannot_reclassify_an_assignment() -> None:
+    session = graph.Session(stable_replacements=True)
+    _record(session, SubstituteDecision(SLOT, "Maya", shaping_label="first_name", labels=("first_name",)))
+    observation = CompositionDecision(SLOT, "Maya", composed_originals=("Alice Moreno",))
+    assert rejection(lambda: _record(session, observation)) == "invalid_decision"
+    assert rejection(lambda: dataclasses.replace(observation, composed_originals=())) == "invalid_decision"
+    assert rejection(lambda: dataclasses.replace(observation, supersedes=True)) == "invalid_decision"
+    assert not session._view().is_original("Alice Moreno")
+
+
+def test_projected_acceptance_uses_only_the_final_producer_on_returned_targets() -> None:
+    session = graph.Session(stable_replacements=True)
+    early = emit(lambda _: (graph.Decision(SLOT, "overwritten"),), "draft")
+    final = emit(lambda i: (graph.Decision(SLOT, f"answer-{i}"),), "final")
+    plan = prepared(early, final, check(), texts=("0", "1"), session=session)
     projection = _Projection(plan.graph, session)
-    reference = weakref.ref(projection)
-    try:
+    with session._deferred():
         with projection.collecting():
-            copied = contextvars.copy_context()
-            assert copied.run(_Projection.collecting_for, plan.graph)
-            if interrupt:
-                raise InterruptedError
-            graph.protect(plan, session=session)
-    except InterruptedError:
-        assert interrupt
-    assert not copied.run(_Projection.collecting_for, plan.graph)
-    del projection
-    assert reference() is None
+            # An independent invocation in the same context keeps ordinary graph semantics.
+            other = graph.Session(stable_replacements=True)
+            graph.protect(prepared(fold(), check(), session=other), session=other)
+            assert other.size == 1
+            result = graph.protect(plan, session=session)
+        assert result.session_changes == changes()
+        assert projection.accept({plan.graph.targets[1]}) == changes(1)
+        assert session.size == 0
+    assert session._view().lookup(SLOT) == "answer-1"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_a_narrower_projection_respects_records_groups_and_dependencies(partial: bool) -> None:
+    scope = graph.GraphScope()
+    a, b, c, d, e = targets = tuple(scope.datum(str(i)) for i in range(5))
+    g = graph.ProtectionGraph(
+        scope,
+        targets,
+        records=(scope.record((a, b)),),
+        groups=(graph.OutputGroup((b, c)),),
+        dependencies=(graph.Dependency(d, c),),
+    )
+    session = graph.Session(stable_replacements=True)
+    workflow = graph.Workflow(
+        "projection", (emit(lambda i: (graph.Decision(SLOT, f"answer-{i}"),)), check()), requires=("c",)
+    )
+    plan = graph.prepare(g, workflow, session=session, partial_release=partial)
+    projection = _Projection(g, session)
+    with projection.collecting():
+        result = graph.protect(plan, session=session)
+    assert projection.projected_text(set(targets)) == result.protected
+    visible = {b, c, d, e}
+    assert set(projection.projected_text(visible)) == (visible if partial else {e})
+    assert projection.accept(visible) == (changes(1, 0, 0, 3) if partial else changes(1))
+    assert session._view().lookup(SLOT) == ("answer-1" if partial else "answer-4")

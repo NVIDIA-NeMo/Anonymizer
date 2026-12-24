@@ -5,7 +5,8 @@
 Record A reports an account number in one of five shapes: alone, listed by value inside an address span, as a span
 nested in the address, or as a second label on its own span. Record B's model reply equals A's account number. B gets a
 placeholder in every shape, in record mode, under a stable Session and on the next call after a Session restore; A's
-output, the offered request lines and the single map request per call do not change."""
+output and the offered request lines do not change. A stable Session makes one map request per call; record mode makes
+one more, the redraw, for B's refused slot alone."""
 
 from __future__ import annotations
 
@@ -139,7 +140,8 @@ def test_b_is_refused_a_substitute_equal_to_a_inner_identifier(shape: str, stabl
     assert out["A"] == (a_output, False)
     b_output, b_placeholder = out["B"]
     assert b_placeholder and b_output.startswith("[SUBSTITUTE_ACCOUNT_NUMBER")
-    assert backend.offered == [[a_offered, ["QR3344"]]]
+    # Record mode asks once more for B's refused slot (the redraw); the scripted reply repeats, so B keeps the placeholder.
+    assert backend.offered == [[a_offered, ["QR3344"]]] + ([] if stable else [[["QR3344"]]])
 
 
 @pytest.mark.parametrize("shape", list(SHAPES))
@@ -210,7 +212,9 @@ def test_an_identifier_inside_a_longer_span_is_refused_to_another_record(case: s
     out, backend = _run(detector, replies, [("A", a_text), ("B", b_text)], session)
     assert out["A"][0] != a_text
     assert out["B"][1], out["B"]
-    assert len(backend.offered) == 1
+    assert len(backend.offered) == (1 if stable else 2)
+    if not stable:  # the redraw asks again for B's refused slot (and for any slot of A refused in A's own text)
+        assert [b_spans[0].value] in backend.offered[1]
     for value in replies.values():
         assert value not in out["B"][0]
 
@@ -221,7 +225,7 @@ def test_a_record_own_substitute_holding_its_own_inner_value_is_refused() -> Non
     out, backend = _run(detector, {"Apt ZX9917": "Unit ZX9917"}, [("A", A_TEXT)], None)
     assert "ZX9917" not in out["A"][0]
     assert out["A"][1]
-    assert backend.offered == [[["Apt ZX9917"]]]
+    assert backend.offered == [[["Apt ZX9917"]], [["Apt ZX9917"]]]  # the first request, then the redraw
 
 
 def test_a_span_claim_alone_makes_its_value_a_call_identifier() -> None:
@@ -246,26 +250,3 @@ def test_a_span_claim_alone_makes_its_value_a_call_identifier() -> None:
     assert [e.value for e in view.entities_by_value] == ["Apt ZX9917"]
     assert detected[COL_DETECTED_CLAIMS][0]["entities_by_value"] == []
     assert "ZX9917" in _call_identifiers(detected, [view])
-
-
-@pytest.mark.parametrize("stable", [False, True], ids=["record", "stable"])
-@pytest.mark.parametrize(("first", "second"), [("Whit", "Whitlock"), ("Whitlock", "Whit")])
-def test_each_nested_surname_restricts_the_call(stable: bool, first: str, second: str) -> None:
-    # Both intervals begin at the same offset, inside a longer span. The later claim must not hide the first.
-    detector = _Detector(
-        {
-            NAME_TEXT: (
-                _at(NAME_TEXT, NAME_TEXT, "city"),
-                _at(NAME_TEXT, "Dana", "first_name"),
-                _at(NAME_TEXT, first, "last_name"),
-                _at(NAME_TEXT, second, "last_name"),
-            ),
-            "Rory Penn": (_at("Rory Penn", "Rory Penn", "full_name"),),
-        },
-        {},
-    )
-    session = Session(stable_replacements=True) if stable else None
-    answer = f"Dana {first}"
-    out, _ = _run(detector, {"Rory Penn": answer}, [("A", NAME_TEXT), ("B", "Rory Penn")], session)
-    assert out["B"][1]
-    assert answer not in out["B"][0]

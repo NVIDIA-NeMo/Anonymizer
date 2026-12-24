@@ -26,9 +26,10 @@ def _spy_recorded(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...] | Non
     recorded: list[tuple[str, ...] | None] = []
     verify = route._verify_placeholder_in_text
 
-    def spy(text, source, mentions, replacement_map, placeholders, assess):
+    def spy(evidence, placeholders, assess, *, by_uses):
         recorded.append(placeholders)
-        return verify(text, source, mentions, replacement_map, placeholders, assess)
+        assert by_uses
+        return verify(evidence, placeholders, assess, by_uses=by_uses)
 
     monkeypatch.setattr(route, "_verify_placeholder_in_text", spy)
     return recorded

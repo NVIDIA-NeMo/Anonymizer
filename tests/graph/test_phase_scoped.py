@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 import anonymizer.graph as sdk
-from anonymizer.engine.graph_core import stages
+from anonymizer.engine.graph_core import execution, stages
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Operation,
@@ -397,13 +397,13 @@ def test_stages_run_in_order_as_one_invocation(monkeypatch: pytest.MonkeyPatch) 
     order: list[str] = []
     tids: list[int] = []
     results: list[Any] = []
-    real = stages.protect
+    real = execution.protect
 
     def capture(prepared: Any, **kw: Any) -> Any:
         results.append(real(prepared, **kw))
         return results[-1]
 
-    monkeypatch.setattr(stages, "protect", capture)
+    monkeypatch.setattr(execution, "protect", capture)
     stages.run_stages("w", _stages(order, tids))
     assert order == ["first", "second", "third"]
     assert set(tids) == {threading.get_ident()}

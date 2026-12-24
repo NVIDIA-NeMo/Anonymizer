@@ -21,6 +21,7 @@ from anonymizer.engine.constants import (
     COL_REPLACED_TEXT,
     COL_REPLACEMENT_MAP,
     COL_REPLACEMENT_RETRY_CONTEXT,
+    COL_SLOTS_FOR_REPLACE,
     COL_TAGGED_TEXT,
     COL_TEXT,
 )
@@ -101,7 +102,7 @@ def test_incomplete_maps_retry_missing_pairs_and_preserve_accepted_mappings(
             output[COL_REPLACEMENT_MAP] = [
                 {"replacements": [_BOB, {**_ALICE, "synthetic": "Changed"}]} for _ in range(len(output))
             ]
-        return WorkflowRunResult(dataframe=by_id(output), failed_records=[])
+        return WorkflowRunResult(dataframe=output, failed_records=[])
 
     adapter = Mock()
     adapter.run_workflow.side_effect = generate
@@ -110,7 +111,6 @@ def test_incomplete_maps_retry_missing_pairs_and_preserve_accepted_mappings(
     with caplog.at_level(logging.WARNING, logger="anonymizer"):
         result = ReplacementWorkflow(llm_workflow=LlmReplaceWorkflow(adapter=adapter)).run(
             source,
-            # The pair request now serves only consistency="session"; record mode asks once per value, by id.
             replace_method=Substitute(consistency="session"),
             session=Session(stable_replacements=True),
             model_configs=stub_model_configs,
@@ -122,11 +122,9 @@ def test_incomplete_maps_retry_missing_pairs_and_preserve_accepted_mappings(
     assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["partial", "complete", "empty"]
     assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["Maya sees Noah.", "Noah sees Noah.", "No entities."]
     assert len(calls) == 2
-    assert calls[0][RECORD_ID_COLUMN].tolist() == ["partial", "complete"]
+    assert calls[0][RECORD_ID_COLUMN].tolist() == ["partial"]
     assert calls[1][RECORD_ID_COLUMN].tolist() == ["partial"]
-    assert calls[1][COL_ENTITIES_FOR_REPLACE].tolist() == [
-        [{"value": "Bob", "labels": ["first_name"], "labels_str": "first_name"}]
-    ]
+    assert calls[1][COL_SLOTS_FOR_REPLACE].tolist() == [[{"id": "c2", "value": "Bob", "labels_str": "first_name"}]]
     for value in ["Alice", "Bob", "Maya", "Noah", "Changed", "Unrequested"]:
         assert value not in caplog.text
 

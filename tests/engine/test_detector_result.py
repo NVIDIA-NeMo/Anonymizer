@@ -20,7 +20,6 @@ from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
     COL_ENTITIES_BY_VALUE,
-    COL_ENTITIES_FOR_REPLACE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
     COL_LEAKAGE_MASS,
@@ -578,13 +577,13 @@ def test_a_repeated_phrase_with_a_different_extent_no_longer_withholds_the_recor
 
 
 def test_a_merged_repeat_reaches_the_substitute_map_step_as_a_value() -> None:
-    """Under ``consistency="session"`` the union is an ordinary detected value: the map step is asked for it (and for
-    the parts it absorbed), and its synthetic replaces the whole union. Session mode gives two values two substitutes."""
+    """Under ``consistency="session"`` the union is an ordinary detected value: the map step is asked for it without
+    the parts it absorbed, and its synthetic replaces the whole union. Session mode gives two values two substitutes."""
     pairs: list[object] = []
 
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
         out = df.copy().reset_index(drop=True)
-        pairs.extend(out[COL_ENTITIES_FOR_REPLACE])
+        pairs.extend(out[COL_SLOTS_FOR_REPLACE])
         out[COL_REPLACEMENT_MAP] = [
             {
                 "replacements": [
@@ -608,7 +607,7 @@ def test_a_merged_repeat_reaches_the_substitute_map_step_as_a_value() -> None:
     assert result.failed_records == []
     values = {entry["value"] for entry in cast(Any, pairs[0])}
     assert F075_UNION in values
-    assert "Convention for the Protection of Human Rights" in values
+    assert "Convention for the Protection of Human Rights" not in values
     released = result.dataframe["text_replaced"].iloc[0]
     assert "Convention" not in released and released.count("the Charter") == released.count("the Treaty") == 1
 

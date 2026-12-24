@@ -6,7 +6,6 @@ not a minted placeholder."""
 
 from __future__ import annotations
 
-import dataclasses
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +14,7 @@ import pytest
 from anonymizer import ReviewFinding
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.graph_core.session import Session
-from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceResult, LlmReplaceWorkflow
+from anonymizer.engine.replace import route
 from tests.engine.test_replace_session import _protect
 
 
@@ -75,14 +74,13 @@ def test_a_later_record_proposing_an_earlier_records_placeholder_is_not_placed(t
 def test_a_map_result_without_a_placeholder_record_could_not_assess(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A map workflow that returns no placeholder record leaves the advisory undecided, never passed. Only the stable
-    Session's pair map calls ``generate_validated_maps``; record mode's slot step always keeps the record."""
-    original = LlmReplaceWorkflow.generate_validated_maps
+    """A map workflow that returns no placeholder record leaves the advisory undecided."""
+    original = route._use_output
 
-    def without_record(self: LlmReplaceWorkflow, *args: Any, **kwargs: Any) -> LlmReplaceResult:
-        return dataclasses.replace(original(self, *args, **kwargs), placeholders=None)
+    def without_record(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {**original(*args, **kwargs), "placeholders": None}
 
-    monkeypatch.setattr(LlmReplaceWorkflow, "generate_validated_maps", without_record)
+    monkeypatch.setattr(route, "_use_output", without_record)
     kept: list[Any] = []
     session = Session(stable_replacements=True)
     _protect(tmp_path, ["Alice met Bob."], {"Alice": "Bob", "Bob": "Zed"}, session=session, kept=kept)
