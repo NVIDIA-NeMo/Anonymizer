@@ -14,12 +14,12 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Generic, TypeVar
 
 from anonymizer.config.anonymizer_config import MIN_DETECTOR_VIEW_CHARS
 from anonymizer.engine.detection.views import ViewRange, split_views, view_overlap_chars
-from anonymizer.engine.ndd.context_budget import reject_oversize, request_fits
+from anonymizer.engine.ndd.context_budget import PreparedAttempt, guarded_agenerate, prepare_attempt, reject_oversize
 
 logger = logging.getLogger("anonymizer.detection.views")
 
@@ -138,12 +138,24 @@ def view_trace(views: Sequence[ViewRange], outcomes: Sequence[ViewOutcome[T]], s
     )
 
 
+@dataclass
+class PlannedRead:
+    """A rendered view and its first-attempt admission. A retry gets its own transport check."""
+
+    options: dict[str, Any] = field(repr=False)
+    prepared: PreparedAttempt | None = field(repr=False)
+
+    async def send(self, facade: Any) -> tuple[Any, Any]:
+        prepared, self.prepared = self.prepared, None
+        return await guarded_agenerate(facade, prepared=prepared, **self.options)
+
+
 def plan_reads(
     text: str,
     view_chars: int | None,
     facade: Any,
     request: Callable[[str], dict[str, Any]],
-) -> list[ViewRange]:
+) -> dict[ViewRange, PlannedRead]:
     """Size all reads against the same source before sending the first one.
 
     A narrower plan recomputes the partition, including both overlaps. A disabled split or a read too
@@ -152,15 +164,16 @@ def plan_reads(
     width = min(view_chars, len(text)) if view_chars else 0
     while True:
         views = split_views(text, max_chars=width, overlap_chars=view_overlap_chars(width))
+        reads = {}
         for view in views:
-            fits = request_fits(facade, **request(text[view.read_start : view.read_end]))
-            if fits is None:
-                # No deployment contract for this alias. Keep the configured character bound.
-                return views
-            if not fits:
+            options = request(text[view.read_start : view.read_end])
+            prepared = prepare_attempt(facade, **options)
+            if prepared.fits is False:
                 break
+            # Unknown deployments retain the configured character bound.
+            reads[view] = PlannedRead(options, prepared)
         else:
-            return views
+            return reads
         # Keep the minimum supported overlap. Cutting below it could fragment even an ordinary identifier.
         if width <= MIN_DETECTOR_VIEW_CHARS:
             reject_oversize(facade)

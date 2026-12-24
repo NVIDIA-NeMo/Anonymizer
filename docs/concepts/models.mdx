@@ -247,3 +247,46 @@ Also consider operational constraints like latency, output speed, and verbosity,
 - Use mid-tier models for `entity_augmenter`, `meaning_extractor`, and `replacement_generator`.
 - Use smaller or faster models for `entity_validator`, `domain_classifier`, `qa_generator`, and `evaluator`.
 - Do not optimize every role for peak leaderboard rank. Optimize the hard-to-recover privacy and rewrite steps for quality. Optimize bounded steps for reliability per token.
+
+## Size requests for a deployment
+
+A model alias can point to deployments with different templates and context windows. For each
+alias you want to check, supply the active window and a counter for that exact deployment.
+Wrap the SDK operation in `deployment_budgets`. The example assumes your configured model alias
+is `local-chat`. Replace the example window and revision with your deployment's values.
+
+```python
+import anonymizer as a
+
+
+def run_sized(sdk, config, data, count_local_prompt):
+    sizes: list[a.RequestSize] = []
+    deployment = a.DeploymentBudget(
+        window=32768,
+        revision="local-chat-v1",
+        count_payload=count_local_prompt,
+        observe=sizes.append,
+    )
+    with a.deployment_budgets({"local-chat": deployment}):
+        result = sdk.run(config=config, data=data)
+    return result, sizes
+```
+
+The counter receives a copy of the translated provider body. It can contain private source text,
+schemas, tool definitions and previous answers. Keep it local. Use a pure, thread-safe counter that
+applies the deployed template, including the generation prompt. Return the exact prompt token count
+or `None` when the template or inputs are unsupported. A failed counter raises an error.
+Speculative reads and candidate partitions can invoke the counter without sending anything.
+
+The SDK compares the prompt plus the effective reply cap and any additional reasoning allowance
+with the window. Supply `reply_tokens` only for a known deployment default when the adapter omits
+the cap. Set `additional_reasoning_tokens` only for reasoning outside the cap. Neither option changes
+the request. Missing facts give `fits=None` and leave the decision to the provider. Unconfigured aliases
+continue to use their existing behavior. Specify every possible alias in a pool to cover the whole pool.
+
+The observer receives count-only facts for each checked dispatch decision, including a local refusal.
+Inspect `alias`, `revision`, `api`, `prompt_tokens`, `reply_tokens`, `reply_basis`, `fits` and `reason`.
+A correction with new conversation history needs its own check. A provider's transport retries can
+send the same body more than once. Use provider usage records to measure actual traffic.
+Token fit does not guarantee a complete reply or a releasable result. Graph operation limits, detector
+read sizes and template character ceilings still apply independently.

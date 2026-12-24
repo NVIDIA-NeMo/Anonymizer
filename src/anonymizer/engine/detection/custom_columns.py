@@ -47,10 +47,12 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.admission import apply_validation_admission
 from anonymizer.engine.detection.backend import (
+    DetectorKey,
+    RankedReport,
     _extract_raw_entities,
     _GlinerDetectionBackend,
     load_seed_detection_results,
-    screen_raw_entity,
+    rank_raw_entity,
 )
 from anonymizer.engine.detection.candidates import (
     coalesce_exact_candidates,
@@ -92,9 +94,6 @@ def prepare_detector_source(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-_DetectorKey = tuple[object, object, str]
-
-
 def _publish_read_support(row: dict[str, Any], columns: list[str], positions: dict[int, int]) -> None:
     """Follow read support through alias fan-in, backend sorting and regex filtering to seed observations."""
     origins = json.loads(row[COL_DETECTOR_ORIGINS]) if len(columns) > 1 else None
@@ -119,7 +118,7 @@ def combine_detector_outputs(
     Each entity's label is mapped through ``DETECTOR_LABEL_MAP`` (fixed-taxonomy detectors such as PII-Tracer
     report ``private_person`` and the like), then entities outside the label scope (``allowed_entity_labels`` when
     labels are strict, ``excluded_entity_labels`` always) are dropped. Outputs are concatenated in detector order;
-    an entity two detectors report at the same offsets with the same label is kept once, with its highest score.
+    an entity two detectors report at the same trimmed offsets with the same label is kept once, with its highest score.
     Each entity is screened against the Record text by ``screen_raw_entity`` before it is ranked, as the detector
     backend screens it later: one the backend would skip is dropped here so it cannot outrank a usable report, and
     one whose text does not match its source span raises whatever its score.
@@ -131,11 +130,11 @@ def combine_detector_outputs(
     allowed = label_keys(allowed_entity_labels) if allowed_entity_labels is not None else None
     excluded = label_keys(excluded_entity_labels)
     text = str(row.get(COL_TEXT, ""))
-    combined: dict[_DetectorKey, dict[str, object]] = {}
-    full_names: set[_DetectorKey] = set()
+    combined: dict[DetectorKey, RankedReport] = {}
+    full_names: set[DetectorKey] = set()
     # The best report per key from an origin the full-name rule does not cover; it survives that rule.
-    independent: dict[_DetectorKey, dict[str, object]] = {}
-    origins: list[dict[int, tuple[_DetectorKey, bool]]] = []
+    independent: dict[DetectorKey, RankedReport] = {}
+    origins: list[dict[int, tuple[DetectorKey, bool]]] = []
     for column in detector_raw_columns:
         origins.append({})
         for index, entity in enumerate(_extract_raw_entities(row.get(column, ""))):
@@ -147,29 +146,26 @@ def combine_detector_outputs(
             if not in_label_scope(label, excluded=excluded, allowed=allowed):
                 continue
             entity = {**entity, "label": label}
-            if screen_raw_entity(entity, text) is None:
+            report = rank_raw_entity(entity, text)
+            if report is None:
                 continue
-            key = (entity.get("start"), entity.get("end"), normalize_entity_label(label))
+            key = report.key
             origins[-1][index] = key, native == FULL_NAME_DETECTOR_LABEL
             if native == FULL_NAME_DETECTOR_LABEL:
                 full_names.add(key)
-            elif key not in independent or _raw_score(entity) > _raw_score(independent[key]):
-                independent[key] = entity
+            elif key not in independent or report.score > independent[key].score:
+                independent[key] = report
             kept = combined.get(key)
-            if kept is None or _raw_score(entity) > _raw_score(kept):
-                combined[key] = entity
+            if kept is None or report.score > kept.score:
+                combined[key] = report
     # A full-name report another detector already split into name parts is dropped: the parts carry finer labels,
     # and reconciliation would otherwise prefer the longer span with a coarse first_name label. The rule covers the
     # full-name origins only: an independent report of the same span and label keeps its place.
-    name_parts = [
-        (start, end)
-        for (start, end, label), entity in combined.items()
-        if label in _NAME_PART_LABELS and isinstance(start, int) and isinstance(end, int)
-    ]
+    name_parts = [(start, end) for start, end, label in combined if label in _NAME_PART_LABELS]
     suppressed = set()
     for key in full_names:
         start, end, _ = key
-        if isinstance(start, int) and isinstance(end, int) and _covered(text, start, end, name_parts, key):
+        if _covered(text, start, end, name_parts, key):
             suppressed.add(key)
             if key in independent:
                 combined[key] = independent[key]
@@ -182,7 +178,9 @@ def combine_detector_outputs(
             for items in origins
         ]
     )
-    row[COL_RAW_DETECTED] = json.dumps({"entities": list(combined.values())}, ensure_ascii=False)
+    row[COL_RAW_DETECTED] = json.dumps(
+        {"entities": [report.entity for report in combined.values()]}, ensure_ascii=False
+    )
     return row
 
 
@@ -190,7 +188,7 @@ FULL_NAME_DETECTOR_LABEL = "private_person"
 _NAME_PART_LABELS = frozenset({"first_name", "last_name"})
 
 
-def _covered(text: str, start: int, end: int, parts: list[tuple[int, int]], key: _DetectorKey) -> bool:
+def _covered(text: str, start: int, end: int, parts: list[tuple[int, int]], key: DetectorKey) -> bool:
     """Whether every non-space character of ``text[start:end]`` lies in some other span of ``parts``."""
     others = [(s, e) for s, e in parts if (s, e) != (key[0], key[1])]
     if not others or not 0 <= start < end <= len(text):
@@ -198,11 +196,6 @@ def _covered(text: str, start: int, end: int, parts: list[tuple[int, int]], key:
     return all(
         text[i].isspace() or not text[i].isalnum() or any(s <= i < e for s, e in others) for i in range(start, end)
     )
-
-
-def _raw_score(entity: dict[str, object]) -> float:
-    score = entity.get("score")
-    return float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else float("-inf")
 
 
 @custom_column_generator(
@@ -214,6 +207,7 @@ def parse_detected_entities(
     *,
     detection_result_id: str,
     source_instance: str,
+    detector_skipped: bool = False,
     reads_columns: list[str] | None = None,
     regex_constrained_entity_labels: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -223,6 +217,9 @@ def parse_detected_entities(
         record_id=str(row[RECORD_ID_COLUMN]),
         field_id=COL_TEXT,
     )
+    raw = row.get(COL_RAW_DETECTED, "")
+    if detector_skipped and COL_RAW_DETECTED in row and isinstance(raw, str) and raw == "":
+        raw = {"entities": []}
     raw_indices: list[int] = []
     detection_result = _GlinerDetectionBackend(source_instance=source_instance).to_detection_result(
         detection_result_id=detection_result_id,
@@ -232,7 +229,7 @@ def parse_detected_entities(
             end_position=len(text),
         ),
         canonical_text=text,
-        raw_output=row.get(COL_RAW_DETECTED, ""),
+        raw_output=raw,
         raw_indices=raw_indices,
     )
     constrained = label_keys(regex_constrained_entity_labels)

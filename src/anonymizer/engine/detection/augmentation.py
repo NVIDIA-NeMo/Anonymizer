@@ -41,9 +41,16 @@ from anonymizer.engine.constants import (
     SOURCE_KIND_AUGMENTER,
 )
 from anonymizer.engine.detection.backend import load_seed_detection_results
-from anonymizer.engine.detection.view_calls import ViewOutcome, ViewReplyError, call_per_view, plan_reads, view_trace
+from anonymizer.engine.detection.view_calls import (
+    PlannedRead,
+    ViewOutcome,
+    ViewReplyError,
+    call_per_view,
+    plan_reads,
+    view_trace,
+)
 from anonymizer.engine.detection.views import ViewRange, touches_cut_edge
-from anonymizer.engine.ndd.context_budget import guarded_agenerate, reject_oversize, request_fits
+from anonymizer.engine.ndd.context_budget import prepare_attempt, reject_oversize
 from anonymizer.engine.schemas import (
     AdmissionRoute,
     AugmenterResponse,
@@ -213,6 +220,7 @@ def _restart_or_raise(
     exc: ModelGenerationValidationFailureError | ModelContextWindowExceededError,
     *,
     conversation: int,
+    max_conversation_restarts: int,
     request: dict[str, Any],
     cut_off_in_a_row: int,
 ) -> int:
@@ -223,7 +231,7 @@ def _restart_or_raise(
     ended unparseable at max_tokens. A context-window error restarts only when corrections can grow the conversation;
     DataDesigner restarts then too, though it raises at once when the first prompt alone overflows.
     """
-    if conversation >= request.get("max_conversation_restarts", 0):
+    if conversation >= max_conversation_restarts:
         raise exc
     if isinstance(exc, ModelContextWindowExceededError):
         if not request.get("max_correction_steps"):
@@ -242,38 +250,44 @@ def _restart_or_raise(
     return cut_off_in_a_row
 
 
-async def _agenerate(facade: Any, request: dict[str, Any]) -> tuple[Any, Any]:
-    """``facade.agenerate`` with conversation restarts that stop after repeated cut-off responses."""
-    if request_fits(facade, **request) is False:
-        reject_oversize(facade)
+async def _agenerate(facade: Any, read: PlannedRead, max_conversation_restarts: int) -> tuple[Any, Any]:
+    """Keep the planned initial request. Each new conversation is checked at dispatch."""
     cut_off_in_a_row = 0
     conversation = 0
     while True:
         try:
-            return await guarded_agenerate(facade, **{**request, "max_conversation_restarts": 0})
+            return await read.send(facade)
         except (ModelGenerationValidationFailureError, ModelContextWindowExceededError) as exc:
             cut_off_in_a_row = _restart_or_raise(
-                exc, conversation=conversation, request=request, cut_off_in_a_row=cut_off_in_a_row
+                exc,
+                conversation=conversation,
+                max_conversation_restarts=max_conversation_restarts,
+                request=read.options,
+                cut_off_in_a_row=cut_off_in_a_row,
             )
         conversation += 1
 
 
 async def _call_async(
-    facade: Any, switch: _ResponseFormatSwitch | None, *, prompt: str, system_prompt: str | None, **kwargs: Any
+    facade: Any, switch: _ResponseFormatSwitch | None, read: PlannedRead, max_conversation_restarts: int
 ) -> tuple[AugmenterResponse, ResponseFormatMode]:
-    plain = _request(recipe=_RECIPE, prompt=prompt, system_prompt=system_prompt, **kwargs)
+    # An earlier read may have disabled the schema after planning. A different branch needs its
+    # own admission, but shares the already rendered prompt and bounded parser.
+    def plain() -> PlannedRead:
+        if "response_format" not in read.options:
+            return read
+        options = {key: value for key, value in read.options.items() if key != "response_format"}
+        prepared = prepare_attempt(facade, **options)
+        if prepared.fits is False:
+            reject_oversize(facade)
+        read.options, read.prepared = options, prepared
+        return read
+
     if switch is None or not switch.send:
-        output, _trace = await _agenerate(facade, plain)
+        output, _trace = await _agenerate(facade, plain(), max_conversation_restarts)
         return output, "fallback" if switch is not None and switch.fell_back else "unconstrained"
-    constrained = _request(
-        recipe=_RECIPE,
-        prompt=prompt,
-        system_prompt=system_prompt,
-        response_format=_RESPONSE_FORMAT,
-        **kwargs,
-    )
     try:
-        output, trace = await _agenerate(facade, constrained)
+        output, trace = await _agenerate(facade, read, max_conversation_restarts)
     except _REJECTION_ERRORS as exc:
         if not _is_response_format_rejection(exc):
             raise
@@ -281,7 +295,7 @@ async def _call_async(
     else:
         return output, switch.mode_for_reply(trace)
     try:
-        output, _trace = await _agenerate(facade, plain)
+        output, _trace = await _agenerate(facade, plain(), max_conversation_restarts)
     except ModelContextWindowExceededError:
         raise
     except Exception:
@@ -595,30 +609,28 @@ async def augment_row_async(
         options = {"response_format": _RESPONSE_FORMAT} if response_format is not None and response_format.send else {}
         return _request(
             recipe=_RECIPE,
-            prompt=template.render(**{**row, COL_TEXT: read}),
+            prompt=template.render(**(row if read == text else {**row, COL_TEXT: read})),
             system_prompt=system_prompt,
             purpose="entity-augmentation",
-            max_conversation_restarts=max_conversation_restarts,
+            max_conversation_restarts=0,
             max_correction_steps=max_correction_steps,
             max_reply_chars=max_reply_chars,
             **options,
         )
 
-    views = plan_reads(text, view_chars, facade, request)
+    reads = plan_reads(text, view_chars, facade, request)
+    views = list(reads)
     if len(views) > 1:
         grounded_entities, detection_result, mode = await _augment_views_async(
             views=views,
             row=row,
-            prompt_template=prompt_template,
+            reads=reads,
             prepared=prepared,
             step=step,
             facade=facade,
             response_format=response_format,
-            system_prompt=system_prompt,
             model_alias=model_alias,
             max_conversation_restarts=max_conversation_restarts,
-            max_correction_steps=max_correction_steps,
-            max_reply_chars=max_reply_chars,
             regex_constrained_labels=regex_constrained_entity_labels or (),
             configured_labels=configured_entity_labels or (),
         )
@@ -631,14 +643,11 @@ async def augment_row_async(
     grounded_entities, detection_result, mode = await _generate_and_place_async(
         facade=facade,
         response_format=response_format,
-        prompt=template.render(**row),
-        system_prompt=system_prompt,
+        read=reads[views[0]],
         canonical_text=prepared.canonical_text,
         source_view=prepared.source_view,
         model_alias=model_alias,
         max_conversation_restarts=max_conversation_restarts,
-        max_correction_steps=max_correction_steps,
-        max_reply_chars=max_reply_chars,
         policy=prepared.label_policy,
         regex_constrained_labels=regex_constrained_entity_labels or (),
         configured_labels=configured_entity_labels or (),
@@ -673,16 +682,13 @@ async def _augment_views_async(
     *,
     views: list[ViewRange],
     row: dict[str, Any],
-    prompt_template: str,
+    reads: dict[ViewRange, PlannedRead],
     prepared: _PreparedAugmentation,
     step: str,
     facade: Any,
     response_format: _ResponseFormatSwitch | None,
-    system_prompt: str | None,
     model_alias: str,
     max_conversation_restarts: int,
-    max_correction_steps: int,
-    max_reply_chars: int,
     regex_constrained_labels: Iterable[str],
     configured_labels: Iterable[str],
 ) -> tuple[PlacedProposals, DetectionResult, ResponseFormatMode]:
@@ -698,18 +704,8 @@ async def _augment_views_async(
     seed_values = _seed_values(row)
 
     async def one(view: ViewRange) -> _ViewPlacement:
-        view_row = {**row, COL_TEXT: text[view.read_start : view.read_end]}
         try:
-            output, mode = await _call_async(
-                facade,
-                response_format,
-                prompt=_PROMPT_ENV.from_string(prompt_template).render(**view_row),
-                system_prompt=system_prompt,
-                purpose="entity-augmentation",
-                max_conversation_restarts=max_conversation_restarts,
-                max_correction_steps=max_correction_steps,
-                max_reply_chars=max_reply_chars,
-            )
+            output, mode = await _call_async(facade, response_format, reads[view], max_conversation_restarts)
         except ModelGenerationValidationFailureError as exc:
             raise ViewReplyError(type(exc).__name__) from exc
         parsed = parse_response(
@@ -890,30 +886,18 @@ async def _generate_and_place_async(
     *,
     facade: Any,
     response_format: _ResponseFormatSwitch | None = None,
-    prompt: str,
-    system_prompt: str | None,
+    read: PlannedRead,
     canonical_text: str,
     source_view: SourceView,
     model_alias: str,
     max_conversation_restarts: int,
-    max_correction_steps: int,
-    max_reply_chars: int = _DEFAULT_MAX_REPLY_CHARS,
     policy: EffectiveLabelPolicy,
     regex_constrained_labels: Iterable[str] = (),
     configured_labels: Iterable[str] = (),
     seed_values: Collection[str] = (),
 ) -> tuple[PlacedProposals, DetectionResult, ResponseFormatMode]:
     """One augmenter call, parsed and placed: no correction call follows, whatever was left unlocated."""
-    output, mode = await _call_async(
-        facade,
-        response_format,
-        prompt=prompt,
-        system_prompt=system_prompt,
-        purpose="entity-augmentation",
-        max_conversation_restarts=max_conversation_restarts,
-        max_correction_steps=max_correction_steps,
-        max_reply_chars=max_reply_chars,
-    )
+    output, mode = await _call_async(facade, response_format, read, max_conversation_restarts)
     parsed = parse_response(
         output, policy=policy, regex_constrained_labels=regex_constrained_labels, configured_labels=configured_labels
     )

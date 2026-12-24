@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import socket
 import subprocess
 from pathlib import Path
@@ -137,7 +139,12 @@ def test_repeated_token_assignment_restores_original_absence(monkeypatch: pytest
     assert native_runtime_module.LOCAL_TOKEN_ENV not in native_runtime_module.os.environ
 
 
-def test_interrupted_startup_stops_candidate_and_restores_token(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "signal", [KeyboardInterrupt, SystemExit, asyncio.CancelledError, GeneratorExit, concurrent.futures.CancelledError]
+)
+def test_interrupted_startup_stops_candidate_and_restores_token(
+    monkeypatch: pytest.MonkeyPatch, signal: type[BaseException]
+) -> None:
     native_runtime_module.stop_local_runtime()
     monkeypatch.delenv(native_runtime_module.LOCAL_TOKEN_ENV, raising=False)
     process = Mock()
@@ -155,8 +162,8 @@ def test_interrupted_startup_stops_candidate_and_restores_token(monkeypatch: pyt
 
     with (
         patch("anonymizer.engine.local_inference.runtime._start_runtime", side_effect=start_runtime),
-        patch("anonymizer.engine.local_inference.runtime._wait_until_ready", side_effect=KeyboardInterrupt),
-        pytest.raises(KeyboardInterrupt),
+        patch("anonymizer.engine.local_inference.runtime._wait_until_ready", side_effect=signal),
+        pytest.raises(signal),
     ):
         native_runtime_module._registry.ensure(NativeRequest("auto"))
 
@@ -585,3 +592,37 @@ def test_start_runtime_gives_an_explicit_attention_precedence_over_the_environme
     assert popen.call_args.kwargs["env"].get(native_runtime_module.ATTENTION_ENV) == expected
     assert runtime.request.attention == requested
     native_runtime_module._registry.restore_token()
+
+
+@pytest.mark.parametrize("stage", ["environment", "reader", "ready", "stop"])
+def test_startup_cleanup_before_registry_ownership(stage: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    rt = native_runtime_module
+    registry = rt._RuntimeRegistry()
+    monkeypatch.setattr(rt, "_registry", registry)
+    monkeypatch.setenv(rt.LOCAL_TOKEN_ENV, "original")
+    listener = Mock()
+    listener.getsockname.return_value = ("localhost", 1)
+    child = Mock()
+    child.poll.return_value = None
+    with (
+        patch.object(rt, "_ensure_server_environment", return_value=tmp_path),
+        patch.object(rt, "_reserve_listener", return_value=listener),
+        patch.object(
+            rt, "_child_environment", return_value={}, side_effect=GeneratorExit if stage == "environment" else None
+        ),
+        patch.object(rt.subprocess, "Popen", return_value=child) as launch,
+        patch.object(rt._LogTail, "follow", side_effect=GeneratorExit if stage == "reader" else None),
+        patch.object(rt, "_wait_until_ready", side_effect=ValueError if stage == "stop" else None),
+        patch("builtins.print", side_effect=GeneratorExit),
+        pytest.raises(GeneratorExit),
+    ):
+        if stage == "stop":
+            child.wait.side_effect = GeneratorExit
+        registry.ensure(NativeRequest("cpu"))
+    listener.close.assert_called_once()
+    if stage == "environment":
+        launch.assert_not_called()
+    else:
+        child.terminate.assert_called_once()
+    assert registry.runtime is None
+    assert rt.os.environ[rt.LOCAL_TOKEN_ENV] == "original"

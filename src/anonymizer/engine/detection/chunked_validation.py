@@ -31,7 +31,7 @@ import asyncio
 import functools
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
 
@@ -69,7 +69,7 @@ from anonymizer.engine.detection.postprocess import (
     group_marker,
     group_overlapping_spans,
 )
-from anonymizer.engine.ndd.context_budget import guarded_agenerate, reject_oversize, request_fits
+from anonymizer.engine.ndd.context_budget import PreparedAttempt, guarded_agenerate, prepare_attempt, reject_oversize
 from anonymizer.engine.prompt_utils import estimate_prompt_tokens
 from anonymizer.engine.schemas import (
     AdmissionRoute,
@@ -176,6 +176,20 @@ class ChunkedValidationParams(BaseModel):
 class _PreparedValidationRequest:
     inventory: ValidationRequestInventory
     prompt: str
+    options: dict[str, Any] = field(repr=False)
+    admissions: tuple[PreparedAttempt, ...] = field(repr=False)
+
+
+def _validation_options(
+    recipe: PydanticResponseRecipe, prompt: str, system_prompt: str | None, restarts: int, corrections: int
+) -> dict[str, Any]:
+    return dict(
+        prompt=recipe.apply_recipe_to_user_prompt(prompt),
+        parser=recipe.parse,
+        system_prompt=recipe.apply_recipe_to_system_prompt(system_prompt),
+        max_conversation_restarts=restarts,
+        max_correction_steps=corrections,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +317,8 @@ def prepare_validation_requests(
     system_prompt: str | None = None,
     prompt_token_budget: int = VALIDATOR_PROMPT_TOKEN_BUDGET,
     facades: Sequence[Any] = (),
+    max_conversation_restarts: int = 0,
+    max_correction_steps: int = 0,
 ) -> list[_PreparedValidationRequest]:
     """Create immutable request inventories and conflict-aware prompts.
 
@@ -323,23 +339,10 @@ def prepare_validation_requests(
     chunks = chunk_validation_conflict_groups(groups, max_entities_per_call)
     view = detection_result.source_view.span
     recipe = PydanticResponseRecipe(data_type=RawValidationDecisionsSchema)
-    system_text = recipe.apply_recipe_to_system_prompt(system_prompt) or ""
-
-    def estimated_tokens(request: _PreparedValidationRequest) -> int:
-        return estimate_prompt_tokens(recipe.apply_recipe_to_user_prompt(request.prompt) + system_text)
 
     def build(
-        request_index: int, chunk: Sequence[tuple[Observation, ...]], full_text: bool, margin: int
+        request_index: int, chunk: Sequence[tuple[Observation, ...]], context: Span
     ) -> _PreparedValidationRequest:
-        if full_text:
-            context = view
-        else:
-            covered = Span.cover(observation.span for group in chunk for observation in group)
-            context = Span(
-                max(view.start, covered.start - margin),
-                min(view.end, covered.end + margin),
-            )
-
         conflict_ids, entries = build_inventory_entries(chunk)
         prompt_markers: list[EntitySpan] = []
         for group, conflict_group_id in zip(chunk, conflict_ids, strict=True):
@@ -400,52 +403,62 @@ def prepare_validation_requests(
                 for entry in inventory.entries
             ]
         }
+        prompt = render_chunk_prompt(
+            template=prompt_template, excerpt=tagged_context, skeleton=skeleton, notation=notation
+        )
+        options = _validation_options(recipe, prompt, system_prompt, max_conversation_restarts, max_correction_steps)
         return _PreparedValidationRequest(
-            inventory=inventory,
-            prompt=render_chunk_prompt(
-                template=prompt_template,
-                excerpt=tagged_context,
-                skeleton=skeleton,
-                notation=notation,
-            ),
+            inventory, prompt, options, tuple(prepare_attempt(facade, **options) for facade in facades)
         )
 
     prepared: list[_PreparedValidationRequest] = []
 
-    def place(chunk: Sequence[tuple[Observation, ...]], full_text: bool, margin: int = excerpt_window_chars) -> None:
-        request = build(len(prepared) + 1, chunk, full_text, margin)
-        fits = [
-            request_fits(
-                facade,
-                prompt=recipe.apply_recipe_to_user_prompt(request.prompt),
-                parser=recipe.parse,
-                system_prompt=recipe.apply_recipe_to_system_prompt(system_prompt),
-            )
-            for facade in facades
-        ]
-        estimated_over = (not fits or None in fits) and estimated_tokens(request) > prompt_token_budget
-        if False not in fits and not estimated_over:
-            prepared.append(request)
-        elif full_text:
-            place(chunk, False)
-        elif len(chunk) > 1:
-            middle = len(chunk) // 2
-            place(chunk[:middle], False)
-            place(chunk[middle:], False)
-        elif False in fits and margin:
-            place(chunk, False, margin // 2)
-        elif fits and all(fit is False for fit in fits):
-            reject_oversize(facades[0])
-        else:
+    def place(chunk: Sequence[tuple[Observation, ...]], full_text: bool) -> None:
+        covered = Span.cover(observation.span for group in chunk for observation in group)
+
+        def excerpt(margin: int) -> Span:
+            return Span(max(view.start, covered.start - margin), min(view.end, covered.end + margin))
+
+        margin = excerpt_window_chars
+        context = view if full_text else excerpt(margin)
+        while True:
+            request = build(len(prepared) + 1, chunk, context)
+            fits = [attempt.fits for attempt in request.admissions]
+            estimate = None
+            if not fits or None in fits:
+                estimate = estimate_prompt_tokens(request.options["prompt"] + (request.options["system_prompt"] or ""))
+            estimated_over = estimate is not None and estimate > prompt_token_budget
+            if False not in fits and not estimated_over:
+                break
+            if full_text:
+                full_text = False
+                if excerpt(margin) != context:
+                    context = excerpt(margin)
+                    continue
+            if len(chunk) > 1:
+                middle = len(chunk) // 2
+                place(chunk[:middle], False)
+                place(chunk[middle:], False)
+                return
+            if False in fits:
+                # Halving a clipped margin may leave the *same* source context for several steps.
+                while margin and excerpt(margin) == context:
+                    margin //= 2
+                if excerpt(margin) != context:
+                    context = excerpt(margin)
+                    continue
+                if all(fit is False for fit in fits):
+                    reject_oversize(facades[0])
             if estimated_over:
                 logger.warning(
                     "Validation request for one conflict group of %d candidates is estimated at %d tokens, "
                     "over the internal budget of %d; sending it alone as is",
                     len(chunk[0]),
-                    estimated_tokens(request),
+                    estimate,
                     prompt_token_budget,
                 )
-            prepared.append(request)
+            break
+        prepared.append(request)
 
     for chunk in chunks:
         place(chunk, len(chunks) == 1 and single_chunk_full_text)
@@ -476,11 +489,11 @@ def serialize_inventory_decisions(
 async def _dispatch_chunk_async(
     *,
     facades: list[tuple[str, Any]],
-    prompt: str,
-    system_prompt: str | None,
     chunk_index: int,
-    max_conversation_restarts: int,
-    max_correction_steps: int,
+    prompt: str | _PreparedValidationRequest,
+    system_prompt: str | None = None,
+    max_conversation_restarts: int = 0,
+    max_correction_steps: int = 0,
 ) -> RawValidationDecisionsSchema:
     """Dispatch a chunk with sequential failover through the validator pool.
 
@@ -494,23 +507,34 @@ async def _dispatch_chunk_async(
             "_dispatch_chunk_async was called with an empty facades list; "
             "this violates the caller contract (a non-empty validator pool)."
         )
-    recipe = PydanticResponseRecipe(data_type=RawValidationDecisionsSchema)
-    final_prompt = recipe.apply_recipe_to_user_prompt(prompt)
-    final_system = recipe.apply_recipe_to_system_prompt(system_prompt)
-
+    attempts: list[tuple[Any, PreparedAttempt | None]]
+    if isinstance(prompt, _PreparedValidationRequest):
+        # Rotate aliases together with their admission decisions.
+        options = prompt.options
+        attempts = [(facade, proof) for (_, facade), proof in zip(facades, prompt.admissions, strict=True)]
+        start = chunk_index % len(attempts)
+        attempts = attempts[start:] + attempts[:start]
+    else:
+        # Standalone dispatch receives a raw prompt and the caller's ordered pool.
+        options = _validation_options(
+            PydanticResponseRecipe(data_type=RawValidationDecisionsSchema),
+            prompt,
+            system_prompt,
+            max_conversation_restarts,
+            max_correction_steps,
+        )
+        attempts = [(facade, None) for _, facade in facades]
     failure: Exception | None = None
-    single = len(facades) == 1
-    attempts = facades * 2 if single else facades
-    for attempt_index, (_, facade) in enumerate(attempts):
+    single = len(attempts) == 1
+    if single:
+        attempts.append((attempts[0][0], None))
+    for attempt_index, (facade, admission) in enumerate(attempts):
         try:
             output, _ = await guarded_agenerate(
                 facade,
-                prompt=final_prompt,
-                parser=recipe.parse,
-                system_prompt=final_system,
+                prepared=admission,
                 purpose=f"entity-validation-chunk-{chunk_index}-attempt-{attempt_index}",
-                max_conversation_restarts=max_conversation_restarts,
-                max_correction_steps=max_correction_steps,
+                **options,
             )
         except Exception as exc:
             failure = exc
@@ -582,26 +606,18 @@ def _build_lifecycle_dispatch_kwargs(
         prompt_template=params.prompt_template,
         system_prompt=params.system_prompt,
         facades=[models[alias] for alias in params.pool],
+        max_conversation_restarts=params.max_conversation_restarts,
+        max_correction_steps=params.max_correction_steps,
         effective_label_policy=EffectiveLabelPolicy.from_labels(
             allowed_labels=params.allowed_entity_labels,
             excluded_labels=params.excluded_entity_labels,
         ),
     )
 
-    dispatch_kwargs_per_chunk: list[dict[str, Any]] = []
-    for chunk_index, request in enumerate(requests):
-        start = chunk_index % len(params.pool)
-        rotated_aliases = [params.pool[(start + offset) % len(params.pool)] for offset in range(len(params.pool))]
-        dispatch_kwargs_per_chunk.append(
-            {
-                "facades": [(alias, models[alias]) for alias in rotated_aliases],
-                "prompt": request.prompt,
-                "system_prompt": params.system_prompt,
-                "chunk_index": chunk_index,
-                "max_conversation_restarts": params.max_conversation_restarts,
-                "max_correction_steps": params.max_correction_steps,
-            }
-        )
+    pool = [(alias, models[alias]) for alias in params.pool]
+    dispatch_kwargs_per_chunk = [
+        {"facades": pool, "prompt": request, "chunk_index": chunk_index} for chunk_index, request in enumerate(requests)
+    ]
     return requests, dispatch_kwargs_per_chunk
 
 
@@ -633,10 +649,17 @@ async def _bounded_dispatch_chunk_async(
 async def chunked_validate_row_async(
     row: dict[str, Any],
     params: ChunkedValidationParams,
-    models: dict[str, Any],
+    models: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Async-native chunked validation for plugin column generators."""
-    requests, dispatch_kwargs_per_chunk = _build_lifecycle_dispatch_kwargs(row, params, models)
+    if models is None:
+        # Local plans still publish the ordinary validation lifecycle. Refuse
+        # unexpected requests instead of treating them as locally approved.
+        if build_validation_conflict_groups(load_seed_detection_results(row).observations):
+            raise ValueError("Validation required in a local-only detection plan")
+        requests, dispatch_kwargs_per_chunk = [], []
+    else:
+        requests, dispatch_kwargs_per_chunk = _build_lifecycle_dispatch_kwargs(row, params, models)
     if not dispatch_kwargs_per_chunk:
         chunk_results: list[RawValidationDecisionsSchema] = []
     else:

@@ -25,6 +25,7 @@ from anonymizer.config.models import DetectionModelSelection
 from anonymizer.config.regex import BuiltinRegex
 from anonymizer.engine.constants import (
     COL_DETECTED_ENTITIES,
+    COL_DETECTOR_ORIGINS,
     COL_DETECTOR_VIEW_ATTEMPTS,
     COL_RAW_DETECTED,
     COL_SEED_DETECTION_RESULT,
@@ -151,12 +152,14 @@ def test_the_main_detector_listed_again_runs_once() -> None:
     assert [c.name for c in columns if isinstance(c, (LLMTextColumnConfig, ViewDetectionConfig))] == [COL_RAW_DETECTED]
 
 
-def test_only_regex_constrained_labels_fall_back_to_the_skipped_single_call() -> None:
+def test_only_regex_constrained_labels_disable_every_detector() -> None:
     detect = Detect(entity_labels=["email"], regex_rules=[BuiltinRegex(label="email", detect_additional_matches=False)])
     _, columns = _spec(detect, _TRACER)
 
     detectors = [c for c in columns if isinstance(c, (LLMTextColumnConfig, ViewDetectionConfig))]
-    assert len(detectors) == 1 and detectors[0].name == COL_RAW_DETECTED and detectors[0].skip is not None
+    assert len(detectors) == 1 and detectors[0].name == COL_RAW_DETECTED
+    assert isinstance(detectors[0], ViewDetectionConfig) and not detectors[0].enabled
+    assert detectors[0].get_model_aliases() == detectors[0].side_effect_columns == []
 
 
 def test_combine_config_survives_export_round_trip() -> None:
@@ -416,3 +419,15 @@ def test_reads_point_to_seed_observations_after_screening_deduplication_and_sort
         [2],
         [0, 1, 2],
     ]
+
+
+@pytest.mark.parametrize("order", [["a", "b"], ["b", "a"]])
+def test_aliases_share_trimmed_geometry_and_finite_score_ranking(order: list[str]) -> None:
+    padded = {**_entity(" Jordan ", "private_person", 2), "start": "2", "score": "0.95"}
+    narrow = _entity("Jordan", "first_name", 3, 0.8)
+    city = _entity("Jordan", "city", 3, 0.5)
+    row = {COL_TEXT: "Hi Jordan Lee.", "a": {"entities": [narrow, city]}, "b": {"entities": [padded]}}
+    merged = combine_detector_outputs(row, detector_raw_columns=order)
+    assert json.loads(merged[COL_RAW_DETECTED])["entities"] == [{**padded, "label": "first_name"}, city]
+    support = {"a": {"0": 0, "1": 1}, "b": {"0": 0}}
+    assert json.loads(merged[COL_DETECTOR_ORIGINS]) == [support[key] for key in order]

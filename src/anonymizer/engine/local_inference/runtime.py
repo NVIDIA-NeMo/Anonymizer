@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import atexit
+import concurrent.futures
 import hashlib
 import importlib.util
 import logging
@@ -20,7 +21,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, NamedTuple
@@ -212,29 +213,25 @@ class _RuntimeRegistry:
         last_error: Exception | None = None
         runtime: _LocalRuntime | None = None
         for _ in range(_MAX_PORT_ATTEMPTS):
-            try:
+            # Until readiness and announcement both succeed the registry has no child
+            # reference. Unwind in reverse order on retries, interrupts and other exits.
+            with ExitStack() as pending:
+                pending.callback(self.restore_token)
                 runtime = _start_runtime(request)
-            except BaseException:
-                self.restore_token()
-                raise
-            try:
-                card = _wait_until_ready(runtime)
-            except (KeyboardInterrupt, SystemExit):
+                pending.callback(_stop_process, runtime, timeout=2.0)
                 try:
-                    _stop_process(runtime, timeout=2.0)
-                finally:
-                    self.restore_token()
-                raise
-            except Exception as exc:
-                last_error = exc
-                _stop_process(runtime, timeout=2.0)
-                continue
-            print(
-                f"GLiNER2 ready: model={MODEL_ID} revision={MODEL_REVISION} "
-                f"device={card.device} endpoint={runtime.endpoint}"
-            )
-            return runtime
-        self.restore_token()
+                    card = _wait_until_ready(runtime)
+                except concurrent.futures.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    continue
+                print(
+                    f"GLiNER2 ready: model={MODEL_ID} revision={MODEL_REVISION} "
+                    f"device={card.device} endpoint={runtime.endpoint}"
+                )
+                pending.pop_all()
+                return runtime
         assert runtime is not None  # _MAX_PORT_ATTEMPTS >= 1, and only a failed readiness wait reaches here
         raise RuntimeError(f"Unable to start the local GLiNER2 runtime.\n{runtime.log.text()}") from last_error
 
@@ -278,48 +275,48 @@ def stop_local_runtime() -> None:
 
 def _start_runtime(request: NativeRequest) -> _LocalRuntime:
     server_packages = _ensure_server_environment()
-    listener = _reserve_listener()
-    port = int(listener.getsockname()[1])
-    token = secrets.token_urlsafe(32)
-    _registry.set_token(token)
-    child_environment = _child_environment()
-    child_environment[LOCAL_TOKEN_ENV] = token
-    child_environment[DEVICE_ENV] = request.device
-    # An explicit request overrides the inherited variable; "auto" leaves it in effect.
-    if request.dtype != "auto":
-        child_environment[DTYPE_ENV] = request.dtype
-    if request.attention != "auto":
-        child_environment[ATTENTION_ENV] = request.attention
-    existing_python_path = child_environment.get("PYTHONPATH")
-    child_environment["PYTHONPATH"] = os.pathsep.join(filter(None, (str(server_packages), existing_python_path)))
-    command = [
-        sys.executable,
-        str(_server_script()),
-        "--fd",
-        str(listener.fileno()),
-    ]
-    try:
-        process = subprocess.Popen(
-            command,
-            env=child_environment,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            pass_fds=(listener.fileno(),),
+    with ExitStack() as pending:
+        pending.callback(_registry.restore_token)
+        with closing(_reserve_listener()) as listener:
+            port = int(listener.getsockname()[1])
+            token = secrets.token_urlsafe(32)
+            _registry.set_token(token)
+            child_environment = _child_environment()
+            child_environment[LOCAL_TOKEN_ENV] = token
+            child_environment[DEVICE_ENV] = request.device
+            # An explicit request overrides the inherited variable; "auto" leaves it in effect.
+            if request.dtype != "auto":
+                child_environment[DTYPE_ENV] = request.dtype
+            if request.attention != "auto":
+                child_environment[ATTENTION_ENV] = request.attention
+            existing_python_path = child_environment.get("PYTHONPATH")
+            child_environment["PYTHONPATH"] = os.pathsep.join(
+                filter(None, (str(server_packages), existing_python_path))
+            )
+            command = [
+                sys.executable,
+                str(_server_script()),
+                "--fd",
+                str(listener.fileno()),
+            ]
+            process = subprocess.Popen(
+                command,
+                env=child_environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                pass_fds=(listener.fileno(),),
+            )
+            pending.callback(_terminate_process, process, timeout=2.0)
+        runtime = _LocalRuntime(
+            process=process,
+            endpoint=f"http://127.0.0.1:{port}/v1",
+            request=request,
+            token=token,
         )
-    except Exception:
-        _registry.restore_token()
-        raise
-    finally:
-        listener.close()
-    runtime = _LocalRuntime(
-        process=process,
-        endpoint=f"http://127.0.0.1:{port}/v1",
-        request=request,
-        token=token,
-    )
-    runtime.log.follow(process.stdout)
+        runtime.log.follow(process.stdout)
+        pending.pop_all()
     return runtime
 
 
@@ -434,7 +431,7 @@ def _reserve_listener() -> socket.socket:
     try:
         listener.bind(("127.0.0.1", 0))
         listener.listen(socket.SOMAXCONN)
-    except Exception:
+    except BaseException:
         listener.close()
         raise
     return listener
@@ -442,17 +439,21 @@ def _reserve_listener() -> socket.socket:
 
 def _stop_process(runtime: _LocalRuntime, *, timeout: float) -> None:
     """Stop a child without allowing a stuck wait to block cleanup."""
-    if runtime.process.poll() is None:
-        runtime.process.terminate()
+    _terminate_process(runtime.process, timeout=timeout)
+    runtime.log.join()
+
+
+def _terminate_process(process: subprocess.Popen[str], *, timeout: float) -> None:
+    if process.poll() is None:
+        process.terminate()
         try:
-            runtime.process.wait(timeout=timeout)
+            process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            runtime.process.kill()
+            process.kill()
             try:
-                runtime.process.wait(timeout=timeout)
+                process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 logger.warning("Local GLiNER2 did not exit within %.1f seconds after being killed.", timeout)
-    runtime.log.join()
 
 
 atexit.register(_registry.shutdown)

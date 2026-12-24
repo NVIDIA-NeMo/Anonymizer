@@ -57,6 +57,7 @@ from anonymizer.engine.workflow_columns.detection.config import (
     DetectionTransformConfig,
     DetectionTransformOperation,
     RegexDetectionConfig,
+    ViewDetectionConfig,
 )
 from anonymizer.engine.workflow_columns.detection.impl import AugmentationGenerator, RegexDetectionGenerator
 from anonymizer.engine.workflow_columns.detection.plugins import (
@@ -500,10 +501,15 @@ def test_regex_constrained_detection_config_round_trips_with_model_columns_skipp
     columns = restored.get_column_configs()
 
     assert _get_gliner_labels_from_builder(builder) == []
-    assert next(column for column in columns if column.name == COL_RAW_DETECTED).skip is not None
+    detector = next(column for column in columns if column.name == COL_RAW_DETECTED)
+    assert isinstance(detector, ViewDetectionConfig)
+    validator = next(column for column in columns if column.name == COL_VALIDATION_DECISIONS)
+    assert isinstance(validator, ChunkedValidationConfig)
     augmenter = next(column for column in columns if column.name == COL_AUGMENTED_ENTITIES)
     assert isinstance(augmenter, AugmentationConfig)
-    assert augmenter.enabled is False
+    for stage in (detector, validator, augmenter):
+        assert stage.enabled is False
+        assert stage.get_model_aliases() == []
     assert next(column for column in columns if column.name == COL_SEED_ENTITIES).propagate_skip is False
 
 

@@ -168,6 +168,29 @@ def screen_raw_entity(
     return Span(span.start + leading, span.end - trailing), label, score
 
 
+DetectorKey = tuple[int, int, str]
+
+
+@dataclass(frozen=True, slots=True)
+class RankedReport:
+    key: DetectorKey
+    score: float
+    entity: dict[str, Any]
+
+
+def rank_raw_entity(entity: dict[str, Any], text: str) -> RankedReport | None:
+    """Use the backend's trimmed offsets and finite score when folding reports across reads or detectors.
+
+    Keep the original report for downstream parsing. A missing score ranks below every finite score.
+    """
+    screened = screen_raw_entity(entity, text)
+    if screened is None:
+        return None
+    span, label, score = screened
+    key = span.start, span.end, normalize_entity_label(label)
+    return RankedReport(key, score if score is not None else float("-inf"), entity)
+
+
 def _extract_raw_entities(raw_output: object) -> list[dict[str, object]]:
     if isinstance(raw_output, str):
         try:

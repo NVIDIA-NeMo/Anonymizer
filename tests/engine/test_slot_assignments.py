@@ -38,6 +38,7 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.session import BY_VALUE, SessionMode, SessionView
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, FailedRecord, WorkflowRunResult
+from anonymizer.engine.ndd.prompt_size import rendered_prompt_chars
 from anonymizer.engine.protection_policy import FailureStep
 from anonymizer.engine.replace import llm_replace_workflow
 from anonymizer.engine.replace.llm_replace_workflow import (
@@ -713,3 +714,71 @@ def test_the_failure_reason_counts_only_unresolved_duplicates(
         assert "3 requested slot(s) have no answer (missing=1, duplicate=2)" in reason
         assert result.problem_counts == {"missing": 4, "duplicate": 2}
         assert "took the first answer" not in caplog.text
+
+
+def _prompt_chars(adapter: _Adapter, call: int) -> int:
+    """The rendered size of call ``call``'s one request row."""
+    size = rendered_prompt_chars(adapter.columns[call].prompt, adapter.frames[call].iloc[0].to_dict())
+    assert size is not None
+    return size
+
+
+def _run_capped(
+    adapter: _Adapter, records: tuple, models: list[ModelConfig], selection: ReplaceModelSelection, cap: int
+):
+    frame, targets, mentions = records
+    stub = Mock()
+    stub.run_workflow.side_effect = adapter
+    return LlmReplaceWorkflow(adapter=stub, max_prompt_chars=cap).generate_slot_assignments(
+        frame, targets=targets, mentions=mentions, model_configs=models, selected_models=selection
+    )
+
+
+def test_a_request_at_the_prompt_limit_is_sent_and_one_character_over_is_a_failed_record(
+    stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
+) -> None:
+    measured = _Adapter(_by_alias())
+    _run(measured, _records(TWO[0]), stub_model_configs, stub_replace_model_selection)
+    size = _prompt_chars(measured, 0)
+
+    at_limit = _Adapter(_by_alias())
+    sent = _run_capped(at_limit, _records(TWO[0]), stub_model_configs, stub_replace_model_selection, size)
+    over = _Adapter(_by_alias())
+    refused = _run_capped(over, _records(TWO[0]), stub_model_configs, stub_replace_model_selection, size - 1)
+
+    assert len(at_limit.frames) == 1 and sent.failed_records == [] and sent.source_positions == (0,)
+    assert over.frames == [] and refused.source_positions == () and refused.answered == ()
+    assert refused.failed_records == [
+        FailedRecord(
+            "r1",
+            FailureStep.REPLACE_MAP_GENERATION,
+            f"Replacement map request too long: the record has 26 characters and its prompt renders to {size:,} "
+            f"characters, over the {size - 1:,}-character prompt limit; the record is too long for one map request",
+        )
+    ]
+
+
+def test_a_retry_request_over_the_prompt_limit_fails_its_record_with_the_retry_reason(
+    stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
+) -> None:
+    # A long accepted answer makes the retry's context, and so its prompt, longer than the first request's.
+    names = {**NAMES, "Alice": "M" * 400}
+    measured = _Adapter(_per_call(_by_alias(names, skip=["Bob"]), _by_alias(names)))
+    _run(measured, _records(TWO[0]), stub_model_configs, stub_replace_model_selection)
+    first, retry = _prompt_chars(measured, 0), _prompt_chars(measured, 1)
+    assert retry > first
+
+    adapter = _Adapter(_per_call(_by_alias(names, skip=["Bob"]), _by_alias(names)))
+    result = _run_capped(adapter, _records(TWO[0]), stub_model_configs, stub_replace_model_selection, retry - 1)
+
+    assert len(adapter.frames) == 1
+    assert result.source_positions == ()
+    assert result.failed_records == [
+        FailedRecord(
+            "r1",
+            FailureStep.REPLACE_MAP_GENERATION,
+            f"Replacement map retry request too long: the record has 26 characters and its prompt renders to "
+            f"{retry:,} characters, over the {retry - 1:,}-character prompt limit; the record is too long for one "
+            "map request",
+        )
+    ]

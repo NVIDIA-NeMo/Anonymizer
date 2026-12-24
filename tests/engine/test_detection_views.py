@@ -239,3 +239,21 @@ def test_a_source_mismatch_raises_whatever_its_score(mismatch_first: bool, misma
 
     with pytest.raises(ValueError, match=r"does not match the source span at offsets \[3, 9\)"):
         merge_view_entities(views, text=_DUP_TEXT)
+
+
+@pytest.mark.parametrize("first, second, winner", [(0.3, "0.98", 1), (float("nan"), 0.8, 1), ("0.8", 0.8, 0)])
+def test_overlap_ranks_backend_scores_and_preserves_both_reads(first: object, second: object, winner: int) -> None:
+    pair = [{**_item(_DUP_TEXT, 3, 9, "first_name", None), "score": score} for score in (first, second)]
+    support: list[list[int]] = []
+    merged, duplicates = merge_view_entities([[pair[0]], [pair[1]]], text=_DUP_TEXT, support=support)
+    assert duplicates == 1 and merged == [pair[winner]]
+    assert support == [[0], [0]]
+
+
+def test_overlap_uses_trimmed_offsets_but_returns_the_winning_raw_report() -> None:
+    padded = _item(_DUP_TEXT, 2, 10, "first_name", 0.9)
+    narrow = _item(_DUP_TEXT, 3, 9, "FIRST_NAME", 0.8)
+    support: list[list[int]] = []
+    merged, duplicates = merge_view_entities([[padded], [narrow]], text=_DUP_TEXT, support=support)
+    assert duplicates == 1 and merged == [padded]
+    assert support == [[0], [0]]
