@@ -75,6 +75,7 @@ from anonymizer.engine.graph_core.result import TargetOutcome as TargetOutcome
 from anonymizer.engine.graph_core.result import Terminal as Terminal
 from anonymizer.engine.graph_core.run import _accept_decisions, _bind, _mention_review
 from anonymizer.engine.graph_core.run import _acceptance_order as _acceptance_order
+from anonymizer.engine.graph_core.run import _Projection as _Projection
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.graph_core.steps import Limits, Workflow
 from anonymizer.engine.graph_core.values import TEXT_KIND, ContextSource, Datum, ProtectionGraph, _reject_bare_string
@@ -211,4 +212,4 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
     with _measure("graph_reconcile", **_counts(p)) as m:
         result = _reconcile(p, state, tuple(retrievals), run)
         m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
-    return replace(result, session_changes=_accept_decisions(p, state, result.consistent, session))
+    return replace(result, session_changes=_accept_decisions(result, session))

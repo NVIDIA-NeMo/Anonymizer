@@ -42,7 +42,7 @@ from anonymizer.config.anonymizer_config import (
 )
 from anonymizer.config.entity_labels import label_keys
 from anonymizer.config.options import DetectionOptions, RunContext
-from anonymizer.config.replace_strategies import HASH_KEY_REQUIRED_MESSAGE, Hash, ReplaceMethod, Substitute
+from anonymizer.config.replace_strategies import HASH_KEY_REQUIRED_MESSAGE, Hash, Redact, ReplaceMethod, Substitute
 from anonymizer.config.rewrite import PrivacyGoal
 from anonymizer.engine.cells import is_list_convertible as _is_list_convertible
 from anonymizer.engine.cells import is_missing
@@ -122,6 +122,8 @@ from anonymizer.engine.rewrite.rewrite_workflow import (
     routes_to_rewrite,
 )
 from anonymizer.engine.row_partitioning import record_ids, source_positions, with_record_ids
+from anonymizer.interface.binding import BoundInput, Plan
+from anonymizer.interface.bound_run import BoundCall, BoundResult
 from anonymizer.interface.errors import InvalidConfigError
 from anonymizer.interface.execution import execute_protection
 from anonymizer.interface.results import AnonymizerResult, PreviewResult, SessionCallChanges
@@ -565,6 +567,28 @@ class Anonymizer:
         )
         self._rewrite_runner = rewrite_runner or RewriteWorkflow(adapter=self._adapter)
         self._combined_rewrite_runner = combined_rewrite_runner or CombinedRewriteWorkflow(adapter=self._adapter)
+
+    @_in_copied_context
+    def execute(self, plan: Plan[BoundInput]) -> BoundResult:
+        """Apply local Redact or Hash to every selected field in its Record."""
+        if (
+            not isinstance(plan, Plan)
+            or not isinstance(plan.data, BoundInput)
+            or not isinstance(plan.config, AnonymizerConfig)
+            or not isinstance(plan.config.replace, (Redact, Hash))
+            or plan.check is not None
+        ):
+            raise InvalidConfigError("Expected bound fields with Redact or Hash.")
+        if _override(self._replace_runner, ReplacementWorkflow, ("run", "run_with_detection")):
+            raise InvalidConfigError("Bound inputs require the built-in replacement runner.")
+        self._validate_preflight_config(plan.config)
+        bound = BoundCall(plan.data, plan.detector)
+        data = TextRecordsInput(records=bound.records)
+        with bound.collecting():
+            result = self._run_internal(
+                config=plan.config, data=data, resolved=read_input(data), preview_num_records=None, bound=bound
+            )
+        return bound.finish(result)
 
     @_in_copied_context
     def run(
@@ -1063,6 +1087,7 @@ class Anonymizer:
         resolved: ResolvedInput,
         preview_num_records: int | None,
         session: Session | None = None,
+        bound: BoundCall | None = None,
     ) -> AnonymizerResult:
         input_df = resolved.dataframe
         mode = "replace" if config.replace is not None else "rewrite"
@@ -1089,6 +1114,7 @@ class Anonymizer:
                 resolved=resolved,
                 preview_num_records=preview_num_records,
                 session=session,
+                bound=bound,
             )
             measurement.update(
                 output_row_count=len(result.trace_dataframe),
@@ -1104,6 +1130,7 @@ class Anonymizer:
         resolved: ResolvedInput,
         preview_num_records: int | None,
         session: Session | None = None,
+        bound: BoundCall | None = None,
     ) -> AnonymizerResult:
         input_df = with_record_ids(resolved.dataframe)
         num_records = len(input_df)
@@ -1160,8 +1187,12 @@ class Anonymizer:
 
         def detect(frame: pd.DataFrame) -> DetectionFrame:
             # The workflow gets a copy: its rows are placed by record id against ``frame``, which it cannot change.
-            returned: object = self._detection_workflow.run(
-                frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
+            returned: object = (
+                bound.detect(frame)
+                if bound and bound.detector is not None
+                else self._detection_workflow.run(
+                    frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
+                )
             )
             rendered = render_detector_result(frame, validate_detector_result(frame, returned))
             return dataclasses.replace(rendered, labels=detection.ordered_labels)
@@ -1170,6 +1201,7 @@ class Anonymizer:
         run = execute_protection(
             input_df,
             detect=detect,
+            graph=bound.graph if bound else None,
             config=config,
             context=run_context,
             replace_runner=self._replace_runner,

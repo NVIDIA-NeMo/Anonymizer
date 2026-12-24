@@ -35,7 +35,7 @@ from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
-from anonymizer.engine.graph_core.authoring import GraphScope, mention_problem
+from anonymizer.engine.graph_core.authoring import GraphScope, ProtectionGraph, mention_problem
 from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.graph_core.session import Session, SessionChanges
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
@@ -213,6 +213,7 @@ class ReplacementWorkflow:
         selected_models: ReplaceModelSelection,
         preview_num_records: int | None = None,
         session: Session | None = None,
+        binding_graph: ProtectionGraph | None = None,
     ) -> ReplacementResult:
         """Detect entities with ``detect`` and apply the replacement strategy as one graph invocation; ``session``
         goes to that invocation. A reported value that occurs outside every kept span fails its row at ``detect``."""
@@ -227,6 +228,7 @@ class ReplacementWorkflow:
                 model_configs=model_configs, selected_models=selected_models, preview_num_records=preview_num_records
             ),
             session=session,
+            binding_graph=binding_graph,
         )
 
     def evaluate(

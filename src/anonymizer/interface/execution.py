@@ -19,6 +19,7 @@ from anonymizer.config.options import RunContext
 from anonymizer.engine.constants import RECORD_ID_COLUMN
 from anonymizer.engine.detection.detect_step import fold_detection_frame
 from anonymizer.engine.detection.result import DetectionFrame
+from anonymizer.engine.graph_core.authoring import ProtectionGraph
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
@@ -75,6 +76,7 @@ def _after_detection(
 
 class _ReplacementOptions(TypedDict, total=False):
     session: Session
+    binding_graph: ProtectionGraph
 
 
 class _RewriteOptions(TypedDict, total=False):
@@ -91,6 +93,7 @@ def execute_protection(
     replace_runner: ReplacementWorkflow,
     rewrite_runner: RewriteWorkflow,
     session: Session | None,
+    graph: ProtectionGraph | None = None,
 ) -> _Result:
     """Execute exactly one selected workflow. Stock runners own detection inside their graph."""
 
@@ -105,6 +108,8 @@ def execute_protection(
         options: _ReplacementOptions = {}
         if session is not None and session.mode.stable_replacements:
             options["session"] = session
+        if graph is not None:
+            options["binding_graph"] = graph
         override = replace_runner.__class__.run is not ReplacementWorkflow.run
         invoke = partial(
             replace_runner.run if override else replace_runner.run_with_detection,
