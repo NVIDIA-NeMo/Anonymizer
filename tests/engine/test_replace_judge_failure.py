@@ -35,6 +35,7 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
+from anonymizer.engine.graph_core.span import Span
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 
@@ -150,3 +151,103 @@ def test_one_unparseable_judge_keeps_the_other_judges_scores(tmp_path: Path, mon
     assert row1[COL_ENTITY_COVERAGE] == 1.0
     assert len(result.failed_records) == 1
     assert "_relational_consistency_judge" in result.failed_records[0].reason
+
+
+def test_evaluate_scores_both_bound_homonyms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Observe actual judge prompts. A failed verdict must not be replaced by the no-pairs default."""
+    from anonymizer import Anonymizer, AnonymizerConfig, TextRecord, TextRecordsInput
+    from anonymizer.engine.io.reader import read_input
+    from anonymizer.engine.ndd.model_loader import load_default_model_selection
+    from anonymizer.graph import GraphScope, Identity, ProtectionGraph, SubjectKey
+    from tests.detector_results import as_detector_result
+    from tests.engine.test_substitute_record_route import _answers, _BoundModel, _frame
+
+    prompts: dict[str, list[str]] = {}
+
+    class Client(_ScriptedClient):
+        def _response(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+            prompts.setdefault(self._alias, []).append(json.dumps(request.messages, default=str))
+            if self._alias == "s-type":
+                verdict = {
+                    "all_valid": False,
+                    "invalid_replacements": [
+                        {
+                            "original": "Alice Chen",
+                            "label": "full_name",
+                            "synthetic": "Nora Gray",
+                            "reasoning": "Scripted failure.",
+                        }
+                    ],
+                }
+                return ChatCompletionResponse(message=AssistantMessage(content=json.dumps(verdict)))
+            return super()._response(request)
+
+    monkeypatch.setattr(client_factory, "create_model_client", lambda model_config, *a, **k: Client(model_config.alias))
+    name = "Alice Chen"
+    text = f"{name} met {name}"
+    scope = GraphScope()
+    target = scope.datum(text)
+    graph = ProtectionGraph(
+        scope,
+        (target,),
+        identities=(
+            Identity(target, Span(0, 10), SubjectKey("private-first")),
+            Identity(target, Span(15, 25), SubjectKey("private-second")),
+        ),
+    )
+    detected = _frame((text, [(name, "full_name"), (name, "full_name")]))
+
+    class Detector:
+        def run(self, dataframe: pd.DataFrame, **_: Any) -> Any:
+            return as_detector_result(dataframe, detected)
+
+    data = TextRecordsInput(records=[TextRecord(id="r0", text=text)])
+    model = _BoundModel({("r0", 0): _answers("Maya Lee", "Nora Gray")})
+    sdk = Anonymizer(artifact_path=tmp_path, detection_workflow=Detector(), replace_runner=model.runner())
+    run = sdk._run_internal(
+        config=AnonymizerConfig(replace=Substitute()),
+        data=data,
+        resolved=read_input(data),
+        preview_num_records=None,
+        binding_graph=graph,
+    )
+    selection = load_default_model_selection().model_dump()
+    selection["evaluate"] = _ROLES
+    selection["detection"] = dict.fromkeys(
+        ("entity_detector", "entity_validator", "entity_augmenter", "latent_detector"), "stub"
+    )
+    selection["replace"] = {"replacement_generator": "stub"}
+    settings = {
+        "selected_models": selection,
+        "model_configs": [
+            dict(alias=a, model=a, provider=_PROVIDER.name, skip_health_check=True) for a in [*_ROLES.values(), "stub"]
+        ],
+    }
+    evaluator = Anonymizer(artifact_path=tmp_path, model_configs=json.dumps(settings), model_providers=[_PROVIDER])
+    result = evaluator.evaluate(run)
+    assert not result.failed_records
+    for role in ("s-type", "s-relational", "s-attribute"):
+        (message,) = prompts[role]
+        assert "Maya Lee" in message and "Nora Gray" in message and "private-" not in message
+    assert not result.trace_dataframe[COL_TYPE_FIDELITY_VALID].iloc[0]
+    assert any(a.check == "type-fidelity" and a.status == "failed" for a in result.outcome(0).advisories)
+
+    # A declaration without any detected pair must add no provider traffic to the existing empty-row path.
+    detected = _frame((text, []))
+    baseline: dict[str, int] | None = None
+    for declarations in (None, graph):
+        empty = sdk._run_internal(
+            config=AnonymizerConfig(replace=Substitute()),
+            data=data,
+            resolved=read_input(data),
+            preview_num_records=None,
+            binding_graph=declarations,
+        )
+        prompts.clear()
+        judged = evaluator.evaluate(empty)
+        assert not judged.failed_records and judged.trace_dataframe[COL_TYPE_FIDELITY_VALID].iloc[0]
+        traffic = {role: len(calls) for role, calls in prompts.items()}
+        if declarations is None:
+            baseline = traffic
+        else:
+            assert traffic == baseline

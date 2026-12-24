@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from pathlib import Path
 
 import pytest
@@ -55,3 +57,28 @@ def test_replay_preserves_caller_identity_and_direct_matches_skip_validation(tmp
     with pytest.raises(a.InvalidConfigError):
         client.execute(data.detect(_policy(other, direct=direct)).replace(a.Redact()), observation=observed)
     assert other._seen == validator._seen
+
+
+def test_rewrite_comparison_needs_the_same_live_caller_validator(tmp_path: Path) -> None:
+    data = a.bind([{"id": 1, "body": "No ticket here."}], fields=["body"])
+    client = a.Anonymizer(artifact_path=tmp_path, data_designer_run_config=a.RunConfig(otel_metrics_port=None))
+
+    def empty(view: a.DetectorInput) -> tuple[a.DetectedSpan, ...]:
+        return ()
+
+    def run(validator: a.EntityValidator) -> a.BoundResult:
+        return client.execute(data.detect(_policy(validator), detector=empty).rewrite(a.Rewrite()))
+
+    first, other = _Local(), _Local()
+    assert first == other and first is not other
+    one, two, three = run(first), run(other), run(first)
+    assert a.compare_rewrites(data, [one, three], minimum_characters=1).index == 0
+    with pytest.raises(a.InvalidInputError):
+        a.compare_rewrites(data, [one, two], minimum_characters=1)
+
+    reference = weakref.ref(first)
+    del first
+    gc.collect()
+    assert reference() is None
+    with pytest.raises(a.InvalidInputError):
+        a.compare_rewrites(data, [one, three], minimum_characters=1)

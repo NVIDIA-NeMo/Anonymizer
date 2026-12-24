@@ -54,6 +54,42 @@ def scripted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[a.Anonymi
 
 
 @pytest.mark.parametrize("combined", [False, True])
+def test_repair_changes_only_quoted_text_and_repeats_checks(
+    scripted: tuple[a.Anonymizer, dict[str, list[str]]], monkeypatch: pytest.MonkeyPatch, combined: bool
+) -> None:
+    sdk, calls = scripted
+    data = a.bind([{"id": 1, "body": _SOURCE}], fields=["body"])
+
+    def run(targeted: bool) -> a.BoundResult:
+        proposal = _EDIT if targeted else {"rewritten_text": "A worker sent crates."}
+        monkeypatch.setitem(route._REPLIES, "repair", json.dumps(proposal))
+        plan = data.detect(a.Detect(entity_labels=["first_name"], builtin_regexes=False), detector=_person).rewrite(
+            a.Rewrite(
+                use_combined_graph=combined,
+                targeted_repair=targeted,
+                max_repair_iterations=1,
+                evaluator=a.check_source_names,
+            )
+        )
+        return sdk.execute(plan)
+
+    stock = run(False)
+    targeted = run(True)
+    assert len(calls["privacy"]) == 4
+    assert ["<targeted_edits>" in call for call in calls["repair"]] == [False, True]
+    assert stock.released == {1: {"body": "A worker sent crates."}}
+    assert targeted.released == {1: {"body": _FIXED}}
+    first, last = targeted.field(1, "body").rounds
+    assert [(r.revision, r.attempts_left, r.candidate, r.finding_status) for r in (first, last)] == [
+        (0, 1, _DRAFT, "pass"),
+        (1, 0, _FIXED, "pass"),
+    ]
+    assert first.privacy and last.privacy and first.privacy != last.privacy
+    choice = a.compare_rewrites(data, [stock, targeted], minimum_characters=1)
+    assert choice.index == 1 and choice.candidates[1].missing_words == 0
+
+
+@pytest.mark.parametrize("combined", [False, True])
 @pytest.mark.parametrize("corrected", [False, True])
 def test_edit_corrections_stay_within_one_round(
     scripted: tuple[a.Anonymizer, dict[str, list[str]]],

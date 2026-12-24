@@ -379,8 +379,9 @@ each judge appended as an advisory. The advisory's `check` and `verifier` name t
 
 A judge never changes the row's qualification or release: `qualification` and `protected` still say whether the run
 released the row. Treat a judge's `failed` advisory as evidence to review before using the row. Evaluating an
-`evaluate()` result again replaces each judge's advisory rather than adding a second one, and the input result is
-not changed.
+`evaluate()` result again shows only this call's judges: each active judge's advisory and columns replace the earlier
+ones, a judge that is not active in this call (such as detection validity with `compute_detection_validity=False`)
+leaves no advisory or columns from the earlier evaluation, and the input result is not changed.
 
 Rows are matched by record id, never by order or text, since records can share their text:
 
@@ -395,6 +396,6 @@ Rows are matched by record id, never by order or text, since records can share t
   evaluated result's outcomes. The outcome is the run's verdict on the run's own text, and is not re-derived for a
   row whose text was edited under the same id.
 
-The `replace_runner` and `rewrite_runner` arguments of `Anonymizer` are for advanced use and testing. A custom
+The `replace_runner` and `rewrite_runner` interfaces of `Anonymizer` may change in a later release. A custom
 runner's `evaluate()` must keep each row's record id, as every built-in runner does. A row that a custom runner gives
 another record's id, including by retyping ids so that they compare equal as text, is reported as that record.

@@ -24,6 +24,7 @@ from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTION_INVALID_ENTITIES,
+    COL_DETECTION_JUDGE,
     COL_DETECTION_VALID,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
@@ -1177,6 +1178,8 @@ class RewriteWorkflow:
         privacy_goal: PrivacyGoal,
         preview_num_records: int | None,
     ) -> tuple[pd.DataFrame, list[FailedRecord]]:
+        # This call owns the judge's answer: an earlier evaluation's must not stand in for it.
+        df = df.drop(columns=[COL_JUDGE_EVALUATION], errors="ignore")
         try:
             judge_columns = self._judge_wf.columns(
                 selected_models=selected_models,
@@ -1233,6 +1236,7 @@ class RewriteWorkflow:
 
         passthrough_rows = passthrough_rows.copy()
         if compute_detection_validity:
+            passthrough_rows = passthrough_rows.drop(columns=[COL_DETECTION_JUDGE], errors="ignore")
             if not passthrough_rows.empty:
                 logger.info(
                     "%d passthrough row(s) have no detected entities — detection_valid set to 1.0 (trivially valid).",
@@ -1252,10 +1256,13 @@ class RewriteWorkflow:
         def detection_judge() -> None:
             # The judge reads explicit entities only: a latent-only row has none to judge and is trivially valid.
             explicit = rows.frame[COL_ENTITIES_BY_VALUE].map(_has_entities).astype(bool)
-            latent_only = rows.frame[~explicit].copy()
+            latent_only = rows.frame[~explicit].drop(columns=[COL_DETECTION_JUDGE], errors="ignore")
             latent_only[COL_DETECTION_VALID] = 1.0
             latent_only[COL_DETECTION_INVALID_ENTITIES] = [[] for _ in range(len(latent_only))]
-            judged = rows.frame[explicit]
+            # This call owns the detection judge's answer: an earlier evaluation's must not stand in for it.
+            judged = rows.frame[explicit].drop(
+                columns=[COL_DETECTION_JUDGE, COL_DETECTION_VALID, COL_DETECTION_INVALID_ENTITIES], errors="ignore"
+            )
             if judged.empty:
                 rows.frame = latent_only
                 return

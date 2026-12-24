@@ -28,6 +28,14 @@ logger = logging.getLogger("anonymizer.evaluation.detection_judge")
 
 _ENTITIES_FOR_JUDGE_COL = "_entities_for_detection_judge"
 _ENTITY_EXAMPLES_FOR_JUDGE_COL = "_entity_examples_for_detection_judge"
+# Every column the detection judge adds to a frame: its prompt inputs, its raw answer and its verdict columns.
+DETECTION_JUDGE_COLUMNS = (
+    _ENTITIES_FOR_JUDGE_COL,
+    _ENTITY_EXAMPLES_FOR_JUDGE_COL,
+    COL_DETECTION_JUDGE,
+    COL_DETECTION_VALID,
+    COL_DETECTION_INVALID_ENTITIES,
+)
 
 
 # ---------------------------------------------------------------------------

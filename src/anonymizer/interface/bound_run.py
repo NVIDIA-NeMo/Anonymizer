@@ -11,14 +11,14 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from inspect import iscoroutinefunction, signature
 from types import MappingProxyType
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 import pandas as pd
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, TextRecord
 from anonymizer.config.options import DetectionOptions
 from anonymizer.config.replace_strategies import Annotate, Substitute
-from anonymizer.engine.constants import COL_REPLACEMENT_MAP, RECORD_ID_COLUMN
+from anonymizer.engine.constants import COL_NEEDS_HUMAN_REVIEW, COL_REPLACEMENT_MAP, RECORD_ID_COLUMN
 from anonymizer.engine.detection.detect_step import (
     DETECTION_EVIDENCE,
     DetectionEvidence,
@@ -175,6 +175,10 @@ class FieldResult:
         )
 
 
+if TYPE_CHECKING:
+    from anonymizer.interface.rewrite_selection import _Origin
+
+
 @dataclass(frozen=True, repr=False)
 class BoundResult:
     """Only released is for export. Diagnostics can contain original or withheld content.
@@ -188,6 +192,9 @@ class BoundResult:
     session_changes: SessionCallChanges | None = None
     attempts: tuple[Attempt, ...] = ()
     _index: dict[FieldSource, FieldResult] = field(init=False)
+    # Comparison accepts only original SDK results. Keep a reference to the issued
+    # target tuple without copying source text or changing the public data fields.
+    _rewrite_origin: ClassVar[_Origin | None] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_index", {f.source: f for f in self.fields})
@@ -464,6 +471,21 @@ class BoundCall(_Projection):
         if result.session_changes is not None:
             result.session_changes = result.session_changes._projected(changes)
         output = BoundResult(released, tuple(self.fields.values()), result.session_changes, self.attempts)
+        if self.rewrite is not None and self.rewrite_detection is not None:
+            from anonymizer.interface.rewrite_selection import _Origin
+
+            options, workflow = self.rewrite_detection
+            review = result.trace_dataframe.get(COL_NEEDS_HUMAN_REVIEW)
+            origin = _Origin(
+                output,
+                self.data,
+                self.rewrite,
+                options,
+                self.detector if self.detector is not None else workflow,
+                getattr(self.stock, "verifiers", ()),
+                None if review is None or review.isna().any() else bool(review.any()),
+            )
+            object.__setattr__(output, "_rewrite_origin", origin)
         return output
 
     def assess(

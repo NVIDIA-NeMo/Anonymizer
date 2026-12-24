@@ -52,6 +52,7 @@ class MatchSite(StrEnum):
     REWRITE_NAMES = "rewrite_names"
     REWRITE_LEFTOVERS = "rewrite_leftovers"
     REWRITE_BASELINE = "rewrite_baseline"
+    REWRITE_SELECTION = "rewrite_selection"
     LEFTOVERS_REPORT = "leftovers_report"
     LEAK_METRIC = "leak_metric"
     ENTITY_METRIC = "entity_metric"
@@ -145,6 +146,17 @@ CHECKS: dict[MatchSite, Check] = {
     S.SUBSTITUTE_IDENTIFIER_OVERLAP: Check(frozenset({R.GEOMETRY})),
     # Which identity declarations touch a Substitute mention before assignment.
     S.SUBSTITUTE_BINDING: Check(frozenset({R.GEOMETRY})),
+    S.REWRITE_SELECTION: Check(
+        frozenset({R.NFC, R.CASEFOLD, R.WORD_REGEX}),
+        (
+            (
+                "Released alternative comparison",
+                "Rewrite (opt-in)",
+                "Unicode alphanumeric runs after NFC and case folding",
+                "excludes detected terms and source name cues from the comparison",
+            ),
+        ),
+    ),
     S.REWRITE_LEFTOVERS: Check(
         frozenset({R.FOLDED, R.SLICE}),
         (("`replacements_applied`", "Rewrite", "folded", "fails the check; the text is withheld"),),
@@ -421,6 +433,11 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_DisplayMixin.leftovers", "count_values", R.FOLDED, S.LEFTOVERS_REPORT),
         ("_DisplayMixin.replacement_map", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_DisplayMixin.leftovers", "entity_spans", R.SLICE, S.LEFTOVERS_REPORT),
+    ),
+    "interface/rewrite_selection.py": (
+        ("_words", "unicodedata.normalize", R.NFC, S.REWRITE_SELECTION),
+        ("_words", ".casefold", R.CASEFOLD, S.REWRITE_SELECTION),
+        ("_words", "re.findall", R.WORD_REGEX, S.REWRITE_SELECTION),
     ),
     "measurement/metrics/entities.py": (("_entities_match_relaxed", ".overlaps", R.GEOMETRY, S.ENTITY_METRIC),),
     "measurement/metrics/rewrite.py": (("_values_in_output", "matcher", R.FOLDED, S.LEAK_METRIC),),
