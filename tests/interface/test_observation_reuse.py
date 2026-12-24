@@ -158,3 +158,21 @@ def test_unanswered_field_still_restricts_other_proposals(failed: bool) -> None:
     assert effects == calls and len(detector.reads) == 2
     assert result.fields == reference.fields and result.released == reference.released
     assert history.snapshot().to_bytes() == fresh.snapshot().to_bytes()
+
+
+def test_trace_reuse_follows_original_positions_through_drops_and_blanks() -> None:
+    detector = _Partial(2)
+    sdk = a.Anonymizer(detection_workflow=detector)
+    traces = [["drop", "Alice", " ", "Alice"], ["drop", "Alice", " ", "Alice"]]
+    data = a.bind_traces(traces, select=[(1,), (2,), (3,)], drop=[(0,)])
+    observed = sdk.observe(data=data, detect=_LABELS)
+    assert observed.leaf(0, (2,)).status == "blank"
+    assert observed.leaf(1, (1,)).status == "omitted"
+    assert observed.leaf(1, (3,)).status == "answered"
+    result = sdk.execute(data.detect(_LABELS).replace(a.Redact()), observation=observed)
+    assert result.traces == [[_MASK, " ", _MASK], None]
+    assert result.withheld == {1: {(1,): "missing"}}
+    moved = a.bind_traces(traces, select=[(3,), (2,)], drop=[(0,)])
+    with pytest.raises(a.InvalidConfigError):
+        sdk.run(config=a.AnonymizerConfig(detect=_LABELS, replace=a.Redact()), data=moved, observation=observed)
+    assert detector.reads == [["Alice"] * 4]

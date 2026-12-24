@@ -11,12 +11,17 @@ from anonymizer.engine.graph_core.session import Session
 from anonymizer.interface.binding import BoundInput, Plan, PlanSource
 from anonymizer.interface.errors import InvalidConfigError
 from anonymizer.interface.observation import same_policy
+from anonymizer.interface.trace_records import TraceInput
 
 
 def validate_plan(plan: Plan[PlanSource]) -> None:
     """Reject ambiguous declarations before dispatch, including manually constructed plans."""
-    if not isinstance(plan, Plan) or not isinstance(plan.data, BoundInput) or not isinstance(plan.detect, Detect):
-        raise InvalidConfigError("Expected a detection policy and a bound plan.")
+    if (
+        not isinstance(plan, Plan)
+        or not isinstance(plan.data, (BoundInput, TraceInput))
+        or not isinstance(plan.detect, Detect)
+    ):
+        raise InvalidConfigError("Expected a detection policy and a bound or trace plan.")
     if plan.config is None:
         if plan.check is None or plan.proposer is not None or not isinstance(plan.data, BoundInput):
             raise InvalidConfigError("An assessment requires bound fields and a check without a proposer.")
@@ -27,6 +32,8 @@ def validate_plan(plan: Plan[PlanSource]) -> None:
         raise InvalidConfigError("A protection plan requires exactly one strategy.")
     if not same_policy(plan.detect, plan.config.detect):
         raise InvalidConfigError("The plan and protection config must use the same detection policy.")
+    if isinstance(plan.data, TraceInput) and (plan.detector is not None or plan.proposer is not None):
+        raise InvalidConfigError("Custom callbacks require bound fields.")
     if plan.proposer is not None and not isinstance(plan.config.replace, Substitute):
         raise InvalidConfigError("A custom proposer requires Substitute.")
 

@@ -1204,6 +1204,7 @@ These are additions and break nothing.
 - `bind` snapshots selected fields from a table or mapping rows. Use `group_by` and `order_by` for ordered
   chunks. Preview selects whole Records. `BoundResult.released` contains only complete protected groups.
   Field diagnostics can contain source text and withheld candidates.
+- `bind_traces` selects source paths for Redact or Substitute. Check `TraceResult.withheld` before export.
   Unselected strings remain visible unless explicitly dropped.
 - `Anonymizer.execute` runs a composed plan. `Anonymizer.assess` checks detections without generating text.
   Python field callbacks receive `DetectorInput`, `Proposal` or `AssessmentInput`. Substitute requests only

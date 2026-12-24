@@ -132,6 +132,14 @@ def chunks(sdk: a.Anonymizer, rows: Rows, *, composed: bool) -> a.BoundResult:
     return sdk.run(config=a.AnonymizerConfig(detect=names(), replace=a.Substitute()), data=data)
 
 
+def traces(sdk: a.Anonymizer, rows: Rows, *, composed: bool) -> a.TraceResult:
+    """Read result.traces for reconstructed events. Audit all unselected paths for sensitive passthrough."""
+    data = a.bind_traces(rows, select=[("tool", "inputs"), ("tool", "result")], drop=[("reasoning",)])
+    if composed:
+        return sdk.execute(data.detect(names()).replace(a.Redact()))
+    return sdk.run(config=a.AnonymizerConfig(detect=names(), replace=a.Redact()), data=data)
+
+
 def assess(
     sdk: a.Anonymizer, tickets: Rows, check: Callable[[a.AssessmentInput], object], *, composed: bool
 ) -> a.BoundResult:

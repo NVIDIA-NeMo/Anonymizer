@@ -21,6 +21,8 @@ from anonymizer.engine.graph_core.session import SubjectKey
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.engine.spans import Span
 from anonymizer.interface.errors import InvalidConfigError, InvalidInputError
+from anonymizer.interface.trace_records import Key as TraceKey
+from anonymizer.interface.trace_records import TraceInput
 
 Key = str | int
 Directory = Mapping[Key, Mapping[str, str]]
@@ -32,7 +34,7 @@ class FieldSource:
     name: str
 
 
-_Location = FieldSource
+_Location = FieldSource | TraceKey
 _Status = Literal["answered", "answered_empty", "incomplete", "omitted", "failed", "blank"]
 
 
@@ -339,9 +341,9 @@ def bind(
     )
 
 
-PlanSource = BoundInput | AnonymizerInput | TextRecordsInput
+PlanSource = BoundInput | TraceInput | AnonymizerInput | TextRecordsInput
 _Source = TypeVar("_Source", bound=PlanSource, covariant=True)
-_D = TypeVar("_D", bound=BoundInput)
+_D = TypeVar("_D", BoundInput, TraceInput)
 
 
 @dataclass(frozen=True, repr=False)

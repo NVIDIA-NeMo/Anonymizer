@@ -89,3 +89,15 @@ def test_cancellation_stops_all_later_callbacks_and_preserves_the_session(bounda
         run_in_frame(run, token=token)
     assert calls == at and not stopped
     assert memory.snapshot().to_bytes() == initial
+
+
+def test_cancelled_empty_trace_cannot_yield_or_replay_an_observation() -> None:
+    token = g.CancelToken()
+    sdk = a.Anonymizer()
+    plan = a.bind_traces([[""]], select=[()]).detect(_POLICY)
+    observed = sdk.execute(plan)
+    token.cancel()
+    with pytest.raises(AnonymizerWorkflowError, match="cancelled"):
+        run_in_frame(sdk.execute, plan, token=token)
+    with pytest.raises(AnonymizerWorkflowError, match="cancelled"):
+        run_in_frame(sdk.execute, plan.replace(a.Redact()), observation=observed, token=token)

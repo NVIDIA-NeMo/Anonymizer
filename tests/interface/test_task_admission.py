@@ -15,11 +15,63 @@ import pytest
 import anonymizer as a
 from anonymizer.engine.constants import RECORD_ID_COLUMN
 from anonymizer.interface import anonymizer as facade
+from anonymizer.interface.cli.app import app
+from anonymizer.telemetry import TaskEnum, TaskStatusEnum
 
 
 class _EmptyDetector:
     def run(self, dataframe: pd.DataFrame, **_: object) -> a.DetectorResult:
         return a.DetectorResult(tuple(a.DetectorRow(key, ()) for key in dataframe[RECORD_ID_COLUMN]))
+
+
+@pytest.mark.parametrize("entry", ["file", "records", "cli", "trace", "bound"])
+@pytest.mark.parametrize("preview", [False, True])
+def test_one_submission_per_call(tmp_path: Path, entry: str, preview: bool) -> None:
+    source = tmp_path / "input.csv"
+    source.write_text("text\nfirst\nsecond\n")
+    sdk = a.Anonymizer(detection_workflow=_EmptyDetector())
+    config = a.AnonymizerConfig(replace=a.Redact())
+    with (
+        patch.object(sdk, "_submit", wraps=sdk._submit) as submit,
+        patch.object(sdk, "_validate_preflight_config", wraps=sdk._validate_preflight_config) as preflight,
+        patch.object(sdk, "_resolve_session", wraps=sdk._resolve_session) as resolve,
+        patch.object(facade, "read_input", wraps=facade.read_input) as read,
+        patch.object(sdk, "_run_internal", wraps=sdk._run_internal) as run,
+        patch.object(sdk, "_maybe_emit_telemetry") as report,
+    ):
+        if entry == "cli":
+            args = ["preview" if preview else "run", "redact", "--source", str(source)]
+            if preview:
+                args.extend(["--num-records", "1"])
+            with (
+                patch("anonymizer.interface.cli.commands.Anonymizer", return_value=sdk),
+                pytest.raises(SystemExit) as exc,
+            ):
+                app(args)
+            assert exc.value.code == 0
+        else:
+            data: Any
+            if entry == "bound":
+                data = a.bind([{"id": i, "a": "first", "b": "second"} for i in range(2)], fields=["a", "b"])
+            elif entry == "trace":
+                data = a.bind_traces([["first", "", "second"], ["third"]], select=[()])
+            elif entry == "records":
+                data = a.TextRecordsInput(records=[a.TextRecord(id=str(i), text="text") for i in range(2)])
+            else:
+                data = a.AnonymizerInput(source=str(source))
+            if preview:
+                sdk.preview(config=config, data=data, num_records=1)
+            else:
+                sdk.run(config=config, data=data)
+            assert submit.call_args.args[0].data is data
+    for boundary in (submit, preflight, resolve, read, run, report):
+        boundary.assert_called_once()
+    requested = 2 if entry in {"bound", "trace"} else 1
+    expected = requested if preview else {"bound": 4, "trace": 3}.get(entry, 2)
+    assert len(run.call_args.kwargs["resolved"].dataframe) == expected
+    assert run.call_args.kwargs["preview_num_records"] == (requested if preview else None)
+    assert report.call_args.kwargs["task"] == (TaskEnum.PREVIEW if preview else TaskEnum.BATCH)
+    assert report.call_args.kwargs["status"] == TaskStatusEnum.COMPLETED
 
 
 @pytest.mark.parametrize("assessment", [False, True])
