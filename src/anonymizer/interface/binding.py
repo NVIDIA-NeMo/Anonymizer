@@ -12,7 +12,7 @@ from typing import Generic, Literal, TypeVar
 
 import pandas as pd
 
-from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect, TextRecordsInput
+from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect, Rewrite, TextRecordsInput
 from anonymizer.config.replace_strategies import ReplaceMethod
 from anonymizer.engine.detection.origins import Origin
 from anonymizer.engine.detection.result import DetectedSpan
@@ -383,3 +383,9 @@ class DetectionPlan(Generic[_D]):
     def replace(self, strategy: ReplaceMethod, *, proposer: Proposer | None = None) -> Plan[_D]:
         config = AnonymizerConfig(detect=self.config, replace=strategy)
         return Plan(self.data, self.config, self.detector, config, proposer)
+
+    def rewrite(self: DetectionPlan[BoundInput], strategy: Rewrite) -> Plan[BoundInput]:
+        return Plan(self.data, self.config, self.detector, AnonymizerConfig(detect=self.config, rewrite=strategy))
+
+    def assess(self: DetectionPlan[BoundInput], check: Check) -> Plan[BoundInput]:
+        return Plan(self.data, self.config, self.detector, check=check)

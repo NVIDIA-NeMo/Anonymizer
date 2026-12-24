@@ -195,6 +195,7 @@ def test_built_wheel_external_factory_excludes_heavy_runtime_dependencies(tmp_pa
         check=False,
     )
     assert install.returncode == 0, install.stderr
+    assert (installed / "anonymizer" / "py.typed").is_file()
     outside_checkout = tmp_path / "outside-checkout"
     outside_checkout.mkdir()
     script = f"""

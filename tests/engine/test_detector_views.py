@@ -533,3 +533,97 @@ def test_validator_budget_splits_inventory_before_dispatch(tmp_path: Path, monke
     assert not result.failed_records and max(planned) == 2
     assert sent == [1, 1]
     assert _found(result, 0) == [("Person001", 0, 9), ("Person002", 19, 28)]
+
+
+@pytest.mark.parametrize("offset, support", [(780, (0,)), (820, (0, 1))])
+def test_public_read_support_keeps_actual_overlaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int, support: tuple[int, ...]
+) -> None:
+    from anonymizer.engine.detection.origins import read_origins
+
+    text = "x " * (offset // 2) + "Person001" + " y" * 250
+    result, log = _run(tmp_path, monkeypatch, [text])
+    assert len(log[_DETECTOR]) == 2
+    assert _found(result, 0) == [("Person001", offset, offset + 9)]
+    (index,) = read_origins(result.dataframe)
+    (reads,) = index.values()
+    assert tuple(r.view.index for r in reads if r.view is not None) == support
+    assert all(r.attempt == 1 and r.stage == "detector" for r in reads)
+
+
+@pytest.mark.parametrize("support", [(0,), (1,), (0, 1)])
+def test_observation_preserves_only_supporting_reads_across_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, support: tuple[int, ...]
+) -> None:
+    import anonymizer as a
+
+    text = "x " * 410 + "Person001" + " y" * 250
+    calls: list[str] = []
+    log: dict[str, list[str]] = defaultdict(list)
+
+    class Client(_Client):
+        def _reply(self, request: ChatCompletionRequest) -> str:
+            calls.append(self._alias)
+            answer = super()._reply(request)
+            if self._alias == _DETECTOR:
+                index = int("x " * 200 not in _prompt(request))
+                if index not in support:
+                    return '{"entities": []}'
+            return answer
+
+    def create(model_config: ModelConfig, *args: Any, **kwargs: Any) -> Client:
+        return Client(model_config.alias, log, {})
+
+    monkeypatch.setattr(client_factory, "create_model_client", create)
+    sdk = a.Anonymizer(data_designer=DataDesigner(artifact_path=tmp_path, model_providers=[PROVIDER]))
+    monkeypatch.setattr(sdk, "_model_configs", [model(name) for name in (_DETECTOR, _VALIDATOR, _AUGMENTER)])
+    monkeypatch.setattr(sdk._selected_models, "detection", _selection())
+    data = a.bind([{"id": 1, "body": text}], fields=["body"])
+    plan = data.detect(a.Detect(entity_labels=["first_name"], detector_view_chars=_VIEW_CHARS))
+    observed = sdk.execute(plan)
+    assert isinstance(observed, a.Observation)
+    source = observed.field(1, "body")
+    assert isinstance(source, a.ObservedField)
+    assert calls.count(_DETECTOR) == calls.count(_AUGMENTER) == 2
+    before = tuple(calls)
+    assessed = sdk.execute(plan.assess(lambda item: item.coverage), observation=observed)
+    protected = sdk.execute(plan.replace(a.Redact()), observation=observed)
+    assert tuple(calls) == before
+    assert protected.released[1]["body"] == text.replace("Person001", "[REDACTED_FIRST_NAME]")
+    for field in (source, assessed.field(1, "body"), protected.field(1, "body")):
+        (mention,) = field.mentions
+        assert mention.datum == data.datum(1, "body")
+        assert (mention.span.start, mention.span.end) == (820, 829)
+        reads = field.origins(mention)
+        assert tuple(r.view.index for r in reads if r.view is not None) == support
+        assert all(r.stage == "detector" and r.attempt == 1 for r in reads)
+
+
+def test_trimmed_overlap_has_one_observation_with_the_best_score_and_both_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from anonymizer.engine.detection.origins import read_origins
+
+    text = "x " * 410 + "Person001" + " y" * 250
+    original = _Client._reply
+
+    def reply(self: _Client, request: ChatCompletionRequest) -> str:
+        response = original(self, request)
+        if self._alias != _DETECTOR:
+            return response
+        (report,) = json.loads(response)["entities"]
+        if report["start"] < 100:  # The second read includes the surrounding spaces in the offsets.
+            report.update(start=report["start"] - 1, end=report["end"] + 1, score="0.98")
+        return json.dumps({"entities": [report]})
+
+    monkeypatch.setattr(_Client, "_reply", reply)
+    result, _ = _run(tmp_path, monkeypatch, [text])
+    assert not result.failed_records
+    (raw,) = json.loads(result.dataframe[COL_RAW_DETECTED].iloc[0])["entities"]
+    assert (raw["start"], raw["end"], raw["score"]) == (819, 830, "0.98")
+    assert _found(result, 0) == [("Person001", 820, 829)]
+    (entity,) = result.dataframe[COL_DETECTED_ENTITIES].iloc[0]["entities"]
+    assert entity["score"] == 0.98
+    (index,) = read_origins(result.dataframe)
+    (reads,) = index.values()
+    assert [r.view.index for r in reads if r.view is not None] == [0, 1]

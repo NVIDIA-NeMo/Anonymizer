@@ -6,10 +6,6 @@
 After reading this page you can write a verifier, make a workflow require its check, add checks that only advise,
 and avoid the one mistake `prepare` refuses most often: checking text that a later step changes.
 
-!!! warning "Provisional"
-
-    The graph SDK is provisional. Names, signatures and default values may change in a later release.
-
 ## A verifier
 
 A verifier is a function that returns an `Assessment` for the target it was given, made by calling the `assess`
@@ -99,6 +95,64 @@ met True
 The text is released because the only required check passed. The email check failed, and that is reported as an
 advisory with its cause. Promote it to a requirement with `requires=("names_removed", "emails_removed")` and the
 target would be withheld.
+
+## Require an extra check on a built-in workflow
+
+Suppose Redact removes names, but an order reference also makes a note ineligible for export.
+Keep Redact's checks and add a required verifier on the final text. The local detector recognizes
+only a leading Ava and the verifier checks only the sample order prefix. This example uses no
+model endpoint. Set `NEMO_TELEMETRY_ENABLED=false` before launching Python to disable run telemetry.
+
+```python
+import anonymizer as a
+from anonymizer import graph as g
+
+
+def leading_name(field: a.DetectorInput) -> tuple[a.DetectedSpan, ...]:
+    if field.text.startswith("Ava "):
+        return (a.DetectedSpan(0, 3, "first_name", "Ava"),)
+    return ()
+
+
+def no_order(text: str, assess: g.Assessor) -> g.Assessment:
+    return assess("OR-" not in text, "order_present")
+
+
+sdk = a.Anonymizer()
+notes = a.bind(
+    [{"id": "a", "body": "Ava called."}, {"id": "b", "body": "Ava ordered OR-19."}],
+    fields=["body"],
+)
+policy = a.Detect(entity_labels=["first_name"], builtin_regexes=False)
+detection = notes.detect(policy, detector=leading_name)
+plan = detection.replace(a.Redact())
+verifier = g.Operation.verifier(
+    "check-order", no_order, (g.TEXT,), checks=("no_order",), subject=(g.TEXT,)
+)
+workflow = sdk.stock(plan).verify(verifier)
+observed = sdk.execute(detection)
+inspection = workflow.inspect(observation=observed)
+assert inspection.reuses_observation
+assert "no_order" in inspection.requires
+
+result = sdk.execute(workflow, observation=observed)
+assert any(step.operation == "check-order" for step in result.attempts)
+assert result.released == {"a": {"body": "[REDACTED_FIRST_NAME] called."}}
+assert not result.field("b", "body").outcome.protected
+
+# If note a also requires note b to be releasable, withhold both.
+dependency = g.Dependency(notes.datum("a", "body"), notes.datum("b", "body"))
+together = workflow.depend(dependency)
+assert together.inspect().dependencies == (dependency,)
+assert not sdk.execute(together, observation=observed).released
+```
+
+`inspect()` describes the steps without running the detector or verifier.
+Both `verify` and `depend` return new workflows. Execute the one that includes the requirements
+you need. Executing the original plan would omit the order check. A failed requirement keeps
+the whole bound Record out of `released`. The dependency also withholds note a when note b is
+withheld. Both runs reuse the detected names and run the verifier for each note.
+Keep candidate text and evidence inside the trusted process.
 
 ## Check the final text, not a draft
 

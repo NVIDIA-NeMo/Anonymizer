@@ -66,7 +66,7 @@ from anonymizer.engine.graph_core.authoring import (
     Requests,
     Workflow,
 )
-from anonymizer.engine.graph_core.execution import ProtectionResult, TargetOutcome, frame_limits
+from anonymizer.engine.graph_core.execution import ProtectionResult, TargetOutcome, _Projection, frame_limits
 from anonymizer.engine.graph_core.ports import TARGET, TEXT, OperationIO
 from anonymizer.engine.graph_core.public_kernel import register_kind
 from anonymizer.engine.graph_core.stages import run_stages
@@ -638,7 +638,7 @@ def _protect_rewrite(
 ) -> ProtectionResult:
     """Run ``leading``, the ``rewrite`` operation and the final checks over ``graph``; raise a non-verifier error,
     then a cancellation."""
-    workflow = rewrite_workflow(rewrite, evaluation, *leading, local=local)
+    workflow = _Projection.compose(graph, rewrite_workflow(rewrite, evaluation, *leading, local=local))
     limits = frame_limits(graph, workflow)
     return run_invocation(graph, workflow, limits, tolerate=(RewriteUnavailable,), on_empty=leading)
 

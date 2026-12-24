@@ -6,10 +6,6 @@
 After reading this page you can plug any detector (a regular expression, a local model, a service) into a
 workflow, have the SDK check the spans it returns, and replace those spans in a later step.
 
-!!! warning "Provisional"
-
-    The graph SDK is provisional. Names, signatures and default values may change in a later release.
-
 ## Mentions
 
 A **mention** (`Mention`) marks one span of a target: `Mention(datum, Span(start, end), label, text)`. `start` and `end`

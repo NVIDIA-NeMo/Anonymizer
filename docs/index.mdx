@@ -185,7 +185,10 @@ preview.trace_dataframe
 ---
 ## Telemetry and Privacy
 
-NeMo Anonymizer includes an optional function to share anonymous run-level telemetry with NVIDIA for product improvement. One event is emitted per `Anonymizer.run()` / `Anonymizer.preview()` invocation and contains only technical metadata:
+NeMo Anonymizer shares anonymous run-level telemetry with NVIDIA for product improvement by default.
+A protection call through `run()`, `preview()` or `execute()` can send one event, even with local
+callbacks or a reused observation. Inspecting a workflow, observing detection alone and running
+an assessment skip this protection event. The event contains the following technical metadata.
 
 - **Run outcome** — final task status (`completed` / `error` / `canceled`) and wall-clock duration
 - **Pipeline configuration** — transformation type (`annotate`, `redact`, `hash`, `substitute`, `rewrite`), whether `data_summary` / `privacy_goal` / `Substitute(instructions=...)` were customized, `max_repair_iterations`, `strict_entity_protection`
@@ -215,6 +218,11 @@ To disable telemetry for the current shell, set `NEMO_TELEMETRY_ENABLED=false` (
 ```bash
 export NEMO_TELEMETRY_ENABLED=false
 ```
+
+Set this variable before launching Python to opt out when running composed plans.
+`RunConfig(otel_metrics_port=None)` disables the DataDesigner metrics listener separately.
+Neither setting prevents configured model providers, callbacks or dependencies from accessing
+the network. For a strictly offline run, use local resources and enforce network isolation.
 
 **Use of third-party endpoints, including OpenRouter and NVIDIA Build:** Anonymizer can be configured to use various inference endpoints, including [OpenRouter](https://openrouter.ai), [build.nvidia.com](https://build.nvidia.com), or local model servers. If you choose to use a third-party endpoint, that endpoint's own terms of service and privacy practices apply independently of this library. Any opt-out you exercise within Anonymizer does not extend to data collection by your chosen endpoint.
 

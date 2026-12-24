@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,7 @@ PUBLIC_NAMES = {
     "Advisory",
     "Assessment",
     "Assessor",
+    "Attempt",
     "Branch",
     "CancelToken",
     "ContextScope",
@@ -60,6 +62,9 @@ PUBLIC_NAMES = {
     "SessionSnapshot",
     "SessionView",
     "Span",
+    "StockInspection",
+    "StockStep",
+    "StockWorkflow",
     "SubjectKey",
     "TargetOutcome",
     "Workflow",
@@ -75,6 +80,7 @@ ALLOWED_MODULES = {
     "anonymizer.engine.graph_core",
     "anonymizer.folds",
     "anonymizer.graph",
+    "anonymizer.graph.stock",
 }
 
 _PROBE = """
@@ -89,6 +95,15 @@ def test_all_is_exactly_the_public_names() -> None:
     assert set(graph.__all__) == PUBLIC_NAMES
     assert len(graph.__all__) == len(PUBLIC_NAMES)
     assert all(hasattr(graph, name) for name in graph.__all__)
+
+
+def test_reference_lists_every_public_name() -> None:
+    directory = Path(__file__).resolve().parents[2] / "docs" / "concepts" / "graph-sdk"
+    for suffix in ("md", "mdx"):
+        page = (directory / f"reference.{suffix}").read_text()
+        table = page.split("## Public names", 1)[1].split("\n## ", 1)[0]
+        names = re.findall(r"^\| `(\w+)` \|", table, re.MULTILINE)
+        assert sorted(names) == sorted(graph.__all__)
 
 
 def test_prepared_protection_public_fields_are_pinned() -> None:

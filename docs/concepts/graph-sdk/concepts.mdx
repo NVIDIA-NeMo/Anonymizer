@@ -11,10 +11,6 @@ After reading this page you can explain what each of the four stages (declare, c
 why a workflow's checks are kept apart from its steps, and how the SDK decides whether to release a text. Terms in
 bold are defined where they first appear and again in the [glossary](/concepts/graph-sdk/glossary).
 
-<Warning title="Provisional">
-The graph SDK is provisional. Names, signatures and default values may change in a later release.
-</Warning>
-
 ## The picture
 
 ```text
@@ -70,11 +66,11 @@ step has one, it is filled from a **seed**: a value the SDK supplies for every t
 | `text` | `text` | The current candidate: the target's text, or the latest text a step returned |
 | `source` | `text` | The target's original text |
 | `mentions` | `mentions` | The mentions declared on the graph for this target |
-| `context` | `context` | The context items this target may read |
+| `context` | `context[text]` or `context[item_kind]` | The context items this target may read |
 | `target` | `datum` | The target itself |
-| `session` | `session-view` | A read-only view of the run's Session (see [Session](/concepts/graph-sdk/reference#session-provisional)) |
+| `session` | `session-view` | A read-only view of the run's Session (see [Session](/concepts/graph-sdk/reference#session)) |
 | `identities` | `identities` | The identity declarations on this target |
-| `record` | `record` | The record this target belongs to |
+| `record` | `record` | The text-free `RecordRef` shared by members of the same record |
 | `assess` | `assessor` | The `Assessor` a verifier makes its verdict with; read by verifiers only |
 
 The **candidate** is the text a step produces for a target. Each step with an output named `text` makes a new

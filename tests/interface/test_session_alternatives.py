@@ -73,10 +73,7 @@ def test_local_alternative_is_reserved_without_replacing_the_primary(reverse: bo
                 consistency="session", fallback_pool={"account_number": ("ZY9911", "ZT7524", "NP2491")}
             ),
         )
-        assert isinstance(config.replace, a.Substitute)
-        return sdk.execute(
-            data.detect(config.detect, detector=detect).replace(config.replace, proposer=propose), session=history
-        )
+        return sdk.run(data=data, config=config, detector=detect, proposer=propose, session=history)
 
     history = g.Session(stable_replacements=True)
     assert run(history, ["QR3344"]).released == {"QR3344": {"body": "ZY9911"}}

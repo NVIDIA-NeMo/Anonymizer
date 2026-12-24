@@ -1345,9 +1345,11 @@ def test_evaluate_rewrite_result_adds_detection_valid(stub_input: AnonymizerInpu
     )
     rewrite_runner.evaluate.return_value = RewriteResult(dataframe=eval_df, failed_records=[])
 
-    evaluated = anonymizer.evaluate(run_result, config=EvaluateConfig(compute_detection_validity=True))
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        evaluated = anonymizer.evaluate(run_result, config=EvaluateConfig(compute_detection_validity=True))
 
-    assert COL_DETECTION_VALID in evaluated.dataframe.columns
+    assert rewrite_runner.evaluate.call_args.kwargs["compute_detection_validity"] is True
+    assert evaluated.dataframe[COL_DETECTION_VALID].tolist() == [0.9]
 
 
 def _assessments(result: object, row: int) -> dict[str, tuple[str, str]]:
@@ -1613,9 +1615,11 @@ def test_evaluate_defaults_skip_detection_validity_in_runner_call(stub_input: An
     )
     rewrite_runner.evaluate.return_value = RewriteResult(dataframe=eval_df, failed_records=[])
 
-    anonymizer.evaluate(run_result, config=EvaluateConfig())
+    with patch.object(EntityCoverageWorkflow, "run_non_critical", _stub_coverage):
+        evaluated = anonymizer.evaluate(run_result, config=EvaluateConfig())
 
     assert rewrite_runner.evaluate.call_args.kwargs["compute_detection_validity"] is False
+    assert COL_DETECTION_VALID not in evaluated.dataframe.columns
 
 
 def test_evaluate_rewrite_raises_without_rewrite_config() -> None:
@@ -2437,3 +2441,16 @@ def test_entries_do_not_leak_context_values_set_by_a_runner(tmp_path: Path, entr
         assert _BINDING.get() == "caller"
     finally:
         _BINDING.reset(token)
+
+
+def test_evaluate_restores_derived_columns_when_text_already_has_internal_name(tmp_path: Path) -> None:
+    sdk, _, data = _two_row_anonymizer(tmp_path)
+    public = f"{COL_TEXT}_replaced"
+    pd.DataFrame({COL_TEXT: ["Ada", "Bob"], public: ["one", "two"]}).to_csv(tmp_path / "input.csv", index=False)
+    result = sdk.run(config=_MODES["replace"], data=data.model_copy(update={"text_column": COL_TEXT}))
+    with patch.object(
+        _PartialReplaceRunner, "evaluate", autospec=True, side_effect=_PartialReplaceRunner.evaluate
+    ) as judge:
+        evaluated = sdk.evaluate(result)
+    assert COL_REPLACED_TEXT in judge.call_args.args[1]
+    assert evaluated.dataframe[public].tolist() == result.dataframe[public].tolist()[:1]

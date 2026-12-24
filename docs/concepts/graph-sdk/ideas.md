@@ -6,10 +6,6 @@
 After reading this page you will have a set of workflow patterns to start from, each built only from the public
 `anonymizer.graph` names. Two are shown as complete programs; the rest name the pieces and the guide to read.
 
-!!! warning "Provisional"
-
-    The graph SDK is provisional. Names, signatures and default values may change in a later release.
-
 ## A rewrite with a bounded repair loop
 
 A model drafts a rewrite, a quick check inside the step asks for a repair, and the step gives up after a fixed number
@@ -173,6 +169,6 @@ separate runs needs a `Session` (see below).
   `Session(stable_replacements=True)` to `prepare(..., session=s)` and `protect(prepared, session=s)` to keep each
   assignment an operation decides, so a later call can reuse it. The workflow needs an operation that returns its
   `Decision` values through an output of kind `decisions`; without one, `prepare` rejects the Session with
-  `session_without_resolution`, so neither workflow on this page can take a Session as written. `Session` is
-  provisional; see [Session](reference.md#session-provisional) in the reference.
+  `session_without_resolution`, so neither workflow on this page can take a Session as written. See
+  [Session](reference.md#session) in the reference.
 - Steps run one at a time on the calling thread. Concurrency, if you need it, goes inside a phase-scoped step.

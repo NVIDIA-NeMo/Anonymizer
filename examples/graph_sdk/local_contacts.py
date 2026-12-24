@@ -27,7 +27,8 @@ def main() -> None:
     ]
     sdk = a.Anonymizer(data_designer_run_config=a.RunConfig(otel_metrics_port=None))
     detection = a.bind(tickets, fields=["note"]).detect(policy)
-    result = sdk.execute(detection.replace(a.Redact()))
+    observed = sdk.execute(detection)
+    result = sdk.execute(detection.replace(a.Redact()), observation=observed)
     for key in (1, 2):
         if key in result.released:
             print(key, result.released[key])

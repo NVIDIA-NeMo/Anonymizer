@@ -14,6 +14,9 @@ import pyarrow.parquet as pq
 
 from anonymizer.config.anonymizer_config import AnonymizerInput, TextRecordsInput, infer_input_source_suffix
 from anonymizer.engine.constants import (
+    COL_REPLACED_TEXT,
+    COL_REWRITTEN_TEXT,
+    COL_TAGGED_TEXT,
     COL_TEXT,
     RECORD_ID_COLUMN,
     RESULT_COLUMNS,
@@ -43,7 +46,7 @@ def read_input(input_data: AnonymizerInput | TextRecordsInput, *, nrows: int | N
                 RECORD_ID_COLUMN: record_ids,
             }
         )
-        logger.info("📂 Loaded %d in-memory records", len(dataframe))
+        logger.info("📂 Loaded %d in-memory %s", len(dataframe), "row" if len(dataframe) == 1 else "rows")
         return ResolvedInput(
             dataframe=dataframe,
             requested_text_column="text",
@@ -84,9 +87,14 @@ def _read_record_ids(dataframe: pd.DataFrame, id_column: str | None) -> list[str
     return record_ids
 
 
-# Suffixes appended to the user's text column to form per-mode output columns
-# (see ``_rename_output_columns`` in ``anonymizer.interface.anonymizer``).
-_OUTPUT_COLUMN_SUFFIXES: tuple[str, ...] = ("_replaced", "_with_spans", "_rewritten")
+def derived_columns(text: str) -> dict[str, str]:
+    """Use the same names for input collision checks, output and evaluation."""
+    return {
+        COL_REPLACED_TEXT: f"{text}_replaced",
+        COL_TAGGED_TEXT: f"{text}_with_spans",
+        COL_REWRITTEN_TEXT: f"{text}_rewritten",
+    }
+
 
 # Fixed user-facing output column names that don't depend on the text column: the result and evaluation columns
 # (see ``_build_user_dataframe`` in ``anonymizer.interface.anonymizer``), derived from the ``COL_*`` constants.
@@ -151,7 +159,7 @@ def _resolve_output_column_collisions(
     while True:
         effective_columns = (original_columns - set(rename_map.keys())) | set(rename_map.values())
 
-        candidate_outputs: set[str] = {f"{resolved_text_column}{suffix}" for suffix in _OUTPUT_COLUMN_SUFFIXES}
+        candidate_outputs = set(derived_columns(resolved_text_column).values())
         candidate_outputs.update(_STATIC_OUTPUT_COLUMNS)
         # A text column named like an internal column (other than the internal text name) would come back beside it.
         if resolved_text_column != COL_TEXT and is_reserved_column(resolved_text_column):

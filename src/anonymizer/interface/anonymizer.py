@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
@@ -13,7 +15,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -22,8 +24,10 @@ from typing import (
     NamedTuple,
     ParamSpec,
     Protocol,
+    TypedDict,
     TypeVar,
     cast,
+    overload,
     runtime_checkable,
 )
 
@@ -35,6 +39,7 @@ from data_designer.interface.data_designer import DataDesigner
 from anonymizer.config.anonymizer_config import (
     AnonymizerConfig,
     AnonymizerInput,
+    Detect,
     DetectionScope,
     EvaluateConfig,
     Rewrite,
@@ -67,24 +72,29 @@ from anonymizer.engine.constants import (
     COL_REPLACED_TEXT,
     COL_REVIEW_FINDINGS,
     COL_REWRITTEN_TEXT,
-    COL_TAGGED_TEXT,
     COL_TEXT,
     COL_TYPE_FIDELITY_INVALID_REPLACEMENTS,
     COL_TYPE_FIDELITY_VALID,
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
+    RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
-from anonymizer.engine.detection.result import DetectionFrame, render_detector_result, validate_detector_result
+from anonymizer.engine.detection.result import (
+    DetectedSpan,
+    DetectionFrame,
+    render_detector_result,
+    validate_detector_result,
+)
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
+from anonymizer.engine.evaluation.replace.replace_judge import OccurrenceEdits
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
-    Limits,
     Operation,
     ProtectionGraph,
     Requests,
@@ -94,15 +104,19 @@ from anonymizer.engine.graph_core.execution import (
     Advisory,
     ProtectionResult,
     TargetOutcome,
+    _Projection,
+    frame_limits,
 )
-from anonymizer.engine.graph_core.kernel import KStatus
+from anonymizer.engine.graph_core.kernel import KStatus, current_token
 from anonymizer.engine.graph_core.ports import TARGET, TEXT, OperationIO
 from anonymizer.engine.graph_core.public_kernel import register_kind
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.io.output_shape import from_output_shape, to_output_shape
-from anonymizer.engine.io.reader import read_input
+from anonymizer.engine.io.reader import derived_columns, read_input
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import (
+    WorkflowCancelled,
+    check_cancelled,
     rows_as_graph,
     run_invocation,
 )
@@ -124,10 +138,22 @@ from anonymizer.engine.rewrite.rewrite_workflow import (
     routes_to_rewrite,
 )
 from anonymizer.engine.row_partitioning import record_ids, source_positions, with_record_ids
-from anonymizer.interface.binding import BoundInput, Plan
+from anonymizer.graph import StockWorkflow
+from anonymizer.interface.binding import (
+    BoundInput,
+    Check,
+    DetectionPlan,
+    Detector,
+    Plan,
+    PlanSource,
+    Proposer,
+    validate_bound,
+)
 from anonymizer.interface.bound_run import BoundCall, BoundResult
 from anonymizer.interface.errors import InvalidConfigError
 from anonymizer.interface.execution import execute_protection
+from anonymizer.interface.observation import Observation, create_observation, reuse_observation, validate_observation
+from anonymizer.interface.plan_admission import resolve_session, validate_plan
 from anonymizer.interface.results import AnonymizerResult, PreviewResult, SessionCallChanges
 from anonymizer.interface.workflows import DetectionWorkflow
 from anonymizer.logging import LOG_INDENT, configure_logging, reapply_log_levels
@@ -255,7 +281,7 @@ def _evaluate_on_graph(
                 verifiers.append(Operation.verifier(name, verify, inputs, checks=(name,), subject=inputs))
     operations = (*bodies, *verifiers)
     workflow = Workflow("evaluate", operations)
-    limits = Limits(max_operations=len(operations), max_targets=len(graph.targets), max_mentions=0, max_context_items=0)
+    limits = frame_limits(graph, workflow, max_mentions=0)
     result = run_invocation(graph, workflow, limits, on_empty=bodies)
     return current, failures, result
 
@@ -363,6 +389,45 @@ def _log_unavailable_scores(
         logger.warning("%s scores unavailable — %s.", group_label, details)
 
 
+def _input_unit(count: int, *, bound: bool, trace: bool) -> str:
+    if bound:
+        return "selected field" if count == 1 else "selected fields"
+    if trace:
+        return "trace leaf" if count == 1 else "trace leaves"
+    return "records"
+
+
+def _log_release(output: BoundResult, processed: int, failures: int) -> None:
+    """Count actual published groups. A Record may contain several source rows."""
+    if not logger.isEnabledFor(logging.INFO):
+        return
+    records = {field.record for field in output.fields}
+    withheld = {
+        field.record for field in output.fields if field.source.name not in output.released.get(field.source.row_id, {})
+    }
+    total, held = len(records), len(withheld)
+    group = "Record" if total == 1 else "Records"
+    logger.info(
+        "🎉 Pipeline complete — %d %s processed, %d processing %s, %d %s (%d released, %d withheld)",
+        processed,
+        _input_unit(processed, bound=True, trace=False),
+        failures,
+        "failure" if failures == 1 else "failures",
+        total,
+        group,
+        total - held,
+        held,
+    )
+
+
+def _log_session_changes(session_changes: SessionCallChanges | None) -> None:
+    if session_changes is not None:
+        logger.info(
+            LOG_INDENT + "session changes: %s",
+            ", ".join(f"{n} {name}" for name, n in dataclasses.asdict(session_changes).items()),
+        )
+
+
 @contextlib.contextmanager
 def _session_changes_deferred(session: Session | None) -> Generator[None]:
     """The public call's boundary for a stable Session: the assignments the call decides reach the Session only when
@@ -427,25 +492,6 @@ def _admit_runner(runner: ReplacementWorkflow, config: AnonymizerConfig, *, stab
         )
 
 
-def resolve_session(config: AnonymizerConfig, session: object) -> Session | None:
-    """Resolve the effective Session independently of the selected runner."""
-    if session is not None and not isinstance(session, Session):
-        raise InvalidConfigError(f"session must be a Session from anonymizer.graph, not {type(session).__name__}.")
-    if isinstance(config.replace, Substitute) and config.replace.consistency == "session":
-        if session is None:
-            return Session(stable_replacements=True)
-        if not session.mode.stable_replacements:
-            raise InvalidConfigError(
-                "replace.consistency is 'session', but the session passed has stable_replacements off; pass "
-                "Session(stable_replacements=True), or no session for a fresh one."
-            )
-    if session is not None and session.mode.stable_replacements and config.replace is None:
-        raise InvalidConfigError(
-            "Rewrite cannot take a stable Session. Use a replace strategy, or run Rewrite without a stable Session."
-        )
-    return session
-
-
 def _detection_options(config: AnonymizerConfig) -> DetectionOptions:
     """Ask once for selected and preserved labels. Preservation never overrides an explicit exclusion."""
     detect = config.detect
@@ -498,6 +544,43 @@ def _in_copied_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     return call
 
 
+def _as_preview(result: AnonymizerResult, num_records: int, method: ReplaceMethod | None) -> PreviewResult:
+    """Preserve the requested row count and the evidence used by subsequent evaluation."""
+    # Transfer shared constructor fields shallowly, preserving frame identity and private evidence.
+    values = {f.name: getattr(result, f.name) for f in dataclasses.fields(AnonymizerResult) if f.init}
+    values["replace_method"] = method
+    output = PreviewResult(preview_num_records=num_records, **values)
+    output._occurrence_edits = result._occurrence_edits
+    output._shaping_labels = result._shaping_labels
+    return output
+
+
+class _ObservationOptions(TypedDict, total=False):
+    observation: Observation
+
+
+def _provided(observation: Observation | None) -> _ObservationOptions:
+    """Keep the original call shape for overrides that predate observation reuse."""
+    return {} if observation is None else {"observation": observation}
+
+
+@dataclasses.dataclass(frozen=True, repr=False)
+class _DetectionCall:
+    """Use the same admitted context for placement and downstream work."""
+
+    context: RunContext
+    detect: Callable[[pd.DataFrame], DetectionFrame]
+    reused: bool = False
+
+
+class _ReplayOptions(TypedDict, total=False):
+    replay: _DetectionCall
+
+
+def _replay_options(replay: _DetectionCall | None) -> _ReplayOptions:
+    return {} if replay is None else {"replay": replay}
+
+
 class Anonymizer:
     """Public facade for anonymization workflows."""
 
@@ -515,6 +598,9 @@ class Anonymizer:
         combined_rewrite_runner: CombinedRewriteWorkflow | None = None,
     ) -> None:
         """Create an Anonymizer instance.
+
+        The custom runner interfaces for replacement, staged rewrite and combined rewrite
+        may change in a later release.
 
         Args:
             model_configs: Unified YAML (string or file path) defining the model
@@ -597,42 +683,157 @@ class Anonymizer:
         self._combined_rewrite_runner = combined_rewrite_runner or CombinedRewriteWorkflow(adapter=self._adapter)
 
     @_in_copied_context
-    def execute(self, plan: Plan[BoundInput], *, session: Session | None = None) -> BoundResult:
-        """Apply Redact, Hash or Substitute to every selected field in its Record."""
-        if (
-            not isinstance(plan, Plan)
-            or not isinstance(plan.data, BoundInput)
-            or not isinstance(plan.config, AnonymizerConfig)
-            or not isinstance(plan.config.replace, (Redact, Hash, Substitute))
-            or plan.check is not None
-        ):
-            raise InvalidConfigError("Expected bound fields with Redact, Hash or Substitute.")
-        if _override(self._replace_runner, ReplacementWorkflow, ("run", "run_with_detection")):
-            raise InvalidConfigError("Bound inputs require the built-in replacement runner.")
-        self._validate_preflight_config(plan.config)
-        session = self._resolve_session(plan.config, session)
-        with _session_changes_deferred(session):
-            bound = BoundCall(plan.data, plan.config, session, plan.detector, plan.proposer)
-            data = TextRecordsInput(records=bound.records)
-            with bound.collecting():
-                result = self._run_internal(
-                    config=plan.config,
-                    data=data,
-                    resolved=read_input(data),
-                    preview_num_records=None,
-                    bound=bound,
-                    session=session,
-                )
-            return bound.finish(result)
+    def observe(
+        self,
+        *,
+        data: BoundInput,
+        detect: Detect,
+        detector: Detector | None = None,
+    ) -> Observation:
+        """Detect selected fields once, without protection or release.
+
+        Pass the result as ``observation`` to a compatible assessment or replacement.
+        Use the same detection policy and, for custom field detection, the same callback.
+        The returned evidence can contain sensitive input. Nothing is cached on this client.
+        """
+        plan = Plan(data, detect._snapshot(), detector)
+        return cast(Observation, self._submit(plan, session=None, observing=True))
+
+    def stock(self, plan: Plan[BoundInput]) -> StockWorkflow:
+        """Declare an inspectable stock protection workflow for bound fields without running it."""
+        stock = StockWorkflow(plan)
+        self._check_stock_runner(stock)
+        return stock
+
+    def _check_stock_runner(self, stock: StockWorkflow) -> None:
+        config = stock.plan.config
+        assert config is not None
+        if config.rewrite is not None:
+            self._require_stock_rewrite(config.rewrite)
+        else:
+            _require_stock_replacement(self._replace_runner)
+
+    @overload
+    def execute(self, plan: DetectionPlan[BoundInput]) -> Observation: ...
+
+    @overload
+    def execute(
+        self,
+        plan: Plan[BoundInput] | StockWorkflow,
+        *,
+        session: Session | None = None,
+        observation: Observation | None = None,
+    ) -> BoundResult: ...
 
     @_in_copied_context
+    def execute(
+        self,
+        plan: Plan[BoundInput] | DetectionPlan[BoundInput] | StockWorkflow,
+        *,
+        session: Session | None = None,
+        observation: Observation | None = None,
+    ) -> BoundResult | Observation:
+        """Execute the declared task, optionally reusing detection for assessment or replacement."""
+        if isinstance(plan, StockWorkflow):
+            if type(plan) is not StockWorkflow:
+                raise InvalidConfigError("Expected a stock workflow.")
+            validate_plan(plan.plan)
+            self._check_stock_runner(plan)
+            return cast(BoundResult, self._submit(plan.plan, session=session, observation=observation, stock=plan))
+        if isinstance(plan, DetectionPlan):
+            if not isinstance(plan.data, BoundInput) or not isinstance(plan.config, Detect):
+                raise InvalidConfigError("Expected bound fields and a detection policy.")
+            if session is not None or observation is not None:
+                raise InvalidConfigError("Detection alone cannot take a Session or an observation.")
+            return self.observe(data=plan.data, detect=plan.config, detector=plan.detector)
+
+        validate_plan(plan)
+        options = _provided(observation)
+        if plan.config is None:
+            if session is not None or plan.check is None or not isinstance(plan.data, BoundInput):
+                raise InvalidConfigError("Assessment requires bound fields and a check, without a Session.")
+            return self.assess(data=plan.data, detect=plan.detect, check=plan.check, detector=plan.detector, **options)
+        return self.run(
+            data=plan.data,
+            config=plan.config,
+            session=session,
+            detector=plan.detector,
+            proposer=plan.proposer,
+            **options,
+        )
+
+    @_in_copied_context
+    def assess(
+        self,
+        *,
+        data: BoundInput,
+        detect: Detect,
+        check: Check,
+        detector: Detector | None = None,
+        observation: Observation | None = None,
+    ) -> BoundResult:
+        """Inspect selected fields from fresh or supplied detection, without protection or release."""
+        plan = Plan(data, detect, detector, check=check)
+        return cast(BoundResult, self._submit(plan, session=None, **_provided(observation)))
+
+    def _detector(
+        self,
+        detection: DetectionOptions,
+        run_context: RunContext,
+        latent_goal: PrivacyGoal | None,
+        bound: BoundCall | None,
+        declared: Mapping[str, tuple[DetectedSpan, ...]] | None = None,
+    ) -> Callable[[pd.DataFrame], DetectionFrame]:
+        def detect(frame: pd.DataFrame) -> DetectionFrame:
+            # Resolve each answer against the unchanged input even when a custom workflow edits its copy.
+            if bound is not None and bound.detector is not None:
+                returned: object = bound.detect(frame)
+            else:
+                returned = self._detection_workflow.run(
+                    frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
+                )
+            validated = validate_detector_result(frame, returned)
+            rendered = (
+                render_detector_result(frame, validated, declared=declared, keep_spans=bound is not None)
+                if declared or bound is not None
+                else render_detector_result(frame, validated)
+            )
+            return dataclasses.replace(rendered, labels=detection.ordered_labels, include_origins=bound is not None)
+
+        return detect
+
+    @overload
     def run(
         self,
         *,
         config: AnonymizerConfig,
         data: AnonymizerInput | TextRecordsInput,
         session: Session | None = None,
-    ) -> AnonymizerResult:
+    ) -> AnonymizerResult: ...
+
+    @overload
+    def run(
+        self,
+        *,
+        config: AnonymizerConfig,
+        data: BoundInput,
+        session: Session | None = None,
+        detector: Detector | None = None,
+        proposer: Proposer | None = None,
+        observation: Observation | None = None,
+    ) -> BoundResult: ...
+
+    @_in_copied_context
+    def run(
+        self,
+        *,
+        config: AnonymizerConfig,
+        data: AnonymizerInput | TextRecordsInput | BoundInput,
+        session: Session | None = None,
+        detector: Detector | None = None,
+        proposer: Proposer | None = None,
+        observation: Observation | None = None,
+    ) -> AnonymizerResult | BoundResult:
         """Run the full anonymization pipeline (detection + replacement).
 
         No LLM evaluation judges run here — pass the result to
@@ -640,10 +841,13 @@ class Anonymizer:
 
         Args:
             config: Workflow behavior — replace strategy, entity labels, thresholds.
-            data: File-backed or in-memory records and optional dataset context.
-            session: A ``Session`` from ``anonymizer.graph`` (provisional). Pass the same
+            data: File-backed records, in-memory records, bound fields.
+            detector: Optional per-field detector for bound fields.
+            proposer: Optional substitute proposals by alias for bound fields.
+            observation: Reuse compatible detection for bound replacement only.
+            session: A ``Session`` from ``anonymizer.graph``. Pass the same
                 ``Session(stable_replacements=True)`` to several calls and Substitute gives each
-                detected value, by label and value, the same substitute in every call; Redact,
+                normalized value (by subject and label too for bound mentions) the same substitute in every call; Redact,
                 Annotate and Hash leave it unchanged. Rewrite, and a custom replace runner that
                 overrides ``run()``, ``run_with_detection()`` or its map workflow's
                 ``generate_validated_maps()``, even one that forwards ``**kwargs``, reject a stable
@@ -653,35 +857,8 @@ class Anonymizer:
                 stable Session of its own; a passed Session must then be stable.
                 Its snapshot holds original values in plain text. See the Replace concepts page.
         """
-        self._validate_preflight_config(config)
-        session = self._resolve_session(config, session)
-        with _session_changes_deferred(session):
-            resolved = read_input(data)
-            input_df = resolved.dataframe
-            t_start = time.perf_counter()
-            status = TaskStatusEnum.COMPLETED
-            result: AnonymizerResult | None = None
-            try:
-                result = self._run_internal(
-                    config=config, data=data, resolved=resolved, preview_num_records=None, session=session
-                )
-                return result
-            except KeyboardInterrupt:
-                status = TaskStatusEnum.CANCELED
-                raise
-            except Exception:
-                status = TaskStatusEnum.ERROR
-                raise
-            finally:
-                self._maybe_emit_telemetry(
-                    task=TaskEnum.BATCH,
-                    status=status,
-                    config=config,
-                    data=data,
-                    input_df=input_df,
-                    result=result,
-                    duration_sec=time.perf_counter() - t_start,
-                )
+        plan = Plan(data, config.detect, detector, config, proposer)
+        return cast(AnonymizerResult | BoundResult, self._submit(plan, session=session, **_provided(observation)))
 
     def export_detection_config(
         self,
@@ -759,7 +936,7 @@ class Anonymizer:
             preview_num_records=preview_num_records,
         )
 
-    @_in_copied_context
+    @overload
     def preview(
         self,
         *,
@@ -767,7 +944,31 @@ class Anonymizer:
         data: AnonymizerInput | TextRecordsInput,
         num_records: int = 10,
         session: Session | None = None,
-    ) -> PreviewResult:
+    ) -> PreviewResult: ...
+
+    @overload
+    def preview(
+        self,
+        *,
+        config: AnonymizerConfig,
+        data: BoundInput,
+        num_records: int = 10,
+        session: Session | None = None,
+        detector: Detector | None = None,
+        proposer: Proposer | None = None,
+    ) -> BoundResult: ...
+
+    @_in_copied_context
+    def preview(
+        self,
+        *,
+        config: AnonymizerConfig,
+        data: AnonymizerInput | TextRecordsInput | BoundInput,
+        num_records: int = 10,
+        session: Session | None = None,
+        detector: Detector | None = None,
+        proposer: Proposer | None = None,
+    ) -> PreviewResult | BoundResult:
         """Run the pipeline on a subset of records for quick inspection.
 
         No LLM evaluation judges run here — pass the result to
@@ -775,53 +976,156 @@ class Anonymizer:
 
         Args:
             config: Workflow behavior — replace strategy, entity labels, thresholds.
-            data: File-backed or in-memory records and optional dataset context.
-            num_records: Maximum records to process (default 10).
+            data: File-backed records, in-memory records, bound fields.
+            detector: Optional per-field detector for bound fields.
+            proposer: Optional substitute proposals by alias for bound fields.
+            num_records: Maximum whole Records to process (default 10).
             session: A ``Session`` kept across calls, as in :meth:`run`.
         """
-        self._validate_preflight_config(config)
-        session = self._resolve_session(config, session)
+        plan = Plan(data, config.detect, detector, config, proposer)
+        return cast(
+            PreviewResult | BoundResult,
+            self._submit(plan, session=session, task=TaskEnum.PREVIEW, num_records=num_records),
+        )
+
+    def _submit(
+        self,
+        plan: Plan[PlanSource],
+        *,
+        session: Session | None,
+        task: TaskEnum = TaskEnum.BATCH,
+        num_records: int = 0,
+        observing: bool = False,
+        stock: StockWorkflow | None = None,
+        observation: Observation | None = None,
+    ) -> AnonymizerResult | PreviewResult | BoundResult | Observation:
+        """Admit one declaration and bind whole Records before selecting the physical rows."""
+        config = plan.config
+        source = plan.data
+        preview = task == TaskEnum.PREVIEW
+        if config is not None:
+            session = self._admit_config(config, session)
+        elif observing:
+            if not isinstance(source, BoundInput):
+                raise InvalidConfigError("Observation requires bound fields.")
+        elif not isinstance(source, BoundInput):
+            raise InvalidConfigError("Assessment requires bound fields.")
+
+        check_cancelled()
+        replay = None
+        workflow = self._detection_workflow
+        if observation is not None:
+            if preview or not isinstance(source, BoundInput):
+                raise InvalidConfigError("Observation reuse requires a full call on bound fields.")
+            if config is not None and config.rewrite is not None:
+                raise InvalidConfigError("Rewrite cannot reuse an observation.")
+            if config is not None:
+                _require_stock_replacement(self._replace_runner)
+            context = self._run_context(data_summary=None, preview_num_records=None)
+            validate_observation(observation, source, plan.detect, plan.detector, workflow, context=context)
+            replay = _DetectionCall(
+                context,
+                functools.partial(
+                    reuse_observation, observation, source, plan.detect, plan.detector, workflow, context=context
+                ),
+                reused=True,
+            )
+
+        bound = None
+        data: AnonymizerInput | TextRecordsInput
+        if isinstance(source, BoundInput):
+            if config is not None and config.rewrite is not None:
+                self._require_stock_rewrite(config.rewrite)
+            if preview:
+                validate_bound(source)
+            selected = source._preview(num_records) if preview else source
+            if observing:
+                bound = BoundCall(selected, None, None, plan.detector, None, observing=True)
+            else:
+                bound = BoundCall(selected, config, session, plan.detector, plan.proposer)
+                if stock is not None:
+                    stock._prepare(session)
+                    bound.stock = stock
+            binding = bound
+            data = TextRecordsInput(records=bound.records)
+        elif plan.detector is not None or plan.proposer is not None:
+            raise InvalidConfigError("Custom callbacks require bound fields.")
+        else:
+            binding = None
+            data = source
+
+        # For selected Records the limit already applied to groups. Send all their members.
+        limit = num_records if preview else None
+        if preview and binding is not None and isinstance(data, TextRecordsInput):
+            limit = len(data.records)
+        resolved = read_input(data, nrows=limit)
+        if config is None:
+            frame = with_record_ids(resolved.dataframe)
+            context = replay.context if replay else self._run_context(data_summary=None, preview_num_records=None)
+            observe = replay.detect if replay else self._detector(plan.detect.resolve(), context, None, bound)
+            if observing:
+                assert isinstance(source, BoundInput)
+                return create_observation(
+                    source,
+                    plan.detect,
+                    plan.detector,
+                    workflow,
+                    frame,
+                    observe,
+                    context=context,
+                )
+            assert bound is not None
+            if plan.check is None:
+                raise InvalidConfigError("Expected a synchronous callback.")
+            return bound.assess(frame, observe, plan.check)
+
+        input_df = resolved.dataframe
+        t_start = time.perf_counter()
+        status = TaskStatusEnum.COMPLETED
+        result: AnonymizerResult | None = None
+        # The Session takes the call's assignments when this block ends: after the result is built and telemetry
+        # is sent, and not at all when either raises.
         with _session_changes_deferred(session):
-            resolved = read_input(data, nrows=num_records)
-            input_df = resolved.dataframe
-            t_start = time.perf_counter()
-            status = TaskStatusEnum.COMPLETED
-            result: AnonymizerResult | None = None
             try:
-                result = self._run_internal(
-                    config=config, data=data, resolved=resolved, preview_num_records=num_records, session=session
-                )
-                preview = PreviewResult(
-                    dataframe=result.dataframe,
-                    trace_dataframe=result.trace_dataframe,
-                    resolved_text_column=result.resolved_text_column,
-                    failed_records=result.failed_records,
-                    preview_num_records=num_records,
-                    effective_entity_labels=result.effective_entity_labels,
-                    id_column=result.id_column,
-                    replace_method=config.replace,
-                    rewrite_config=result.rewrite_config,
-                    entity_labels=result.entity_labels,
-                    excluded_entity_labels=result.excluded_entity_labels,
-                    detection_scope=result.detection_scope,
-                    data_summary=result.data_summary,
-                    _outcomes=result._outcomes,
-                    session_changes=result.session_changes,
-                    _outcome_ids=result._outcome_ids,
-                    _advisory_checks=result._advisory_checks,
-                )
-                preview._shaping_labels = result._shaping_labels
-                preview._occurrence_edits = result._occurrence_edits
-                return preview
-            except KeyboardInterrupt:
+                with (
+                    binding.projection.collecting()
+                    if binding is not None and binding.projection is not None
+                    else contextlib.nullcontext(None)
+                ) as graph:
+                    result = self._run_internal(
+                        config=config,
+                        data=data,
+                        resolved=resolved,
+                        preview_num_records=limit,
+                        session=session,
+                        binding_graph=graph,
+                        bound=bound,
+                        **_replay_options(replay),
+                    )
+                check_cancelled()
+                projected = binding.finish(result) if binding is not None else None
+                check_cancelled()
+                _log_session_changes(result.session_changes)
+                if projected is None:
+                    return _as_preview(result, num_records, config.replace) if preview else result
+            except (
+                KeyboardInterrupt,
+                GeneratorExit,
+                SystemExit,
+                asyncio.CancelledError,
+                concurrent.futures.CancelledError,
+                WorkflowCancelled,
+            ):
                 status = TaskStatusEnum.CANCELED
                 raise
             except Exception:
-                status = TaskStatusEnum.ERROR
+                # Some adapters wrap a cancellation in their own workflow exception.
+                token = current_token()
+                status = TaskStatusEnum.CANCELED if token is not None and token.cancelled else TaskStatusEnum.ERROR
                 raise
             finally:
                 self._maybe_emit_telemetry(
-                    task=TaskEnum.PREVIEW,
+                    task=task,
                     status=status,
                     config=config,
                     data=data,
@@ -829,6 +1133,11 @@ class Anonymizer:
                     result=result,
                     duration_sec=time.perf_counter() - t_start,
                 )
+                if status == TaskStatusEnum.COMPLETED:
+                    check_cancelled()
+            _log_release(projected, len(input_df), len(result.failed_records))
+            check_cancelled()
+            return projected
 
     @_in_copied_context
     def evaluate(
@@ -927,8 +1236,15 @@ class Anonymizer:
         # it on the result.
         # Judges read rows by index label, so they get a 0..n-1 index; the input's labels come back by record id.
         internal_df = from_output_shape(
-            _unrename_output_columns(output.trace_dataframe, resolved_text_column=text_column)
+            _rename_output_columns(output.trace_dataframe, resolved_text_column=text_column, reverse=True)
         ).reset_index(drop=True)
+
+        def placed_edits(frame: pd.DataFrame) -> OccurrenceEdits:
+            """Place bound edits by unique run ID before judging and again on the returned rows."""
+            if not output._occurrence_edits or output._outcome_ids is None:
+                return ()
+            ran = pd.DataFrame({RECORD_ID_COLUMN: output._outcome_ids})
+            return tuple(None if p is None else output._occurrence_edits[p] for p in source_positions(ran, frame))
 
         if rewrite_config is not None:
 
@@ -1018,6 +1334,12 @@ class Anonymizer:
             def run_replace_judges(df: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
                 logger.info(LOG_INDENT + "⚖️ Running replace judges")
                 stage_start = time.perf_counter()
+                options: dict[str, Any] = {}
+                if (
+                    output._occurrence_edits
+                    and getattr(self._replace_runner.evaluate, "__func__", None) is ReplacementWorkflow.evaluate
+                ):
+                    options["occurrence_edits"] = placed_edits(df)
                 replace_result = self._replace_runner.evaluate(
                     df,
                     effective_entity_labels=effective_entity_labels,
@@ -1028,6 +1350,7 @@ class Anonymizer:
                     excluded_entity_labels=excluded_entity_labels,
                     compute_detection_validity=evaluate_config.compute_detection_validity,
                     data_summary=data_summary,
+                    **options,
                 )
                 _log_unavailable_scores(
                     replace_result.dataframe,
@@ -1104,6 +1427,12 @@ class Anonymizer:
             _outcome_ids=record_ids(judged_df),
             _advisory_checks=advisory_checks,
         )
+        result._occurrence_edits = placed_edits(judged_df)
+        if output._shaping_labels and output._outcome_ids is not None:
+            ran = pd.DataFrame({RECORD_ID_COLUMN: output._outcome_ids})
+            result._shaping_labels = tuple(
+                () if p is None else output._shaping_labels[p] for p in source_positions(ran, judged_df)
+            )
         if result.failed_records:
             logger.debug("%d evaluation failed record(s).", len(result.failed_records))
         logger.info(
@@ -1116,8 +1445,11 @@ class Anonymizer:
     def validate_config(self, config: AnonymizerConfig) -> None:
         """Validate that the active workflow config is compatible with model selections, and that its replace runner
         can take the Session that ``consistency="session"`` starts. No record is read or processed."""
+        self._admit_config(config, None)
+
+    def _admit_config(self, config: AnonymizerConfig, session: Session | None) -> Session | None:
         self._validate_preflight_config(config)
-        self._resolve_session(config, None)
+        return self._resolve_session(config, session)
 
     def _run_internal(
         self,
@@ -1127,8 +1459,9 @@ class Anonymizer:
         resolved: ResolvedInput,
         preview_num_records: int | None,
         session: Session | None = None,
-        bound: BoundCall | None = None,
         binding_graph: ProtectionGraph | None = None,
+        bound: BoundCall | None = None,
+        replay: _DetectionCall | None = None,
     ) -> AnonymizerResult:
         input_df = resolved.dataframe
         mode = "replace" if config.replace is not None else "rewrite"
@@ -1150,13 +1483,14 @@ class Anonymizer:
                 model_configs=self._model_configs,
             )
             result = self._run_internal_impl(
-                binding_graph=binding_graph,
                 config=config,
                 data=data,
                 resolved=resolved,
                 preview_num_records=preview_num_records,
                 session=session,
+                binding_graph=binding_graph,
                 bound=bound,
+                **_replay_options(replay),
             )
             measurement.update(
                 output_row_count=len(result.trace_dataframe),
@@ -1172,12 +1506,25 @@ class Anonymizer:
         resolved: ResolvedInput,
         preview_num_records: int | None,
         session: Session | None = None,
-        bound: BoundCall | None = None,
         binding_graph: ProtectionGraph | None = None,
+        bound: BoundCall | None = None,
+        replay: _DetectionCall | None = None,
     ) -> AnonymizerResult:
+        if binding_graph is not None and (bound is None or config.replace is not None):
+            runner = self._replace_runner
+            trace_redact = isinstance(config.replace, Redact) and _Projection.collecting_for(binding_graph)
+            if bound is None and not isinstance(config.replace, Substitute) and not trace_redact:
+                raise InvalidConfigError(
+                    "Binding declarations require the stock Substitute runner or a built-in local strategy."
+                )
+            _require_stock_replacement(runner)
         input_df = with_record_ids(resolved.dataframe)
         num_records = len(input_df)
-        if preview_num_records is not None and preview_num_records != num_records:
+        grouped = bound is not None or binding_graph is not None
+        unit = _input_unit(num_records, bound=bound is not None, trace=binding_graph is not None)
+        if replay is not None and replay.reused:
+            logger.info("Reusing detection observation for %d %s", num_records, unit)
+        elif preview_num_records is not None and preview_num_records != num_records:
             effective_records = min(preview_num_records, num_records)
             if effective_records < preview_num_records:
                 logger.info(
@@ -1192,13 +1539,17 @@ class Anonymizer:
                 )
             preview_num_records = effective_records
         else:
-            logger.info("🔍 Running entity detection on %d records", num_records)
+            logger.info("🔍 Running entity detection on %d %s", num_records, unit)
         detection = _detection_options(config)
-        configured_label_count = len(
-            resolve_effective_detection_labels(config.detect.entity_labels, regex_rules=config.detect.regex_rules)
+        if bound is not None and config.rewrite is not None:
+            bound.rewrite_detection = (detection, self._detection_workflow)
+        configured_labels = resolve_effective_detection_labels(
+            config.detect.entity_labels, regex_rules=config.detect.regex_rules
         )
+        configured_label_count = len(configured_labels)
         effective_label_count = len(detection.ordered_labels)
-        removed_label_count = configured_label_count - effective_label_count
+        # A preservation rule can add labels even as exclusions remove others.
+        removed_label_count = len(label_keys(configured_labels) - label_keys(detection.ordered_labels))
         if logger.isEnabledFor(logging.DEBUG):
             text_lengths = input_df[COL_TEXT].astype(str).str.len()
             logger.debug(
@@ -1225,27 +1576,17 @@ class Anonymizer:
                 removed_label_count,
             )
 
-        run_context = self._run_context(data_summary=data.data_summary, preview_num_records=preview_num_records)
-        latent_goal = config.rewrite.privacy_goal if config.rewrite is not None else None
-
-        def detect(frame: pd.DataFrame) -> DetectionFrame:
-            # The workflow gets a copy: its rows are placed by record id against ``frame``, which it cannot change.
-            returned: object = (
-                bound.detect(frame)
-                if bound and bound.detector is not None
-                else self._detection_workflow.run(
-                    frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
-                )
-            )
-            rendered = render_detector_result(frame, validate_detector_result(frame, returned))
-            return dataclasses.replace(rendered, labels=detection.ordered_labels, include_origins=bound is not None)
+        if replay is None:
+            run_context = self._run_context(data_summary=data.data_summary, preview_num_records=preview_num_records)
+            latent_goal = config.rewrite.privacy_goal if config.rewrite is not None else None
+            detect = self._detector(detection, run_context, latent_goal, bound)
+        else:
+            run_context, detect = replay.context, replay.detect
 
         t0 = time.perf_counter()
         run = execute_protection(
             input_df,
             detect=detect,
-            graph=bound.graph if bound else binding_graph,
-            bound=bound,
             config=config,
             context=run_context,
             replace_runner=self._replace_runner,
@@ -1255,6 +1596,8 @@ class Anonymizer:
                 else self._rewrite_runner
             ),
             session=session,
+            graph=binding_graph,
+            bound=bound,
         )
         assert run.detection is not None
         detected_df = run.detection.dataframe
@@ -1271,38 +1614,40 @@ class Anonymizer:
             if session is not None and session.mode.stable_replacements:
                 session_changes = SessionCallChanges._of(run.session_changes, run.placeholder_counts)
         else:
+            # Even an override that does not forward must surface unlocated augmenter values.
             final_df = flag_unlocated(final_df, detected_df)
-        entity_count = _count_entities(detected_df)
+            if bound is not None:
+                bound.receipts = run.receipts
+        entity_count, labels = _entity_summary(detected_df)
         # Rows the graph rejects at its ``detect`` step come back with the later steps' failures; count them here.
         rejected_at_detect = sum(f.step == "detect" for f in post_detection_failures)
         detection_failed = len(detection_failures) + rejected_at_detect
+        answered = len(detected_df) - rejected_at_detect
         logger.info(
-            LOG_INDENT + "📋 Detection complete — %d entities found across %d records (%d failed) [%.1fs]",
+            LOG_INDENT + "📋 Detection complete — %d entities found across %d %s (%d failed) [%.1fs]",
             entity_count,
-            len(detected_df) - rejected_at_detect,
+            answered,
+            _input_unit(answered, bound=bound is not None, trace=binding_graph is not None),
             detection_failed,
             detection_elapsed,
         )
-        if COL_FINAL_ENTITIES in detected_df.columns:
-            label_counts = _count_labels(detected_df[COL_FINAL_ENTITIES])
-            if label_counts:
-                logger.info(LOG_INDENT + "distinct entity labels: %d", len(label_counts))
+        if labels:
+            logger.info(LOG_INDENT + "distinct entity labels: %d", len(labels))
         logger.info(
             LOG_INDENT + "📋 %s complete (%d failed) [%.1fs]",
             "Rewrite" if config.rewrite is not None else "Replacement",
             len(post_detection_failures) - rejected_at_detect,
             replacement_elapsed,
         )
-        if session_changes is not None:
-            logger.info(
-                LOG_INDENT + "session changes: %s",
-                ", ".join(f"{n} {name}" for name, n in dataclasses.asdict(session_changes).items()),
-            )
-
         all_failures = [*detection_failures, *post_detection_failures]
         if all_failures:
+            message = "%d record(s) failed during pipeline processing: %s."
+            if grouped:
+                message = "%d processing failure: %s." if len(all_failures) == 1 else "%d processing failures: %s."
             logger.warning(
-                "%d record(s) failed during pipeline processing: %s.", len(all_failures), _failure_tally(all_failures)
+                message,
+                len(all_failures),
+                _failure_tally(all_failures),
             )
         text_col = resolved.resolved_text_column
         renamed_trace = to_output_shape(
@@ -1320,7 +1665,10 @@ class Anonymizer:
         renamed_trace = _with_review_findings(
             renamed_trace, resolved_text_column=text_col, outcomes=outcomes, checks=advisory_checks
         )
-        logger.info("🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures))
+        if not grouped:
+            logger.info(
+                "🎉 Pipeline complete — %d records processed, %d total failures", num_records, len(all_failures)
+            )
         record_record_metrics(
             final_df,
             mode="replace" if config.replace is not None else "rewrite",
@@ -1350,11 +1698,10 @@ class Anonymizer:
             _advisory_checks=advisory_checks,
             effective_entity_labels=list(detection.ordered_labels),
         )
-
         if isinstance(run, ReplacementResult):
             if session_changes is not None:
                 result._shaping_labels = run.shaping_labels
-            if bound is not None or binding_graph is not None:
+            if binding_graph is not None:
                 result._occurrence_edits = run.occurrence_edits
         return result
 
@@ -1536,35 +1883,18 @@ def _unwrap_entities(raw: object) -> list:
     return entities if isinstance(entities, list) else []
 
 
-def _entity_label(entity: object) -> str | None:
-    if isinstance(entity, dict):
-        label = entity.get("label")
-    else:
-        label = getattr(entity, "label", None)
-    return label if isinstance(label, str) else None
-
-
-def _count_labels_for_row(raw: object) -> Counter[str]:
-    counts: Counter[str] = Counter()
-    for entity in _unwrap_entities(raw):
-        label = _entity_label(entity)
-        if label:
-            counts[label] += 1
-    return counts
-
-
-def _count_labels(entities_column: pd.Series) -> Counter[str]:
-    counts: Counter[str] = Counter()
-    for raw in entities_column:
-        counts += _count_labels_for_row(raw)
-    return counts
-
-
-def _count_entities(df: pd.DataFrame) -> int:
-    """The final entities across ``df``'s rows: what later steps protect, for built-in and custom detectors alike."""
-    if COL_FINAL_ENTITIES not in df.columns:
-        return 0
-    return int(df[COL_FINAL_ENTITIES].apply(lambda raw: len(_unwrap_entities(raw))).sum())
+def _entity_summary(df: pd.DataFrame) -> tuple[int, set[str]]:
+    """Include unlabeled entities in the total, counting each nonempty label once."""
+    labels: set[str] = set()
+    total = 0
+    for raw in df.get(COL_FINAL_ENTITIES, ()):
+        entities = _unwrap_entities(raw)
+        total += len(entities)
+        for entity in entities:
+            label = entity.get("label") if isinstance(entity, dict) else getattr(entity, "label", None)
+            if isinstance(label, str) and label:
+                labels.add(label)
+    return total, labels
 
 
 def _with_input_index(frame: pd.DataFrame, source: pd.DataFrame) -> pd.DataFrame:
@@ -1579,44 +1909,14 @@ def _with_input_index(frame: pd.DataFrame, source: pd.DataFrame) -> pd.DataFrame
     return frame
 
 
-def _rename_output_columns(df: pd.DataFrame, *, resolved_text_column: str) -> pd.DataFrame:
-    """Rename internal column names to user-facing names."""
-    rename_map: dict[str, str] = {}
-    if COL_TEXT in df.columns:
-        rename_map[COL_TEXT] = resolved_text_column
-    if COL_REPLACED_TEXT in df.columns:
-        rename_map[COL_REPLACED_TEXT] = f"{resolved_text_column}_replaced"
-    if COL_TAGGED_TEXT in df.columns:
-        rename_map[COL_TAGGED_TEXT] = f"{resolved_text_column}_with_spans"
-    if COL_REWRITTEN_TEXT in df.columns:
-        rename_map[COL_REWRITTEN_TEXT] = f"{resolved_text_column}_rewritten"
-    if not rename_map:
+def _rename_output_columns(df: pd.DataFrame, *, resolved_text_column: str, reverse: bool = False) -> pd.DataFrame:
+    """Restore public names for output or recover internal names for evaluation."""
+    if reverse and resolved_text_column != COL_TEXT and COL_TEXT in df.columns:
         return df
-    return df.rename(columns=rename_map)
-
-
-def _unrename_output_columns(df: pd.DataFrame, *, resolved_text_column: str) -> pd.DataFrame:
-    """Reverse of :func:`_rename_output_columns`.
-
-    Converts user-facing column names (``biography``, ``biography_replaced``, …)
-    back to the internal names (``__nemo_anonymizer_text_input__``, …) that the
-    judges' prompt templates reference. No-op if the dataframe is already in
-    internal form (``COL_TEXT`` already present).
-    """
-    if COL_TEXT in df.columns:
-        return df
-    rename_map: dict[str, str] = {}
-    if resolved_text_column in df.columns:
-        rename_map[resolved_text_column] = COL_TEXT
-    if f"{resolved_text_column}_replaced" in df.columns:
-        rename_map[f"{resolved_text_column}_replaced"] = COL_REPLACED_TEXT
-    if f"{resolved_text_column}_with_spans" in df.columns:
-        rename_map[f"{resolved_text_column}_with_spans"] = COL_TAGGED_TEXT
-    if f"{resolved_text_column}_rewritten" in df.columns:
-        rename_map[f"{resolved_text_column}_rewritten"] = COL_REWRITTEN_TEXT
-    if not rename_map:
-        return df
-    return df.rename(columns=rename_map)
+    names = {COL_TEXT: resolved_text_column, **derived_columns(resolved_text_column)}
+    if reverse:
+        names = {public: internal for internal, public in names.items()}
+    return df.rename(columns=names) if any(name in df.columns for name in names) else df
 
 
 def _build_user_dataframe(
