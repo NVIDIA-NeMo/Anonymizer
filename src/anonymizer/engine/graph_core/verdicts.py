@@ -1,24 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Verifier assessments and the receipts issued for each call."""
+
 from __future__ import annotations
-
-from typing import TYPE_CHECKING
-
-from anonymizer.engine.graph_core.values import Datum
-
-if TYPE_CHECKING:
-    from anonymizer.engine.graph_core.admission import PreparedProtection
 
 import copy
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from anonymizer.engine.graph_core.kernel import (
-    KNode,
-    KPlan,
-)
+from anonymizer.engine.graph_core.kernel import KNode, KPlan
+from anonymizer.engine.graph_core.values import Datum
+
+if TYPE_CHECKING:
+    from anonymizer.engine.graph_core.admission import PreparedProtection
 
 
 @dataclass(frozen=True)

@@ -68,10 +68,10 @@ workflow = g.Workflow(
     "rewrite",
     (
         g.Operation.phase_scoped(
-            "rewrite", rewrite_with_repair, {"source": "text"}, requests=g.Requests.at_most(MAX_TRIES)
+            "rewrite", rewrite_with_repair, (g.SOURCE,), requests=g.Requests.at_most(MAX_TRIES)
         ),
         g.Operation.verifier(
-            "final-check", final_check, {"text": "text", "assess": "assessor"}, checks=("no_name",), subject=("text",)
+            "final-check", final_check, (g.TEXT,), checks=("no_name",), subject=(g.TEXT,)
         ),
     ),
     requires=("no_name",),
@@ -106,9 +106,9 @@ rows = tuple(scope.datum(t) for t in already_anonymized)
 check = g.Operation.verifier(
     "leftover-name",
     lambda text, assess: assess("Dana" not in text, "name_present"),
-    {"text": "text", "assess": "assessor"},
+    (g.TEXT,),
     checks=("no_leftover_name",),
-    subject=("text",),
+    subject=(g.TEXT,),
 )
 workflow = g.Workflow("audit", (check,), release="annotation", requires=("no_leftover_name",))
 result = g.protect(g.prepare(g.ProtectionGraph(scope, rows), workflow))

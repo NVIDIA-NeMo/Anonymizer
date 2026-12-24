@@ -58,7 +58,7 @@ parameter of your function; an output is a value it returns. Each input and outp
 ```python
 from anonymizer import graph as g
 
-step = g.Operation("lowercase", lambda text: text.lower(), inputs={"text": "text"}, outputs={"text": "text"})
+step = g.Operation("lowercase", lambda text: text.lower(), inputs=(g.TEXT,), outputs=(g.TEXT,))
 print(step.inputs, step.outputs, step.scope)
 ```
 
@@ -100,7 +100,7 @@ assessment of the final candidate**, never on a step's success.
 
 Two details follow from it:
 
-- A verifier names its **subject**, the inputs its verdict is about, such as `subject=("text",)`. `prepare`
+- A verifier names its **subject**, the inputs its verdict is about, such as `subject=(g.TEXT,)`. `prepare`
   uses the subject to make sure a required check is made on the text that would be released. A check of an earlier
   draft does not count, because a later step may have changed the text since. `prepare` refuses such a workflow
   with `required_check_not_final`.

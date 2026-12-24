@@ -19,14 +19,13 @@ import pandas as pd
 import pytest
 
 from anonymizer.engine.graph_core.authoring import (
-    DATUM,
-    TEXT,
     Datum,
     Limits,
     Operation,
     Workflow,
 )
 from anonymizer.engine.graph_core.kernel import run_in_frame
+from anonymizer.engine.graph_core.ports import TARGET, TEXT, OperationIO
 from anonymizer.engine.graph_core.public_kernel import CancelToken
 from anonymizer.engine.ndd import backend
 from anonymizer.engine.ndd.backend import register_plain_kind, rows_as_graph, run_invocation
@@ -40,7 +39,7 @@ MODULES = (
     "anonymizer.engine.rewrite.rewrite_workflow",
     "anonymizer.engine.replace.route",
 )
-TEST_KIND = register_plain_kind("test-plain-metrics")
+METRICS = OperationIO("metrics", register_plain_kind("test-plain-metrics"))
 LIMITS = Limits(max_operations=4, max_targets=4, max_mentions=0, max_context_items=0)
 
 
@@ -67,7 +66,7 @@ def _metrics_workflow(value: Any) -> Workflow:
     def produce(text: str) -> dict[str, Any]:
         return {"text": text, "metrics": value}
 
-    return Workflow("w", (Operation("produce", produce, {"text": TEXT}, {"text": TEXT, "metrics": TEST_KIND}),))
+    return Workflow("w", (Operation("produce", produce, (TEXT,), (TEXT, METRICS)),))
 
 
 @pytest.mark.parametrize(
@@ -102,7 +101,8 @@ def test_numpy_values_tuples_and_keys_are_converted_to_plain_python() -> None:
         1: {"nested": [True, None]},
     }
     graph = rows_as_graph(["a"])
-    metrics = run_invocation(graph, _metrics_workflow(value), LIMITS).value(graph.targets[0], "metrics")
+    metrics = run_invocation(graph, _metrics_workflow(value), LIMITS).value(graph.targets[0], METRICS)
+    assert metrics is not None
     assert metrics["array"] == [1, 2] and [type(v) for v in metrics["array"]] == [int, int]
     assert metrics["pair"] == ["a", 0.5] and type(metrics["pair"][1]) is float
     assert type(metrics["count"]) is int and metrics["count"] == 3
@@ -114,7 +114,7 @@ def test_numpy_values_tuples_and_keys_are_converted_to_plain_python() -> None:
 def test_nan_and_infinity_become_none_so_the_value_is_strict_json(number: float) -> None:
     graph = rows_as_graph(["a"])
     metrics = run_invocation(graph, _metrics_workflow({"score": number, "items": [number]}), LIMITS).value(
-        graph.targets[0], "metrics"
+        graph.targets[0], METRICS
     )
     assert metrics == {"score": None, "items": [None]}
     json.dumps(metrics, allow_nan=False)
@@ -124,7 +124,7 @@ def test_a_plain_value_is_copied_deeply() -> None:
     value = {"score": 0.5, "nested": {"items": [1, "x", None, True]}}
     graph = rows_as_graph(["a"])
     result = run_invocation(graph, _metrics_workflow(value), LIMITS)
-    metrics = result.value(graph.targets[0], "metrics")
+    metrics = result.value(graph.targets[0], METRICS)
     assert metrics == value
     assert metrics is not value and metrics["nested"] is not value["nested"]
 
@@ -146,7 +146,7 @@ def test_a_plain_value_is_copied_deeply() -> None:
 )
 def test_values_pydantic_core_converts(value: object, plain: object) -> None:
     graph = rows_as_graph(["a"])
-    metrics = run_invocation(graph, _metrics_workflow({"v": value}), LIMITS).value(graph.targets[0], "metrics")
+    metrics = run_invocation(graph, _metrics_workflow({"v": value}), LIMITS).value(graph.targets[0], METRICS)
     assert metrics == {"v": plain}
 
 
@@ -182,7 +182,7 @@ def test_cancellation_raises() -> None:
 
 def test_on_empty_operations_see_the_empty_input() -> None:
     seen: list[tuple] = []
-    body = Operation.phase_scoped("body", lambda target: seen.append(target) or [], {"target": DATUM})
+    body = Operation.phase_scoped("body", lambda target: seen.append(target) or [], (TARGET,))
     run_invocation(rows_as_graph([]), Workflow("w", (body,)), LIMITS, on_empty=(body,))
     assert seen == [()]
 
@@ -196,7 +196,7 @@ def test_rows_as_graph_writes_none_as_empty_only_when_asked() -> None:
 def _judge(run: Any) -> Any:
     from anonymizer.interface.anonymizer import REPLACE_METRICS, _Judge
 
-    return _Judge("judge", "metrics", REPLACE_METRICS, (), run)
+    return _Judge("judge", OperationIO("metrics", REPLACE_METRICS), (), run)
 
 
 def test_evaluate_calls_its_bodies_on_empty_input() -> None:

@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
@@ -48,14 +49,14 @@ class Recorder:
             self.calls.append((name, text, threading.get_ident()))
             return (fn or (lambda ts: [t.replace(NAME, "[NAME]") for t in ts]))(text)
 
-        return Operation.per_invocation(name, call)
+        return Operation.phase_scoped(name, call)
 
     def verifier(self, name: str = "verifier", needle: str = NAME) -> Operation:
         def call(text: str, assess: Assessor) -> Assessment:
             self.calls.append((name, text, threading.get_ident()))
             return assess(needle not in text)
 
-        return Operation.verifier(name, call, checks=(name,), subject=("text",))
+        return Operation.verifier(name, call, checks=(name,), subject=(sdk.TEXT,))
 
 
 def graph(*texts: str) -> tuple[ProtectionGraph, tuple]:

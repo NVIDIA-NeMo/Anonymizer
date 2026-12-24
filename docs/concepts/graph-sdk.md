@@ -66,8 +66,8 @@ bob = scope.datum("Bob uses bob@example.test")
 graph = g.ProtectionGraph(scope, (alice, bob))
 
 # 2. Compose the steps into a workflow.
-inputs = {"text": "text", "assess": "assessor"}
-verifier = g.Operation.verifier("check-names", check_names, inputs, checks=("names_removed",), subject=("text",))
+inputs = (g.TEXT,)
+verifier = g.Operation.verifier("check-names", check_names, inputs, checks=("names_removed",), subject=(g.TEXT,))
 steps = (g.Operation("redact-alice", redact_alice), verifier)
 workflow = g.Workflow("redact-names", steps, requires=("names_removed",))
 
@@ -115,13 +115,12 @@ relations between them.
 **Compose.** An `Operation` wraps one of your functions. `Operation("redact-alice", redact_alice)` reads the current
 text and returns new text. `Operation.verifier(...)` wraps a function that returns an `Assessment`, a verdict about
 one target, made with the `assess` it receives. The verifier says which **check** its verdict answers (`checks=("names_removed",)`) and which input it
-judged (`subject=("text",)`). The `Workflow` lists the steps in order and names the checks a target must pass
+judged (`subject=(g.TEXT,)`). The `Workflow` lists the steps in order and names the checks a target must pass
 (`requires=("names_removed",)`).
 
-Each function receives its inputs as keyword arguments named after its inputs. `check_names` asks for `text`
-(the current text) and `assess` (the function that makes this call's verdict), so the verifier declares
-`{"text": "text", "assess": "assessor"}`: input name on the left, kind of value on the right. A verdict counts only
-if the `assess` of the same call made it.
+Each function receives its inputs as keyword arguments. The handle `g.TEXT` supplies `text`, the current
+candidate. `Operation.verifier` adds `assess`, the function that creates the verdict for this call. A verdict
+counts only if the same call created it.
 
 **Prepare.** `prepare` checks the whole workflow before any of your functions runs: that every input can be
 supplied, that every required check is answered by a verifier of the final text, and that the workflow fits the

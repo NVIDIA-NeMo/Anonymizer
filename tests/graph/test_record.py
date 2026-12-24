@@ -187,14 +187,20 @@ def test_all_records_lists_each_record_once_by_its_earliest_target() -> None:
 def test_target_scoped_record_seed_is_the_targets_record() -> None:
     scope, (a, b, c) = build("one", "two", "three")
     g = graph.ProtectionGraph(scope, (a, b, c), records=(scope.record((a, c)),))
-    seen: dict[graph.Datum, graph.Record] = {}
+    seen: dict[graph.Datum, graph.RecordRef] = {}
 
-    def look(text: str, target: graph.Datum, record: graph.Record) -> str:
+    def look(text: str, target: graph.Datum, record: graph.RecordRef) -> str:
         seen[target] = record
         return text
 
-    run(g, graph.Operation("look", look, {"text": "text", "target": "datum", "record": "record"}))
-    assert seen == {d: g.record_of(d) for d in (a, b, c)}
+    run(g, graph.Operation("look", look, (graph.TEXT, graph.TARGET, graph.RECORD)))
+    assert seen == {d: g.record_of(d).ref for d in (a, b, c)}
+    assert seen[a] == seen[c] and seen[a] != seen[b]
+    assert len(set(seen.values())) == 2
+    for ref in seen.values():
+        assert not hasattr(ref, "members")
+        assert all(isinstance(value, str) for value in dataclasses.astuple(ref))
+        assert repr(ref) == "RecordRef(<opaque>)"
 
 
 def test_phase_scoped_record_seed_groups_declared_members() -> None:
@@ -202,14 +208,14 @@ def test_phase_scoped_record_seed_groups_declared_members() -> None:
     g = graph.ProtectionGraph(scope, (a, b, c, d), records=(scope.record((d, b)),))
     groups: list[list[int]] = []
 
-    def fold(text: tuple[str, ...], record: tuple[graph.Record, ...]) -> list[str]:
-        by: dict[graph.Record, list[int]] = {}
+    def fold(text: tuple[str, ...], record: tuple[graph.RecordRef, ...]) -> list[str]:
+        by: dict[graph.RecordRef, list[int]] = {}
         for i, r in enumerate(record):
             by.setdefault(r, []).append(i)
         groups.extend(by.values())
         return list(text)
 
-    run(g, graph.Operation.phase_scoped("fold", fold, {"text": "text", "record": "record"}))
+    run(g, graph.Operation.phase_scoped("fold", fold, (graph.TEXT, graph.RECORD)))
     assert groups == [[0], [1, 3], [2]]
 
 
@@ -218,9 +224,9 @@ def test_record_seed_is_about_no_candidate() -> None:
     verifier = graph.Operation.verifier(
         "v",
         lambda record, assess: assess(True),
-        {"record": "record", "assess": "assessor"},
+        (graph.RECORD,),
         checks=("c",),
-        subject=("record",),
+        subject=(graph.RECORD,),
     )
     g = graph.ProtectionGraph(scope, (t,))
     exc = rejection(lambda: graph.prepare(g, graph.Workflow("w", (verifier,), requires=("c",))))
@@ -232,12 +238,14 @@ class _Subclassed(graph.Operation):
 
 
 def test_output_named_record_is_rejected_at_construction() -> None:
-    outputs = {"text": "text", "record": "record"}
+    outputs = (graph.TEXT, graph.RECORD)
     builds: list[Callable[[], Any]] = [
-        lambda: graph.Operation("forge", lambda text: text, {"text": "text"}, outputs),
-        lambda: graph.Operation.phase_scoped("forge", lambda text: list(text), {"text": "text"}, outputs),
-        lambda: dataclasses.replace(graph.Operation.verifier("forge", lambda text: None), outputs={"record": "record"}),
-        lambda: _Subclassed("forge", lambda text: text, {"text": "text"}, outputs),
+        lambda: graph.Operation("forge", lambda text: text, (graph.TEXT,), outputs),
+        lambda: graph.Operation.phase_scoped("forge", lambda text: list(text), (graph.TEXT,), outputs),
+        lambda: dataclasses.replace(
+            graph.Operation.verifier("forge", lambda text, assess: None), outputs=(graph.RECORD,)
+        ),
+        lambda: _Subclassed("forge", lambda text: text, (graph.TEXT,), outputs),
     ]
     for fn in builds:
         exc = rejection(fn)
@@ -246,7 +254,7 @@ def test_output_named_record_is_rejected_at_construction() -> None:
 
 def test_reserved_seed_outputs_are_seeds() -> None:
     assert "record" in _RESERVED_SEED_OUTPUTS
-    assert set(_RESERVED_SEED_OUTPUTS) <= set(SEEDS)
+    assert set(_RESERVED_SEED_OUTPUTS) <= {p.name for p in SEEDS}
 
 
 def test_graph_without_records_keeps_its_fields_and_positional_order() -> None:
@@ -294,16 +302,17 @@ def test_invalid_record_is_rejected_while_the_graph_is_built(code: str) -> None:
 def test_two_target_record_and_singleton_seeds() -> None:
     scope, (a, b, s) = build(f"{NAME} one", "Bob two", "Carol three")
     g = graph.ProtectionGraph(scope, (a, b, s), records=(scope.record((a, b)),))
-    seen: dict[Any, graph.Record] = {}
+    seen: dict[Any, graph.RecordRef] = {}
 
-    def look(text: str, target: Any, record: graph.Record) -> str:
+    def look(text: str, target: Any, record: graph.RecordRef) -> str:
         seen[target] = record
         return text
 
-    run(g, graph.Operation("look", look, {"text": "text", "target": "datum", "record": "record"}))
+    run(g, graph.Operation("look", look, (graph.TEXT, graph.TARGET, graph.RECORD)))
     assert seen[a] == seen[b]
     assert seen[b] != seen[s]
-    assert seen[s].members == (s,)
+    assert seen[s] == g.record_of(s).ref
+    assert not hasattr(seen[s], "members")
     assert len(g.all_records) == 2
 
 
@@ -312,14 +321,14 @@ def test_phase_scoped_operation_groups_received_targets_by_record() -> None:
     g = graph.ProtectionGraph(scope, (a, b, s), records=(scope.record((s, a)),))
     sizes: list[int] = []
 
-    def fold(text: tuple[str, ...], record: tuple[graph.Record, ...]) -> list[str]:
-        groups: dict[graph.Record, int] = {}
+    def fold(text: tuple[str, ...], record: tuple[graph.RecordRef, ...]) -> list[str]:
+        groups: dict[graph.RecordRef, int] = {}
         for r in record:
             groups[r] = groups.get(r, 0) + 1
         sizes.extend(groups.values())
         return [t.replace(NAME, "[NAME]") for t in text]
 
-    r = run(g, graph.Operation.phase_scoped("fold", fold, {"text": "text", "record": "record"}))
+    r = run(g, graph.Operation.phase_scoped("fold", fold, (graph.TEXT, graph.RECORD)))
     assert sizes == [2, 1]
     assert all(NAME not in (t or NAME) for _, t in r.content())
 

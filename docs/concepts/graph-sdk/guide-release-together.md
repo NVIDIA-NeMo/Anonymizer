@@ -58,7 +58,7 @@ workflow = g.Workflow(
     (
         g.Operation("redact", redact),
         g.Operation.verifier(
-            "check", no_name, {"text": "text", "assess": "assessor"}, checks=("no_name",), subject=("text",)
+            "check", no_name, (g.TEXT,), checks=("no_name",), subject=(g.TEXT,)
         ),
     ),
     requires=("no_name",),
@@ -90,8 +90,9 @@ A record is released whole. If any member is withheld (it failed or did not fini
 a target's record; a target in no declared record is its own one-member record. `graph.all_records` lists every
 record once.
 
-A step that reads the `record` seed receives the target's `Record`. In a phase-scoped step this lets one call
-group its batch by row:
+A step that reads the `record` seed receives a `RecordRef`. Each member of a record has the same key.
+The key contains no member data. Declare `text` to read the texts of the targets in a phase-scoped call.
+The following example groups the batch by row.
 
 ```python
 from anonymizer import graph as g
@@ -102,12 +103,12 @@ row_b = (scope.datum("Sam Lee"),)
 graph = g.ProtectionGraph(scope, (*row_a, *row_b), records=(scope.record(row_a),))
 
 
-def label_by_row(text: tuple[str, ...], record: tuple[g.Record, ...]) -> list[str]:
-    ids: dict[g.Record, int] = {}
+def label_by_row(text: tuple[str, ...], record: tuple[g.RecordRef, ...]) -> list[str]:
+    ids: dict[g.RecordRef, int] = {}
     return [f"row{ids.setdefault(r, len(ids))}: {t}" for t, r in zip(text, record)]
 
 
-step = g.Operation.phase_scoped("label", label_by_row, {"text": "text", "record": "record"})
+step = g.Operation.phase_scoped("label", label_by_row, (g.TEXT, g.RECORD))
 result = g.protect(g.prepare(graph, g.Workflow("label", (step,))))
 print([text for _, text in result.content()])
 print(len(graph.all_records))

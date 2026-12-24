@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Qualification and release of dependent targets."""
+
 from __future__ import annotations
 
 from collections.abc import Hashable, Mapping
@@ -8,12 +10,7 @@ from typing import cast
 
 from anonymizer.engine.graph_core.admission import PreparedProtection
 from anonymizer.engine.graph_core.evidence import Candidate, SourceText, _covers, _final_candidate
-from anonymizer.engine.graph_core.kernel import (
-    KEntry,
-    KState,
-    KStatus,
-    unit_terminal,
-)
+from anonymizer.engine.graph_core.kernel import KEntry, KState, KStatus, unit_terminal
 from anonymizer.engine.graph_core.result import (
     Advisory,
     ProtectionResult,
@@ -58,7 +55,7 @@ def qualify(
     requires = p.workflow.requires
     checks_of = [[c for c in n.op.checks if c in requires] for n in p._nodes]
     advisory_of = [[c for c in n.op.checks if c not in requires] for n in p._nodes]
-    subject_of = [n.op.subject for n in p._nodes]
+    subject_of = [tuple(h.name for h in n.op.subject) for n in p._nodes]
     advice: list[tuple[Advisory, ...]] = []
     consistent = True
     verdicts: list[_Verdict] = []

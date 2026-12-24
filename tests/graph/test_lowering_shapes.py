@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
     Assessor,
     Branch,
@@ -27,7 +28,7 @@ from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_
 from anonymizer.engine.graph_core.session import Session
 from tests.graph.helpers import graph, rejected
 
-FINDINGS = register_kind("pin-findings", lambda v: isinstance(v, tuple))
+FINDINGS = sdk.OperationIO("findings", register_kind("pin-findings", tuple))
 
 
 def _text(name: str, calls: list[str] | None = None) -> Operation:
@@ -40,19 +41,19 @@ def _text(name: str, calls: list[str] | None = None) -> Operation:
 
 
 def _pick(name: str, key: str) -> Operation:
-    return Operation(name, lambda text: key, outputs={"arm": "arm"})
+    return Operation(name, lambda text: key, outputs=(sdk.ARM,))
 
 
 def _find() -> Operation:
-    return Operation("find", lambda text: (), outputs={"findings": FINDINGS})
+    return Operation("find", lambda text: (), outputs=(FINDINGS,))
 
 
 def _clean() -> Operation:
-    return Operation.verifier("clean", lambda text, assess: assess(True), checks=("clean",), subject=("text",))
+    return Operation.verifier("clean", lambda text, assess: assess(True), checks=("clean",), subject=(sdk.TEXT,))
 
 
 def _decide() -> Operation:
-    return Operation("decide", lambda findings: "pass", inputs={"findings": FINDINGS}, outputs={"arm": "arm"})
+    return Operation("decide", lambda findings: "pass", inputs=(FINDINGS,), outputs=(sdk.ARM,))
 
 
 def _repair(
@@ -63,7 +64,7 @@ def _repair(
     evaluate: Operation | Workflow | None = None,
 ) -> Repair:
     ev = evaluate if evaluate is not None else Workflow("ev", (_find(), _clean()))
-    return Repair(name, Workflow("body", body or (_text("redact"),)), ev, _decide(), n)
+    return Repair(name, Workflow("body", body or (_text("redact"),)), ev, _decide(), n, findings=FINDINGS)
 
 
 def _rounds(prefix: str, n: int, evaluate: tuple[str, ...], body: tuple[str, ...] = ("redact",)) -> tuple[str, ...]:
@@ -72,7 +73,7 @@ def _rounds(prefix: str, n: int, evaluate: tuple[str, ...], body: tuple[str, ...
     for i in range(n + 1):
         at = f"{prefix}/{i}/"
         if i:
-            names += [f"{at}bound", *(at + b for b in body)]
+            names += [at + b for b in body]
         names += [at + e for e in evaluate]
         if i < n:
             names.append(f"{at}decide")
@@ -225,8 +226,8 @@ ORDER: tuple[tuple[str, str, str], ...] = (
     ("capability", "capability_not_admitted", ""),
     ("session", "session_without_resolution", ""),
     ("budget", "hard_budget_without_visibility", ""),
+    ("final_kind", "io_kind_conflict", "last.text: text != mentions"),
     ("unbound", "unbound_input", "unbound.nope"),
-    ("final_kind", "final_text_not_text", "last"),
     ("subject", "verifier_subject_invalid", "loose: undeclared"),
     ("required", "required_check_not_final", "never"),
 )
@@ -250,12 +251,12 @@ def _attempt(present: frozenset[str], calls: list[str]) -> PreparedProtection:
     if "budget" in present:
         steps.append(Operation("unknown", lambda text: text, requests=Requests.unknown()))
     if "unbound" in present:
-        steps.append(Operation("unbound", lambda nope: nope, inputs={"nope": "text"}))
-    steps.append(Operation.verifier("check", verdict, checks=("c",), subject=("text",)))
+        steps.append(Operation("unbound", lambda nope: nope, inputs=(sdk.OperationIO("nope", sdk.TEXT.kind),)))
+    steps.append(Operation.verifier("check", verdict, checks=("c",), subject=(sdk.TEXT,)))
     if "subject" in present:
         steps.append(Operation.verifier("loose", verdict, checks=("c2",)))
     if "final_kind" in present:
-        steps.append(Operation("last", lambda text: (), outputs={"text": "mentions"}))
+        steps.append(Operation("last", lambda text: (), outputs=(sdk.OperationIO("text", sdk.MENTIONS.kind),)))
     w = Workflow("w", tuple(steps), requires=("c", "never") if "required" in present else ("c",))
     capabilities: Any = "op" if "bare_capabilities" in present else ("nothing",) if "capability" in present else None
     partial: Any = "yes" if "partial" in present else False

@@ -27,7 +27,6 @@ from anonymizer.engine.detection.result import (
     render_detector_result,
 )
 from anonymizer.engine.graph_core.authoring import (
-    MENTIONS,
     GraphScope,
     Mention,
     Operation,
@@ -35,6 +34,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+from anonymizer.engine.graph_core.ports import MENTIONS, TEXT
 
 TEXTS = ("Alice met Bob in Paris.", "Carol left Rome.", "Nothing here.")
 
@@ -61,9 +61,7 @@ def _run(
         seen.append((mentions, evidence))
         return text
 
-    consumer = Operation(
-        "consume", consume, {"text": "text", "mentions": MENTIONS, "evidence": DETECTION_EVIDENCE}, {"text": "text"}
-    )
+    consumer = Operation("consume", consume, (TEXT, MENTIONS, DETECTION_EVIDENCE), (TEXT,))
     step = detect_step(source, detect, DetectState())
     result = protect(prepare(ProtectionGraph(scope, targets), Workflow("w", (step, consumer))))
     return result, targets, seen
@@ -81,7 +79,7 @@ def _frame(rows: list[dict[str, Any]], positions: tuple[int, ...] | None = None)
 
 
 def _evidence(r: ProtectionResult, targets: tuple) -> list[DetectionEvidence | None]:
-    return [r.value(t, "evidence") for t in targets]
+    return [r.value(t, DETECTION_EVIDENCE) for t in targets]
 
 
 ROWS = [
@@ -128,14 +126,14 @@ def _custom(*rows: DetectorRow) -> Callable[[pd.DataFrame], DetectionFrame]:
 
 def test_reported_value_absent_from_text_is_answered() -> None:
     r, targets, _ = _run(_custom(DetectorRow("r0", extra_values=(("Bob", "first_name"),))), texts=("Alice",))
-    assert r.value(targets[0], "evidence") == DetectionEvidence(
+    assert r.value(targets[0], DETECTION_EVIDENCE) == DetectionEvidence(
         reported=(("Bob", ("first_name",)),), status=EvidenceStatus.ANSWERED
     )
 
 
 def test_reported_value_in_text_is_answered() -> None:
     r, targets, _ = _run(_custom(DetectorRow("r0", extra_values=(("Alice", "first_name"),))), texts=("Alice",))
-    assert r.value(targets[0], "evidence") == DetectionEvidence(
+    assert r.value(targets[0], DETECTION_EVIDENCE) == DetectionEvidence(
         reported=(("Alice", ("first_name",)),), status=EvidenceStatus.ANSWERED
     )
 
@@ -143,7 +141,7 @@ def test_reported_value_in_text_is_answered() -> None:
 def test_missing_required_evidence_is_not_empty_success() -> None:
     r, targets, seen = _run(_frame(ROWS[:2], positions=(0, 1)))
     assert r.outcome(targets[2]).terminal != "success"
-    assert r.value(targets[2], "evidence") is None
+    assert r.value(targets[2], DETECTION_EVIDENCE) is None
     assert len(seen) == 2
 
 
@@ -163,7 +161,7 @@ def test_kept_spans_agree_reported_values_differ() -> None:
 
 
 def r_mentions(r: ProtectionResult, target: Any) -> list[tuple[int, int, str]]:
-    return [(m.start, m.end, m.label) for m in r.value(target, "mentions") or ()]
+    return [(m.span.start, m.span.end, m.label) for m in r.value(target, MENTIONS) or ()]
 
 
 def _holds_mention(value: object) -> bool:
@@ -181,9 +179,9 @@ def _holds_mention(value: object) -> bool:
 def test_every_accepted_interval_grounded_in_own_target() -> None:
     r, targets, seen = _run(_frame(ROWS))
     for target in targets:
-        for m in r.value(target, "mentions") or ():
+        for m in r.value(target, MENTIONS) or ():
             assert m.datum is target
-            assert target.text[m.start : m.end] == m.text
+            assert target.text[m.span.start : m.span.end] == m.text
     assert not any(_holds_mention(evidence) for _, evidence in seen)
 
 

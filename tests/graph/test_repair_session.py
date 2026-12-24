@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import Branch, GraphScope, Operation, ProtectionGraph, Repair, Workflow
 from anonymizer.engine.graph_core.execution import prepare, protect
 from anonymizer.engine.graph_core.public_kernel import register_kind
@@ -14,7 +15,7 @@ from anonymizer.engine.graph_core.session import Decision, Session, SubjectKey
 
 SLOT = (SubjectKey("subject-alice"), "first_name", "alice")
 OTHER = (SubjectKey("subject-bob"), "first_name", "bob")
-FINDINGS = register_kind("repair-session-test-findings", lambda v: isinstance(v, tuple))
+FINDINGS = sdk.OperationIO("findings", register_kind("repair-session-test-findings", tuple))
 BAD = ("Alice", "Bob")  # "Bob" is a substitute the evaluator rejects
 
 
@@ -22,22 +23,20 @@ def sub(name: str, old: str, new: str, decide: bool = True) -> Operation:
     def fn(text: str) -> dict[str, Any]:
         return {"text": text.replace(old, new), "decisions": (Decision(SLOT, new),) if decide else ()}
 
-    return Operation(name, fn, {"text": "text"}, {"text": "text", "decisions": "decisions"})
+    return Operation(name, fn, (sdk.TEXT,), (sdk.TEXT, sdk.DECISIONS))
 
 
-find = Operation("find", lambda text: tuple(n for n in BAD if n in text), outputs={"findings": FINDINGS})
+find = Operation("find", lambda text: tuple(n for n in BAD if n in text), outputs=(FINDINGS,))
 clean = Operation.verifier(
     "clean",
     lambda text, assess: assess(not any(n in text for n in BAD)),
-    {"text": "text", "assess": "assessor"},
+    (sdk.TEXT,),
     checks=("clean",),
-    subject=("text",),
+    subject=(sdk.TEXT,),
 )
-decide = Operation(
-    "decide", lambda findings: "repair" if findings else "pass", inputs={"findings": FINDINGS}, outputs={"arm": "arm"}
-)
+decide = Operation("decide", lambda findings: "repair" if findings else "pass", inputs=(FINDINGS,), outputs=(sdk.ARM,))
 tidy = Operation("tidy", lambda text: text.strip())
-keep = Operation("keep", lambda text: text, {"text": "text"}, {"src": "text"})
+keep = Operation("keep", lambda text: text, (sdk.TEXT,), (sdk.OperationIO("src", sdk.TEXT.kind),))
 
 
 def src_plan(name: str) -> Operation:
@@ -45,8 +44,8 @@ def src_plan(name: str) -> Operation:
     return Operation(
         name,
         lambda src: (Decision(SLOT, "Bob" if "Bob" in src else "Carol"),),
-        {"src": "text"},
-        {"decisions": "decisions"},
+        (sdk.OperationIO("src", sdk.TEXT.kind),),
+        (sdk.DECISIONS,),
     )
 
 
@@ -70,7 +69,7 @@ def assert_redecided(s: Session) -> None:
 
 def test_a_pre_loop_decision_on_a_repaired_target_is_not_kept() -> None:  # A
     s = Session(stable_replacements=True)
-    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol"),)), evaluate(), decide, 1)
+    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol"),)), evaluate(), decide, 1, findings=FINDINGS)
     r = run((sub("pre", "Alice", "Bob"), rep), s)
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert_redecided(s)
@@ -80,35 +79,42 @@ def test_a_plan_applied_then_tidied_in_a_repaired_round_is_not_kept() -> None:  
     plan = Operation(
         "plan",
         lambda text: (Decision(SLOT, "Carol" if "Bob" in text else "Bob"),),
-        {"text": "text"},
-        {"decisions": "decisions"},
+        (sdk.TEXT,),
+        (sdk.DECISIONS,),
     )
 
     def apply_fn(text: str, decisions: tuple) -> str:
         return text.replace("Alice", decisions[0].value).replace("Bob", decisions[0].value)
 
-    apply = Operation("apply", apply_fn, {"text": "text", "decisions": "decisions"})
+    apply = Operation("apply", apply_fn, (sdk.TEXT, sdk.DECISIONS))
     s = Session(stable_replacements=True)
-    r = run((Repair("fix", Workflow("body", (plan, apply, tidy)), evaluate(), decide, 2),), s)
+    r = run((Repair("fix", Workflow("body", (plan, apply, tidy)), evaluate(), decide, 2, findings=FINDINGS),), s)
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert_redecided(s)
 
 
 def test_a_decision_only_step_on_the_repaired_source_text_is_not_kept() -> None:  # B
-    note = Operation("note", lambda text: (Decision(SLOT, "Bob"),), {"text": "text"}, {"decisions": "decisions"})
+    note = Operation("note", lambda text: (Decision(SLOT, "Bob"),), (sdk.TEXT,), (sdk.DECISIONS,))
     s = Session(stable_replacements=True)
-    rep = Repair("fix", Workflow("body", (sub("resub", "Alice", "Carol", decide=False),)), evaluate(), decide, 1)
+    rep = Repair(
+        "fix",
+        Workflow("body", (sub("resub", "Alice", "Carol", decide=False),)),
+        evaluate(),
+        decide,
+        1,
+        findings=FINDINGS,
+    )
     r = run((note, rep), s)
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert_redecided(s)
 
 
 def test_a_round_whose_evaluate_reads_no_text_is_not_kept() -> None:  # D
-    look = Operation(
-        "look", lambda source: ("Alice",) if "Alice" in source else (), {"source": "text"}, {"findings": FINDINGS}
-    )
+    look = Operation("look", lambda source: ("Alice",) if "Alice" in source else (), (sdk.SOURCE,), (FINDINGS,))
     s = Session(stable_replacements=True)
-    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol", decide=False),)), look, decide, 1)
+    rep = Repair(
+        "fix", Workflow("body", (sub("resub", "Bob", "Carol", decide=False),)), look, decide, 1, findings=FINDINGS
+    )
     r = run((sub("pre", "Alice", "Bob"), rep, clean), s)
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert_redecided(s)
@@ -116,7 +122,9 @@ def test_a_round_whose_evaluate_reads_no_text_is_not_kept() -> None:  # D
 
 def test_a_pre_loop_decision_tidied_before_a_repaired_round_is_not_kept() -> None:  # H
     s = Session(stable_replacements=True)
-    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol", decide=False),)), evaluate(), decide, 1)
+    rep = Repair(
+        "fix", Workflow("body", (sub("resub", "Bob", "Carol", decide=False),)), evaluate(), decide, 1, findings=FINDINGS
+    )
     r = run((sub("pre", "Alice", "Bob"), tidy, rep), s)
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert_redecided(s)
@@ -124,7 +132,9 @@ def test_a_pre_loop_decision_tidied_before_a_repaired_round_is_not_kept() -> Non
 
 def test_a_post_loop_step_reading_a_pre_loop_copy_is_not_kept() -> None:
     s = Session(stable_replacements=True)
-    rep = Repair("fix", Workflow("body", (sub("r", "Bob", "Carol", decide=False),)), evaluate(), decide, 1)
+    rep = Repair(
+        "fix", Workflow("body", (sub("r", "Bob", "Carol", decide=False),)), evaluate(), decide, 1, findings=FINDINGS
+    )
     r = run((sub("pre", "Alice", "Bob", decide=False), keep, rep, src_plan("post")), s)
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert_redecided(s)
@@ -133,7 +143,10 @@ def test_a_post_loop_step_reading_a_pre_loop_copy_is_not_kept() -> None:
 def test_a_final_round_body_step_reading_a_pre_loop_copy_is_not_kept() -> None:
     s = Session(stable_replacements=True)
     body = Workflow("body", (sub("r", "Bob", "Carol", decide=False), src_plan("plan")))
-    r = run((sub("pre", "Alice", "Bob", decide=False), keep, Repair("fix", body, evaluate(), decide, 1)), s)
+    r = run(
+        (sub("pre", "Alice", "Bob", decide=False), keep, Repair("fix", body, evaluate(), decide, 1, findings=FINDINGS)),
+        s,
+    )
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert_redecided(s)
 
@@ -141,7 +154,7 @@ def test_a_final_round_body_step_reading_a_pre_loop_copy_is_not_kept() -> None:
 def test_a_final_round_decision_of_a_repaired_target_is_not_kept() -> None:
     """Even the decision the released text was built from is not kept; a later call decides it again."""
     s = Session(stable_replacements=True)
-    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol"),)), evaluate(), decide, 1)
+    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol"),)), evaluate(), decide, 1, findings=FINDINGS)
     r = run((sub("pre", "Alice", "Bob", decide=False), rep), s)
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert_redecided(s)
@@ -149,7 +162,7 @@ def test_a_final_round_decision_of_a_repaired_target_is_not_kept() -> None:
 
 def test_a_target_passed_at_round_zero_keeps_every_decision() -> None:
     s = Session(stable_replacements=True)
-    rep = Repair("fix", Workflow("body", (sub("resub", "Dana", "Carol"),)), evaluate(), decide, 2)
+    rep = Repair("fix", Workflow("body", (sub("resub", "Dana", "Carol"),)), evaluate(), decide, 2, findings=FINDINGS)
     r = run((sub("pre", "Alice", "Dana"), tidy, rep), s)
     assert list(r.protected.values()) == ["Dana wrote this."]
     assert s._view().lookup(SLOT) == "Dana"
@@ -168,9 +181,9 @@ def test_a_withheld_target_that_entered_no_round_keeps_its_decisions() -> None:
     def both(text: str) -> dict[str, Any]:
         return {"text": text.replace("Alice", "Bob"), "decisions": (Decision(SLOT, "Bob"), Decision(OTHER, "Eve"))}
 
-    pre = Operation("pre", both, {"text": "text"}, {"text": "text", "decisions": "decisions"})
+    pre = Operation("pre", both, (sdk.TEXT,), (sdk.TEXT, sdk.DECISIONS))
     s = Session(stable_replacements=True)
-    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol"),)), evaluate(), decide, 0)
+    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol"),)), evaluate(), decide, 0, findings=FINDINGS)
     r = run((pre, rep), s)
     assert r.protected == {}
     assert s._view().lookup(SLOT) == "Bob"
@@ -179,8 +192,8 @@ def test_a_withheld_target_that_entered_no_round_keeps_its_decisions() -> None:
 
 def test_two_repairs_one_entered_contributes_nothing() -> None:
     s = Session(stable_replacements=True)
-    first = Repair("first", Workflow("body", (sub("r1", "Dana", "Carol"),)), evaluate(), decide, 1)
-    second = Repair("second", Workflow("body", (sub("r2", "Bob", "Carol"),)), evaluate(), decide, 1)
+    first = Repair("first", Workflow("body", (sub("r1", "Dana", "Carol"),)), evaluate(), decide, 1, findings=FINDINGS)
+    second = Repair("second", Workflow("body", (sub("r2", "Bob", "Carol"),)), evaluate(), decide, 1, findings=FINDINGS)
     r = run((sub("pre", "Alice", "Dana"), first, sub("mid", "Dana", "Bob"), second), s)
     assert list(r.protected.values()) == ["Carol wrote this."]
     assert r.iterations(next(iter(r.protected))) == {"first": 0, "second": 1}
@@ -188,8 +201,8 @@ def test_two_repairs_one_entered_contributes_nothing() -> None:
 
 
 def test_a_repair_in_an_untaken_branch_arm_leaves_decisions_kept() -> None:
-    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol"),)), evaluate(), decide, 1)
-    pick = Operation("pick", lambda text: "skip" if "Dana" in text else "fix", outputs={"arm": "arm"})
+    rep = Repair("fix", Workflow("body", (sub("resub", "Bob", "Carol"),)), evaluate(), decide, 1, findings=FINDINGS)
+    pick = Operation("pick", lambda text: "skip" if "Dana" in text else "fix", outputs=(sdk.ARM,))
     br = Branch("b", pick, {"skip": Workflow("s", ()), "fix": Workflow("f", (rep,))})
     s = Session(stable_replacements=True)
     r = run((sub("pre", "Alice", "Dana"), br, clean), s)

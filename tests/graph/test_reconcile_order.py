@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
@@ -98,7 +99,7 @@ def test_ledger_reads_never_run_nodes_as_cancelled_after_a_cancel() -> None:
 
 
 def _verdict(name: str, checks: tuple[str, ...], fn: Any) -> Operation:
-    return Operation.verifier(name, fn, checks=checks, subject=("text",))
+    return Operation.verifier(name, fn, checks=checks, subject=(sdk.TEXT,))
 
 
 def _source_verifier(name: str, check: str) -> Operation:
@@ -106,9 +107,9 @@ def _source_verifier(name: str, check: str) -> Operation:
     return Operation.verifier(
         name,
         lambda source, assess: assess(True),
-        {"source": "text", "assess": "assessor"},
+        (sdk.SOURCE,),
         checks=(check,),
-        subject=("source",),
+        subject=(sdk.SOURCE,),
     )
 
 
@@ -134,7 +135,7 @@ def _several_causes() -> Workflow:
     )
     route = Branch(
         "route",
-        Operation("pick", lambda text: "keep", outputs={"arm": "arm"}),
+        Operation("pick", lambda text: "keep", outputs=(sdk.ARM,)),
         {"keep": Workflow("k", ()), "rewrite": rewrite},
     )
     steps = (
@@ -189,7 +190,7 @@ def _raise_on_a(text: str) -> str:
 
 
 def test_a_failed_target_has_its_failure_then_the_inconsistency_and_no_check_reasons() -> None:
-    unattributed = Operation.verifier("v", lambda text, assess: Assessment(True), checks=("c",), subject=("text",))
+    unattributed = Operation.verifier("v", lambda text, assess: Assessment(True), checks=("c",), subject=(sdk.TEXT,))
     g, (a, b) = graph("a", "b")
     result = protect(prepare(g, Workflow("w", (Operation("op", _raise_on_a), unattributed), requires=("c",))))
     assert result.outcome(a).reasons == (Reason("raised"), Reason("inconsistent_invocation"))

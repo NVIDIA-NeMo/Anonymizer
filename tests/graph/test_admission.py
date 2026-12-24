@@ -9,10 +9,8 @@ import dataclasses
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
-    DATUM,
-    TEXT,
     Assessment,
     Limits,
     Operation,
@@ -24,7 +22,7 @@ from anonymizer.engine.graph_core.observe import report_requests
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from tests.graph.helpers import NAME, Recorder, graph, run
 
-METRICS = register_kind("sp19-metrics", lambda v: isinstance(v, dict))
+METRICS = register_kind("sp19-metrics", dict)
 
 
 @pytest.mark.parametrize(
@@ -140,11 +138,12 @@ def test_full_request_reports_give_an_exact_count() -> None:
     assert seen["total"] == "exact 3"
 
 
-def test_mutating_io_mapping_after_prepare_does_not_change_admitted_operation() -> None:
+def test_extending_output_tuple_after_prepare_does_not_change_admitted_operation() -> None:
     g, (a, _) = graph("Alice one", "Alice two")
-    outputs = {"metrics": METRICS}
-    prepared = prepare(g, Workflow("w", (Operation("m", lambda text: {"n": 1}, {"text": TEXT}, outputs),)))
-    outputs["extra"] = METRICS
+    outputs: tuple[sdk.OperationIO, ...] = (sdk.OperationIO("metrics", METRICS),)
+    prepared = prepare(g, Workflow("w", (Operation("m", lambda text: {"n": 1}, (sdk.TEXT,), outputs),)))
+    outputs += (sdk.OperationIO("extra", METRICS),)
+    assert len(prepared.plan.nodes[0].outputs) == 1
     assert protect(prepared).outcome(a).terminal == "success"
 
 
@@ -169,9 +168,7 @@ def test_negative_request_count_is_rejected() -> None:
 def test_verifier_blaming_other_target_makes_run_inconsistent_with_readable_evidence() -> None:
     g, (a, b) = graph("Alice one", "Alice two")
     swap = {a: b, b: a}
-    blame = Operation.verifier(
-        "blame", lambda target, assess: Assessment(True, swap[target]), {"target": DATUM, "assess": ASSESSOR}
-    )
+    blame = Operation.verifier("blame", lambda target, assess: Assessment(True, swap[target]), (sdk.TARGET,))
     check = Operation.verifier("check", lambda text, assess: assess(True))
     r = protect(prepare(g, Workflow("w", (Operation("op", lambda text: text.upper()), check, blame))))
     assert not r.consistent

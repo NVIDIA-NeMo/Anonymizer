@@ -9,7 +9,8 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Self
+from types import FunctionType
+from typing import Any, Generic, Self, TypeVar, is_typeddict
 
 
 class GraphRejection(ValueError):
@@ -38,34 +39,85 @@ _TYPE_ERROR_CODES = frozenset({"datum_not_text", "names_not_tuple"})
 # ---------------------------------------------------------------- artifact kinds (routes register their own)
 
 
+T = TypeVar("T")
+
+
 @dataclass(frozen=True)
-class ArtifactKind:
-    """A registered value kind for typed operation inputs and outputs: a membership check, an optional UTF-8 byte
-    measure and an optional copy applied to each accepted value, so the producer cannot change it afterwards."""
+class Kind(Generic[T]):
+    """The registered name and runtime type of an operation value."""
 
     name: str
-    check: Callable[[Any], bool]
-    measure: Callable[[Any], int | None] | None = None
-    copy: Callable[[Any], Any] | None = None
+    type_: type[T]
 
 
-_KINDS: dict[str, ArtifactKind] = {}
+@dataclass(frozen=True)
+class _Definition:
+    handle: Kind[Any]
+    predicate: Callable[[Any], bool] | None
+    measure: Callable[[Any], int | None] | None
+    copy: Callable[[Any], Any] | None
+
+    def check(self, value: Any) -> bool:
+        return isinstance(value, self.handle.type_) and (self.predicate is None or self.predicate(value))
+
+
+_KINDS: dict[str, _Definition] = {}
 _KINDS_LOCK = threading.Lock()
+
+
+def _same_definition(a: object, b: object) -> bool:
+    """Recognize repeated evaluation of a function body only with the same captured environment."""
+    if a is b:
+        return True
+    return (
+        isinstance(a, FunctionType)
+        and isinstance(b, FunctionType)
+        and a.__code__ is b.__code__
+        and a.__globals__ is b.__globals__
+        and a.__defaults__ is b.__defaults__
+        and a.__kwdefaults__ is b.__kwdefaults__
+        and a.__closure__ is b.__closure__
+    )
 
 
 def register_kind(
     name: str,
-    check: Callable[[Any], bool],
-    measure: Callable[[Any], int | None] | None = None,
-    copy: Callable[[Any], Any] | None = None,
-) -> str:
-    """Register an artifact kind once; re-registering the same name returns it unchanged (idempotent by name)."""
+    type_: type[T],
+    check: Callable[[T], bool] | None = None,
+    measure: Callable[[T], int | None] | None = None,
+    copy: Callable[[T], T] | None = None,
+) -> Kind[T]:
+    """Define a value kind. Reusing the same runtime type and callables returns its existing handle."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or not isinstance(type_, type)
+        or type_ is Any
+        or is_typeddict(type_)
+        # Python 3.11's typing.is_typeddict misses the backport. Keep graph imports stdlib-only.
+        or (type(type_).__module__ == "typing_extensions" and type(type_).__name__ == "_TypedDictMeta")
+        or (getattr(type_, "_is_protocol", False) and not getattr(type_, "_is_runtime_protocol", False))
+        or any(f is not None and not callable(f) for f in (check, measure, copy))
+    ):
+        raise GraphRejection("invalid_kind")
     with _KINDS_LOCK:
-        _KINDS.setdefault(name, ArtifactKind(name, check, measure, copy))
-    return name
+        existing = _KINDS.get(name)
+        if existing is None:
+            handle = Kind(name, type_)
+            _KINDS[name] = _Definition(handle, check, measure, copy)
+            return handle
+        # Equal bytecode can have different globals, defaults or captured limits.
+        if (
+            existing.handle.type_ is not type_
+            or not _same_definition(existing.predicate, check)
+            or not _same_definition(existing.measure, measure)
+            or not _same_definition(existing.copy, copy)
+        ):
+            raise GraphRejection("kind_conflict", name)
+        return existing.handle
 
 
-def kind(name: str) -> ArtifactKind:
+def kind(name: str) -> _Definition:
     found = _KINDS.get(name)
     if found is None:
         raise GraphRejection("unknown_kind", repr(name))

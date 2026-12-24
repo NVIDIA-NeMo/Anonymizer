@@ -18,7 +18,7 @@ from pydantic_core import to_jsonable_python
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import GraphScope, Limits, Operation, ProtectionGraph, Workflow
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
-from anonymizer.engine.graph_core.public_kernel import register_kind
+from anonymizer.engine.graph_core.public_kernel import Kind, register_kind
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.row_partitioning import resolve_source_positions
@@ -80,10 +80,10 @@ def _plain(value: Any) -> Any:
         raise TypeError(f"{type(value).__name__} has no plain Python form") from exc
 
 
-def register_plain_kind(name: str) -> str:
+def register_plain_kind(name: str) -> Kind[dict]:
     """Register ``name`` as a dict kind copied by ``_plain``, so ``json.dumps(..., allow_nan=False)`` accepts its values;
     a value with no plain form fails its target as ``invalid_output``."""
-    return register_kind(name, lambda v: isinstance(v, dict), copy=_plain)
+    return register_kind(name, dict, copy=_plain)
 
 
 def per_target(items: Sequence[T], positions: Sequence[int], size: int) -> list[T | None]:

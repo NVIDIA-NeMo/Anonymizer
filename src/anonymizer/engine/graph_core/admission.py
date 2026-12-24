@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Plan admission, budgets and inspection."""
+
 from __future__ import annotations
 
 import hashlib
@@ -9,26 +11,26 @@ from collections import Counter
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, TypeAlias
 
-from anonymizer.engine.graph_core.evidence import NodeText, _covering, _versions
-from anonymizer.engine.graph_core.kernel import (
-    KPlan,
-    compile_sequence,
-)
+from anonymizer.engine.graph_core.evidence import _covering, _versions
+from anonymizer.engine.graph_core.kernel import KPlan, compile_sequence
 from anonymizer.engine.graph_core.lowering import (
     LoweredNode,
     _declared,
+    _declared_ports,
     _Flattened,
     _lower,
     _Lowered,
     _operations,
     _RepairRecord,
 )
+from anonymizer.engine.graph_core.ports import context_of
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, kind
 from anonymizer.engine.graph_core.session import DECISIONS, Session, SessionMode
 from anonymizer.engine.graph_core.steps import _SEED_TABLE, CONTEXT, Limits, Workflow
-from anonymizer.engine.graph_core.values import TEXT, ContextSource, ContextView, Datum, ProtectionGraph, utf8_size
+from anonymizer.engine.graph_core.values import TEXT_KIND, ContextSource, ContextView, Datum, ProtectionGraph, utf8_size
 
-SEEDS = {s.name: s.kind for s in _SEED_TABLE}
+SEEDS = tuple(s.io for s in _SEED_TABLE)
+
 
 _SEAL_KEY = secrets.token_bytes(32)
 
@@ -56,12 +58,11 @@ class PreparedProtection:
     planned_requests: Count
     covering_verifiers: frozenset[int]
     capabilities: frozenset[str] = frozenset()
-    final_text: int | None = None
     seal: str = field(default="", repr=False)
     session_mode: SessionMode = SessionMode()
     partial_release: bool = False
     # Per node its iteration (0 outside a Repair, as in ``_nodes``); per Repair its record (_RepairRecord: name, bound,
-    # bound nodes, start).
+    # first node of each repair round, start).
     _iterations: tuple[int, ...] = field(default=(), repr=False)
     _repairs: tuple[_RepairRecord, ...] = field(default=(), repr=False)
     # One LoweredNode per plan node, in node order.
@@ -105,27 +106,28 @@ def _prepare(
     if duplicates := [name for name, n in Counter(name for name, _ in ops).items() if n > 1]:
         raise GraphRejection("duplicate_operation_name", ", ".join(duplicates))
     admitted = frozenset(name for name, _ in ops) if capabilities is None else frozenset(capabilities)
-    # A Repair's synthetic ``bound`` nodes run no caller code, so they need no capability. Their names come from
-    # the Repair declarations, and no caller operation can take one (``duplicate_operation_name``).
-    admitted |= {n.name for n in lowered_nodes if n.synthetic}
     _admit(graph, ops, limits, admitted)
-    if mode.stable_replacements and not any(DECISIONS in op.outputs.values() for _, op in ops):
+    if mode.stable_replacements and not any(any(p.kind == DECISIONS for p in op.outputs) for _, op in ops):
         raise GraphRejection("session_without_resolution")
     planned = _planned(ops, len(graph.targets))
     if request_budget is not None and (planned.value is None or planned.bound == "opaque"):
         raise GraphRejection("hard_budget_without_visibility")  # never downgraded to soft
     if request_budget is not None and planned.value is not None and planned.value > request_budget:
         raise GraphRejection("over_request_budget")
-    plan = compile_sequence(items, {**SEEDS, "context": _context_kind(graph)})
+    seeds = {s.name: s.kind.name for s in SEEDS}
+    seeds["context"] = _context_kind(graph)
+    kinds = seeds.copy()
+    for step in workflow.steps:
+        for path, ports in _declared_ports(step):
+            for port in ports:
+                previous = kinds.setdefault(port.name, port.kind.name)
+                if previous != port.kind.name:
+                    raise GraphRejection("io_kind_conflict", f"{path}.{port.name}: {previous} != {port.kind.name}")
+    plan = compile_sequence(items, seeds)
     nodes = plan.nodes
     if tuple(n.name for n in nodes) != tuple(name for name, _ in ops):  # node indices align with ``nodes``
         raise RuntimeError("compiled nodes differ from the lowered nodes")
     finals = _versions(plan.exits["text"])
-    final_nodes = sorted(c.node for c in finals if isinstance(c, NodeText))
-    for i in final_nodes:
-        if nodes[i].outputs["text"] != TEXT:
-            raise GraphRejection("final_text_not_text", nodes[i].name)
-    final_text = final_nodes[-1] if final_nodes else None
     by_final = _covering(ops, plan, finals)
     covering = frozenset().union(*by_final.values())
     # Every path's final candidate must be able to answer every requirement.
@@ -147,7 +149,6 @@ def _prepare(
         planned,
         covering,
         admitted,
-        final_text,
         session_mode=mode,
         _iterations=tuple(n.iteration for n in lowered_nodes),
         _repairs=tuple(lowered.repairs),
@@ -181,7 +182,7 @@ def _admit(graph: ProtectionGraph, ops: _Flattened, limits: Limits, admitted: fr
         raise GraphRejection("over_byte_ceiling", "max_context_bytes")
     for src in sources:  # an unknown kind, or one without a measure under a byte ceiling, is unsupported
         ceiling = src.max_bytes is not None or limits.max_context_bytes is not None
-        if kind(src.kind).measure is None and ceiling:
+        if kind(src.kind.name).measure is None and ceiling:
             raise GraphRejection("unsupported_context_kind", src.name)
     _context_kind(graph)
     if not ops or any(name not in admitted for name, _ in ops):
@@ -193,18 +194,20 @@ def _context_kind(graph: ProtectionGraph) -> str:
 
     A consumer reading ``context`` must declare this kind on that input, so a mismatch is rejected at compilation.
     """
-    kinds = {i.kind if isinstance(i, ContextSource) else TEXT for cs in graph.context for i in cs.items} - {TEXT}
+    kinds = {i.kind if isinstance(i, ContextSource) else TEXT_KIND for cs in graph.context for i in cs.items} - {
+        TEXT_KIND
+    }
     if not kinds:
-        return CONTEXT
+        return CONTEXT.kind.name
     if len(kinds) > 1 or any(
-        not isinstance(i, ContextSource) or i.kind == TEXT for cs in graph.context for i in cs.items
+        not isinstance(i, ContextSource) or i.kind == TEXT_KIND for cs in graph.context for i in cs.items
     ):
         raise GraphRejection("unsupported_context_kind", "mixed")
-    return kinds.pop()
+    return context_of(kinds.pop()).kind.name
 
 
 def _static_text(item: Datum | ContextView) -> str:
-    return item.text if isinstance(item, Datum) else item.over.text[item.start : item.end]
+    return item.text if isinstance(item, Datum) else item.over.text[item.span.slice]
 
 
 def _planned(ops: _Flattened, targets: int) -> Count:
@@ -218,24 +221,16 @@ def _planned(ops: _Flattened, targets: int) -> Count:
     return Count(total, "upper" if "upper" in bounds else "exact")
 
 
-# ---------------------------------------------------------------- results
-
-
 TerminalCounts: TypeAlias = tuple[tuple[str, int], ...]
 """Targets per terminal (``success``, ``failed``, ``cancelled``, ``blocked``)."""
-
 QualificationCounts: TypeAlias = tuple[tuple[str, int], ...]
 """Targets per qualification (``met``, ``not_met``, ``not_assessed``)."""
-
 ReasonCounts: TypeAlias = tuple[tuple[str, int], ...]
 """Targets per last reason code."""
-
 ObservedCounts: TypeAlias = tuple[tuple[str, Count], ...]
 """Observed counts per accounting line: ``binding``, ``correction``, ``retry``, ``total``, ``requests``."""
-
 IterationCounts: TypeAlias = tuple[tuple[str, int], ...]
 """Targets per ``"<repair>=<last iteration reached>"``, for each Repair a target entered."""
-
 ExhaustedCounts: TypeAlias = tuple[tuple[str, int], ...]
 """Targets per Repair name whose every allowed repair the target used."""
 

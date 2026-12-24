@@ -25,7 +25,7 @@ Each term used in the graph SDK pages, defined once. Code names are given where 
 | Datum (`Datum`) | One text plus an identity, made by `GraphScope.datum`. Equality uses the identity, not the text. |
 | Dependency (`Dependency`) | A relation: withhold the dependent target if the target it depends on is withheld. |
 | Final candidate | The candidate made by the last step that outputs `text`. It is what the SDK releases. |
-| Kind | A registered type name for operation input/output values, such as `"text"`, `"datum"` or `"mentions"`. Add your own with `register_kind`. |
+| Kind | The registered name and runtime class of a value. Use `register_kind` to define a kind and `OperationIO` to name a handle for it. |
 | Limits (`Limits`) | Upper bounds on the size of one run: targets, operations, mentions, context items and optional byte ceilings. |
 | Mention (`Mention`) | A half-open span `[start, end)` of a target's original text, with a non-empty label. |
 | Operation (`Operation`) | One step: a name, your function, its inputs and outputs, and its declared requests. |
@@ -46,7 +46,7 @@ Each term used in the graph SDK pages, defined once. Code names are given where 
 | Retrieval | One call of a context source, recorded on `result.retrievals` with its status. |
 | Scope (`GraphScope`) | The namespace that datums and records are made from. A graph accepts only its own scope's datums. |
 | Seed | A value the SDK supplies for each target to any input that no earlier step fills: `text`, `source`, `mentions`, `context`, `target`, `session`, `identities`, `record`. |
-| Subject | The inputs a verifier's assessment is about, such as `subject=("text",)`. |
+| Subject | The inputs a verifier's assessment is about, such as `subject=(g.TEXT,)`. |
 | Target | A datum the workflow processes and may release. |
 | Terminal | Whether a target's steps ran: `success`, `failed`, `cancelled` or `blocked`. |
 | Verifier | An operation whose function reads `assess` and returns the `Assessment` it made. Built with `Operation.verifier`. |

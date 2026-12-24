@@ -44,9 +44,6 @@ from anonymizer.engine.detection.detect_step import DetectState, NormalizedDetec
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
-    DATUM,
-    TEXT,
     Assessment,
     Assessor,
     Datum,
@@ -57,6 +54,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, TargetOutcome
+from anonymizer.engine.graph_core.ports import TARGET, TEXT, OperationIO
 from anonymizer.engine.graph_core.public_kernel import register_kind
 from anonymizer.engine.graph_core.stages import run_stages
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
@@ -96,7 +94,8 @@ from anonymizer.measurement import record_stage, stage_timer
 
 logger = logging.getLogger("anonymizer.rewrite.workflow")
 
-REWRITE_METRICS = register_kind("rewrite-metrics", lambda v: isinstance(v, dict), copy=dict)
+REWRITE_METRICS = register_kind("rewrite-metrics", dict, copy=dict)
+METRICS = OperationIO("metrics", REWRITE_METRICS)
 
 _PASSTHROUGH_DEFAULTS: dict[str, object] = {
     COL_UTILITY_SCORE: 1.0,
@@ -483,8 +482,7 @@ def _final_checks(evaluation: EvaluationCriteria) -> tuple[Operation, ...]:
                 return assess(None, missing)
             return assess(satisfied, "" if satisfied else str(metrics.get(f"{check}_cause", "")))
 
-        inputs = {"metrics": REWRITE_METRICS, "assess": ASSESSOR}
-        return Operation.verifier(f"assess-{check}", check_metrics, inputs, checks=(check,), subject=("metrics",))
+        return Operation.verifier(f"assess-{check}", check_metrics, (METRICS,), checks=(check,), subject=(METRICS,))
 
     return tuple(verifier(check, predicate) for check, predicate in predicates.items())
 
@@ -500,9 +498,7 @@ def _protect_rewrite(
     checks = _final_checks(evaluation)
     operations = (
         *leading,
-        Operation.phase_scoped(
-            "rewrite", rewrite, {"target": DATUM}, {"text": TEXT, "metrics": REWRITE_METRICS}, Requests.opaque()
-        ),
+        Operation.phase_scoped("rewrite", rewrite, (TARGET,), (TEXT, METRICS), Requests.opaque()),
         *checks,
     )
     workflow = Workflow("rewrite", operations, requires=tuple(op.checks[0] for op in checks))
@@ -604,7 +600,7 @@ def _unavailable_if(outcome: TargetOutcome, withheld: bool) -> TargetOutcome:
 
 
 def _needs_review(result: ProtectionResult, target: Datum) -> bool:
-    metrics = result.value(target, "metrics") or {}
+    metrics = result.value(target, METRICS) or {}
     flagged = (bool(metrics.get(flag)) for flag in ReviewFlag)
     return result.outcome(target).qualification != "met" or any(flagged)
 

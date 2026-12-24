@@ -7,6 +7,9 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
@@ -24,7 +27,7 @@ from anonymizer.engine.graph_core.public_kernel import CancelToken, register_kin
 from tests.graph.helpers import graph, rejected
 
 NAMES = ("Alice", "Bob", "Carol")
-FINDINGS = register_kind("test-findings", lambda v: isinstance(v, tuple))
+FINDINGS = sdk.OperationIO("findings", register_kind("test-findings", tuple))
 
 
 class Calls:
@@ -41,7 +44,7 @@ def find(calls: Calls, name: str = "find") -> Operation:
         report_requests(1)
         return tuple(n for n in NAMES if n in text)
 
-    return Operation(name, fn, outputs={"findings": FINDINGS}, requests=Requests.exact(1))
+    return Operation(name, fn, outputs=(FINDINGS,), requests=Requests.exact(1))
 
 
 def clean(calls: Calls) -> Operation:
@@ -49,7 +52,7 @@ def clean(calls: Calls) -> Operation:
         calls.log.append(("clean", text))
         return assess(not any(n in text for n in NAMES))
 
-    return Operation.verifier("clean", fn, checks=("clean",), subject=("text",))
+    return Operation.verifier("clean", fn, checks=("clean",), subject=(sdk.TEXT,))
 
 
 def decide(calls: Calls, rule: Any = None) -> Operation:
@@ -57,7 +60,7 @@ def decide(calls: Calls, rule: Any = None) -> Operation:
         calls.log.append(("decide", findings))
         return rule(findings) if rule else ("repair" if findings else "pass")
 
-    return Operation("decide", fn, inputs={"findings": FINDINGS}, outputs={"arm": "arm"})
+    return Operation("decide", fn, inputs=(FINDINGS,), outputs=(sdk.ARM,))
 
 
 def redact_one(calls: Calls) -> Operation:
@@ -65,14 +68,12 @@ def redact_one(calls: Calls) -> Operation:
         calls.log.append(("redact", (text, remaining)))
         return text.replace(findings[0], "[X]") if findings else text
 
-    return Operation(
-        "redact", fn, inputs={"text": "text", "findings": FINDINGS, "remaining": "count"}, requests=Requests.exact(2)
-    )
+    return Operation("redact", fn, inputs=(sdk.TEXT, FINDINGS, sdk.REMAINING), requests=Requests.exact(2))
 
 
 def loop(calls: Calls, n: int, *, rule: Any = None, evaluate: Any = None) -> Workflow:
     ev = evaluate or Workflow("ev", (find(calls), clean(calls)))
-    r = Repair("fix", Workflow("body", (redact_one(calls),)), ev, decide(calls, rule), n)
+    r = Repair("fix", Workflow("body", (redact_one(calls),)), ev, decide(calls, rule), n, findings=FINDINGS)
     return Workflow("w", (r,), requires=("clean",))
 
 
@@ -168,9 +169,9 @@ def test_unsupported_hard_budget_rejected_before_effect() -> None:
 def test_invalid_repair() -> None:
     calls = Calls()
     body = Workflow("b", ())
-    assert rejected(lambda: Repair("r", body, find(calls), decide(calls), -1)) == "invalid_repair"
-    assert rejected(lambda: Repair("r", body, find(calls), decide(calls), True)) == "invalid_repair"
-    assert rejected(lambda: Repair("r", body, find(calls), find(calls), 1)) == "invalid_repair"
+    assert rejected(lambda: Repair("r", body, find(calls), decide(calls), -1, findings=FINDINGS)) == "invalid_repair"
+    assert rejected(lambda: Repair("r", body, find(calls), decide(calls), True, findings=FINDINGS)) == "invalid_repair"
+    assert rejected(lambda: Repair("r", body, find(calls), find(calls), 1, findings=FINDINGS)) == "invalid_repair"
 
 
 def test_stale_verdict_from_prior_visit() -> None:
@@ -184,7 +185,7 @@ def test_stale_verdict_from_prior_visit() -> None:
             kept.append(assess(True))
         return kept[0]
 
-    v = Operation.verifier("clean", sticky, checks=("clean",), subject=("text",))
+    v = Operation.verifier("clean", sticky, checks=("clean",), subject=(sdk.TEXT,))
     g, (a,) = graph("Alice")
     w = loop(calls, 1, rule=lambda f: "repair", evaluate=Workflow("ev", (find(calls), v)))
     result = protect(prepare(g, w))
@@ -223,8 +224,8 @@ def test_changing_only_decide_changes_routing() -> None:
     shared = [("fix/0/find", 0), ("fix/0/clean", 0)]
     q1, q2 = _requests(r1), _requests(r2)
     assert [q1[k] for k in shared] == [q2[k] for k in shared] == [1, None]
-    assert r1.value(a1, "findings", producer="fix/0/find") == r2.value(a2, "findings", producer="fix/0/find")
-    assert r1.value(a1, "findings", producer="fix/0/find") == ("Alice",)
+    assert r1.value(a1, FINDINGS, producer="fix/0/find") == r2.value(a2, FINDINGS, producer="fix/0/find")
+    assert r1.value(a1, FINDINGS, producer="fix/0/find") == ("Alice",)
     assert ("fix/1/find", 1) in q1 and ("fix/1/find", 1) not in q2
 
 
@@ -238,7 +239,7 @@ def test_replacing_one_evaluate_operation_keeps_the_others() -> None:
             report_requests(3)
             return out
 
-        return Operation(name, fn, outputs={"score": "text"}, requests=Requests.exact(3))
+        return Operation(name, fn, outputs=(sdk.OperationIO("score", sdk.TEXT.kind),), requests=Requests.exact(3))
 
     def merge(log: list[str]) -> Operation:
         def fn(hits: tuple[str, ...], score: str) -> tuple[str, ...]:
@@ -249,14 +250,14 @@ def test_replacing_one_evaluate_operation_keeps_the_others() -> None:
         return Operation(
             "merge",
             fn,
-            inputs={"hits": FINDINGS, "score": "text"},
-            outputs={"findings": FINDINGS},
+            inputs=(sdk.OperationIO("hits", FINDINGS.kind), sdk.OperationIO("score", sdk.TEXT.kind)),
+            outputs=(FINDINGS,),
             requests=Requests.exact(1),
         )
 
     def hits(calls: Calls) -> Operation:
         op = find(calls)
-        return Operation("hits", op.fn, outputs={"hits": FINDINGS}, requests=op.requests)
+        return Operation("hits", op.fn, outputs=(sdk.OperationIO("hits", FINDINGS.kind),), requests=op.requests)
 
     runs = []
     for score in (scorer("score", "a"), scorer("score2", "b")):
@@ -281,8 +282,15 @@ def test_phase_scoped_body_runs_once_per_iteration_over_reaching_targets() -> No
         seen.append(text)
         return [t.replace(f[0], "[X]") for t, f in zip(text, findings)]
 
-    phase = Operation.phase_scoped("redact", body, inputs={"text": "text", "findings": FINDINGS})
-    r = Repair("fix", Workflow("body", (phase,)), Workflow("ev", (find(calls), clean(calls))), decide(calls), 3)
+    phase = Operation.phase_scoped("redact", body, inputs=(sdk.TEXT, FINDINGS))
+    r = Repair(
+        "fix",
+        Workflow("body", (phase,)),
+        Workflow("ev", (find(calls), clean(calls))),
+        decide(calls),
+        3,
+        findings=FINDINGS,
+    )
     g, (a, b, c) = graph("Alice Bob", "Carol", "plain")
     result = protect(prepare(g, Workflow("w", (r,), requires=("clean",))))
     assert seen == [("Alice Bob", "Carol"), ("[X] Bob",)]
@@ -307,31 +315,40 @@ def test_evaluate_outputs_other_than_findings_stay_inside_the_loop() -> None:
     """Only ``text`` and ``findings`` leave a Repair: a reader of another evaluate output after the loop would get
     the first candidate's value on a repaired target, so it is unbound."""
     calls = Calls()
-    score = Operation("score", lambda text: f"score-of:{text}", outputs={"score": "text"})
-    reader = Operation("reader", lambda score: score, inputs={"score": "text"}, outputs={"seen": "text"})
+    score = Operation("score", lambda text: f"score-of:{text}", outputs=(sdk.OperationIO("score", sdk.TEXT.kind),))
+    reader = Operation(
+        "reader",
+        lambda score: score,
+        inputs=(sdk.OperationIO("score", sdk.TEXT.kind),),
+        outputs=(sdk.OperationIO("seen", sdk.TEXT.kind),),
+    )
     ev = Workflow("ev", (find(calls), score, clean(calls)))
-    r = Repair("fix", Workflow("body", (redact_one(calls),)), ev, decide(calls), 2)
+    r = Repair("fix", Workflow("body", (redact_one(calls),)), ev, decide(calls), 2, findings=FINDINGS)
     g, _ = graph("Alice")
     assert rejected(lambda: prepare(g, Workflow("w", (r, reader), requires=("clean",)))) == "unbound_input"
 
 
 def test_body_must_output_text() -> None:
     calls = Calls()
-    note = Operation("note", lambda text: "n", outputs={"note": "text"})
-    assert rejected(lambda: Repair("r", Workflow("b", (note,)), find(calls), decide(calls), 1)) == "invalid_repair"
+    note = Operation("note", lambda text: "n", outputs=(sdk.OperationIO("note", sdk.TEXT.kind),))
+    assert (
+        rejected(lambda: Repair("r", Workflow("b", (note,)), find(calls), decide(calls), 1, findings=FINDINGS))
+        == "invalid_repair"
+    )
 
 
-def test_bound_nodes_need_no_capability() -> None:
+def test_capabilities_need_only_caller_operations() -> None:
     calls = Calls()
     g, (a,) = graph("Alice")
     w = loop(calls, 1)
-    named = tuple(n for n in prepare(g, w).names if not n.endswith("/bound"))
+    named = prepare(g, w).names
+    assert not any(n.endswith("/bound") for n in named)
     result = protect(prepare(g, w, capabilities=named))
     assert result.protected == {a: "[X]"}
 
 
 def test_a_marked_caller_operation_is_not_admitted() -> None:
-    """Admission never reads attributes of a caller's callable: a marker like the bound nodes' grants nothing."""
+    """A private marker on a callback cannot grant a capability."""
 
     def fn(text: str) -> str:
         return text
@@ -356,18 +373,26 @@ def test_evidence_check_is_linear_in_a_chain_of_two_input_operations(monkeypatch
     from anonymizer.engine.graph_core import evidence as ex
     from anonymizer.engine.graph_core.authoring import Limits
 
-    first = Operation("first", lambda text: {"a": text, "b": text}, outputs={"a": "text", "b": "text"})
+    first = Operation(
+        "first",
+        lambda text: {"a": text, "b": text},
+        outputs=(sdk.OperationIO("a", sdk.TEXT.kind), sdk.OperationIO("b", sdk.TEXT.kind)),
+    )
     chain = [
         Operation(
             f"op{i}",
             lambda a, b: {"a": a, "b": b},
-            inputs={"a": "text", "b": "text"},
-            outputs={"a": "text", "b": "text"},
+            inputs=(sdk.OperationIO("a", sdk.TEXT.kind), sdk.OperationIO("b", sdk.TEXT.kind)),
+            outputs=(sdk.OperationIO("a", sdk.TEXT.kind), sdk.OperationIO("b", sdk.TEXT.kind)),
         )
         for i in range(16)
     ]
     v = Operation.verifier(
-        "v", lambda a, assess: assess(True), inputs={"a": "text", "assess": "assessor"}, checks=("v",), subject=("a",)
+        "v",
+        lambda a, assess: assess(True),
+        inputs=(sdk.OperationIO("a", sdk.TEXT.kind),),
+        checks=("v",),
+        subject=(sdk.OperationIO("a", sdk.TEXT.kind),),
     )
     g, (t,) = graph("x")
     p = prepare(g, Workflow("w", (first, *chain, v), requires=("v",)), limits=Limits(max_operations=64))
@@ -382,7 +407,7 @@ def test_evidence_check_is_linear_in_a_chain_of_two_input_operations(monkeypatch
     monkeypatch.setattr(ex, "resolve", counting)
     result = protect(p)
     assert result.outcome(t).protected
-    assert calls < 200  # unmemoized: about 2**17
+    assert 0 < calls < 200  # unmemoized: about 2**17
 
 
 def test_a_repair_past_the_operation_limit_is_over_limit_before_expansion() -> None:
@@ -406,8 +431,8 @@ def test_a_repair_the_target_never_entered_is_not_reported() -> None:
     from anonymizer.engine.graph_core.authoring import Branch
 
     calls = Calls()
-    rep = Repair("fix", Workflow("body", (redact_one(calls),)), find(calls), decide(calls), 2)
-    pick = Operation("pick", lambda text: "skip" if text == "plain" else "fix", outputs={"arm": "arm"})
+    rep = Repair("fix", Workflow("body", (redact_one(calls),)), find(calls), decide(calls), 2, findings=FINDINGS)
+    pick = Operation("pick", lambda text: "skip" if text == "plain" else "fix", outputs=(sdk.ARM,))
     br = Branch("b", pick, {"skip": Workflow("s", ()), "fix": Workflow("f", (rep,))})
     g, (a, b) = graph("plain", "Alice")
     result = protect(prepare(g, Workflow("w", (br,))))
@@ -431,9 +456,10 @@ def test_prepare_is_linear_in_a_chain_of_repairs(monkeypatch: Any) -> None:
             Workflow("ev", (find(calls), clean(calls))),
             decide(calls),
             1,
+            findings=FINDINGS,
         )
 
-    pick = Operation("pick", lambda text: "a", outputs={"arm": "arm"})
+    pick = Operation("pick", lambda text: "a", outputs=(sdk.ARM,))
     branches = tuple(Branch(f"b{i}", pick, {"a": Workflow("a", ()), "b": Workflow("b", ())}) for i in range(20))
     walked = 0
     real = ex._versions
@@ -450,4 +476,39 @@ def test_prepare_is_linear_in_a_chain_of_repairs(monkeypatch: Any) -> None:
     for steps in ((repair(0), repair(1), repair(2), repair(3)), (*branches, repair(0))):
         walked = 0
         prepare(g, Workflow("w", steps, requires=("clean",)))
+        assert walked > 0
     assert time.perf_counter() - start < 1  # unmemoized: about 3 s for the second
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_remaining_without_findings_tracks_only_entered_rounds(grouped: bool) -> None:
+    seen: list[int] = []
+
+    def revise(remaining: int) -> str:
+        seen.append(remaining)
+        return "retry" if remaining else "done"
+
+    def batch(remaining: tuple[int, ...]) -> list[str]:
+        return [revise(left) for left in remaining]
+
+    body = (
+        Operation.phase_scoped("edit", batch, (sdk.REMAINING,))
+        if grouped
+        else Operation("edit", revise, (sdk.REMAINING,))
+    )
+    review = Operation.verifier(
+        "check", lambda text, assess: assess(text == "done"), checks=("ok",), subject=(sdk.TEXT,)
+    )
+    decide = Operation("select", lambda text: "pass" if text == "done" else "repair", outputs=(sdk.ARM,))
+    repair = Repair("fix", Workflow("body", (body,)), review, decide, 2)
+    g, targets = graph("done", "revise", "retry")
+    workflow = Workflow("w", (repair,), requires=("ok",))
+    assert rejected(lambda: prepare(g, workflow, limits=Limits(max_operations=6))) == "over_limit"
+    prepared = prepare(g, workflow, limits=Limits(max_operations=7))
+    assert len(prepared.names) == 7
+    assert not any(name.endswith("/bound") for name in prepared.names)
+    result = protect(prepared)
+    assert tuple(result.protected.values()) == ("done", "done", "done")
+    assert seen == [1, 1, 0, 0] if grouped else sorted(seen) == [0, 0, 1, 1]
+    assert [result.iterations(d)["fix"] for d in targets] == [0, 2, 2]
+    assert all(result.value(d, sdk.REMAINING) is None for d in targets)

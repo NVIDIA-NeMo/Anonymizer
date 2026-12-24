@@ -1,42 +1,29 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Run outcomes and per-target inspection."""
+
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any, Literal, SupportsIndex, cast, overload
+from typing import Any, Literal, cast, overload
 
 from anonymizer.engine.graph_core.admission import Count, InspectionSummary, PreparedProtection
+from anonymizer.engine.graph_core.assembly import Assembly
 from anonymizer.engine.graph_core.evidence import _NOT_ENTERED, SourceText, _final_candidate, _reached
-from anonymizer.engine.graph_core.kernel import (
-    KState,
-    KStatus,
-    resolve,
-)
+from anonymizer.engine.graph_core.kernel import KState, KStatus, resolve
+from anonymizer.engine.graph_core.ports import TEXT, OperationIO, T
 from anonymizer.engine.graph_core.public_kernel import GraphRejection
 from anonymizer.engine.graph_core.session import SessionChanges
-from anonymizer.engine.graph_core.values import TEXT, Datum
+from anonymizer.engine.graph_core.values import ContextItem as ContextItem
+from anonymizer.engine.graph_core.values import Datum
 
 Terminal = Literal["success", "failed", "cancelled", "blocked"]
-
 Qualification = Literal["met", "not_met", "not_assessed"]
-
 AttemptStatus = Literal["running", "succeeded", "failed", "blocked", "cancelled"]
-
 AdvisoryStatus = Literal["passed", "failed", "could_not_assess", "scored", "not_applicable"]
-
-
-@dataclass(frozen=True)
-class ContextItem:
-    """One bound context artifact, attributable to its source; ``text`` holds a value of kind ``kind``."""
-
-    source: str
-    index: int
-    text: Any = field(repr=False)
-    kind: str = TEXT
 
 
 @dataclass(frozen=True)
@@ -112,12 +99,8 @@ class TargetOutcome:
         return self.reasons[-1].code if self.reasons else ""
 
 
-# The count shapes on InspectionSummary: plain tuples of (key, value) pairs, sorted by key except ObservedCounts,
-# which keeps its fixed line order; the aliases name the key.
-
-
 @dataclass(frozen=True)
-class ProtectionResult:
+class ProtectionResult(Assembly):
     """Reconciled result of one invocation: per-target outcomes and the run state the accessors below read."""
 
     prepared: PreparedProtection = field(repr=False)
@@ -134,67 +117,29 @@ class ProtectionResult:
     def outcome(self, target: Datum) -> TargetOutcome:
         return self.outcomes[self._index(target)]
 
-    def value(self, target: Datum, io: str = "text", producer: str | None = None) -> Any:
+    @overload
+    def value(self, target: Datum, *, producer: str | None = None) -> str | None: ...
+
+    @overload
+    def value(self, target: Datum, io: OperationIO[T], producer: str | None = None) -> T | None: ...
+
+    def value(self, target: Datum, io: OperationIO[Any] = TEXT, producer: str | None = None) -> Any:
         """Explicit read of an operation output: the latest value of ``io`` for ``target`` from any operation,
         or from the operation named ``producer`` only; None if never produced."""
+        if not isinstance(io, OperationIO):
+            raise GraphRejection("io_not_handle", "value")
+        name = io.name
         outputs = self.state.rows[self._index(target)].outputs
-        if producer is not None:
-            names = self.prepared.names
-            return outputs.get(names.index(producer), {}).get(io) if producer in names else None
-        found = [out[io] for _, out in sorted(outputs.items()) if io in out]
-        return found[-1] if found else None
+        for i in sorted(outputs, reverse=True):
+            if producer is not None and self.prepared.names[i] != producer:
+                continue
+            if name in outputs[i] and io in self.prepared._nodes[i].op.outputs:
+                return outputs[i][name]
+        return None
 
     def content(self) -> tuple[tuple[Datum, str | None], ...]:
         """Content projection: each target with the last text operation's output (not a Protected claim)."""
         return tuple((d, self._final(d) if o.available else None) for d, o in zip(self.targets, self.outcomes))
-
-    def compose(self, parts: Sequence[Datum]) -> str:
-        """Caller-authored composition: the candidate texts of ``parts`` in the caller's order, any subset.
-
-        A listed part that did not succeed with an available candidate is rejected as ``unavailable_input``, never
-        dropped.
-        """
-        return "".join(self._available(d) for d in parts)
-
-    def reconstruct(self, parts: Sequence[Datum], source: Mapping[Datum, int]) -> str:
-        """Source reconstruction: the candidate texts of ``parts`` in the order of their ``source`` positions.
-
-        Every part must be in ``source`` (``not_in_source``), at most one part may take a position
-        (``conflicting_position``) and every position in ``source`` must be taken (``missing_source_part``).
-        """
-        taken: dict[int, Datum] = {}
-        for d in parts:
-            if d not in source:
-                raise GraphRejection("not_in_source")
-            if taken.setdefault(source[d], d) != d:  # equal datums are one part, whatever the object
-                raise GraphRejection("conflicting_position", str(source[d]))
-        if missing := set(source.values()) - set(taken):
-            raise GraphRejection("missing_source_part", str(min(missing)))
-        return self.compose([taken[i] for i in sorted(taken)])
-
-    def assemble_regions(self, source: str, regions: Sequence[tuple[int, int, Datum]]) -> str:
-        """Region assembly: ``source`` with each ``(start, end, target)`` range replaced by that target's candidate.
-
-        Ranges index the original ``source`` whatever the replacement lengths; text outside them is kept. A range
-        outside ``source`` or with a bound that is not an integer (``region_out_of_bounds``, checked for every range
-        first), or one that the range before it does not precede (``overlapping_region``), is rejected, and a target
-        without an available candidate is ``unavailable_input``, never filled with source text. An empty range may
-        touch another or share its point with one; ranges sorted equal keep the order given. This is the rule of
-        ``anonymizer.engine.edits``, written here because the graph package imports nothing outside itself.
-        """
-        regions = tuple(regions)  # read once: an iterator would be spent by the bounds check
-        for start, end, _ in regions:
-            if any(isinstance(b, bool) or not isinstance(b, SupportsIndex) for b in (start, end)):
-                raise GraphRejection("region_out_of_bounds", f"{start}:{end}")
-        out, at = [], 0
-        for start, end, d in sorted(regions, key=lambda r: (r[0], r[1])):
-            if not 0 <= start <= end <= len(source):
-                raise GraphRejection("region_out_of_bounds", f"{start}:{end}")
-            if start < at:
-                raise GraphRejection("overlapping_region", f"{start}:{end}")
-            out += [source[at:start], d]
-            at = end
-        return "".join(x if isinstance(x, str) else self._available(x) for x in [*out, source[at:]])
 
     def _available(self, target: Datum) -> str:
         o = self.outcome(target)
@@ -207,12 +152,18 @@ class ProtectionResult:
         """Only qualified, releasable output."""
         return {d: self._final(d) for d, o in zip(self.targets, self.outcomes) if o.protected}
 
-    def producer(self, target: Datum, io: str = "text") -> str | None:
+    def producer(self, target: Datum, io: OperationIO[Any] = TEXT) -> str | None:
         """The operation whose ``io`` output a later reader of ``io`` gets for ``target`` after the last
         operation, following the arms its branches selected; None for a seed value or an unselected path."""
-        bound = self.prepared.plan.exits.get(io)
+        if not isinstance(io, OperationIO):
+            raise GraphRejection("io_not_handle", "producer")
+        bound = self.prepared.plan.exits.get(io.name)
         source = None if bound is None else resolve(self.state.rows[self._index(target)], bound)
-        return None if source is None or source.node is None else self.prepared.names[source.node]
+        if source is None or source.node is None:
+            return None
+        if io not in self.prepared._nodes[source.node].op.outputs:
+            return None
+        return self.prepared.names[source.node]
 
     def selections(self, target: Datum) -> dict[str, str]:
         """The arm each branch selector chose for ``target``, by the selector's operation name."""
@@ -262,14 +213,14 @@ class ProtectionResult:
         an arm the target did not take, or one it never reached, is left out."""
         row = self.state.rows[self._index(target)]
         return {
-            r.name: _reached(row, r.bounds) for r in self.prepared._repairs if row.status[r.start] not in _NOT_ENTERED
+            r.name: _reached(row, r.rounds) for r in self.prepared._repairs if row.status[r.start] not in _NOT_ENTERED
         }
 
     def exhausted(self, target: Datum) -> tuple[str, ...]:
         """The Repairs whose every allowed repair ``target`` used (a path fact, never a reason to withhold)."""
         row = self.state.rows[self._index(target)]
         return tuple(
-            r.name for r in self.prepared._repairs if r.max_iterations and _reached(row, r.bounds) == r.max_iterations
+            r.name for r in self.prepared._repairs if r.max_iterations and _reached(row, r.rounds) == r.max_iterations
         )
 
     def summary(self) -> InspectionSummary:
@@ -350,6 +301,3 @@ class ProtectionResult:
         if target not in self._positions:
             raise GraphRejection("unknown_reference", "target")
         return self._positions[target]
-
-
-# ---------------------------------------------------------------- execution

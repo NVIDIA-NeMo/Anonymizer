@@ -225,7 +225,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("merge_and_build_candidates", "reconcile_candidates", R.LONGEST_FIRST, S.OVERLAP_RECONCILE),
     ),
     "engine/detection/detect_step.py": (
-        ("accepted_mentions", "covered_spans", R.GEOMETRY, S.NESTED_SPANS),
+        ("mention_entries", "covered_spans", R.GEOMETRY, S.NESTED_SPANS),
         ("normalize_row", "covered_spans", R.GEOMETRY, S.NESTED_SPANS),
         ("normalize_row", "values_outside_spans", R.EXACT, S.UNSPANNED),
         ("unspanned_pairs", "values_outside_spans", R.FOLDED, S.UNSPANNED_PAIRS),

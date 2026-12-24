@@ -38,7 +38,7 @@ workflow = g.Workflow(
     (
         g.Operation("redact", redact_alice),
         g.Operation.verifier(
-            "check", check_names, {"text": "text", "assess": "assessor"}, checks=("names_removed",), subject=("text",)
+            "check", check_names, (g.TEXT,), checks=("names_removed",), subject=(g.TEXT,)
         ),
     ),
     requires=("names_removed",),
@@ -108,9 +108,9 @@ def redact(text: str) -> str:
 check = g.Operation.verifier(
     "check",
     lambda text, assess: assess(True),
-    {"text": "text", "assess": "assessor"},
+    (g.TEXT,),
     checks=("ok",),
-    subject=("text",),
+    subject=(g.TEXT,),
 )
 scope = g.GraphScope()
 alice, carol = scope.datum("Alice here."), scope.datum("Carol here.")

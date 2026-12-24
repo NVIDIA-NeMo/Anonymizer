@@ -16,7 +16,7 @@ The graph SDK is provisional. Names, signatures and default values may change in
 
 ## Mentions
 
-A **mention** (`Mention`) marks one span of a target: `Mention(datum, start, end, label, text)`. `start` and `end`
+A **mention** (`Mention`) marks one span of a target: `Mention(datum, Span(start, end), label, text)`. `start` and `end`
 are a half-open character range `[start, end)` of the target's **original** text. `text`, if given, must equal
 that slice; the SDK checks it, which catches off-by-one offsets.
 
@@ -37,12 +37,12 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
 def find_emails(source: str, target: g.Datum) -> tuple[g.Mention, ...]:
-    return tuple(g.Mention(target, m.start(), m.end(), "email", m.group()) for m in EMAIL.finditer(source))
+    return tuple(g.Mention(target, g.Span(m.start(), m.end()), "email", m.group()) for m in EMAIL.finditer(source))
 
 
 def replace_mentions(text: str, mentions: tuple[g.Mention, ...]) -> str:
-    for m in sorted(mentions, key=lambda m: m.start, reverse=True):
-        text = text[: m.start] + f"[{m.label.upper()}]" + text[m.end :]
+    for m in sorted(mentions, key=lambda m: m.span.start, reverse=True):
+        text = text[: m.span.start] + f"[{m.label.upper()}]" + text[m.span.end :]
     return text
 
 
@@ -57,10 +57,10 @@ graph = g.ProtectionGraph(scope, targets)
 workflow = g.Workflow(
     "emails",
     (
-        g.Operation("detect", find_emails, {"source": "text", "target": "datum"}, {"mentions": "mentions"}),
-        g.Operation("replace", replace_mentions, {"text": "text", "mentions": "mentions"}),
+        g.Operation("detect", find_emails, (g.SOURCE, g.TARGET), (g.MENTIONS,)),
+        g.Operation("replace", replace_mentions, (g.TEXT, g.MENTIONS)),
         g.Operation.verifier(
-            "rescan", no_email, {"text": "text", "assess": "assessor"}, checks=("no_email",), subject=("text",)
+            "rescan", no_email, (g.TEXT,), checks=("no_email",), subject=(g.TEXT,)
         ),
     ),
     requires=("no_email",),
@@ -68,7 +68,7 @@ workflow = g.Workflow(
 result = g.protect(g.prepare(graph, workflow))
 for target in targets:
     print(result.outcome(target).protected, result.protected.get(target))
-print([(m.start, m.end, m.label) for m in result.value(targets[0], "mentions")])
+print([(m.span.start, m.span.end, m.label) for m in result.value(targets[0], g.MENTIONS)])
 ```
 
 ```text
@@ -116,13 +116,13 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
 def off_by_one(source: str, target: g.Datum) -> tuple[g.Mention, ...]:
-    return tuple(g.Mention(target, m.start(), m.end() - 1, "email", m.group()) for m in EMAIL.finditer(source))
+    return tuple(g.Mention(target, g.Span(m.start(), m.end() - 1), "email", m.group()) for m in EMAIL.finditer(source))
 
 
 scope = g.GraphScope()
 targets = (scope.datum("Write to ana@example.test."), scope.datum("No address here."))
 workflow = g.Workflow(
-    "bad", (g.Operation("detect", off_by_one, {"source": "text", "target": "datum"}, {"mentions": "mentions"}),)
+    "bad", (g.Operation("detect", off_by_one, (g.SOURCE, g.TARGET), (g.MENTIONS,)),)
 )
 result = g.protect(g.prepare(g.ProtectionGraph(scope, targets), workflow))
 print([(o.terminal, o.reason) for o in result.outcomes])
@@ -150,16 +150,16 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 def detect_all(source: tuple[str, ...], target: tuple[g.Datum, ...]) -> list[tuple[g.Mention, ...]]:
     return [
-        tuple(g.Mention(d, m.start(), m.end(), "email", m.group()) for m in EMAIL.finditer(s))
+        tuple(g.Mention(d, g.Span(m.start(), m.end()), "email", m.group()) for m in EMAIL.finditer(s))
         for s, d in zip(source, target)
     ]
 
 
 scope = g.GraphScope()
 targets = (scope.datum("Mail ana@example.test."), scope.datum("Mail ops@example.test today."))
-detect = g.Operation.phase_scoped("detect", detect_all, {"source": "text", "target": "datum"}, {"mentions": "mentions"})
+detect = g.Operation.phase_scoped("detect", detect_all, (g.SOURCE, g.TARGET), (g.MENTIONS,))
 result = g.protect(g.prepare(g.ProtectionGraph(scope, targets), g.Workflow("w", (detect,))))
-print([len(result.value(t, "mentions")) for t in targets])
+print([len(result.value(t, g.MENTIONS)) for t in targets])
 ```
 
 ```text

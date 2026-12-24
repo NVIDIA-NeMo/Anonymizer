@@ -20,7 +20,7 @@ from anonymizer.engine.graph_core.session import BY_VALUE, FALLBACK, SessionChan
 
 ORIGINAL = "Alice"
 SLOT = (graph.SubjectKey("subject-alice"), "first_name", "alice")
-DONE = graph.register_kind("test-session-done", lambda v: v is True)
+DONE = graph.register_kind("test-session-done", bool, lambda v: v is True)
 
 
 def changes(*counts: int) -> SessionChanges:
@@ -43,9 +43,7 @@ def fold(calls: list[str] | None = None, prefix: str = "Name") -> graph.Operatio
             out.append({"text": t.replace(ORIGINAL, value), "decisions": (graph.Decision(SLOT, value),)})
         return out
 
-    return graph.Operation.phase_scoped(
-        "fold", run, {"text": "text", "session": "session-view"}, {"text": "text", "decisions": "decisions"}
-    )
+    return graph.Operation.phase_scoped("fold", run, (graph.TEXT, graph.SESSION), (graph.TEXT, graph.DECISIONS))
 
 
 def emit(per_target: Callable[[int], tuple[graph.Decision, ...]], name: str = "emit") -> graph.Operation:
@@ -53,8 +51,8 @@ def emit(per_target: Callable[[int], tuple[graph.Decision, ...]], name: str = "e
     return graph.Operation(
         name,
         lambda text: {"text": text, "decisions": per_target(int(text))},
-        {"text": "text"},
-        {"text": "text", "decisions": "decisions"},
+        (graph.TEXT,),
+        (graph.TEXT, graph.DECISIONS),
     )
 
 
@@ -62,9 +60,7 @@ def check(name: str = "v", satisfied: Callable[[str], bool] = lambda t: True, fo
     def check(text: str, assess: graph.Assessor) -> graph.Assessment:
         return graph.Assessment(satisfied(text)) if foreign else assess(satisfied(text))
 
-    return graph.Operation.verifier(
-        name, check, {"text": "text", "assess": "assessor"}, checks=("c",), subject=("text",)
-    )
+    return graph.Operation.verifier(name, check, (graph.TEXT,), checks=("c",), subject=(graph.TEXT,))
 
 
 def build(*texts: str) -> tuple[graph.ProtectionGraph, tuple[graph.Datum, ...]]:
@@ -127,7 +123,7 @@ def test_no_session_equals_an_explicit_off_off_session() -> None:
         seen.append(session.lookup(SLOT))
         return text.replace(ORIGINAL, "[NAME]")
 
-    reader = graph.Operation("read", read, {"text": "text", "session": "session-view"})
+    reader = graph.Operation("read", read, (graph.TEXT, graph.SESSION))
     p = prepared(reader, check(satisfied=lambda t: ORIGINAL not in t), texts=("Alice", "Bob"))
     bare, explicit = graph.protect(p), graph.protect(p, session=graph.Session())
     assert bare.content() == explicit.content()
@@ -322,7 +318,9 @@ def test_acceptance_survives_withholding_and_skips_cancel_and_inconsistency() ->
 def test_cancel_after_every_target_is_released_accepts_nothing() -> None:
     token = graph.CancelToken()
     session = graph.Session(stable_replacements=True)
-    stop = graph.Operation.phase_scoped("stop", lambda text: token.cancel() or [True] * len(text), None, {"d": DONE})
+    stop = graph.Operation.phase_scoped(
+        "stop", lambda text: token.cancel() or [True] * len(text), (graph.TEXT,), (graph.OperationIO("d", DONE),)
+    )
     p = prepared(fold(), check(), stop, texts=("Alice one", "Alice two"), session=session)
     result = graph.protect(p, session=session, cancel=token)
     assert result.state.cancelled
@@ -361,13 +359,13 @@ def test_an_ignored_decision_is_visible_only_as_a_count() -> None:
     ]
     assert b"V1" not in session.snapshot().to_bytes() and b"V0" in session.snapshot().to_bytes()
     assert "V1" not in repr(result) + repr(session) + repr(session.snapshot())
-    assert result.value(result.targets[1], "decisions") == (graph.Decision(SLOT, "V1"),)
+    assert result.value(result.targets[1], graph.DECISIONS) == (graph.Decision(SLOT, "V1"),)
 
 
 def test_session_seed_is_about_no_candidate() -> None:
     v = graph.Operation.verifier(
-        "v", lambda session, assess: assess(True), {"session": "session-view", "assess": "assessor"},
-        checks=("c",), subject=("session",),
+        "v", lambda session, assess: assess(True), (graph.SESSION,),
+        checks=("c",), subject=(graph.SESSION,),
     )  # fmt: skip
     g, _ = build("Alice")
     with pytest.raises(graph.GraphRejection) as info:
@@ -393,7 +391,7 @@ def test_view_is_read_only() -> None:
         views.append(session)
         return text
 
-    graph.protect(prepared(graph.Operation("keep", keep, {"text": "text", "session": "session-view"})))
+    graph.protect(prepared(graph.Operation("keep", keep, (graph.TEXT, graph.SESSION))))
     (view,) = views
     with pytest.raises(AttributeError):
         view.mode = graph.SessionMode(stable_replacements=True)  # ty: ignore[invalid-assignment]
@@ -497,8 +495,8 @@ def test_a_failure_while_accepting_leaves_the_session_as_it_was(monkeypatch: pyt
     op = graph.Operation(
         "emit",
         lambda text: {"text": text, "decisions": decisions},
-        {"text": "text"},
-        {"text": "text", "decisions": "decisions"},
+        (graph.TEXT,),
+        (graph.TEXT, graph.DECISIONS),
     )
     prepared_graph = graph.prepare(
         graph.ProtectionGraph(scope, (scope.datum("x"),)), graph.Workflow("w", (op,)), session=session

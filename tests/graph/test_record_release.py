@@ -10,9 +10,8 @@ from typing import Any
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
-    TEXT,
     Dependency,
     GraphScope,
     Operation,
@@ -27,9 +26,9 @@ from anonymizer.engine.graph_core.public_kernel import GraphRejection
 CHECK = Operation.verifier(
     "check",
     lambda text, assess: assess("bad" not in text),
-    {"text": TEXT, "assess": ASSESSOR},
+    (sdk.TEXT,),
     checks=("check",),
-    subject=("text",),
+    subject=(sdk.TEXT,),
 )
 WORKFLOW = Workflow("w", (CHECK,), requires=("check",))
 

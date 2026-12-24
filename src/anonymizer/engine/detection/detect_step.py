@@ -32,8 +32,6 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import (
-    DATUM,
-    MENTIONS,
     Datum,
     GraphScope,
     Mention,
@@ -41,14 +39,16 @@ from anonymizer.engine.graph_core.authoring import (
     Refusal,
     Requests,
     mention_problem,
+    span_problem,
 )
-from anonymizer.engine.graph_core.public_kernel import register_kind
+from anonymizer.engine.graph_core.ports import MENTIONS, TARGET, OperationIO
+from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import per_target
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, LatentEntitiesSchema, LatentEntitySchema
-from anonymizer.engine.spans import Spans
+from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, plain_outside
 
 RecordId = NewType("RecordId", str)
@@ -110,7 +110,7 @@ class DetectionEvidence:
         return cls(row.reported, row.latent, status)
 
 
-DETECTION_EVIDENCE = register_kind("detection-evidence", lambda v: isinstance(v, DetectionEvidence))
+DETECTION_EVIDENCE = OperationIO("evidence", register_kind("detection-evidence", DetectionEvidence))
 
 
 @dataclass(frozen=True)
@@ -167,7 +167,7 @@ def normalize_row(
     )
     if covered:
         entities = EntitiesSchema(entities=[e for i, e in enumerate(entities.entities) if i not in covered])
-    accepted = accepted_mentions(datum, entities)
+    accepted = mention_entries(datum, entities)
     sound = not mention_problem(accepted)
     straddling = bool(mention_problem(m for m in accepted if not mention_problem((m,))))
     pairs = _listed_pairs(listed)
@@ -290,7 +290,7 @@ def detect_step(
             if row.malformed
             else (Refusal(FailureReason.UNSPANNED_VALUE.value),)
             if row.unspanned
-            else tuple(accepted_mentions(d, row.entities))
+            else tuple(mention_entries(d, row.entities))
             for d, row in zip(surviving, found)
         ]
         published: list[dict[str, object]] = [
@@ -301,8 +301,8 @@ def detect_step(
     return Operation.phase_scoped(
         "detect",
         run_detection,
-        {"target": DATUM},
-        {"mentions": MENTIONS, "evidence": DETECTION_EVIDENCE},
+        (TARGET,),
+        (MENTIONS, DETECTION_EVIDENCE),
         Requests.opaque(),
     )
 
@@ -330,15 +330,29 @@ def resolve_positions(dataframe: pd.DataFrame, result: DetectionFrame) -> tuple[
     return resolve_source_positions(dataframe, result.dataframe, result.source_positions or None)
 
 
-def accepted_mentions(datum: Datum, entities: EntitiesSchema) -> list[Mention]:
-    """Every entity as a mention in start order, less the spans ``covered_spans`` drops."""
+def mention_entries(datum: Datum, entities: EntitiesSchema) -> list[Mention | Refusal]:
+    """Keep out-of-range detector offsets as row failures before constructing any invalid Span."""
     covered = covered_spans(datum, entities)
-    mentions = [
-        Mention(datum, e.start_position, e.end_position, e.label or "", e.value)
-        for i, e in enumerate(entities.entities)
-        if i not in covered
-    ]
-    return sorted(mentions, key=lambda m: m.start)
+    entries: list[Mention | Refusal] = []
+    for i, e in sorted(enumerate(entities.entities), key=lambda pair: pair[1].start_position):
+        if i in covered:
+            continue
+        span = Span.in_text(e.start_position, e.end_position, datum.text)
+        if span is None:
+            entries.append(Refusal("mention_out_of_range"))
+        else:
+            entries.append(Mention(datum, span, e.label or "", e.value))
+    return entries
+
+
+def accepted_mentions(datum: Datum, entities: EntitiesSchema) -> list[Mention]:
+    """Read mentions from a row that already passed the detector span checks."""
+    mentions = []
+    for entry in mention_entries(datum, entities):
+        if isinstance(entry, Refusal):
+            raise GraphRejection(entry.reason)
+        mentions.append(entry)
+    return mentions
 
 
 def covered_spans(datum: Datum, entities: EntitiesSchema) -> set[int]:
@@ -351,16 +365,21 @@ def covered_spans(datum: Datum, entities: EntitiesSchema) -> set[int]:
     the outer one, which protects every character either covers. Everything else, a straddling pair, an unlabelled
     span that would cover another, or any unsound span, is left for acceptance to reject with its reason.
     """
-    mentions = [Mention(datum, e.start_position, e.end_position, e.label or "", e.value) for e in entities.entities]
-    sound = [i for i, m in enumerate(mentions) if mention_problem((m,)) in ("", "mention_unlabelled")]
+    spans = entities.entities
+    sound = [
+        i
+        for i, e in enumerate(spans)
+        if span_problem(datum.text, e.start_position, e.end_position, e.label or "", e.value)
+        in ("", "mention_unlabelled")
+    ]
     covered: set[int] = set()
     reach = -1  # the furthest end of a labelled sound span starting at or before the current one
     # Outer before inner at the same start; within identical spans, labelled first, then detector order.
-    for i in sorted(sound, key=lambda i: (mentions[i].start, -mentions[i].end, not mentions[i].label, i)):
-        if mentions[i].end <= reach:
+    for i in sorted(sound, key=lambda i: (spans[i].start_position, -spans[i].end_position, not spans[i].label, i)):
+        if spans[i].end_position <= reach:
             covered.add(i)
-        elif mentions[i].label:
-            reach = mentions[i].end
+        elif spans[i].label:
+            reach = spans[i].end_position
     return covered
 
 

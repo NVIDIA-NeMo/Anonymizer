@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Context binding, mention review and Session decisions."""
+
 from __future__ import annotations
 
 from itertools import islice
@@ -8,15 +10,19 @@ from typing import Any
 
 from anonymizer.engine.graph_core.admission import PreparedProtection, _static_text
 from anonymizer.engine.graph_core.evidence import _NOT_ENTERED
-from anonymizer.engine.graph_core.kernel import (
-    KReview,
-    KState,
-)
+from anonymizer.engine.graph_core.kernel import KReview, KState
+from anonymizer.engine.graph_core.ports import MENTIONS
 from anonymizer.engine.graph_core.public_kernel import kind
 from anonymizer.engine.graph_core.result import ContextItem, Retrieval
 from anonymizer.engine.graph_core.session import DECISIONS, Decision, Session, SessionChanges
-from anonymizer.engine.graph_core.steps import MENTIONS, Limits
-from anonymizer.engine.graph_core.values import ContextSource, ProtectionGraph, mention_problem, rebound, utf8_size
+from anonymizer.engine.graph_core.steps import Limits
+from anonymizer.engine.graph_core.values import (
+    ContextSource,
+    ProtectionGraph,
+    mention_problem,
+    rebound,
+    utf8_size,
+)
 
 
 def _acceptance_order(graph: ProtectionGraph) -> range:
@@ -33,11 +39,13 @@ def _accept_decisions(p: PreparedProtection, state: KState, consistent: bool, se
     """
     if state.cancelled or not consistent:
         return SessionChanges()
-    decision_outputs = [[output for output, name in node.outputs.items() if name == DECISIONS] for node in p.plan.nodes]
+    decision_outputs = [
+        [output for output, name in node.outputs.items() if name == DECISIONS.name] for node in p.plan.nodes
+    ]
     found: list[tuple[Decision, str]] = []
     for u in _acceptance_order(p.graph):
         row = state.rows[u]
-        if any(r.bounds and row.status[r.bounds[0]] not in _NOT_ENTERED for r in p._repairs):
+        if any(r.rounds and row.status[r.rounds[0]] not in _NOT_ENTERED for r in p._repairs):
             continue
         outputs = row.outputs
         for i in sorted(outputs):
@@ -49,7 +57,9 @@ def _mention_review(p: PreparedProtection) -> KReview:
     """Check produced mentions at acceptance: each publication's are valid for their target, and the publication
     as a whole fits what remains of ``max_mentions`` after the declared and earlier accepted mentions."""
     room = p.limits.max_mentions - len(p.graph.mentions)
-    mention_outputs = [[output for output, name in node.outputs.items() if name == MENTIONS] for node in p.plan.nodes]
+    mention_outputs = [
+        [output for output, name in node.outputs.items() if name == MENTIONS.kind.name] for node in p.plan.nodes
+    ]
 
     def review(index: int, published: list[tuple[int, dict[str, Any]]]) -> dict[int, str]:
         nonlocal room
@@ -83,7 +93,7 @@ def _bind(g: ProtectionGraph, limits: Limits, cancelled: Any) -> tuple[list[Retr
             retrievals.append(Retrieval(src.name, "not_started", src.max_items, None, None))
             bound[src.name] = None
             continue
-        status, items, found = "ok", [], kind(src.kind)
+        status, items, found = "ok", [], kind(src.kind.name)
         try:
             items = list(islice(iter(src.provider()), src.max_items + 1))
         except Exception:

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Admission and execution over the graph kernel."""
+
 from __future__ import annotations
 
 import contextlib
@@ -17,18 +19,20 @@ from anonymizer.engine.graph_core.admission import ExhaustedCounts as ExhaustedC
 from anonymizer.engine.graph_core.admission import InspectionSummary as InspectionSummary
 from anonymizer.engine.graph_core.admission import IterationCounts as IterationCounts
 from anonymizer.engine.graph_core.admission import ObservedCounts as ObservedCounts
-from anonymizer.engine.graph_core.admission import PreparedProtection as PreparedProtection
+from anonymizer.engine.graph_core.admission import (
+    PreparedProtection,
+    _admit,
+    _counts,
+    _prepare,
+    _seal,
+    _session_mode,
+    _static_text,
+)
 from anonymizer.engine.graph_core.admission import QualificationCounts as QualificationCounts
 from anonymizer.engine.graph_core.admission import ReasonCounts as ReasonCounts
 from anonymizer.engine.graph_core.admission import TerminalCounts as TerminalCounts
-from anonymizer.engine.graph_core.admission import _admit as _admit
 from anonymizer.engine.graph_core.admission import _context_kind as _context_kind
-from anonymizer.engine.graph_core.admission import _counts as _counts
 from anonymizer.engine.graph_core.admission import _planned as _planned
-from anonymizer.engine.graph_core.admission import _prepare as _prepare
-from anonymizer.engine.graph_core.admission import _seal as _seal
-from anonymizer.engine.graph_core.admission import _session_mode as _session_mode
-from anonymizer.engine.graph_core.admission import _static_text as _static_text
 from anonymizer.engine.graph_core.evidence import _NO_CANDIDATE_SEEDS as _NO_CANDIDATE_SEEDS
 from anonymizer.engine.graph_core.evidence import _NOT_ENTERED as _NOT_ENTERED
 from anonymizer.engine.graph_core.evidence import SOURCE_TEXT as SOURCE_TEXT
@@ -41,17 +45,7 @@ from anonymizer.engine.graph_core.evidence import _derives as _derives
 from anonymizer.engine.graph_core.evidence import _final_candidate as _final_candidate
 from anonymizer.engine.graph_core.evidence import _reached as _reached
 from anonymizer.engine.graph_core.evidence import _versions as _versions
-from anonymizer.engine.graph_core.kernel import (
-    KClosed,
-    apply,
-    current_token,
-    execute,
-    initial_state,
-    run_in_frame,
-)
-from anonymizer.engine.graph_core.kernel import (
-    resolve as resolve,
-)
+from anonymizer.engine.graph_core.kernel import KClosed, apply, current_token, execute, initial_state, run_in_frame
 from anonymizer.engine.graph_core.lowering import LoweredNode as LoweredNode
 from anonymizer.engine.graph_core.lowering import _Arms as _Arms
 from anonymizer.engine.graph_core.lowering import _arms as _arms
@@ -61,11 +55,11 @@ from anonymizer.engine.graph_core.lowering import _Flattened as _Flattened
 from anonymizer.engine.graph_core.lowering import _lower as _lower
 from anonymizer.engine.graph_core.lowering import _lower_repair as _lower_repair
 from anonymizer.engine.graph_core.lowering import _Lowered as _Lowered
-from anonymizer.engine.graph_core.lowering import _operations as _operations
+from anonymizer.engine.graph_core.lowering import _operations
 from anonymizer.engine.graph_core.lowering import _RepairRecord as _RepairRecord
 from anonymizer.engine.graph_core.lowering import _size as _size
 from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection
-from anonymizer.engine.graph_core.release import _reconcile as _reconcile
+from anonymizer.engine.graph_core.release import _reconcile
 from anonymizer.engine.graph_core.release import _Verdict as _Verdict
 from anonymizer.engine.graph_core.release import qualify as qualify
 from anonymizer.engine.graph_core.release import release as release
@@ -73,22 +67,18 @@ from anonymizer.engine.graph_core.result import Advisory as Advisory
 from anonymizer.engine.graph_core.result import AdvisoryStatus as AdvisoryStatus
 from anonymizer.engine.graph_core.result import Attempt as Attempt
 from anonymizer.engine.graph_core.result import AttemptStatus as AttemptStatus
-from anonymizer.engine.graph_core.result import ContextItem as ContextItem
-from anonymizer.engine.graph_core.result import ProtectionResult as ProtectionResult
+from anonymizer.engine.graph_core.result import ContextItem, ProtectionResult
 from anonymizer.engine.graph_core.result import Qualification as Qualification
 from anonymizer.engine.graph_core.result import Reason as Reason
 from anonymizer.engine.graph_core.result import Retrieval as Retrieval
 from anonymizer.engine.graph_core.result import TargetOutcome as TargetOutcome
 from anonymizer.engine.graph_core.result import Terminal as Terminal
-from anonymizer.engine.graph_core.run import _accept_decisions as _accept_decisions
+from anonymizer.engine.graph_core.run import _accept_decisions, _bind, _mention_review
 from anonymizer.engine.graph_core.run import _acceptance_order as _acceptance_order
-from anonymizer.engine.graph_core.run import _bind as _bind
-from anonymizer.engine.graph_core.run import _mention_review as _mention_review
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.graph_core.steps import Limits, Workflow
-from anonymizer.engine.graph_core.values import ContextSource, Datum, ProtectionGraph, _reject_bare_string
-from anonymizer.engine.graph_core.verdicts import Assessor
-from anonymizer.engine.graph_core.verdicts import _assessing as _assessing
+from anonymizer.engine.graph_core.values import TEXT_KIND, ContextSource, Datum, ProtectionGraph, _reject_bare_string
+from anonymizer.engine.graph_core.verdicts import Assessor, _assessing
 from anonymizer.engine.graph_core.verdicts import _fresh as _fresh
 
 
@@ -162,11 +152,11 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
     g = p.graph
     retrievals, bound = _bind(g, p.limits, cancelled)
     mentions: dict[Datum, list] = {}
-    for m in sorted(g.mentions, key=lambda m: m.start):
+    for m in sorted(g.mentions, key=lambda m: m.span.start):
         mentions.setdefault(m.datum, []).append(m)
     view = session._view()
     identities: dict[Datum, list] = {}
-    for i in sorted(g.identities, key=lambda i: (i.start, i.end)):
+    for i in sorted(g.identities, key=lambda i: (i.span.start, i.span.end)):
         identities.setdefault(i.target, []).append(i)
     scopes: dict[Datum, list] = {}
     for cs in g.context:
@@ -181,7 +171,9 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
                 items.extend(bound.get(item.name) or ())
             else:
                 items.append(
-                    ContextItem("datum" if isinstance(item, Datum) else "view", len(items), _static_text(item))
+                    ContextItem(
+                        "datum" if isinstance(item, Datum) else "view", len(items), _static_text(item), TEXT_KIND
+                    )
                 )
         m = tuple(mentions.get(d, ()))
         seeds.append(
@@ -193,7 +185,7 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
                 "target": d,
                 "session": view,
                 "identities": tuple(identities.get(d, ())),
-                "record": g.record_of(d),
+                "record": g.record_of(d).ref,
                 "assess": Assessor(d),
             }
         )

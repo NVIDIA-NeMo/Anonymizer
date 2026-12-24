@@ -1,29 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Candidate versions and evidence coverage before and after execution."""
+
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Hashable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypeAlias
 
+from anonymizer.engine.graph_core.kernel import KChoice, KPlan, KRow, KSource, KStatus, resolve
 from anonymizer.engine.graph_core.lowering import _Flattened
+from anonymizer.engine.graph_core.public_kernel import GraphRejection
 from anonymizer.engine.graph_core.steps import _SEED_TABLE
 
 if TYPE_CHECKING:
     from anonymizer.engine.graph_core.admission import PreparedProtection
-
-from collections.abc import Hashable
-from dataclasses import dataclass
-from typing import TypeAlias
-
-from anonymizer.engine.graph_core.kernel import (
-    KChoice,
-    KPlan,
-    KRow,
-    KSource,
-    KStatus,
-    resolve,
-)
-from anonymizer.engine.graph_core.public_kernel import GraphRejection
 
 
 @dataclass(frozen=True)
@@ -39,12 +31,11 @@ class SourceText:
 
 
 SOURCE_TEXT = SourceText()
-
 Candidate: TypeAlias = NodeText | SourceText
 """A candidate version, the value evidence is about and a path's final text; None where no arm is selected."""
 
 
-_NO_CANDIDATE_SEEDS = frozenset(s.name for s in _SEED_TABLE if not s.about_source)
+_NO_CANDIDATE_SEEDS = frozenset(s.io.name for s in _SEED_TABLE if not s.about_source)
 
 
 def _versions(source: KSource | KChoice, memo: dict[int, frozenset[Candidate]] | None = None) -> frozenset[Candidate]:
@@ -72,13 +63,14 @@ def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[Candidate]) -> dic
             raise GraphRejection("verifier_subject_invalid", f"{name}: not a verifier")
         if op.is_verifier and op.checks and not op.subject:
             raise GraphRejection("verifier_subject_invalid", f"{name}: undeclared")
-        for input_name in op.subject:
-            if input_name not in read:
+        for port in op.subject:
+            input_name = port.name
+            if port not in op.inputs:
                 raise GraphRejection("verifier_subject_invalid", f"{name}.{input_name}: not an input")
-            if not read[input_name]:
+            if not read.get(input_name):
                 raise GraphRejection("verifier_subject_invalid", f"{name}.{input_name}: about no candidate")
         for f in finals:
-            if op.subject and all(f in read[input_name] for input_name in op.subject):
+            if op.subject and all(f in read[port.name] for port in op.subject):
                 covering[f].add(i)
     return {f: frozenset(v) for f, v in covering.items()}
 
@@ -86,8 +78,8 @@ def _covering(ops: _Flattened, plan: KPlan, finals: frozenset[Candidate]) -> dic
 _NOT_ENTERED = frozenset({KStatus.PENDING, KStatus.SKIPPED, KStatus.BLOCKED})
 
 
-def _reached(row: KRow, bounds: tuple[int, ...]) -> int:
-    return max((i + 1 for i, b in enumerate(bounds) if row.status[b] == KStatus.SUCCEEDED), default=0)
+def _reached(row: KRow, rounds: tuple[int, ...]) -> int:
+    return max((i + 1 for i, b in enumerate(rounds) if row.status[b] not in _NOT_ENTERED), default=0)
 
 
 def _final_candidate(p: PreparedProtection, row: KRow) -> Candidate | None:

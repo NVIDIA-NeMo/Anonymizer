@@ -11,10 +11,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_TEXT
+from anonymizer.engine.graph_core import ports
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
-    TEXT,
     Assessment,
     Assessor,
     GraphScope,
@@ -35,7 +35,7 @@ def _check(name: str, satisfied: Any, *, attributed: bool = True, cause: str = "
     def check(text: str, assess: Assessor) -> Assessment:
         return assess(satisfied, cause) if attributed else Assessment(satisfied, None, cause)
 
-    return Operation.verifier(name, check, checks=(name,), subject=("text",))
+    return Operation.verifier(name, check, checks=(name,), subject=(sdk.TEXT,))
 
 
 def test_two_failed_required_checks_are_two_reasons() -> None:
@@ -108,9 +108,9 @@ def test_withheld_group_member_names_every_failed_member() -> None:
     check = Operation.verifier(
         "check",
         lambda text, assess: assess("bad" not in text),
-        {"text": TEXT, "assess": ASSESSOR},
+        (sdk.TEXT,),
         checks=("check",),
-        subject=("text",),
+        subject=(sdk.TEXT,),
     )
     r = protect(prepare(g, Workflow("w", (check,), requires=("check",))))
     assert r.outcome(ts[2]).withheld_by == (ts[0], ts[1])
@@ -147,10 +147,10 @@ def test_unrequired_check_is_not_assessed() -> None:
 
 def test_check_before_a_later_transform_is_no_advisory() -> None:
     g, (a,) = graph("alpha")
-    upper = Operation("upper", lambda text: text.upper(), {"text": TEXT}, {"text": TEXT})
+    upper = Operation("upper", lambda text: text.upper(), (sdk.TEXT,), (sdk.TEXT,))
     r = protect(prepare(g, Workflow("w", (_check("adv", False), upper))))
     assert r.outcome(a).advisories == ()
-    assert r.value(a, "assessment", producer="adv") is not None
+    assert r.value(a, ports.ASSESSMENT, producer="adv") is not None
 
 
 def test_required_checks_give_reasons_while_unrequired_ones_advise() -> None:

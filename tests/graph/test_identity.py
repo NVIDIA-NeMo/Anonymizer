@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 import anonymizer.graph as graph
+from anonymizer.engine.graph_core import ports
 from anonymizer.engine.graph_core.authoring import _RESERVED_SEED_OUTPUTS, subject_of
 from anonymizer.engine.graph_core.execution import SEEDS
 
@@ -39,27 +40,31 @@ def _invalid_element(scope: graph.GraphScope, t: graph.Datum, ctx: graph.Datum) 
 
 
 def _plain_subject(scope: graph.GraphScope, t: graph.Datum, ctx: graph.Datum) -> Any:
-    return (graph.Identity(t, 0, 5, "subject-alice"),)  # ty: ignore[invalid-argument-type]
+    return (graph.Identity(t, graph.Span(0, 5), "subject-alice"),)  # ty: ignore[invalid-argument-type]
 
 
 def _bare_identity(scope: graph.GraphScope, t: graph.Datum, ctx: graph.Datum) -> Any:
-    return graph.Identity(t, 0, 5, ALICE)
+    return graph.Identity(t, graph.Span(0, 5), ALICE)
 
 
 def _foreign(scope: graph.GraphScope, t: graph.Datum, ctx: graph.Datum) -> Any:
-    return (graph.Identity(graph.GraphScope().datum(TEXT), 0, 5, ALICE),)
+    return (graph.Identity(graph.GraphScope().datum(TEXT), graph.Span(0, 5), ALICE),)
 
 
 def _context_target(scope: graph.GraphScope, t: graph.Datum, ctx: graph.Datum) -> Any:
-    return (graph.Identity(ctx, 0, 5, ALICE),)
+    return (graph.Identity(ctx, graph.Span(0, 5), ALICE),)
 
 
 def _span(start: Any, end: Any) -> Callable[..., Any]:
-    return lambda scope, t, ctx: (graph.Identity(t, start, end, ALICE),)
+    return lambda scope, t, ctx: (graph.Identity(t, graph.Span(start, end), ALICE),)
 
 
 def _overlap(scope: graph.GraphScope, t: graph.Datum, ctx: graph.Datum) -> Any:
-    return (graph.Identity(t, 0, 12, ALICE), graph.Identity(t, 1, 2, ALICE), graph.Identity(t, 10, 13, BOB))
+    return (
+        graph.Identity(t, graph.Span(0, 12), ALICE),
+        graph.Identity(t, graph.Span(1, 2), ALICE),
+        graph.Identity(t, graph.Span(10, 13), BOB),
+    )
 
 
 @pytest.mark.parametrize(
@@ -72,9 +77,6 @@ def _overlap(scope: graph.GraphScope, t: graph.Datum, ctx: graph.Datum) -> Any:
         (_context_target, "unknown_reference", "identity"),
         (_span(3, 3), "identity_out_of_range", ""),
         (_span(0, len(TEXT) + 1), "identity_out_of_range", ""),
-        (_span(-1, 3), "identity_out_of_range", ""),
-        (_span(False, 3), "identity_out_of_range", ""),
-        (_span(0, True), "identity_out_of_range", ""),
         (_overlap, "identity_conflict", ""),
     ],
 )
@@ -87,26 +89,59 @@ def test_identity_construction_rejections(declare: Callable[..., Any], code: str
     assert "subject-alice" not in str(info.value) and "Alice" not in str(info.value)
 
 
+@pytest.mark.parametrize(
+    ("start", "end", "exc"), [(-1, 3, ValueError), (3, 1, ValueError), (False, 3, TypeError), (0, True, TypeError)]
+)
+def test_span_rejects_invalid_bounds(start: int, end: int, exc: type[Exception]) -> None:
+    with pytest.raises(exc):
+        graph.Span(start, end)
+
+
+def test_graph_values_share_span() -> None:
+    _, (datum,) = build(TEXT)
+    span = graph.Span(0, 5)
+    mention = graph.Mention(datum, span, "name")
+    identity = graph.Identity(datum, span, ALICE)
+    view = graph.ContextView(datum, datum, span)
+    assert mention.span is identity.span is view.span is span
+    assert identity.covers(mention)
+
+
+def test_identity_extent_is_checked_on_the_graphs_own_target_before_any_effects() -> None:
+    scope, (target,) = build(TEXT)
+    longer = dataclasses.replace(target, text=TEXT + " and Sam")
+    identity = graph.Identity(longer, graph.Span(0, len(longer.text)), ALICE)
+    assert rejection(lambda: graph.ProtectionGraph(scope, (target,), identities=(identity,))) == "identity_out_of_range"
+
+
 def test_same_key_overlap_and_duplicates_are_accepted() -> None:
     scope, (t,) = build(TEXT)
-    ids = (graph.Identity(t, 0, 12, ALICE), graph.Identity(t, 5, 15, ALICE), graph.Identity(t, 0, 12, ALICE))
-    adjacent = (graph.Identity(t, 0, 10, ALICE), graph.Identity(t, 10, 13, BOB))
+    ids = (
+        graph.Identity(t, graph.Span(0, 12), ALICE),
+        graph.Identity(t, graph.Span(5, 15), ALICE),
+        graph.Identity(t, graph.Span(0, 12), ALICE),
+    )
+    adjacent = (graph.Identity(t, graph.Span(0, 10), ALICE), graph.Identity(t, graph.Span(10, 13), BOB))
     assert graph.ProtectionGraph(scope, (t,), identities=ids).identities == ids
     assert graph.ProtectionGraph(scope, (t,), identities=adjacent).identities == adjacent
 
 
 def test_whole_target_identity_is_a_full_span() -> None:
     scope, (t, other) = build(TEXT, TEXT)
-    whole = graph.Identity(t, 0, len(t.text), ALICE)
+    whole = graph.Identity(t, graph.Span(0, len(t.text)), ALICE)
     graph.ProtectionGraph(scope, (t, other), identities=(whole,))
     n = len(t.text)
-    assert all(whole.covers(graph.Mention(t, s, e, "x")) for s in range(n) for e in range(s + 1, n + 1))
-    assert not whole.covers(graph.Mention(other, 0, 5, "x"))
+    assert all(whole.covers(graph.Mention(t, graph.Span(s, e), "x")) for s in range(n) for e in range(s + 1, n + 1))
+    assert not whole.covers(graph.Mention(other, graph.Span(0, 5), "x"))
 
 
 def test_identities_seed_is_per_target_and_sorted() -> None:
     scope, (a, b) = build(TEXT, "Dora")
-    late, early, wide = graph.Identity(a, 10, 13, BOB), graph.Identity(a, 0, 5, ALICE), graph.Identity(a, 0, 9, ALICE)
+    late, early, wide = (
+        graph.Identity(a, graph.Span(10, 13), BOB),
+        graph.Identity(a, graph.Span(0, 5), ALICE),
+        graph.Identity(a, graph.Span(0, 9), ALICE),
+    )
     g = graph.ProtectionGraph(scope, (a, b), identities=(late, wide, early))
     seen: dict[str, Any] = {}
 
@@ -120,8 +155,8 @@ def test_identities_seed_is_per_target_and_sorted() -> None:
 
     run(
         g,
-        graph.Operation("one", per_target, {"text": "text", "identities": "identities"}),
-        graph.Operation.phase_scoped("all", batch, {"text": "text", "identities": "identities"}),
+        graph.Operation("one", per_target, (graph.TEXT, graph.IDENTITIES)),
+        graph.Operation.phase_scoped("all", batch, (graph.TEXT, graph.IDENTITIES)),
     )
     assert seen[TEXT] == (early, wide, late)
     assert seen["Dora"] == ()
@@ -130,15 +165,15 @@ def test_identities_seed_is_per_target_and_sorted() -> None:
 
 def test_produced_mention_resolves_inside_span_only() -> None:
     scope, (t,) = build(TEXT)
-    g = graph.ProtectionGraph(scope, (t,), identities=(graph.Identity(t, 0, 12, ALICE),))
+    g = graph.ProtectionGraph(scope, (t,), identities=(graph.Identity(t, graph.Span(0, 12), ALICE),))
     resolved: list[graph.SubjectKey | None] = []
 
     def detect(text: str, target: graph.Datum) -> tuple[graph.Mention, ...]:
         # inside, straddling the span's end, outside
         return (
-            graph.Mention(target, 0, 5, "a"),
-            graph.Mention(target, 10, 13, "b"),
-            graph.Mention(target, 18, 23, "c"),
+            graph.Mention(target, graph.Span(0, 5), "a"),
+            graph.Mention(target, graph.Span(10, 13), "b"),
+            graph.Mention(target, graph.Span(18, 23), "c"),
         )
 
     def fold(text: str, mentions: tuple[graph.Mention, ...], identities: tuple[graph.Identity, ...]) -> str:
@@ -147,19 +182,19 @@ def test_produced_mention_resolves_inside_span_only() -> None:
 
     run(
         g,
-        graph.Operation("detect", detect, {"text": "text", "target": "datum"}, {"mentions": "mentions"}),
-        graph.Operation("fold", fold, {"text": "text", "mentions": "mentions", "identities": "identities"}),
+        graph.Operation("detect", detect, (graph.TEXT, graph.TARGET), (graph.MENTIONS,)),
+        graph.Operation("fold", fold, (graph.TEXT, graph.MENTIONS, graph.IDENTITIES)),
     )
     assert resolved == [ALICE, None, None]
 
 
-def test_mention_has_no_new_field() -> None:
-    assert [f.name for f in dataclasses.fields(graph.Mention)] == ["datum", "start", "end", "label", "text"]
+def test_mention_keeps_label_and_claim_separate_from_span() -> None:
+    assert [f.name for f in dataclasses.fields(graph.Mention)] == ["datum", "span", "label", "text"]
 
 
 def test_identity_repr_hides_subject_value() -> None:
     scope, (t,) = build(TEXT)
-    identity = graph.Identity(t, 0, 5, ALICE)
+    identity = graph.Identity(t, graph.Span(0, 5), ALICE)
     g = graph.ProtectionGraph(scope, (t,), identities=(identity,))
     for shown in (repr(identity), repr(g)):
         assert "subject-alice" not in shown and "Alice" not in shown
@@ -187,9 +222,9 @@ def test_identities_seed_is_about_no_candidate() -> None:
     verifier = graph.Operation.verifier(
         "v",
         lambda identities, assess: assess(True),
-        {"identities": "identities", "assess": "assessor"},
+        (graph.IDENTITIES,),
         checks=("c",),
-        subject=("identities",),
+        subject=(graph.IDENTITIES,),
     )
     g = graph.ProtectionGraph(scope, (t,))
     assert rejection(lambda: graph.prepare(g, graph.Workflow("w", (verifier,), requires=("c",)))) == (
@@ -201,21 +236,24 @@ class _Subclassed(graph.Operation):
     pass
 
 
-def _forging_builds(output: str, kind: str) -> list[Callable[[], Any]]:
+def _forging_builds(output: str, kind: graph.Kind) -> list[Callable[[], Any]]:
     """Builds of each operation shape with an output named after a seed, which would replace that seed."""
-    outputs = {"text": "text", output: kind}
+    outputs = (graph.TEXT, graph.OperationIO(output, kind))
     return [
-        lambda: graph.Operation("forge", lambda text: text, {"text": "text"}, outputs),
-        lambda: graph.Operation.phase_scoped("forge", lambda text: list(text), {"text": "text"}, outputs),
-        lambda: dataclasses.replace(graph.Operation.verifier("forge", lambda text: None), outputs={output: kind}),
-        lambda: _Subclassed("forge", lambda text: text, {"text": "text"}, outputs),
+        lambda: graph.Operation("forge", lambda text: text, (graph.TEXT,), outputs),
+        lambda: graph.Operation.phase_scoped("forge", lambda text: list(text), (graph.TEXT,), outputs),
+        lambda: dataclasses.replace(
+            graph.Operation.verifier("forge", lambda text, assess: None), outputs=(graph.OperationIO(output, kind),)
+        ),
+        lambda: _Subclassed("forge", lambda text: text, (graph.TEXT,), outputs),
     ]
 
 
 @pytest.mark.parametrize(
-    ("output", "kind"), [("identities", "identities"), ("session", "session-view"), ("assess", "assessor")]
+    ("output", "kind"),
+    [("identities", graph.IDENTITIES.kind), ("session", graph.SESSION.kind), ("assess", ports.ASSESS.kind)],
 )
-def test_seed_named_outputs_are_rejected_at_construction(output: str, kind: str) -> None:
+def test_seed_named_outputs_are_rejected_at_construction(output: str, kind: graph.Kind) -> None:
     for build in _forging_builds(output, kind):
         with pytest.raises(graph.GraphRejection) as info:
             build()
@@ -223,16 +261,16 @@ def test_seed_named_outputs_are_rejected_at_construction(output: str, kind: str)
 
 
 def test_identities_forging_layout_is_rejected_at_construction() -> None:
-    assert rejection(_forging_builds("identities", "identities")[0]) == "seed_output_reserved"
+    assert rejection(_forging_builds("identities", graph.IDENTITIES.kind)[0]) == "seed_output_reserved"
 
 
 def test_reserved_seed_outputs_are_seeds() -> None:
-    assert set(_RESERVED_SEED_OUTPUTS) <= set(SEEDS)
+    assert set(_RESERVED_SEED_OUTPUTS) <= {p.name for p in SEEDS}
 
 
 def test_mention_across_two_same_key_declarations_resolves_to_none() -> None:
     # Pinned limit: each declaration is tested alone, so a merge of same-key spans changes this answer.
     scope, (t,) = build(TEXT)
-    ids = (graph.Identity(t, 0, 4, ALICE), graph.Identity(t, 1, 5, ALICE))
+    ids = (graph.Identity(t, graph.Span(0, 4), ALICE), graph.Identity(t, graph.Span(1, 5), ALICE))
     graph.ProtectionGraph(scope, (t,), identities=ids)
-    assert subject_of(graph.Mention(t, 0, 5, "x"), ids) is None
+    assert subject_of(graph.Mention(t, graph.Span(0, 5), "x"), ids) is None

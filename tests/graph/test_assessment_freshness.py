@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import anonymizer.graph as graph
+from anonymizer.engine.graph_core import ports
 
 NAME = "Alice"
 
@@ -31,7 +32,7 @@ class Rig:
         scope = graph.GraphScope()
         self.target = scope.datum(f"{NAME} wrote this.")
         rewrite = graph.Operation("rewrite", lambda text: self.candidate)
-        check = graph.Operation.verifier("check", self.check, checks=("no_name",), subject=("text",))
+        check = graph.Operation.verifier("check", self.check, checks=("no_name",), subject=(graph.TEXT,))
         workflow = graph.Workflow("w", (rewrite, check), requires=requires)
         self.prepared = graph.prepare(graph.ProtectionGraph(scope, (self.target,)), workflow)
 
@@ -79,10 +80,10 @@ def test_fresh_verdict_on_a_forwarded_target_counts() -> None:
     target = scope.datum("quiet text")
     shout = graph.Operation(
         "shout", lambda text, target: {"text": text.upper(), "target": target},
-        {"text": "text", "target": "datum"}, {"text": "text", "target": "datum"},
+        (graph.TEXT, graph.TARGET), (graph.TEXT, graph.TARGET),
     )  # fmt: skip
     check = graph.Operation.verifier(
-        "check", lambda text, assess: assess(text.isupper(), "lowercase"), checks=("upper",), subject=("text",)
+        "check", lambda text, assess: assess(text.isupper(), "lowercase"), checks=("upper",), subject=(graph.TEXT,)
     )
     workflow = graph.Workflow("w", (shout, check), requires=("upper",))
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), workflow))
@@ -100,14 +101,14 @@ def test_forwarded_foreign_target_cannot_misattribute_an_assess_verdict(direct: 
     swap = {targets[0]: targets[1], targets[1]: targets[0]}
     blame = graph.Operation(
         "blame", lambda text, target: {"text": text, "target": swap[target]},
-        {"text": "text", "target": "datum"}, {"text": "text", "target": "datum"},
+        (graph.TEXT, graph.TARGET), (graph.TEXT, graph.TARGET),
     )  # fmt: skip
 
     def check(text: str, target: graph.Datum, assess: graph.Assessor) -> graph.Assessment:
         return graph.Assessment(True, target) if direct else assess(True)
 
     verifier = graph.Operation.verifier(
-        "check", check, {"text": "text", "target": "datum", "assess": "assessor"}, checks=("c",), subject=("text",)
+        "check", check, (graph.TEXT, graph.TARGET), checks=("c",), subject=(graph.TEXT,)
     )
     workflow = graph.Workflow("w", (blame, verifier), requires=("c",))
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, targets), workflow))
@@ -118,14 +119,18 @@ def test_forwarded_foreign_target_cannot_misattribute_an_assess_verdict(direct: 
     else:
         assert result.consistent
         assert result.protected == {targets[0]: "one", targets[1]: "two"}
-        assert [result.value(t, "assessment").target for t in targets] == list(targets)
+        for target in targets:
+            value = result.value(target, ports.ASSESSMENT)
+            assert value is not None and value.target == target
 
 
 def test_reconstruct_accepts_an_unpickled_copy_of_a_part() -> None:
     """An unpickled datum equals the graph's, so naming both is one part, not a position conflict."""
     scope = graph.GraphScope()
     first, second = scope.datum("one"), scope.datum("two")
-    verifier = graph.Operation.verifier("check", lambda text, assess: assess(True), checks=("c",), subject=("text",))
+    verifier = graph.Operation.verifier(
+        "check", lambda text, assess: assess(True), checks=("c",), subject=(graph.TEXT,)
+    )
     workflow = graph.Workflow("w", (graph.Operation("keep", lambda text: text), verifier), requires=("c",))
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (first, second)), workflow))
     assert result.reconstruct([first, pickle.loads(pickle.dumps(first))], {first: 0}) == "one"
@@ -178,7 +183,7 @@ def test_verdict_from_an_earlier_candidate_in_the_same_run_is_not_counted() -> N
         return cache.setdefault("verdict", assess(True))
 
     def verifier(name: str) -> graph.Operation:
-        return graph.Operation.verifier(name, check, checks=("no_name",), subject=("text",))
+        return graph.Operation.verifier(name, check, checks=("no_name",), subject=(graph.TEXT,))
 
     leak = graph.Operation("leak", lambda text: text + " " + NAME)
     workflow = graph.Workflow("w", (verifier("early"), leak, verifier("late")), requires=("no_name",))
@@ -193,9 +198,9 @@ def test_one_assessment_returned_for_two_checks_is_stale() -> None:
     target = scope.datum("[NAME] wrote this.")
     made: list[graph.Assessment] = []
     first = graph.Operation.verifier(
-        "check-a", lambda text, assess: made.append(assess(True)) or made[-1], checks=("a",), subject=("text",)
+        "check-a", lambda text, assess: made.append(assess(True)) or made[-1], checks=("a",), subject=(graph.TEXT,)
     )
-    second = graph.Operation.verifier("check-b", lambda text, assess: made[-1], checks=("b",), subject=("text",))
+    second = graph.Operation.verifier("check-b", lambda text, assess: made[-1], checks=("b",), subject=(graph.TEXT,))
     workflow = graph.Workflow("w", (first, second), requires=("a", "b"))
     outcome = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), workflow)).outcome(target)
     assert (outcome.qualification, outcome.protected) == ("not_met", False)
@@ -221,8 +226,8 @@ def test_phase_scoped_verifier_assesses_by_position(swapped: bool) -> None:
         return [a(True) for a in (assess[::-1] if swapped else assess)]
 
     op = graph.Operation(
-        "check", check, {"text": "text", "assess": "assessor"}, {"assessment": "assessment"},
-        scope="phase_scoped", checks=("c",), subject=("text",),
+        "check", check, (graph.TEXT, ports.ASSESS), (ports.ASSESSMENT,),
+        scope="phase_scoped", checks=("c",), subject=(graph.TEXT,),
     )  # fmt: skip
     workflow = graph.Workflow("w", (op,), requires=("c",))
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, targets), workflow))
@@ -237,7 +242,7 @@ def test_assessor_carries_no_text() -> None:
     payloads: list[bytes] = []
     verifier = graph.Operation.verifier(
         "check", lambda text, assess: payloads.append(pickle.dumps(assess)) or assess(True), checks=("c",),
-        subject=("text",),
+        subject=(graph.TEXT,),
     )  # fmt: skip
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), graph.Workflow("w", (verifier,))))
     assert result.outcome(target).advisories == (graph.Advisory("c", "check", "passed"),)
@@ -259,11 +264,11 @@ def _protect_with(check: Callable[..., Any], *, phase: bool = False) -> tuple[gr
     target = scope.datum("[NAME] wrote this.")
     if phase:
         op = graph.Operation(
-            "check", check, {"text": "text", "assess": "assessor"}, {"assessment": "assessment"},
-            scope="phase_scoped", checks=("no_name",), subject=("text",),
+            "check", check, (graph.TEXT, ports.ASSESS), (ports.ASSESSMENT,),
+            scope="phase_scoped", checks=("no_name",), subject=(graph.TEXT,),
         )  # fmt: skip
     else:
-        op = graph.Operation.verifier("check", check, checks=("no_name",), subject=("text",))
+        op = graph.Operation.verifier("check", check, checks=("no_name",), subject=(graph.TEXT,))
     workflow = graph.Workflow("w", (op,), requires=("no_name",))
     return target, graph.protect(graph.prepare(graph.ProtectionGraph(scope, (target,)), workflow))
 
@@ -280,7 +285,8 @@ def test_fresh_verdict_survives_copy_and_pickle(through: Callable[[graph.Assessm
     target, result = _protect_with(lambda text, assess: through(_assess(text, assess)))
     outcome = result.outcome(target)
     assert (outcome.qualification, outcome.reasons, outcome.protected) == ("met", (), True)
-    assert result.value(target, "assessment").target == target
+    assessment = result.value(target, ports.ASSESSMENT)
+    assert assessment is not None and assessment.target == target
     assert result.consistent
 
 
@@ -331,8 +337,8 @@ def test_reused_failed_and_worker_verdicts_by_row() -> None:
         return _upper(text, assess) if row == 1 else pool.submit(_upper, text, assess).result()
 
     steps = (
-        graph.Operation.verifier("nonempty", nonempty, checks=("nonempty",), subject=("text",)),
-        graph.Operation.verifier("upper", upper, checks=("upper",), subject=("text",)),
+        graph.Operation.verifier("nonempty", nonempty, checks=("nonempty",), subject=(graph.TEXT,)),
+        graph.Operation.verifier("upper", upper, checks=("upper",), subject=(graph.TEXT,)),
     )
     workflow = graph.Workflow("w", steps, requires=("nonempty", "upper"))
     with ProcessPoolExecutor(max_workers=1) as pool:
