@@ -67,6 +67,33 @@ def test_declarations_keep_every_original_claim_and_only_reconstruct_complete_co
     assert bool(result.withheld) == (expected is None)
 
 
+@pytest.mark.parametrize("declared_index", [0, 1, None], ids=["first", "second", "neither"])
+def test_observe_retains_detector_claims_on_every_answered_trace_leaf(declared_index: int | None) -> None:
+    text = "Dr Dana Lee MD"
+    model = a.DetectedSpan(3, 7, "person", "Dana")
+    exact = a.DetectedSpan(3, 11, "full_name", "Dana Lee")
+    trace = a.bind_traces([[text, text]], select=[()])
+    if declared_index is not None:
+        trace = trace.structured(spans={(declared_index,): [exact]})
+    workflow = _Detector(model)
+    sdk = a.Anonymizer(detection_workflow=workflow)
+    plan = trace.detect(a.Detect(entity_labels=["person"]))
+    observation = sdk.execute(plan)
+    expected = []
+    for index in range(2):
+        leaf = observation.leaf(0, (index,))
+        declared = index == declared_index
+        assert len(leaf.mentions) == 1
+        assert leaf.detected == (model,)
+        assert leaf.declared == ((exact,) if declared else ())
+        expected.append("Dr [REDACTED_FULL_NAME] MD" if declared else "Dr [REDACTED_PERSON] Lee MD")
+
+    result = sdk.execute(plan.replace(a.Redact()), observation=observation)
+    assert result.traces == [expected]
+    assert not result.withheld
+    assert workflow.calls == [["0", "1"]]
+
+
 @pytest.mark.parametrize("status", ["failed", "omitted"])
 @pytest.mark.parametrize("replay", [True, False])
 def test_failed_declared_identifier_inside_a_token_still_restricts_a_different_record(

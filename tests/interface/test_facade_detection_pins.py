@@ -251,8 +251,10 @@ def test_file_input_id_column_names_the_records(tmp_path: Path) -> None:
     assert seen == [["a", "b"]]
     assert result.id_column == "doc"
     assert list(result.dataframe["doc"]) == ["a", "b"]
-    written = write_result(result, tmp_path / "out.csv")
-    assert list(pd.read_csv(written)["doc"]) == ["a", "b"]
+    # The delivery file carries no id; the explicit working file does.
+    written = write_result(result, tmp_path / "out.csv", tmp_path / "working.csv")
+    assert list(pd.read_csv(written).columns) == ["text_replaced"]
+    assert list(pd.read_csv(tmp_path / "working.csv")["doc"]) == ["a", "b"]
     assert list(result.dataframe["text_replaced"]) == [
         "[REDACTED_FIRST_NAME] works here.",
         "[REDACTED_FIRST_NAME] lives there.",

@@ -50,6 +50,7 @@ class _Projection:
     session: Session | None
     stock: _Stock | None = field(default=None, kw_only=True)
     needs_edits: bool = field(default=False, kw_only=True)
+    flat: bool = field(default=False, kw_only=True)
     candidates: dict[Datum, tuple[str, TargetOutcome]] = field(default_factory=dict, init=False)
     _uses: list[tuple[Datum, Decision, str]] = field(default_factory=list, init=False)
     _owner: int = field(default_factory=threading.get_ident, init=False)
@@ -101,6 +102,9 @@ class _Projection:
         if self._owner != threading.get_ident() or self._captured or stable is not self.session:
             raise RuntimeError("Unexpected graph projection")
         self._captured = True
+        if self.flat:
+            # No later reconstruction can narrow the graph's protected set.
+            return
         self._partial_release = result.prepared.partial_release
         if result.state.cancelled or not result.consistent:
             return
@@ -176,7 +180,8 @@ def _current_projection() -> _Projection | None:
 
 
 def _accept_decisions(result: ProtectionResult, session: Session) -> SessionChanges:
-    """Accept the ``decisions`` outputs of the succeeded operations of every target whose output is available; a
+    """Stock routes keep only decisions emitted with protected final text.
+    Low-level protection accepts decisions from successful operations with available output. A
     cancelled or inconsistent invocation accepts nothing. Order: target, then operation, then the emitted tuple.
 
     A target without an available output hands the caller nothing, so its decisions are not kept: an assignment
@@ -188,12 +193,16 @@ def _accept_decisions(result: ProtectionResult, session: Session) -> SessionChan
     step: which candidate a decision is about is not known, so its substitutes are decided again on a later call.
     """
     projection = _current_projection()
+    flat = False
     if projection is not None and projection.graph is result.prepared.graph:
         projection.capture(result, session)
-        return SessionChanges()
+        flat = projection.flat
+        if not flat:
+            return SessionChanges()
     if result.state.cancelled or not result.consistent:
         return SessionChanges()
-    return session._accept(list(dict.fromkeys((d, by) for _, d, by in _decision_uses(result))))
+    uses = _decision_uses(result, projected=flat)
+    return session._accept(list(dict.fromkeys((d, by) for _, d, by in uses)))
 
 
 def _decision_uses(result: ProtectionResult, *, projected: bool = False) -> Generator[tuple[Datum, Decision, str]]:

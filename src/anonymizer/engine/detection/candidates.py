@@ -108,12 +108,19 @@ def materialize_admitted_candidates(
     return tuple(candidates)
 
 
-def coalesce_exact_candidates(candidates: Iterable[AdmittedCandidate]) -> tuple[AdmittedCandidate, ...]:
-    """Combine admitted claims with the same source, normalized label, and bounds."""
+def coalesce_exact_candidates(
+    candidates: Iterable[AdmittedCandidate], *, recover_dropped: bool = False
+) -> tuple[AdmittedCandidate, ...]:
+    """Combine admitted claims with the same source, normalized label, and bounds.
+
+    Dropped rows can still restrict substitutes using the groups that coalesce cleanly.
+    """
     grouped: dict[tuple[SourceTextRef, str, Span], list[AdmittedCandidate]] = defaultdict(list)
     for candidate in candidates:
         normalized_label = normalize_entity_label(candidate.label)
         if not normalized_label:
+            if recover_dropped:
+                continue
             raise ValueError("candidate label must not be empty after normalization")
         grouped[(candidate.source_text_ref, normalized_label, candidate.span)].append(candidate)
 
@@ -121,6 +128,8 @@ def coalesce_exact_candidates(candidates: Iterable[AdmittedCandidate]) -> tuple[
     for (source_ref, label, span), equivalents in grouped.items():
         values = {candidate.value for candidate in equivalents}
         if len(values) != 1:
+            if recover_dropped:
+                continue
             raise ValueError("exact candidate identities disagree on source value")
         coalesced.append(
             AdmittedCandidate(

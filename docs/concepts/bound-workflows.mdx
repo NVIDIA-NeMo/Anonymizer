@@ -11,6 +11,13 @@ To export a ticket only when both its subject and body pass your checks, bind th
 Anonymizer makes one release decision per ticket. You can still inspect each field by its
 original row ID, even when a detector drops a field or returns results out of order.
 
+**Choose where working files go before processing real data.** The SDK and CLI can leave original values
+in Parquet files under `.anonymizer-artifacts` in the working directory, even with telemetry off.
+Use `artifact_path` in Python or `--artifact-path` on the CLI to select a directory with the same
+access and retention controls as the input. Check who can read it and whether it is shared, synced
+or backed up. Remove working files when you no longer need them. If you supply a DataDesigner
+instance, configure storage on that instance.
+
 These examples use a configured `Anonymizer` instance named `sdk`. Stock detection and generation can send
 selected text to your configured providers. Use synthetic inputs first and choose the labels, models and
 release policy for your data before using real records. The narrow name policy below leaves other identifiers
@@ -40,7 +47,7 @@ callbacks. Annotate belongs on the table path and can retain original identifier
 
 ## Protect a ticket
 
-Pass a sequence of dictionaries or a DataFrame. Give each row a unique integer or nonempty string ID.
+Pass a sequence of dictionaries or a DataFrame. Give each row a unique integer or nonblank string ID.
 Set `id_column` if the key has another name. Only the selected fields enter the transformation.
 Each row is one **Record** by default. Repeated values in its fields share a Substitute assignment,
 and both fields share a release decision.
@@ -91,6 +98,88 @@ A candidate may exist even when the Record is withheld. Use `body.associations` 
 `body.edits` for replacement changes and `body.rounds` for Rewrite history. Keep inspection data out of exports and logs.
 Unselected columns remain outside the transformation. Adding them back can expose identifiers.
 
+### Require a check on every final field
+
+Release means the required checks passed for the Record. A complete detector read can miss
+every occurrence of a name. Without independent reference evidence, detection recall is unknown.
+A successful edit tells you what changed at that site. It cannot tell you what remains elsewhere.
+
+From the source checkout, add a required verifier to the composed ticket plan above.
+For ticket t, reject Alice or the email address anywhere in either final field. For ticket u,
+reject Bob. The check runs even on fields with no detections.
+
+```python
+from examples.graph_sdk.bound_workflows import exclude_declared_values
+
+policy = exclude_declared_values(data, {"t": ("Alice", "a@example.test"), "u": ("Bob",)})
+checked = sdk.stock(plan).verify(policy)
+assert "declared_values_absent" in checked.inspect().requires
+result = sdk.execute(checked)
+export_rows = result.released
+```
+
+A missing policy withholds the ticket. An empty tuple explicitly declares no forbidden values.
+This example matches case-insensitive substrings, so it can flag longer words and miss
+reformatted addresses. Add another required verifier with `checked.verify(...)` for an
+independent assessment. Field edits on withheld tickets can show provisional replacements
+that the Session never commits. Never use them as an identity map.
+
+### Preserve external row IDs
+
+`bind` accepts built-in integers and strings containing at least one non-whitespace character.
+It preserves surrounding spaces and distinguishes `7` from `"7"`. Missing keys, nulls, booleans,
+floats, `""` and `" "` fail validation. Row IDs must be unique across the binding. Group and
+order keys follow the same type and nonblank rules. Within a group, order keys must be unique
+and all of one type.
+
+Decide what a blank ID means **before** binding. If it means missing or invalid, reject the
+input or quarantine it according to your policy. If your source defines blank strings as valid,
+distinct opaque IDs, give **every** row a fresh internal key. Validate external IDs first so
+renumbering cannot hide duplicates. This standalone example accepts blank strings only by
+explicit choice. Set `NEMO_TELEMETRY_ENABLED=false` before starting Python. The local rule
+covers email addresses only.
+
+```python
+import anonymizer as a
+
+
+def bind_notes(rows, *, allow_blank_ids=False):
+    original = {}
+    seen = set()
+    notes = []
+    for key, row in enumerate(rows):
+        value = row.get("id")
+        if type(value) not in (int, str) or (type(value) is str and not allow_blank_ids and not value.strip()):
+            raise ValueError("Invalid external ID")
+        if value in seen:
+            raise ValueError("Duplicate external ID")
+        seen.add(value)
+        original[key] = value
+        notes.append({"id": key, "note": row["note"]})
+    return a.bind(notes, fields=["note"]), original
+
+
+def review_rows(result, original):
+    return [{"id": original[key], "note": fields["note"]} for key, fields in result.released.items()]
+
+
+rows = [{"id": key, "note": "help@example.test"} for key in (7, "7", "", " ")]
+notes, original = bind_notes(rows, allow_blank_ids=True)
+local = a.Anonymizer(data_designer_run_config=a.RunConfig(otel_metrics_port=None))
+email = a.BuiltinRegex(label="email", validate_matches_with_llm=False, detect_additional_matches=False)
+policy = a.Detect(entity_labels=["email"], regex_rules=[email])
+masked = local.execute(notes.detect(policy).replace(a.Redact()))
+review = review_rows(masked, original)
+assert {row["id"] for row in review} == {7, "7", "", " "}
+assert all(row["note"] == "[REDACTED_EMAIL]" for row in review)
+```
+
+Use the same private map for this binding's diagnostics and review. Join by internal key
+even if a row is withheld. Keep IDs as typed values in rows.
+JSON object keys would turn both forms of `7` into strings. Never strip or stringify opaque IDs.
+Review whether the original IDs may leave the system. These temporary keys apply to this batch
+only and carry no subject identity.
+
 ## Redact a name or hash an email
 
 Choose the field and label together. The first function masks detected first names in biographies.
@@ -127,6 +216,13 @@ restored = g.Session.restore(g.SessionSnapshot.from_bytes(saved))
 Keep snapshot bytes private. They contain original values. Pass `session=restored` to continue later.
 The Session retains assignments used by released Records. Each new call checks whether a held assignment
 is still eligible. A collision can require a different local value.
+
+Suppose the proposer offers Maya for Alice. One Record says “Alice met Maya” with Maya
+left in the text. Another says “Alice left”. If the proposal passes the other checks,
+the first Record uses a local mask and the second can use Maya, in either input order.
+Only delivery of the second Record establishes Maya as the primary assignment.
+If only the first is delivered, a later call can ask for Alice again. When no Record
+can use the proposal, the usual pool and placeholder rules apply.
 
 ### Continue on a new batch
 
@@ -240,7 +336,7 @@ and a protection or assessment plan as `a.Plan[a.BoundInput]`. Declaring a plan 
 
 | Task | Callback | Input and return value |
 | --- | --- | --- |
-| Find mentions | `a.Detector` | Read one `a.DetectorInput` and return a sequence of `a.DetectedSpan` values. |
+| Find mentions | `a.Detector` | Read one `a.DetectorInput` and return a sequence of `a.DetectedSpan` values. An empty sequence means nothing was found. Strings, binary data, mappings, sets and iterators raise `InvalidDetectorResultError`. |
 | Propose substitutes | `a.Proposer` | Read one `a.Proposal` and map each entry's alias to a string. |
 | Inspect detection | `a.Check` | Read an `a.AssessmentInput` and return a report. Assessment releases nothing. |
 | Evaluate a rewrite | `a.RewriteEvaluator` | Return a finding issued by the current `a.RewriteReview`. |
@@ -252,7 +348,9 @@ A verifier can withhold a result. Use a Rewrite evaluator to request a change du
 ### Replace just the detector or proposer
 
 A detector returns exact source ranges and their text. Include each occurrence, since a missed
-repeat can fail a Replace field with `unspanned_value`. A proposer answers by request alias.
+repeat can fail a Replace field with `unspanned_value`. A missed case variant can survive release.
+See [the two outcomes side by side](/troubleshooting#a-name-survives-redact-despite-a-passed-check).
+A proposer answers by request alias.
 These toy callbacks recognize only Alice and propose a single name. Use them only on the
 one-name fixture below. You can supply either callback alone to keep the other built-in step.
 

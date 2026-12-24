@@ -219,28 +219,24 @@ def render_detector_result(
     position = {record_id: p for p, record_id in enumerate(ids)}
     rows = sorted(result.rows, key=lambda row: position[row.record_id])
     positions = tuple(position[row.record_id] for row in rows)
-    contributions = {}
+    declarations = declared or {}
+    # Declaration receipts include failures and omissions. Detector receipts capture
+    # the original spans of answered rows, before any declarations enter the fold.
+    contributions = {position[key]: SpanContributions(spans, ()) for key, spans in declarations.items()}
+    if keep_spans or declarations:
+        for p, row in zip(positions, rows, strict=True):
+            if row.spans and (keep_spans or row.record_id in declarations):
+                spans = tuple(DetectedSpan(s.start, s.end, s.label, s.value, s.score, s.source) for s in row.spans)
+                contributions[p] = SpanContributions(declarations.get(row.record_id, ()), spans)
     if declared:
-        # Only answered rows may gain mentions. Keep the detector diagnostics and every
-        # original span. The ordinary span fold gives an exact tie to the first label and
-        # keeps a larger covering claim regardless of which contributor supplied it.
-        by_id = {row.record_id: tuple(row.spans) for row in rows}
-        contributions = {position[key]: SpanContributions(spans, by_id.get(key, ())) for key, spans in declared.items()}
+        # Only answered rows gain declaration spans. The ordinary span fold gives
+        # exact ties to the first label and keeps larger covering claims.
         rows = [
             replace(row, spans=(*(replace(s, source="structured") for s in spans), *row.spans))
             if (spans := declared.get(row.record_id))
             else row
             for row in rows
         ]
-    elif keep_spans:
-        # Retain a detached receipt for bound fields while the original row positions are known.
-        contributions = {
-            p: SpanContributions(
-                (), tuple(DetectedSpan(s.start, s.end, s.label, s.value, s.score, s.source) for s in row.spans)
-            )
-            for p, row in zip(positions, rows, strict=True)
-            if row.spans
-        }
     frame = source.iloc[list(positions)].reset_index(drop=True)
     texts = [cell_text(t) for t in frame[COL_TEXT]] if COL_TEXT in frame.columns else [""] * len(rows)
     notations = [get_tag_notation(text) for text in texts]

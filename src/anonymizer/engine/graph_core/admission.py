@@ -9,9 +9,9 @@ import hashlib
 import secrets
 from collections import Counter
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
-from anonymizer.engine.graph_core.evidence import _covering, _versions
+from anonymizer.engine.graph_core.evidence import SOURCE_TEXT, NodeText, _covering, _versions
 from anonymizer.engine.graph_core.kernel import KPlan, compile_sequence
 from anonymizer.engine.graph_core.lowering import (
     LoweredNode,
@@ -47,6 +47,16 @@ class Count:
 
 
 @dataclass(frozen=True)
+class InspectionDiagnostic:
+    """A declaration-level warning about a decision and a different final text candidate."""
+
+    code: Literal["session_decisions_may_be_stale"]
+    producer: str
+    writer: str | None
+    exit: Literal["text"]
+
+
+@dataclass(frozen=True)
 class PreparedProtection:
     """Immutable, process-local result of successful admission; the only value :func:`protect` accepts."""
 
@@ -67,9 +77,12 @@ class PreparedProtection:
     _repairs: tuple[_RepairRecord, ...] = field(default=(), repr=False)
     # One LoweredNode per plan node, in node order.
     _nodes: tuple[LoweredNode, ...] = field(default=(), repr=False, compare=False)
+    _diagnostics: tuple[InspectionDiagnostic, ...] = field(default=(), repr=False)
 
     def summary(self) -> InspectionSummary:
-        return InspectionSummary(self.names, len(self.graph.targets), self.planned_requests)
+        return InspectionSummary(
+            self.names, len(self.graph.targets), self.planned_requests, diagnostics=self._diagnostics
+        )
 
     def __reduce__(self) -> Any:
         raise TypeError("PreparedProtection is process-local and not serializable")
@@ -153,9 +166,50 @@ def _prepare(
         _iterations=tuple(n.iteration for n in lowered_nodes),
         _repairs=tuple(lowered.repairs),
         _nodes=lowered_nodes,
+        _diagnostics=_decision_diagnostics(plan, lowered.repairs, workflow) if mode.stable_replacements else (),
         partial_release=partial_release,
     )
     return replace(prepared, seal=_seal(prepared))
+
+
+def _decision_diagnostics(
+    plan: KPlan, repairs: list[_RepairRecord], workflow: Workflow
+) -> tuple[InspectionDiagnostic, ...]:
+    """Compare each producer with possible exits on paths eligible for Session acceptance."""
+    # The selector just before the first repair round has an empty "pass" arm. Choosing "repair" and
+    # entering the round excludes the entire target from acceptance, including decisions from outside it.
+    no_repair = {r.rounds[0] - 1: "pass" for r in repairs if r.rounds}
+    diagnostics = []
+    for i, producer in enumerate(plan.nodes):
+        if DECISIONS.name not in producer.outputs.values():
+            continue
+        if any(selector in no_repair and arm != no_repair[selector] for selector, arm in producer.arms):
+            continue
+        selected = {**no_repair, **dict(producer.arms)}
+        finals = _versions(plan.exits["text"], selected=selected)
+        # A branch may hide its text while its decisions still reach the Session.
+        # A reporter can also read such hidden text. At a shared join, different
+        # arms of the same choice do not imply different versions on one path.
+        writes_text = "text" in producer.outputs
+        source = plan.sources[i].get("text")
+        hidden_input = source is not None and bool(_versions(source, selected=selected) - finals)
+        writers = sorted(
+            f.node
+            for f in finals
+            if isinstance(f, NodeText) and (f.node > i or (f.node < i and (writes_text or hidden_input)))
+        )
+        if (
+            (writes_text or hidden_input)
+            and SOURCE_TEXT in finals
+            and workflow.requires
+            and workflow.release == "protected"
+        ):
+            diagnostics.append(InspectionDiagnostic("session_decisions_may_be_stale", producer.name, None, "text"))
+        diagnostics.extend(
+            InspectionDiagnostic("session_decisions_may_be_stale", producer.name, plan.nodes[w].name, "text")
+            for w in writers
+        )
+    return tuple(diagnostics)
 
 
 def _seal(p: PreparedProtection) -> str:
@@ -251,6 +305,7 @@ class InspectionSummary:
     budget: str | None = None  # exceeded | within | unknown: observed requests against planned_requests
     iterations: IterationCounts = ()
     exhausted: ExhaustedCounts = ()
+    diagnostics: tuple[InspectionDiagnostic, ...] = ()
 
     def render(self) -> str:
         ops = ", ".join(name[:64] for name in self.operations)
@@ -258,6 +313,11 @@ class InspectionSummary:
             f"workflow: {len(self.operations)} operations [{ops}]; targets: {self.targets}",
             f"planned external requests: {self.planned_requests}",
         ]
+        lines.extend(
+            f"warning: {d.code}; producer: {d.producer[:64]!r};"
+            f" writer: {d.writer[:64] if d.writer is not None else None!r}; exit: {d.exit}"
+            for d in self.diagnostics
+        )
         if self.terminals is None:
             lines.append("terminals: none (not executed)")
         else:

@@ -45,8 +45,10 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
+    REGEX_SOURCE_KINDS,
 )
 from anonymizer.engine.detection.detect_step import (
+    DetectionClaims,
     DetectionStage,
     NormalizedDetection,
     RecordId,
@@ -81,6 +83,7 @@ from anonymizer.engine.ndd.model_response import no_response
 from anonymizer.engine.ndd.workflow_utils import run_columns
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling, ReviewFlag, missed_repeat
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow, placeholder_in_text
+from anonymizer.engine.replace.route import ADMITTED_MATCHES_COVERED
 from anonymizer.engine.rewrite.domain_classification import DomainClassificationWorkflow
 from anonymizer.engine.rewrite.entity_classification import EntityClassificationWorkflow
 from anonymizer.engine.rewrite.evaluate import EvaluateWorkflow
@@ -103,7 +106,7 @@ from anonymizer.engine.row_partitioning import (
     split_rows,
 )
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema
-from anonymizer.engine.spans import Spans
+from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import Leftover, MatchMode, count_values, entity_spans, format_cause
 from anonymizer.measurement import record_stage, stage_timer
 
@@ -609,11 +612,16 @@ def _review_run(evaluation: EvaluationCriteria, config: Rewrite | None = None) -
     return ReviewRun(evaluation, checks, config)
 
 
-def _final_checks(evaluation: EvaluationCriteria, *, local: bool = False) -> tuple[Operation, ...]:
+def _final_checks(
+    evaluation: EvaluationCriteria, *, local: bool = False, detected: bool = False
+) -> tuple[Operation, ...]:
     """The privacy criteria over the final candidate's metrics, one model-free verifier per check. A failed check
     states the metric ``<check>_cause`` when the metrics carry one. ``privacy_coverage`` cannot assess a candidate
-    whose final privacy evaluation left a question unanswered (cause ``privacy_items_omitted``)."""
+    whose final privacy evaluation left a question unanswered (cause ``privacy_items_omitted``). ``detected`` adds
+    ``admitted_matches_covered``, which only a detect step in the same invocation can support."""
     predicates = _predicates(evaluation)
+    if detected:
+        predicates[ADMITTED_MATCHES_COVERED] = lambda metrics: metrics.get(ADMITTED_MATCHES_COVERED)
     if local:
         predicates["local_review"] = lambda metrics: metrics.get("local_review")
 
@@ -650,8 +658,9 @@ def rewrite_workflow(
     *leading: Operation,
     local: bool = False,
 ) -> Workflow:
-    """Declare the rewrite operation and the checks required by the evaluation policy."""
-    checks = _final_checks(evaluation, local=local)
+    """Declare the rewrite operation and the checks required by the evaluation policy. A ``leading`` detect step
+    carries the matches its overlap rule set aside, so it adds the required ``admitted_matches_covered``."""
+    checks = _final_checks(evaluation, local=local, detected=bool(leading))
     operations = (
         *leading,
         Operation.phase_scoped("rewrite", rewrite, (TARGET,), (TEXT, METRICS), Requests.opaque()),
@@ -662,7 +671,34 @@ def rewrite_workflow(
 
 # A failed ``replacements_applied`` check is withheld like a privacy check: the output keeps a value the row was told
 # to replace beyond the bound. A check that could not assess (no usable disposition) is not withheld here.
-_PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replacements_applied"})
+_PRIVACY_CHECKS = frozenset({"high_leak", "leakage_within_threshold", "replacements_applied", ADMITTED_MATCHES_COVERED})
+
+
+def _admitted_metrics(claims: DetectionClaims, entities: EntitiesSchema) -> dict[str, bool | str]:
+    """Whether every admitted regex match the overlap rule set aside lies inside the spans this row was rewritten for.
+
+    Reconciliation keeps one of two crossing matches, and Rewrite is told to protect only that one: the other's
+    remaining characters are no entity, so no disposition, replacement check or privacy question names them. A
+    rewrite is free text with no exact edits, so nothing proves those characters were removed. The row is therefore
+    withheld whatever its candidate says, a repaired one included (``uncovered_admitted_match``). A match inside the
+    detected spans (a nested or bridged one) is governed by those entities' dispositions, as before.
+
+    The matches are read from the detection's own claims, with their offsets, as Replace reads them
+    (``replace.route._verify_admitted_covered``): nothing is detected again and no text is searched. Claims without
+    candidate lineage, and matches from a model or the augmenter, name no match to check.
+    """
+    detected = Spans(Span(e.start_position, e.end_position) for e in entities.entities).merged()
+    covered = all(
+        detected.container_of(candidate.span) is not None
+        for candidate in claims.discarded
+        if any(origin.source_kind in REGEX_SOURCE_KINDS for origin in candidate.accepted_origins)
+    )
+    return {
+        ADMITTED_MATCHES_COVERED: covered,
+        f"{ADMITTED_MATCHES_COVERED}_cause": "" if covered else "uncovered_admitted_match",
+    }
+
+
 # Rewrite's runners take no detector kind: Rewrite releases a missed repeat for both kinds.
 _REWRITE_REPEATS = missed_repeat("rewrite")
 
@@ -920,6 +956,10 @@ class RewriteWorkflow:
             entity_rows, passthrough_rows = split(set(target))
             produce = None if entity_rows.empty else self._produce(rows, **options)
             entries = _rewrite_entries(rows, produce, state.detection.owners.__getitem__, passthrough_rows)
+            for datum, row in zip(state.detection.owners, state.detection.rows):
+                entry = entries.get(datum)
+                if isinstance(entry, dict) and isinstance(metrics := entry["metrics"], dict):
+                    metrics.update(_admitted_metrics(row.claims, row.entities))
             return [entries.get(datum) for datum in target]
 
         result = _protect_rewrite(graph, rewrite, evaluation, detection_stage.operation, local=local)

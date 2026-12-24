@@ -273,6 +273,7 @@ class ProtectionResult(Assembly):
             budget,
             tuple(sorted(Counter(f"{n}={i}" for d in self.targets for n, i in self.iterations(d).items()).items())),
             tuple(sorted(Counter(n for d in self.targets for n in self.exhausted(d)).items())),
+            diagnostics=p._diagnostics,
         )
 
     def _observed_requests(self) -> tuple[Count, int]:

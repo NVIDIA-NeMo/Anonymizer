@@ -811,6 +811,8 @@ class Anonymizer:
         latent_goal: PrivacyGoal | None,
         bound: BoundCall | None,
         declared: Mapping[str, tuple[DetectedSpan, ...]] | None = None,
+        *,
+        keep_spans: bool = False,
     ) -> Callable[[pd.DataFrame], DetectionFrame]:
         def detect(frame: pd.DataFrame) -> DetectionFrame:
             # Resolve each answer against the unchanged input even when a custom workflow edits its copy.
@@ -821,9 +823,10 @@ class Anonymizer:
                     frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
                 )
             validated = validate_detector_result(frame, returned)
+            capture_spans = keep_spans or bound is not None
             rendered = (
-                render_detector_result(frame, validated, declared=declared, keep_spans=bound is not None)
-                if declared or bound is not None
+                render_detector_result(frame, validated, declared=declared, keep_spans=capture_spans)
+                if declared or capture_spans
                 else render_detector_result(frame, validated)
             )
             return dataclasses.replace(rendered, labels=detection.ordered_labels, include_origins=bound is not None)
@@ -1131,9 +1134,11 @@ class Anonymizer:
         if preview and binding is not None and isinstance(data, TextRecordsInput):
             limit = len(data.records)
         resolved = read_input(data, nrows=limit)
-        if trace is not None and replay is None and (declared := trace.evidence()):
+        if trace is not None and replay is None and ((declared := trace.evidence()) or observing):
             context = self._run_context(data_summary=None, preview_num_records=limit)
-            replay = _DetectionCall(context, self._detector(plan.detect.resolve(), context, None, None, declared))
+            replay = _DetectionCall(
+                context, self._detector(plan.detect.resolve(), context, None, None, declared, keep_spans=observing)
+            )
         if config is None:
             frame = with_record_ids(resolved.dataframe)
             context = replay.context if replay else self._run_context(data_summary=None, preview_num_records=None)
@@ -1482,11 +1487,15 @@ class Anonymizer:
             renamed_trace, resolved_text_column=text_column, outcomes=outcomes, checks=advisory_checks
         )
         result = AnonymizerResult(
-            dataframe=_build_user_dataframe(
-                renamed_trace,
+            dataframe=_withhold_unmet(
+                _build_user_dataframe(
+                    renamed_trace,
+                    resolved_text_column=text_column,
+                    id_column=output.id_column,
+                    compute_detection_validity=evaluate_config.compute_detection_validity,
+                ),
                 resolved_text_column=text_column,
-                id_column=output.id_column,
-                compute_detection_validity=evaluate_config.compute_detection_validity,
+                outcomes=outcomes,
             ),
             trace_dataframe=renamed_trace,
             resolved_text_column=text_column,
@@ -1752,10 +1761,14 @@ class Anonymizer:
             validation_max_entities_per_call=getattr(detection.validator, "max_entities_per_call", None),
         )
         result = AnonymizerResult(
-            dataframe=_build_user_dataframe(
-                renamed_trace,
+            dataframe=_withhold_unmet(
+                _build_user_dataframe(
+                    renamed_trace,
+                    resolved_text_column=text_col,
+                    id_column=resolved.resolved_id_column,
+                ),
                 resolved_text_column=text_col,
-                id_column=resolved.resolved_id_column,
+                outcomes=outcomes,
             ),
             trace_dataframe=renamed_trace,
             resolved_text_column=text_col,
@@ -2061,6 +2074,24 @@ def _build_user_dataframe(
     if id_column is not None:
         allowed.add(id_column)
     return t[[col for col in t.columns if col in allowed]].copy()
+
+
+def _withhold_unmet(
+    frame: pd.DataFrame, *, resolved_text_column: str, outcomes: tuple[TargetOutcome, ...] | None
+) -> pd.DataFrame:
+    """A Replace table with the replaced text set to ``None`` on each row whose outcome is ``not_met``: a required
+    check failed, could not decide or gave no assessment. Rewrite already gives such a row no rewritten text. The
+    candidate stays in ``trace_dataframe`` for diagnosis. A table without outcomes (a custom runner's), with another
+    row count, or without the replaced column is returned as it is; so is a ``not_assessed`` row, which has no
+    required check to fail."""
+    column = f"{resolved_text_column}_replaced"
+    if outcomes is None or column not in frame.columns or len(outcomes) != len(frame):
+        return frame
+    unmet = [outcome.qualification == "not_met" for outcome in outcomes]
+    if not any(unmet):
+        return frame
+    frame[column] = frame[column].astype(object).mask(pd.Series(unmet, index=frame.index), None)
+    return frame
 
 
 def _recorded_checks(result: object) -> tuple[str, ...]:

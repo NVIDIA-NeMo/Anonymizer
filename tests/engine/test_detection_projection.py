@@ -127,6 +127,14 @@ def test_discarded_claim_keeps_both_origins_and_no_edit_authority() -> None:
         == row.claims.discarded_pairs
     )
 
+    # A malformed display column cannot erase evidence from the admitted candidates.
+    frame[COL_FINAL_ENTITIES] = ["unreadable"]
+    (dropped,) = step.dropped_row_claims(frame)
+    assert dropped.spans == ()
+    assert dropped.listed == ((TEXT, ("full_name",)),)
+    assert dropped.discarded == row.claims.discarded
+    assert dropped.discarded_pairs == (("Alice", ("first_name",)),)
+
 
 def test_salvage_never_creates_span_or_merges_missing_with_empty() -> None:
     frame = pd.DataFrame({COL_FINAL_ENTITIES: [{"entities": [OUTER, BAD]}, "unreadable"]})

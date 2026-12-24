@@ -368,16 +368,19 @@ def _make_qa_compare_parser(
     def parser(response: str) -> tuple[QACompareResultsSchema, bool]:
         obj = recipe.parse(response)
         payload = obj.model_dump() if hasattr(obj, "model_dump") else obj
-        defaulted = _omits(payload.get("per_item"), expected_ids)
+        raw = payload.get("per_item")
+        conflicting = _conflicting(raw, "score")
+        defaulted = _omits(raw, expected_ids) or bool(conflicting & set(expected_ids))
         payload["per_item"] = _normalize_answer_items(
-            payload.get("per_item"),
+            raw,
             expected_ids=expected_ids,
             label="quality compare",
             default_item_factory=lambda item_id: {
                 "id": item_id,
                 "score": 0.0,
-                "reason": "Model omitted comparison; defaulted conservatively.",
+                "reason": _CONFLICTING_COMPARISON_REASON if item_id in conflicting else _OMITTED_COMPARISON_REASON,
             },
+            unresolved=conflicting,
         )
         return QACompareResultsSchema.model_validate(payload, context={"expected_ids": expected_ids}), defaulted
 
@@ -390,6 +393,23 @@ def _omits(raw_items: Any, expected_ids: list[int]) -> bool:
     return not set(expected_ids) <= given
 
 
+_OMITTED_COMPARISON_REASON = "Model omitted comparison; defaulted conservatively."
+_CONFLICTING_COMPARISON_REASON = "Model gave conflicting scores for this item; defaulted conservatively."
+
+
+def _conflicting(raw_items: Any, decides: str) -> frozenset[int]:
+    """The ids a response answers more than once with different ``decides`` values. Copies that agree are one answer;
+    which copy came first never decides."""
+    seen: dict[int, Any] = {}
+    conflicting: set[int] = set()
+    for item in raw_items if isinstance(raw_items, list) else ():
+        if not isinstance(item, dict) or not isinstance(item_id := item.get("id"), int):
+            continue  # ``_normalize_answer_items`` rejects the shape
+        if seen.setdefault(item_id, item.get(decides)) != item.get(decides):
+            conflicting.add(item_id)
+    return frozenset(conflicting)
+
+
 def _unanswered_item(item_id: int, reason: str) -> dict[str, Any]:
     return {"id": item_id, "answer": "yes", "confidence": 1.0, "reason": reason, "evidence": []}
 
@@ -400,8 +420,11 @@ def _normalize_answer_items(
     expected_ids: list[int],
     label: str,
     default_item_factory: Any,
+    unresolved: frozenset[int] = frozenset(),
 ) -> list[dict[str, Any]]:
-    """Normalize LLM answer payloads to the exact expected ID set."""
+    """Normalize LLM answer payloads to the exact expected ID set.
+
+    An id in ``unresolved`` takes the default whatever the response says for it, like an id the response omits."""
     if not isinstance(raw_items, list):
         raise TypeError(f"Expected list of {label}s, got {type(raw_items).__name__}")
 
@@ -433,7 +456,7 @@ def _normalize_answer_items(
             len(set(extra_ids)),
         )
 
-    for item_id in missing_ids:
+    for item_id in (*missing_ids, *(unresolved & by_id.keys())):
         by_id[item_id] = default_item_factory(item_id)
 
     return [by_id[item_id] for item_id in expected_ids]

@@ -1040,3 +1040,28 @@ def test_all_dropped_caller_failure_requires_typed_cause_and_complete_matching_t
     assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
     cell.__cause__ = RuntimeError(CALLER_VALIDATOR_RAISED)
     assert adapter._every_row_dropped(exc, builder, record_count=2, buffer_size=2) is None
+
+
+def test_regex_cause_requires_an_unrecovered_cell_error() -> None:
+    message = (
+        f"Generator failed for column '{COL_REGEX_ENTITIES}' during cell generation: "
+        "Regex validator 'private' failed for rule 'private' with ValueError."
+    )
+    cell = dict(column=COL_REGEX_ENTITIES, status="error", row_group=0, row_index=0, error=message)
+    failures = adapter._missing_records(
+        workflow_name="detect",
+        record_ids=list("abcdefg"),
+        surviving_positions=set(),
+        buffer_size=2,
+        task_traces=[
+            cell,
+            dict(cell, row_index=1, error=message + " private"),
+            dict(cell, row_group=1, row_index=None),
+            dict(cell, row_group=2),
+            dict(cell, row_group=2, status="ok"),
+            dict(cell, row_group=2, row_index=1, column="other"),
+            dict(cell, row_group=2, row_index=2),
+        ],
+    )
+    assert [f.cause for f in failures] == ["regex_validator_raised"] + [None] * 6
+    assert "private" not in repr(failures)

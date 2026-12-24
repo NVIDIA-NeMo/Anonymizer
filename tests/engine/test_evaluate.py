@@ -462,3 +462,40 @@ def test_a_reason_cannot_authorize_overwriting_an_answer_to_another_question(rea
         (2, 1, "valid", 1),
     ]
     assert history[1].entries == ((1, "yes", 0.9), (2, "no", 0.9))
+
+
+# ---------------------------------------------------------------------------
+# Conflicting quality scores
+# ---------------------------------------------------------------------------
+
+
+def _compared(*items: tuple[int, float, str]) -> tuple[list[tuple[int, float, str]], bool]:
+    parser = evaluate._make_qa_compare_parser(PydanticResponseRecipe(data_type=evaluate.QACompareResultsSchema), [1, 2])
+    reply = {"per_item": [{"id": i, "score": score, "reason": reason} for i, score, reason in items]}
+    parsed, defaulted = parser(json.dumps(reply))
+    return [(item.id, item.score, item.reason) for item in parsed.per_item], defaulted
+
+
+@pytest.mark.parametrize("scores", [(1.0, 0.0), (0.0, 1.0), (1.0, 1.0, 0.5)])
+def test_conflicting_scores_for_one_id_default_conservatively_in_any_order(scores: tuple[float, ...]) -> None:
+    items, defaulted = _compared(*[(1, score, "copy") for score in scores], (2, 1.0, "kept"))
+    assert items == [(1, 0.0, evaluate._CONFLICTING_COMPARISON_REASON), (2, 1.0, "kept")]
+    assert defaulted
+
+
+def test_repeated_scores_that_agree_are_one_answer_whatever_their_reasons() -> None:
+    items, defaulted = _compared((1, 1.0, "first"), (1, 1.0, "second"), (2, 0.5, "kept"))
+    assert items == [(1, 1.0, "first"), (2, 0.5, "kept")]
+    assert not defaulted
+
+
+def test_a_conflict_on_an_id_that_was_not_asked_changes_nothing() -> None:
+    items, defaulted = _compared((1, 1.0, "a"), (2, 1.0, "b"), (9, 1.0, "x"), (9, 0.0, "y"))
+    assert items == [(1, 1.0, "a"), (2, 1.0, "b")]
+    assert not defaulted
+
+
+def test_an_omitted_score_keeps_its_own_reason() -> None:
+    items, defaulted = _compared((1, 1.0, "a"))
+    assert items == [(1, 1.0, "a"), (2, 0.0, evaluate._OMITTED_COMPARISON_REASON)]
+    assert defaulted

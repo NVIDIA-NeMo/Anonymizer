@@ -133,13 +133,13 @@ def test_projection_keeps_source_order_and_separates_missing_from_dropped() -> N
     from anonymizer.engine.detection.detect_step import DetectionClaims
     from anonymizer.engine.errors import AnonymizerWorkflowError
     from anonymizer.engine.graph_core.authoring import GraphScope
-    from anonymizer.engine.replace.route import _project_guard
+    from anonymizer.engine.replace.route import DroppedRow, _project_guard
 
     frame = _frame(SIBLING, (ACCOUNT[0], [ACCOUNT]))
     frame.index = [1, 1]
     scope = GraphScope()
     targets = tuple(scope.datum(t) for t in (ACCOUNT[0], "dropped", "missing", SIBLING[0], "preview"))
-    dropped = [(1, "dropped", DetectionClaims(unlabelled=("XK7345",)))]
+    dropped = [DroppedRow(1, "dropped", DetectionClaims(unlabelled=("XK7345",)), malformed=True)]
     guard = _project_guard(frame, [3, 0], [True, False], dropped, targets, 4)
     assert guard.identifiers.values == (ACCOUNT[0], "XK7345", SIBLING[0])
     assert guard.absent and guard.absent.outside("missing")

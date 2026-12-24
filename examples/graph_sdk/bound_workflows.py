@@ -224,3 +224,19 @@ def restore_email(candidate: str, finding: a.RewriteFinding, remaining: int) -> 
     if span is None or original is None:
         raise ValueError("No authorized edit")
     return candidate[: span.start] + original + candidate[span.end :]
+
+
+def exclude_declared_values(data: a.BoundInput, forbidden: Mapping[int | str, tuple[str, ...]]) -> g.Operation:
+    """Require a policy for every ticket. Check all its fields, including ones with no detections."""
+    terms = {key: tuple(value.casefold() for value in values) for key, values in forbidden.items()}
+
+    def check(text: str, target: g.Datum, assess: g.Assessor) -> g.Assessment:
+        policy = terms.get(data.sources[target].row_id)
+        if policy is None:
+            return assess(None, "missing_policy")
+        folded = text.casefold()
+        return assess(all(value not in folded for value in policy))
+
+    return g.Operation.verifier(
+        "ticket-policy", check, inputs=(g.TEXT, g.TARGET), checks=("declared_values_absent",), subject=(g.TEXT,)
+    )

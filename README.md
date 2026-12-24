@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
-**Detect and replace sensitive entities in text using LLM-powered workflows.**
+**Detect sensitive spans, replace them in place or rewrite text to reduce identifying details.**
 
 ---
 
@@ -11,7 +11,9 @@
 
 - **Detect entities** using GLiNER-PII and LLM-based augmentation and validation
 - **Replace with 4 strategies** — LLM-generated substitute, redact, annotate, or hash (deterministic, local)
-- **Preview results** before full runs with `display_record()` visualization
+- **Rewrite text** under a privacy goal and review leakage and utility
+- **Protect related fields together** with [bound workflows](docs/concepts/bound-workflows.md)
+- **Extend a workflow** with typed checks and dependencies using the [graph SDK](docs/concepts/graph-sdk.md)
 
 ---
 
@@ -49,7 +51,27 @@ models you select before sending sensitive data to the default endpoint.
 export OPENROUTER_API_KEY="your-openrouter-api-key"
 ```
 
+For a narrow email and IP address example using local regexes and Redact, run
+`NEMO_TELEMETRY_ENABLED=false python examples/graph_sdk/local_contacts.py` from a checkout
+with the SDK installed. It needs no model credentials. See [detection](docs/concepts/detection.md).
+
 ### 3. Anonymize text
+
+**Choose where working files go before processing real data.** The SDK and CLI can leave original values
+in Parquet files under `.anonymizer-artifacts` in the working directory, even with telemetry off.
+Use `artifact_path` in Python or `--artifact-path` on the CLI to select a directory with the same
+access and retention controls as the input. Check who can read it and whether it is shared, synced
+or backed up. Remove working files when you no longer need them. If you supply a DataDesigner
+instance, configure storage on that instance.
+
+These examples use synthetic data. Preview first. Treat table results, `display_record()`,
+traces, CLI preview output and the CLI `--working-file` as private working data. They hold originals.
+`anonymizer run` writes one column to its output file: the transformed text of each released
+record. Ids, source text, and withheld or failed records are left out, and the command prints how
+many were released, withheld and failed. Output can be partial; the exit code is still 0. Annotate
+keeps original values, so its file is the whole private table. In Python, `result.delivery()` gives
+the same one-column table. Check for failures, withheld outputs, missed identifiers and review
+flags before sharing. Anonymization is best effort.
 
 #### CLI
 > Tip: All examples below use `uv run` to invoke commands. If you prefer, activate the venv with `source .venv/bin/activate` and run commands directly.
@@ -59,8 +81,8 @@ DATA_URL="https://raw.githubusercontent.com/NVIDIA-NeMo/Anonymizer/refs/heads/ma
 # Preview on a small sample
 uv run anonymizer preview redact --source $DATA_URL --text-column biography --num-records 3
 
-# Full run with output file
-uv run anonymizer run redact --source $DATA_URL --text-column biography --output result.csv
+# Full run: result.csv holds released text only; working.csv is the private table with originals
+uv run anonymizer run redact --source $DATA_URL --text-column biography --output result.csv --working-file working.csv
 
 # Validate config without running (hash reads its required key from ANONYMIZER_HASH_KEY)
 export ANONYMIZER_HASH_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
@@ -119,13 +141,23 @@ data = TextRecordsInput(
 )
 result = anonymizer.run(config=config, data=data)
 
-# Stable public output: IDs, transformed text, and validated entity spans.
-print(result.dataframe[["id", "text_replaced", "final_entities"]])
+# Inspect counts without printing the source or entity values.
+print("Processing failures", len(result.failed_records))
+print("Released rows", sum(result.outcome(i).protected for i in range(len(result.dataframe))))
 ```
 
 IDs and input order are retained for records that complete the pipeline. A
 dropped record uses the same caller-provided ID in `result.failed_records`.
-`trace_dataframe` is for pipeline diagnostics.
+Inspect `result.outcome(i)` by output position. For this Redact example, also check
+`result.findings(i)`. Review only the transformed column for export and keep the original,
+entity values and `trace_dataframe` private. A clean run can still miss identifiers.
+
+For several fields or ordered rows in one Record, use [`bind`](docs/concepts/bound-workflows.md)
+and review only complete groups from `result.released`. For nested traces, use `bind_traces`
+and review `result.withheld` and `result.traces`, including copied keys and unselected values.
+The [local restore example](examples/graph_sdk/restore_workflows.py) shows a withheld note and
+reuse of the released assignment in a later batch. Stable Sessions can link Records across calls.
+Their snapshots contain original values.
 
 ## Language And Regional Coverage
 
@@ -141,9 +173,9 @@ If you are working with another language, we encourage you to experiment on a sm
 
 | Strategy | Output for `"Alice"` (first_name) | Configurable |
 |----------|----------------------------------|-------------|
-| **Substitute** | `Maya` | `instructions` |
+| **Substitute** | `Maya` | `instructions`, `consistency` (Record by default), Session `fallback_pool` |
 | **Redact** | `[REDACTED_FIRST_NAME]` | `format_template` |
-| **Annotate** | `<Alice, first_name>` | `format_template` |
+| **Annotate** (private inspection only) | `<Alice, first_name>` | `format_template` |
 | **Hash** | `<HASH_FIRST_NAME_3bc51062973c>` | `key` (required), `format_template`, `digest_length` |
 
 ```python
@@ -169,6 +201,10 @@ AnonymizerConfig(replace=Hash(key=os.environ["ANONYMIZER_HASH_KEY"], digest_leng
 ## Using the Agent Skill
 
 This repo ships an Agent Skill at [`skills/anonymizer/`](skills/anonymizer/SKILL.md) that elicits your dataset's privacy requirements, helps choose Rewrite or Replace with an appropriate strategy, and drafts a runnable script for you to iterate on.
+
+The source template reports counts by default. For a private, human-approved export it reviews
+and writes only the transformed text from the same run. Check the installed skill and SDK versions
+before use. The remote installer can serve different content from this checkout.
 
 Install via [skills.sh](https://skills.sh):
 

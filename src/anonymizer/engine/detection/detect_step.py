@@ -767,26 +767,26 @@ def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[s
 
 
 def candidate_evidence(
-    frame: pd.DataFrame,
+    frame: pd.DataFrame, *, recover_dropped: bool = False
 ) -> Iterator[tuple[tuple[AdmittedCandidate, ...], tuple[AdmittedCandidate, ...]]]:
     """Preserve the coalesced origins of overlap exclusions. Unadmitted candidates never enter the inventory."""
     columns = (COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES, COL_RECONCILED_CANDIDATES)
-    if not all(c in frame.columns for c in columns):
+    if not recover_dropped and not all(c in frame.columns for c in columns):
         yield from repeat(((), ()), len(frame))
         return
-    for seed, augmented, reconciled in zip(
-        frame[COL_ADMITTED_CANDIDATES], frame[COL_AUGMENTED_CANDIDATES], frame[COL_RECONCILED_CANDIDATES]
-    ):
-        admitted, kept = _candidates(seed) + _candidates(augmented), _candidates(reconciled)
+    cells = (frame.get(column, repeat(None, len(frame))) for column in columns)
+    for seed, augmented, reconciled in zip(*cells, strict=True):
+        admitted = _candidates(seed, recover_dropped) + _candidates(augmented, recover_dropped)
+        kept = _candidates(reconciled, recover_dropped)
         try:
-            coalesced = coalesce_exact_candidates(admitted)
+            coalesced = coalesce_exact_candidates(admitted, recover_dropped=recover_dropped)
         except ValueError:
             coalesced = ()
         held = {_candidate_key(c) for c in kept}
         yield kept, tuple(c for c in coalesced if _candidate_key(c) not in held)
 
 
-def _candidates(cell: object) -> tuple[AdmittedCandidate, ...]:
+def _candidates(cell: object, recover_dropped: bool) -> tuple[AdmittedCandidate, ...]:
     if _absent(cell):
         return ()
     try:
@@ -794,7 +794,17 @@ def _candidates(cell: object) -> tuple[AdmittedCandidate, ...]:
             to_python(json.loads(cell) if isinstance(cell, str) else cell)
         ).candidates
     except (ValueError, TypeError):
-        return ()
+        if not recover_dropped:
+            return ()
+    # A failed row may still carry sound entries alongside a malformed one.
+    # These stay by-value restrictions, with the same admission schema as intact cells.
+    recovered = []
+    for entry in _entries(cell, "candidates"):
+        try:
+            recovered.append(AdmittedCandidate.model_validate(entry))
+        except (ValueError, TypeError):
+            continue
+    return tuple(recovered)
 
 
 def _candidate_key(candidate: AdmittedCandidate) -> tuple[str, str, int, int]:
@@ -812,11 +822,17 @@ def dropped_row_claims(frame: pd.DataFrame) -> list[DetectionClaims]:
     read on its own, so one unusable entry does not hide the rest. An entry with a string value and a usable label (a
     non-empty string) is a by-value pair under that label; one whose own label is unusable (None, missing or ``""``)
     goes under ``"unlabelled"``, where it counts when its value has two or more words or an ID-like token. The cells'
-    offsets are not trusted, so the row has no spans: it adds no composed name. The raw cells are never passed on."""
+    offsets are not trusted, so the row has no spans: it adds no composed name. Earlier admitted candidates are
+    retained as by-value restrictions even if the final entity payload is unreadable."""
     n = len(frame)
-    cells = zip(frame.get(COL_FINAL_ENTITIES, repeat(None, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
+    cells = zip(
+        frame.get(COL_FINAL_ENTITIES, repeat(None, n)),
+        frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)),
+        candidate_evidence(frame, recover_dropped=True),
+        strict=True,
+    )
     claims: list[DetectionClaims] = []
-    for raw, listed in cells:
+    for raw, listed, (reconciled, discarded) in cells:
         pairs: list[tuple[str, tuple[str, ...]]] = []
         unlabelled: list[str] = []
         for entry in _entries(raw, "entities"):
@@ -834,7 +850,10 @@ def dropped_row_claims(frame: pd.DataFrame) -> list[DetectionClaims]:
                     pairs.append((value, tuple(usable)))
                 else:
                     unlabelled.append(value)
-        claims.append(DetectionClaims(listed=tuple(pairs), unlabelled=tuple(unlabelled)))
+        if reconciled:
+            pairs.extend((candidate.value, (candidate.label,)) for candidate in reconciled)
+            pairs = list(dict.fromkeys(pairs))
+        claims.append(DetectionClaims(listed=tuple(pairs), discarded=discarded, unlabelled=tuple(unlabelled)))
     return claims
 
 

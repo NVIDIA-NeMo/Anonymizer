@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from array import array
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -60,7 +61,7 @@ from anonymizer.interface.binding import (
     _key,
     validate_bound,
 )
-from anonymizer.interface.errors import InvalidConfigError, InvalidInputError
+from anonymizer.interface.errors import InvalidConfigError, InvalidDetectorResultError, InvalidInputError
 from anonymizer.interface.observation import ObservedField, _DetectionRows
 from anonymizer.interface.results import AnonymizerResult, SessionCallChanges
 
@@ -360,6 +361,11 @@ class BoundCall(_Projection):
         rows = []
         for identifier, d in zip(frame[RECORD_ID_COLUMN], self.graph.targets, strict=True):
             spans = _invoke(self.detector, DetectorInput(replace(self.data.sources[d]), d.text))
+            # Validate before conversion so an empty string or mapping cannot become a successful empty answer.
+            if not isinstance(spans, Sequence) or isinstance(
+                spans, (str, bytes, bytearray, memoryview, array, Mapping, Set, Iterator)
+            ):
+                raise InvalidDetectorResultError("A field detector must return a sequence of spans.")
             rows.append(DetectorRow(identifier, tuple(spans)))
         return DetectorResult(tuple(rows))
 

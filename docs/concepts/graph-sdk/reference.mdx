@@ -62,7 +62,8 @@ Import the module as `from anonymizer import graph as g`. The public names below
 | `TargetOutcome` | The outcome of one target. |
 | `Reason` | One cause of not qualifying or not being released. |
 | `Advisory` | The verdict on a check the workflow does not require. |
-| `InspectionSummary` | Content-free counts for a plan or a run. |
+| `InspectionDiagnostic` | A declaration-level warning about a possible stale Session decision. |
+| `InspectionSummary` | Content-free counts and diagnostics for a plan or a run. |
 | `GraphRejection` | The error raised for invalid declarations and workflows. |
 | `Kind` | Registered value name and runtime type. |
 | `register_kind` | Register a value kind for operation inputs and outputs. |
@@ -334,12 +335,24 @@ normalization policy and version. Pass the same object to `prepare(..., session=
   accepts them once, when it returns, in target order, from every target whose output is available: the first
   decision fixes a new slot, a different later one is ignored unless it sets `supersedes=True`, and
   `result.session_changes` counts what happened. A cancelled or inconsistent run accepts nothing, and a target with
-  no available output contributes no decisions, so an assignment reaches the Session only when an output the result
-  hands back depends on it. An operation whose target depends on a decision another target emitted must emit the
-  same decision for that target too, as built-in Substitute does; equal decisions in one run are read once. A
-  withheld target whose output is still available keeps its decisions in a direct `g.protect` call.
+  no available output contributes no decisions. The graph author is responsible for emitting decisions that
+  describe assignments used by the returned text. An operation whose target depends on a decision another target
+  emitted must emit the same decision for that target too, as built-in Substitute does. Equal decisions in one run
+  are read once. A withheld target whose output is still available keeps its decisions in a direct `g.protect` call.
   Bound Substitute applies a stricter rule at delivery. Only assignments used by released Records
   update the Session, including when an added verifier or dependency withholds another Record.
+  A withheld field's edits can still show a proposed replacement. For example, if a sibling fails
+  verification, you might see Maya in those edits and later see Maya assigned to someone else.
+  Export from `released`. Treat field edits as private diagnostics.
+- With stable replacements, check `prepared.summary().diagnostics` before execution.
+  `session_decisions_may_be_stale` names a decision producer and a possible different writer at the
+  `text` exit on a path without repair. A later operation can overwrite the text. A branch can also
+  keep an edit private while its decisions survive. The final writer can then be an earlier operation,
+  or `None` when the workflow can release the source text. The warning uses declarations, so equal text
+  can trigger it. It does not change acceptance. A later empty decision tuple adds no
+  decisions, and earlier emissions remain eligible. Have the final writer or a reporter after it emit the
+  surviving decisions. For an opaque producer, move the transform before it if the workflow permits, or run
+  without stable replacements.
 - A target that needed a repair does not update the Session; its substitutes are decided again on a later call. A
   target that entered a repair round of any `Repair` contributes no decisions, from any step before, inside or after
   the loop; a `Repair` in a `Branch` arm the target did not take does not count. A target withheld without entering a
@@ -426,7 +439,9 @@ Results of `Anonymizer.evaluate()` also use the statuses `scored` and `not_appli
 
 **`InspectionSummary`**: `operations`, `targets`, `planned_requests`, `terminals`, `qualifications`, `reasons`,
 `observed`, `protected`, `consistent`, `budget`, `iterations` (targets per `"<repair>=<iteration reached>"`),
-`exhausted` (targets per `Repair` that used every repair); `render() -> str`. Before a run only the first three are set.
+`exhausted` (targets per `Repair` that used every repair), `diagnostics` (a tuple of `InspectionDiagnostic`);
+`render() -> str`. Before a run only `operations`, `targets`, `planned_requests` and any `diagnostics` are set.
+Each diagnostic gives its `code`, `producer`, `writer` and `exit`.
 `reasons` counts each target's `reason`, the code of its last `Reason`; the summary holds no text content. In
 `observed`, `requests` is the sum of the requests steps reported: exact when every step that could make requests
 reported (a step that declares no requests counts as reported), a lower bound when only some did, and unknown when

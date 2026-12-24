@@ -82,6 +82,7 @@ def _without_secrets(method: ReplaceMethod | None) -> ReplaceMethod | None:
 class _DisplayMixin:
     """Shared ``display_record`` behavior for result types."""
 
+    dataframe: pd.DataFrame
     trace_dataframe: pd.DataFrame
     resolved_text_column: str
     _display_cycle_index: int
@@ -123,6 +124,32 @@ class _DisplayMixin:
         if row < 0 or row >= len(outcomes):
             raise IndexError(f"Record index {row} is out of bounds for {len(outcomes)} records.")
         return outcomes[row]
+
+    def delivery(self) -> pd.DataFrame:
+        """Only what the run approved for release: one column, the output text of each row whose outcome is
+        protected and available. Every other row is left out, and so is every other column: ids, the source text,
+        tagged text, detected entities, scores and findings stay in ``dataframe`` and ``trace_dataframe``, which are
+        private working data. The delivery table has a fresh index and no source metadata.
+        Use ``outcome`` on the private result to inspect individual rows.
+
+        Raises:
+            ValueError: the result carries no outcomes or not one per row (a custom runner's or hand-built
+                result), so nothing says which rows were approved; an Annotate result, whose output keeps the
+                original values by design; or a result with no output text column (detection only).
+        """
+        outcomes = getattr(self, "_outcomes", None)
+        frame, text = self.dataframe, self.resolved_text_column
+        if outcomes is None or len(outcomes) != len(frame):
+            raise ValueError("This result carries no protection outcome for each row, so it has no delivery table.")
+        if isinstance(getattr(self, "replace_method", None), Annotate):
+            raise ValueError("Annotate output keeps the original values, so it has no delivery table.")
+        output = next((c for c in (f"{text}_rewritten", f"{text}_replaced") if c in frame.columns), None)
+        if output is None:
+            raise ValueError("This result has no output text column, so it has no delivery table.")
+        approved = pd.Series([o.protected and o.available for o in outcomes], index=frame.index)
+        approved &= frame[output].notna()
+        # Selecting a subframe would also export index labels, axis names and attrs.
+        return pd.DataFrame({output: frame.loc[approved, output].to_numpy(copy=True)})
 
     def findings(self, row: int) -> tuple[ReviewFinding, ...]:
         """What the advisory checks of output row ``row`` found, each once, in ``ReviewFinding`` declaration order

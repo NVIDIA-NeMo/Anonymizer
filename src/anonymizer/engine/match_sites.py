@@ -66,6 +66,7 @@ class MatchSite(StrEnum):
     PLACEHOLDER = "placeholder"
     DETECTOR_ECHO = "detector_echo"
     OVERLAP_RECONCILE = "overlap_reconcile"
+    ADMITTED_COVERAGE = "admitted_coverage"
     NESTED_SPANS = "nested_spans"
     EDIT_CONFLICTS = "edit_conflicts"
     OVERLAP_GROUPING = "overlap_grouping"
@@ -233,6 +234,23 @@ CHECKS: dict[MatchSite, Check] = {
         frozenset({R.LONGEST_FIRST, R.GEOMETRY}),
         (("Overlapping detections", "detection", "longest first, then earliest start", "the loser is dropped"),),
     ),
+    S.ADMITTED_COVERAGE: Check(
+        frozenset({R.GEOMETRY}),
+        (
+            (
+                "`admitted_matches_covered`",
+                "Replace (Redact, Hash, Substitute)",
+                "a regex match dropped as an overlap loser must lie inside the joined spans of the applied edits",
+                "an uncovered character fails the check; a bound Record is withheld",
+            ),
+            (
+                "`admitted_matches_covered`",
+                "Rewrite",
+                "a regex match dropped as an overlap loser must lie inside the joined spans of the detected entities",
+                "an uncovered character fails the check; the field is withheld, a repaired one included",
+            ),
+        ),
+    ),
     S.NESTED_SPANS: Check(
         frozenset({R.GEOMETRY}),
         (
@@ -341,6 +359,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("Spans.crossing", "straddlers", R.GEOMETRY, S.REPEAT),
         ("Spans.uncovered", ".container_of", R.GEOMETRY, S.REPEAT),
     ),
+    "engine/ndd/adapter.py": (("_regex_cause", "re.fullmatch", R.WORD_REGEX, S.NOT_A_VALUE_MATCH),),
     "engine/ndd/model_loader.py": (
         ("_quotes_any", "re.search", R.WORD_REGEX, S.ERROR_REDACTION),
         ("_quotes_any", "value_key", R.VALUE_KEY, S.ERROR_REDACTION),
@@ -393,6 +412,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
     ),
     "engine/replace/route.py": (
         ("_answer_identifiers", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_verify_admitted_covered", ".container_of", R.GEOMETRY, S.ADMITTED_COVERAGE),
         ("_project_guard", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_record_identifiers", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_record_outputs", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
@@ -407,7 +427,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("SessionPlan.prepare", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("SessionPlan.settle", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("SessionPlan.settle.mask", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
-        ("decisions_for_uses", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("FrozenUses.decisions", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
     ),
     "engine/rewrite/email_evidence.py": (("_key", "unicodedata.normalize", R.NFC, S.REWRITE_NAMES),),
     "engine/rewrite/name_evidence.py": (
@@ -418,6 +438,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
     "engine/rewrite/rewrite_workflow.py": (
         ("rewrite_leftovers", "count_values", R.FOLDED, S.REWRITE_LEFTOVERS),
         ("rewrite_leftovers", "entity_spans", R.SLICE, S.REWRITE_LEFTOVERS),
+        ("_admitted_metrics", ".container_of", R.GEOMETRY, S.ADMITTED_COVERAGE),
     ),
     "engine/rewrite/rewrite_generation.py": (("_within_substitutes", "re.finditer", R.PLAIN, S.REWRITE_BASELINE),),
     "engine/rewrite/sensitivity_disposition.py": (

@@ -759,6 +759,10 @@ def test_run_reports_each_rows_protection_outcome(
 
     assert result.dataframe["text_replaced"].tolist() == [
         "Maya works at NovaCorp",
+        None if omit_bob else "Ravi works at NovaCorp",
+    ]
+    assert result.trace_dataframe["text_replaced"].tolist() == [
+        "Maya works at NovaCorp",
         "Bob works at NovaCorp" if omit_bob else "Ravi works at NovaCorp",
     ]
     assert result.outcome(0).qualification == "met"
