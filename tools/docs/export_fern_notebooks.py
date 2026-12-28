@@ -94,17 +94,22 @@ def rewrite_link(match: re.Match[str], notebook: Path, aliases: Mapping[str, str
     return f"]({urlunsplit(('', '', path, target.query, target.fragment))})"
 
 
+def convert_html_output(output: nbformat.NotebookNode) -> None:
+    """Replace a saved HTML output with equivalent Markdown."""
+    data = output.get("data", {})
+    if "text/html" not in data:
+        return
+    soup = BeautifulSoup(data.pop("text/html"), "html.parser")
+    for tag in soup.select("style, script"):
+        tag.decompose()
+    data["text/markdown"] = markdownify(str(soup), heading_style="ATX")
+
+
 def prepare_outputs(notebook: nbformat.NotebookNode) -> None:
     """Convert saved HTML outputs to static Markdown."""
-    outputs = (output for cell in notebook.cells for output in cell.get("outputs", []))
-    for output in outputs:
-        data = output.get("data", {})
-        if "text/html" not in data:
-            continue
-        soup = BeautifulSoup(data.pop("text/html"), "html.parser")
-        for tag in soup.select("style, script"):
-            tag.decompose()
-        data["text/markdown"] = markdownify(str(soup), heading_style="ATX")
+    for cell in notebook.cells:
+        for output in cell.get("outputs", []):
+            convert_html_output(output)
 
 
 def render_notebook(
