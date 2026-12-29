@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -20,18 +21,21 @@ from data_designer.config.models import ModelConfig
 
 from anonymizer.config.entity_labels import in_label_scope, label_keys
 from anonymizer.config.models import DetectionModelSelection
-from anonymizer.config.options import DetectionOptions, RunContext
+from anonymizer.config.options import AugmenterValues, DetectionOptions, RunContext
 from anonymizer.config.rewrite import PrivacyGoal
+from anonymizer.config.validator import EntityValidator
 from anonymizer.engine.constants import (
     COL_ADMISSION_RESULTS,
     COL_AUGMENTED_ENTITIES,
     COL_DETECTED_ENTITIES,
     COL_DETECTOR_SOURCE,
+    COL_DETECTOR_VIEW_ATTEMPTS,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
     COL_LATENT_ENTITIES,
     COL_MERGED_ENTITIES,
     COL_RAW_DETECTED,
+    COL_RAW_DETECTED_BY_DETECTOR_PREFIX,
     COL_REGEX_ENTITIES,
     COL_REPEAT_CASE_COPIES,
     COL_SEED_DETECTION_RESULT,
@@ -44,6 +48,7 @@ from anonymizer.engine.constants import (
     SEED_DETECTION_RESULT_ID,
     _jinja,
 )
+from anonymizer.engine.detection.caller_validation import register_caller_validator
 from anonymizer.engine.detection.detection_prompts import (
     _get_augment_prompt,
     _get_latent_prompt,
@@ -83,10 +88,12 @@ from anonymizer.engine.schemas import (
 from anonymizer.engine.spans import Span
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
+    CallerValidationConfig,
     ChunkedValidationConfig,
     DetectionTransformConfig,
     DetectionTransformOperation,
     RegexDetectionConfig,
+    ViewDetectionConfig,
 )
 from anonymizer.measurement import stage_timer
 
@@ -115,13 +122,10 @@ class EntityDetectionWorkflow:
         options: DetectionOptions,
         context: RunContext,
     ) -> DetectionFrame:
-        """Run the core detection pipeline: GLiNER NER, LLM validation, LLM augmentation, and finalization.
+        """Locate detector and augmenter candidates, validate them together, and resolve overlapping spans.
 
-        This is the primary detection workflow. It detects entities via GLiNER,
-        validates/reclassifies them with an LLM (chunked across a pool of
-        validator aliases), augments with additional entities the detector may
-        have missed, and produces final standoff entity spans with overlap
-        resolution.
+        The LLM validator distributes chunks across the validator pool. A caller's validator receives all
+        candidates requiring validation in a single call per record.
         """
         workflow_model_configs, columns = self._build_detection_spec(options=options, context=context)
         detection_result = self._adapter.run_workflow(
@@ -175,7 +179,7 @@ class EntityDetectionWorkflow:
         as :meth:`detect_and_validate_entities` (culminating in final entities); the
         external runtime supplies the model providers and the seed dataset.
         """
-        validate_exportable_regex_rules(list(options.regex_rules), active_labels=list(options.ordered_labels))
+        _validate_exportable(options)
         workflow_model_configs, columns = self._build_detection_spec(options=options, context=context)
         return self._adapter.build_config(
             dataframe,
@@ -201,7 +205,7 @@ class EntityDetectionWorkflow:
         orchestrator), the plugin column configs remain serializable and the model aliases
         are resolved by the runtime's providers.
         """
-        validate_exportable_regex_rules(list(options.regex_rules), active_labels=list(options.ordered_labels))
+        _validate_exportable(options)
         workflow_model_configs, columns = self._build_detection_spec(options=options, context=context)
         return self._adapter.build_config_for_seed(
             model_configs=workflow_model_configs,
@@ -364,17 +368,27 @@ class EntityDetectionWorkflow:
         labels: list[str],
         gliner_detection_threshold: float,
     ) -> list[ModelConfig]:
+        """Copy ``model_configs`` with the detection labels and threshold set on every detector alias.
+
+        That is ``entity_detector`` and each of ``additional_entity_detectors``. A label-conditioned detector
+        (GLiNER) reads them from ``extra_body``; a fixed-taxonomy detector's server ignores them.
+        """
+        detectors = {selected_models.entity_detector, *selected_models.additional_entity_detectors}
         resolved = deepcopy(list(model_configs))
         for config in resolved:
-            if config.alias != selected_models.entity_detector:
+            if config.alias not in detectors:
                 continue
             if config.inference_parameters.extra_body is None:
                 config.inference_parameters.extra_body = {}
             config.inference_parameters.extra_body["labels"] = labels
             config.inference_parameters.extra_body["threshold"] = gliner_detection_threshold
             config.inference_parameters.extra_body["flat_ner"] = False
-            break
         return resolved
+
+
+def detector_raw_column(index: int, alias: str) -> str:
+    """The column holding one detector's raw output when several detectors run (index 0 is ``entity_detector``)."""
+    return f"{COL_RAW_DETECTED_BY_DETECTOR_PREFIX}{index}_{re.sub(r'[^A-Za-z0-9_]', '_', alias)}"
 
 
 @dataclass(frozen=True)
@@ -415,11 +429,22 @@ class _DetectionLabelScope:
         )
 
 
+def _validate_exportable(options: DetectionOptions) -> None:
+    """Refuse what an exported workflow cannot carry: a regex validator callable, or a caller's EntityValidator."""
+    validate_exportable_regex_rules(list(options.regex_rules), active_labels=list(options.ordered_labels))
+    if isinstance(options.validator, EntityValidator):
+        raise ValueError(
+            "Exported detection workflows cannot carry a caller's EntityValidator, which is a Python object only; "
+            "use LLMValidator."
+        )
+
+
 @dataclass(frozen=True)
 class _DetectionAliases:
     detector: str
     validators: Sequence[str]
     augmenter: str
+    additional_detectors: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, selected_models: DetectionModelSelection) -> _DetectionAliases:
@@ -445,7 +470,47 @@ class _DetectionAliases:
             detector=resolve_model_alias("entity_detector", selected_models),
             validators=validator_aliases,
             augmenter=resolve_model_alias("entity_augmenter", selected_models),
+            additional_detectors=tuple(
+                alias
+                for alias in selected_models.additional_entity_detectors
+                if alias != selected_models.entity_detector
+            ),
         )
+
+
+def _validation_column(
+    *,
+    options: DetectionOptions,
+    context: RunContext,
+    scope: _DetectionLabelScope,
+    aliases: _DetectionAliases,
+) -> ChunkedValidationConfig | CallerValidationConfig:
+    """The validation column: the LLM validator's, or a caller's EntityValidator's. Both write the same columns."""
+    validator = options.validator
+    if isinstance(validator, EntityValidator):
+        return CallerValidationConfig(
+            name=COL_VALIDATION_DECISIONS,
+            validator_id=register_caller_validator(validator),
+            allowed_entity_labels=scope.allowed,
+            excluded_entity_labels=scope.excluded,
+            drop=True,
+        )
+    return ChunkedValidationConfig(
+        name=COL_VALIDATION_DECISIONS,
+        pool=list(aliases.validators),
+        max_entities_per_call=validator.max_entities_per_call,
+        excerpt_window_chars=validator.excerpt_window_chars,
+        allowed_entity_labels=scope.allowed,
+        excluded_entity_labels=scope.excluded,
+        prompt_template=_get_validation_prompt(
+            data_summary=context.data_summary,
+            labels=scope.labels,
+            examples_by_label=options.validator_examples,
+            configured_examples=options.augmenter_examples,
+            excluded_entity_labels=scope.excluded,
+        ),
+        drop=True,
+    )
 
 
 def _detection_columns(
@@ -455,7 +520,9 @@ def _detection_columns(
     scope: _DetectionLabelScope,
     aliases: _DetectionAliases,
 ) -> list[ColumnConfigT]:
-    """The core detection workflow's columns: regex, detector, validation, augmentation and finalization."""
+    """The core detection workflow's columns: regex, detector, augmentation, one validation pass over the detector's
+    and the augmenter's observations, and finalization."""
+    detector_columns = _detector_columns(scope=scope, aliases=aliases, view_chars=options.detector_view_chars)
     return cast(
         list[ColumnConfigT],
         [
@@ -471,52 +538,19 @@ def _detection_columns(
                 operation=DetectionTransformOperation.PREPARE_DETECTOR_SOURCE,
                 drop=True,
             ),
-            LLMTextColumnConfig(
-                name=COL_RAW_DETECTED,
-                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
-                model_alias=aliases.detector,
-                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value="")
-                if not scope.model_labels
-                else None,
-            ),
+            *detector_columns,
             DetectionTransformConfig(
                 name=COL_SEED_ENTITIES,
                 operation=DetectionTransformOperation.PARSE_DETECTED_ENTITIES,
                 detection_result_id=SEED_DETECTION_RESULT_ID,
                 source_instance=aliases.detector,
+                reads_columns=[
+                    f"{column.attempts_column}__reads"
+                    for column in detector_columns
+                    if isinstance(column, ViewDetectionConfig)
+                ],
                 regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
                 propagate_skip=False,
-            ),
-            DetectionTransformConfig(
-                name=COL_SEED_VALIDATION_CANDIDATES,
-                operation=DetectionTransformOperation.PREPARE_VALIDATION_INPUTS,
-            ),
-            ChunkedValidationConfig(
-                name=COL_VALIDATION_DECISIONS,
-                pool=list(aliases.validators),
-                max_entities_per_call=options.validator.max_entities_per_call,
-                excerpt_window_chars=options.validator.excerpt_window_chars,
-                allowed_entity_labels=scope.allowed,
-                excluded_entity_labels=scope.excluded,
-                prompt_template=_get_validation_prompt(
-                    data_summary=context.data_summary,
-                    labels=scope.labels,
-                    examples_by_label=options.validator_examples,
-                    configured_examples=options.augmenter_examples,
-                    excluded_entity_labels=scope.excluded,
-                ),
-                drop=True,
-            ),
-            DetectionTransformConfig(
-                name=COL_ADMISSION_RESULTS,
-                operation=DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS,
-                allowed_entity_labels=scope.allowed,
-                excluded_entity_labels=scope.excluded,
-                regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
-            ),
-            DetectionTransformConfig(
-                name=COL_SEED_ENTITIES_JSON,
-                operation=DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES,
             ),
             AugmentationConfig(
                 name=COL_AUGMENTED_ENTITIES,
@@ -532,6 +566,27 @@ def _detection_columns(
                 excluded_entity_labels=scope.excluded,
                 enabled=bool(scope.model_labels),
                 regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+                configured_entity_labels=scope.labels,
+                view_chars=options.detector_view_chars,
+            ),
+            DetectionTransformConfig(
+                name=COL_SEED_VALIDATION_CANDIDATES,
+                operation=DetectionTransformOperation.PREPARE_VALIDATION_INPUTS,
+            ),
+            _validation_column(options=options, context=context, scope=scope, aliases=aliases),
+            DetectionTransformConfig(
+                name=COL_ADMISSION_RESULTS,
+                operation=DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS,
+                allowed_entity_labels=scope.allowed,
+                excluded_entity_labels=scope.excluded,
+                regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
+                augmenter_protected_labels=(
+                    scope.labels if options.augmenter_values is AugmenterValues.PROTECT else None
+                ),
+            ),
+            DetectionTransformConfig(
+                name=COL_SEED_ENTITIES_JSON,
+                operation=DetectionTransformOperation.APPLY_VALIDATION_TO_SEED_ENTITIES,
             ),
             DetectionTransformConfig(
                 name=COL_MERGED_ENTITIES,
@@ -540,6 +595,62 @@ def _detection_columns(
             DetectionTransformConfig(
                 name=COL_DETECTED_ENTITIES,
                 operation=DetectionTransformOperation.FINALIZE_ENTITIES,
+            ),
+        ],
+    )
+
+
+def _detector_columns(
+    *, scope: _DetectionLabelScope, aliases: _DetectionAliases, view_chars: int | None
+) -> list[ColumnConfigT]:
+    """The columns that fill ``COL_RAW_DETECTED``: one detector column, or one per detector and their fan-in.
+
+    Each detector column calls its detector once per view of the Record text (``Detect.detector_view_chars``); a
+    Record at or under the view size is one call, as before. With ``additional_entity_detectors``, every detector's
+    candidates are combined before validation, so the validator runs once per record on the union, exactly as for one
+    detector call.
+    """
+    if not scope.model_labels:
+        return [
+            LLMTextColumnConfig(
+                name=COL_RAW_DETECTED,
+                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
+                model_alias=aliases.detector,
+                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value=""),
+            )
+        ]
+    if not aliases.additional_detectors:
+        return cast(
+            list[ColumnConfigT],
+            [
+                ViewDetectionConfig(
+                    name=COL_RAW_DETECTED,
+                    model_alias=aliases.detector,
+                    view_chars=view_chars,
+                    attempts_column=COL_DETECTOR_VIEW_ATTEMPTS,
+                )
+            ],
+        )
+    detectors = [aliases.detector, *aliases.additional_detectors]
+    columns = [detector_raw_column(index, alias) for index, alias in enumerate(detectors)]
+    return cast(
+        list[ColumnConfigT],
+        [
+            *(
+                ViewDetectionConfig(
+                    name=column,
+                    model_alias=alias,
+                    view_chars=view_chars,
+                    attempts_column=f"{COL_DETECTOR_VIEW_ATTEMPTS}__{index}",
+                )
+                for index, (column, alias) in enumerate(zip(columns, detectors))
+            ),
+            DetectionTransformConfig(
+                name=COL_RAW_DETECTED,
+                operation=DetectionTransformOperation.COMBINE_DETECTOR_OUTPUTS,
+                detector_raw_columns=columns,
+                allowed_entity_labels=scope.allowed,
+                excluded_entity_labels=scope.excluded,
             ),
         ],
     )

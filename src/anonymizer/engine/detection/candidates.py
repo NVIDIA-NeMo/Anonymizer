@@ -12,6 +12,7 @@ from anonymizer.config.entity_labels import normalize_entity_label
 from anonymizer.engine.constants import SOURCE_KIND_AUGMENTER
 from anonymizer.engine.schemas import (
     AcceptedOrigin,
+    AdmissionReason,
     AdmissionResults,
     AdmissionStatus,
     AdmittedCandidate,
@@ -25,6 +26,7 @@ from anonymizer.engine.spans import Span
 
 # Source only breaks ties between candidates with identical source geometry.
 # Regex roles are included now so PR #265 can reuse this policy unchanged.
+_PROTECT_ONLY_REASONS = frozenset({AdmissionReason.augmenter_protected, AdmissionReason.ineligible_reclass_fallback})
 _SOURCE_PRIORITY = {
     "regex_user": 0,
     "regex_builtin": 1,
@@ -100,6 +102,7 @@ def materialize_admitted_candidates(
                 accepted_origins=origins,
                 native_scores=scores,
                 has_fallback_protection=result.status is AdmissionStatus.fallback_protected,
+                protect_only=result.reason in _PROTECT_ONLY_REASONS,
             )
         )
     return tuple(candidates)
@@ -140,6 +143,7 @@ def coalesce_exact_candidates(candidates: Iterable[AdmittedCandidate]) -> tuple[
                     )
                 ),
                 has_fallback_protection=any(candidate.has_fallback_protection for candidate in equivalents),
+                protect_only=all(candidate.protect_only for candidate in equivalents),
             )
         )
     return tuple(sorted(coalesced, key=_publication_key))
@@ -185,6 +189,10 @@ def representative_source(candidate: AdmittedCandidate) -> str:
 
 
 def _rank_candidates(candidates: list[AdmittedCandidate]) -> list[AdmittedCandidate]:
+    """Validator-kept candidates first, then protect-only ones; longest first within each group.
+
+    Ranking protect-only candidates last means ``augmenter_values="protect"`` covers at least every character that
+    ``"validate"`` covers: a protected value only fills gaps the kept candidates leave."""
     by_geometry: dict[Span, list[AdmittedCandidate]] = defaultdict(list)
     for candidate in candidates:
         by_geometry[candidate.span].append(candidate)
@@ -196,6 +204,7 @@ def _rank_candidates(candidates: list[AdmittedCandidate]) -> list[AdmittedCandid
     return sorted(
         candidates,
         key=lambda candidate: (
+            candidate.protect_only,
             -(candidate.end_position - candidate.start_position),
             candidate.start_position,
             candidate.end_position,

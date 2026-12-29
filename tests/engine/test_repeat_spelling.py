@@ -90,7 +90,7 @@ def _reply(alias: str, request: ChatCompletionRequest) -> str:
             for i, value in pairs
         ]
         return json.dumps({"decisions": decisions})
-    if "context_before" in messages:
+    if "Find sensitive entities in text" in messages:
         return '{"entities": []}'
     # The per-slot request lists each slot as  - c1 "value" (labels) ; json.dumps escaped its quotes.
     aliases = re.findall(r'- (c\d+) \\"(.*?)\\" \(', messages)

@@ -116,7 +116,7 @@ def record_record_metrics(
     mode: str,
     strategy: str,
     text_column: str,
-    validation_max_entities_per_call: int,
+    validation_max_entities_per_call: int | None,
 ) -> None:
     """Record per-row count, length, and nominal-call metrics from a trace DataFrame."""
     collector = current_collector()
@@ -271,7 +271,7 @@ def _llm_record_fields(
     mode: str,
     strategy: str,
     final_entity_count: int,
-    validation_max_entities_per_call: int,
+    validation_max_entities_per_call: int | None,
 ) -> dict[str, Any]:
     from anonymizer.engine.constants import COL_REPAIR_ITERATIONS
 

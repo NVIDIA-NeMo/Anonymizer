@@ -112,6 +112,7 @@ class ReviewFlag(StrEnum):
 
     UNDETECTED_VALUE_KEPT = "undetected_value_kept"
     PLACEHOLDER_IN_TEXT = "placeholder_in_text"
+    AUGMENTER_UNLOCATED = "augmenter_unlocated"  # the augmenter proposed a value not found in the text
 
 
 class ReviewFinding(StrEnum):

@@ -1037,10 +1037,22 @@ down early; a larger all-failed batch still raises `AnonymizerWorkflowError`. Da
 stops a run once ten tasks have finished and at least half of the last ten failed. It counts tasks, not records, so
 the size depends on the workflow: for entity detection at default settings it is up to four records. With
 `disable_early_shutdown=True` there is no limit. A single-record batch whose reply is cut off no longer raises. Any
-other failure of every record, such as an invalid API key, an unknown model, an unreachable endpoint or a mix of
-causes, still raises.
+other failure of every record, such as an invalid API key, an unknown model or an unreachable endpoint, still raises;
+so does a mix of causes, except the mix the next entry describes.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
 - Changed in: #465.
+
+**Every record failing on an input over the model's context width is no longer a workflow error, in a small
+batch.** When the model refuses every record's request because its input exceeds the context width, each record is
+listed in `failed_records` with the reason a partly failed batch gives ("The input data exceeds the model's supported
+context width"), and one warning says that all of them failed this way. A run of one long Record whose augmenter
+request does not fit the model therefore returns a failed record and no longer raises. The early-shutdown limit of
+the entry above applies. When some records fail this way and the rest because their replies could not be parsed,
+or could not be read for a view of a long record, each is listed with its own reason and the warning names the
+causes. An invalid API key, an unknown model, an unreachable endpoint, or any of these causes mixed with one of
+those, still raises.
+- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
+- Changed in: #520.
 
 **Measurement records gain graph stages.** With a measurement session active, each run also records the stages
 `graph_prepare`, `graph_protect` and `graph_reconcile`, and the Replace stages `ReplacementWorkflow.run` and
@@ -1118,6 +1130,12 @@ These are additions and break nothing.
   is not stable across modes or releases. `Leftover` is new since v0.6.0 and only the library constructs it, by
   keyword, so the field's position (third, after `value`) breaks no caller (#478).
 - `LLMValidator`, the config of `Detect.validator`, exported from `anonymizer`.
+- `EntityValidator`, `ValidationCandidate` and `EntityDecision`, exported from `anonymizer`, for a caller's own
+  validator. With `Detect(validator=MyValidator())`, your `EntityValidator` subclass judges detector and augmenter
+  candidates together. It is available only in Python. Config files, the CLI and exported workflows refuse it.
+  An omitted or foreign answer keeps the candidate protected; duplicate answers, an exception or a wrong return type
+  fail the record. Run metadata gains `detect.validator_kind` (`llm` or `custom`). See "Your own validator" in the
+  detection docs (#528).
 - `Detect.resolve()`, which returns the `DetectionOptions` detection reads for one call, and
   `anonymizer.interface.workflows` with `DetectionWorkflow`, `DetectionOptions`, `RunContext`, `DetectorResult`,
   `DetectorRow` and `DetectedSpan`, for custom detection workflows (#407, #474).
@@ -1181,6 +1199,69 @@ position, not an index label.
 - What to do: drop any `reset_index` or `set_axis` you added to realign results with the input. Join on the index
   only when its labels are unique; with repeated labels, set `AnonymizerInput.id_column` and join on that column,
   which `dataframe` keeps (in-memory records keep their `id` column).
+
+**The augmenter proposes values; Anonymizer finds them, and the validator judges them.** The augmenter now returns
+a value and a label per entity, with the text right before and after one occurrence of the value
+(`{"entities": [{"value": ..., "context_before": ..., "context_after": ..., "label": ...}]}`), each distinct pair once;
+the reason field and the correction request for an ungrounded suggestion are gone, and the context no longer chooses
+occurrences. Anonymizer finds every occurrence of a value: as written, as a whole word; else as the start of a slightly longer word, taken whole
+("Ann" in "Anna"); else up to Unicode normalization form and kind of space. Case and accents are never folded. A value
+found as a whole word is also found where a particle of one to three characters, shorter than the value, is attached
+("Aysenin", "ודני"), with the span over the value only. A value none of these finds is not located and costs no
+request. The augmenter now runs before validation, and its
+occurrences are validated in the same pass as the detector's; an occurrence at the same span and label as a detector
+or regex candidate takes that candidate's decision. Items with an empty value, or a label that is reserved, excluded,
+regex-only, (with `entity_labels` set) unlisted, or not configured and not made of letters, digits and underscores, are
+dropped instead of failing the response. An item with an empty, whitespace-only or missing label makes the whole
+response malformed: it is retried under the run's restart and correction limits (restarts stop early after two
+conversations in a row are cut off at `max_tokens`), and then the record fails at entity detection.
+- The LLM validator defaults to `"protect"`. Set `Detect(augmenter_values="validate")` to let it decide every
+  augmenter value.
+- Changed in: #486.
+
+**A person-name label from the augmenter is mapped to a name class.** An augmenter label outside your labels such
+as `full_name`, `person_name`, `personal_name`, `person`, `korean_name`, `given_name` or `forename` is read as
+`first_name`, and `family_name` or `surname` as `last_name`, before validation. A label you configure, allow or
+exclude, or a regex-only label, is kept as written, and a label is mapped only to a name class in your labels. A whole
+name such as a Korean name written without a space goes to `first_name` because it cannot be split reliably. These
+labels now count as a known class: under `"protect"`, such a value found exactly as
+written and context-verified is protected, so a validator drop no longer releases it; with `"validate"` the validator
+still decides, seeing `first_name` or `last_name`. This applies to every script: a two-word Latin name labelled
+`full_name` becomes one `first_name` span, and Redact, Annotate and Hash write its label as `first_name`
+(Redact's default token is `[REDACTED_FIRST_NAME]`).
+- What to do: if you read the label of a full-name span, expect `first_name` rather than `full_name`; to keep a
+  `full_name` label, add it to `entity_labels`, and to drop such values, add the label to `excluded_entity_labels`.
+- Changed in: #486.
+
+**`Detect.augmenter_values` chooses what a validator drop does to an augmenter value.** `augmenter_values` is unset by
+default. It resolves to `"protect"` with the LLM validator and `"validate"` with your own `EntityValidator` (#528).
+`"protect"` keeps a value found exactly as written with one of the effective labels, under the augmenter's label, when the
+validator drops it, provided the context of one of its items is exactly the text right before and after one of its
+occurrences (both contexts empty verify only a value that is the whole text); a relabel still applies, and a relabel
+to an out-of-scope label keeps the augmenter's label. `"validate"` lets the validator decide every augmenter value.
+Values found only as part of a longer word or by normalization, occurrences with a particle attached, values whose
+context matches none of their occurrences (a lowercase "will" written with the context of a name "Will"), and labels
+the augmenter made up, are validated under both; a context that does not match is not asked for again. The
+setting is reported in `result.detection_scope` and is `--augmenter-values` on the CLI. Any other value is rejected
+when `Detect` is built.
+- Set `augmenter_values` explicitly to override either default.
+- Changed in: #486.
+
+**An augmenter value that cannot be found in the text is reported, not dropped silently.** A row from the built-in
+detector whose augmenter proposed a value that no locating rule found (and that is not a detector value) keeps its
+outcome and gains the advisory `augmenter_unlocated` (Replace, every strategy) or `needs_human_review=True` with the
+same advisory (Rewrite, passthrough rows included). The cause gives the count and the configured labels, counting a
+label the model made up as "other" without naming it, and never the values. A custom `rewrite_runner` that overrides
+`run()` gets only the review flag, no advisory.
+- What to do: review flagged rows; the value may remain in the output.
+- Changed in: #486.
+
+**Augmenter trace columns removed.** `_augmentation_attempts`, `_augmentation_admission_results` and
+`_augmented_candidates` are gone from `result.trace_dataframe`. `_augmented_entities` now lists each proposed pair
+with its placement (`located`, `known`, `unlocated`), locating rule and occurrence count, whether the context of a
+value found as written matched (`context_verified`), and counts dropped items.
+- What to do: read `_augmented_entities` and `_admission_results` instead.
+- Changed in: #486.
 
 **Rewrite no longer releases a replaced value followed by an accent and a joiner.** A value marked for replacement
 that the response kept with a combining accent and then a zero-width joiner after it (for example `Jose`, U+0301,
@@ -1350,3 +1431,17 @@ and a stopped step does not refuse it.
 `rewrite_unavailable` or `repair_unavailable` instead of `raised`. An exception your own step returns still gives
 `raised`.
 - What to do: code that matched `raised` for these rows matches the three codes instead.
+
+**The detector reads a long record in views.** A record longer than `Detect.detector_view_chars` (new, default 8000
+characters, at least 1000, or `None`) is read by the entity detector in views of at most that size, one detector call
+each, instead of one call over the whole text. Neighbouring views overlap by a tenth of the view size, rounded up, so a
+value shorter than a fifth of the view size is read whole by at least one view; the spans are moved back to record
+offsets and merged into one detector result before validation. With several views, a reply that is not valid detector
+output is asked again once, and the record fails at the detector step if it is invalid again, also when every record
+in the run fails this way; the failed record holds no record text. Model errors (timeouts, rate limits, authentication) are handled as for any detector call, and a retry after one
+calls every view of the record again. A record at
+or under the view size makes one detector call, as before, and its failures are handled as before.
+- What to do: nothing. A record of N characters now costs about N / (0.8 x `detector_view_chars`) detector calls.
+  Raise `detector_view_chars` for a detector that reads longer text well, or set it to `None` to send every record
+  whole, in which case the detector's own input limits apply.
+- Changed in: #520.

@@ -30,18 +30,31 @@ from anonymizer.config.base import HiddenInputModel
 from anonymizer.config.regex import BuiltinRegex, RegexLimits, RegexRule
 from anonymizer.config.replace_strategies import Annotate, Hash, Redact, Substitute
 from anonymizer.config.rewrite import PrivacyGoal
-from anonymizer.config.validator import LLMValidator
+from anonymizer.config.validator import EntityDecision, EntityValidator, LLMValidator, ValidationCandidate
 from anonymizer.engine.schemas.detection import LatentEntitySchema
 from anonymizer.interface.cli.params import _DetectFlags
 from anonymizer.interface.factory import GlinerEndpoint, NativeGliner
 
 S = "zqxSENT"
 
+
+class _ProbeValidator(EntityValidator):
+    """EntityValidator refuses construction of the base class, so it is probed through a subclass."""
+
+    threshold: float = 0.5
+
+    def validate_candidates(self, text: str, candidates: tuple[ValidationCandidate, ...]) -> list[EntityDecision]:
+        return []
+
+
 # A valid input for each class, to which one field at a time is set to a marker value.
 BASES: dict[type[BaseModel], dict[str, Any]] = {
     AnonymizerConfig: {"replace": {"kind": "redact"}},
     Detect: {},
     LLMValidator: {},
+    _ProbeValidator: {},
+    ValidationCandidate: {"id": "c1", "value": "v", "label": "l", "start": 0, "end": 1, "source": "gliner"},
+    EntityDecision: {"id": "c1", "decision": "keep"},
     _DetectFlags: {},
     DetectionScope: {"effective_labels": [], "allowed_labels": None, "excluded_labels": [], "gliner_threshold": 0.3},
     Rewrite: {},
@@ -130,7 +143,8 @@ def test_registry_check_catches_both_ways_to_break_it() -> None:
 
 def test_every_registered_class_is_probed() -> None:
     concrete = {cls for cls in _anonymizer_models() if issubclass(cls, HiddenInputModel) and cls.model_fields}
-    assert concrete <= set(BASES)
+    # EntityValidator cannot be constructed itself; _ProbeValidator probes it.
+    assert concrete - {EntityValidator} <= set(BASES)
 
 
 def _chain(exc: BaseException) -> list[BaseException]:

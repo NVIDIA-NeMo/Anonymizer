@@ -59,10 +59,14 @@ def _reply(alias: str, request: ChatCompletionRequest) -> str:
     messages = json.dumps(request.messages, default=str, ensure_ascii=False)
     text = _text_of(messages)
     if alias == "gliner-pii-detector":
+        # Spans are offsets into the text the detector is sent: a long Record's view, or the whole Record.
+        sent = request.messages[-1]["content"]
+        if isinstance(sent, list):
+            sent = "".join(part.get("text", "") for part in sent if isinstance(part, dict))
         found = [
             {"text": value, "label": label, "start": m.start(), "end": m.end(), "score": 0.9}
             for value, label in _DETECTED.get(text or "", [])
-            for m in re.finditer(re.escape(value), text or "")
+            for m in re.finditer(re.escape(value), str(sent))
         ]
         return json.dumps({"entities": found})
     if "decision" in messages and "keep" in messages:

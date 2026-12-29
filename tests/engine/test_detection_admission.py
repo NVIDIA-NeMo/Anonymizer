@@ -12,7 +12,6 @@ from pydantic import ValidationError
 from anonymizer.engine.detection.admission import (
     _apply_regex_label_eligibility,
     apply_validation_admission,
-    find_duplicate_assigned_aliases,
 )
 from anonymizer.engine.schemas import (
     AdmissionReason,
@@ -290,29 +289,174 @@ def test_inventory_reference_to_another_detection_result_is_rejected() -> None:
         )
 
 
-def test_duplicate_assigned_alias_is_rejected_at_admission_boundary() -> None:
+def _decision(
+    choice: ValidationChoice | None, label: str = "", score: float | None = None
+) -> RawValidationDecisionSchema:
+    return RawValidationDecisionSchema(id="c1", decision=choice, proposed_label=label, score=score)
+
+
+_KEEP = ValidationChoice.keep
+_DROP = ValidationChoice.drop
+_RECLASS = ValidationChoice.reclass
+
+
+@pytest.mark.parametrize(
+    ("answers", "status", "reason", "effective_label", "score"),
+    [
+        pytest.param(
+            (_decision(_KEEP, score=0.8), _decision(_KEEP, score=0.3)),
+            AdmissionStatus.accepted,
+            AdmissionReason.validator_keep,
+            "first_name",
+            0.8,
+            id="keep-keep-agree",
+        ),
+        pytest.param(
+            (_decision(_DROP), _decision(_DROP)),
+            AdmissionStatus.rejected,
+            AdmissionReason.validator_drop,
+            None,
+            None,
+            id="drop-drop-agree",
+        ),
+        pytest.param(
+            (_decision(_RECLASS, "city"), _decision(_RECLASS, " CITY ")),
+            AdmissionStatus.accepted,
+            AdmissionReason.validator_reclass,
+            "city",
+            None,
+            id="reclass-same-label-after-normalisation",
+        ),
+        pytest.param(
+            (_decision(_KEEP, score=0.9), _decision(_DROP, score=0.9)),
+            AdmissionStatus.fallback_protected,
+            AdmissionReason.conflicting_decisions_fallback,
+            "first_name",
+            None,
+            id="keep-drop-disagree",
+        ),
+        pytest.param(
+            (_decision(_RECLASS, "city"), _decision(_RECLASS, "country")),
+            AdmissionStatus.fallback_protected,
+            AdmissionReason.conflicting_decisions_fallback,
+            "first_name",
+            None,
+            id="reclass-different-labels",
+        ),
+        pytest.param(
+            (_decision(_KEEP), _decision(_RECLASS, "city")),
+            AdmissionStatus.fallback_protected,
+            AdmissionReason.conflicting_decisions_fallback,
+            "first_name",
+            None,
+            id="keep-reclass",
+        ),
+        pytest.param(
+            (_decision(None), _decision(_KEEP)),
+            AdmissionStatus.fallback_protected,
+            AdmissionReason.conflicting_decisions_fallback,
+            "first_name",
+            None,
+            id="none-keep",
+        ),
+        pytest.param(
+            (_decision(_KEEP), _decision(_KEEP), _decision(_DROP)),
+            AdmissionStatus.fallback_protected,
+            AdmissionReason.conflicting_decisions_fallback,
+            "first_name",
+            None,
+            id="three-answers-not-all-equal",
+        ),
+    ],
+)
+def test_repeated_assigned_alias_is_resolved_at_admission(
+    answers: tuple[RawValidationDecisionSchema, ...],
+    status: AdmissionStatus,
+    reason: AdmissionReason,
+    effective_label: str | None,
+    score: float | None,
+) -> None:
     text = "Alice"
     observations = (_observation("o1", "Alice", "first_name", 0, 5),)
+    inventory = _inventory(text, observations)
+    decisions = ValidationRequestDecisionSets(
+        responses=(ValidationRequestDecisionSet(request_id=inventory.request_id, decisions=answers),)
+    )
+
+    (result,) = apply_validation_admission(
+        effective_label_policy=EffectiveLabelPolicy(),
+        detection_result=_detection_result(text, observations),
+        inventories=(inventory,),
+        decision_sets=decisions,
+    )
+
+    assert (result.status, result.reason, result.effective_label, result.score) == (
+        status,
+        reason,
+        effective_label,
+        score,
+    )
+
+
+def test_conflicting_repeat_fallback_still_obeys_label_eligibility() -> None:
+    text = "Alice"
+    observations = (_observation("o1", "Alice", "first_name", 0, 5),)
+    policy = EffectiveLabelPolicy.from_labels(allowed_labels=None, excluded_labels=["first_name"])
+    inventory = _inventory(text, observations).model_copy(update={"effective_label_policy": policy})
+    decisions = ValidationRequestDecisionSets(
+        responses=(
+            ValidationRequestDecisionSet(
+                request_id=inventory.request_id,
+                decisions=(_decision(_KEEP), _decision(_DROP)),
+            ),
+        )
+    )
+
+    (result,) = apply_validation_admission(
+        effective_label_policy=policy,
+        detection_result=_detection_result(text, observations),
+        inventories=(inventory,),
+        decision_sets=decisions,
+    )
+
+    assert (result.status, result.reason) == (AdmissionStatus.rejected, AdmissionReason.ineligible_label)
+
+
+def test_conflicting_repeat_logs_counts_only(caplog: pytest.LogCaptureFixture) -> None:
+    text = "Alice Bob"
+    observations = (
+        _observation("o1", "Alice", "first_name", 0, 5),
+        _observation("o2", "Bob", "first_name", 6, 9),
+    )
     inventory = _inventory(text, observations)
     decisions = ValidationRequestDecisionSets(
         responses=(
             ValidationRequestDecisionSet(
                 request_id=inventory.request_id,
                 decisions=(
-                    RawValidationDecisionSchema(id="c1", decision=ValidationChoice.keep),
-                    RawValidationDecisionSchema(id="c1", decision=ValidationChoice.drop),
+                    _decision(_KEEP),
+                    _decision(_DROP),
+                    RawValidationDecisionSchema(id="c2", decision=_KEEP),
+                    RawValidationDecisionSchema(id="c2", decision=_KEEP),
                 ),
             ),
         )
     )
 
-    with pytest.raises(ValueError, match="duplicate assigned aliases"):
+    with caplog.at_level(logging.WARNING, logger="anonymizer.detection.admission"):
         apply_validation_admission(
             effective_label_policy=EffectiveLabelPolicy(),
             detection_result=_detection_result(text, observations),
             inventories=(inventory,),
             decision_sets=decisions,
         )
+
+    messages = [record.getMessage() for record in dict.fromkeys(caplog.records)]
+    assert messages == [
+        "validation response validation-request-1: 2 aliases answered more than once; "
+        "1 agreed, 1 disagreed and kept as fallback"
+    ]
+    assert not any("Alice" in message or "Bob" in message or "c1" in message for message in messages)
 
 
 def test_direct_acceptance_does_not_require_a_validation_request() -> None:
@@ -335,24 +479,6 @@ def test_direct_acceptance_does_not_require_a_validation_request() -> None:
 
     assert results[0].status is AdmissionStatus.accepted
     assert results[0].reason is AdmissionReason.direct_acceptance
-
-
-@pytest.mark.parametrize(
-    ("aliases", "expected"),
-    [
-        (("c1", "c2"), []),
-        (("c2", "c1", "c2", "c1"), ["c1", "c2"]),
-        (("unknown", "unknown", "c1"), []),
-    ],
-)
-def test_duplicate_alias_detection_only_counts_assigned_aliases(aliases: tuple[str, ...], expected: list[str]) -> None:
-    assert (
-        find_duplicate_assigned_aliases(
-            decisions=tuple(RawValidationDecisionSchema(id=alias, decision=ValidationChoice.keep) for alias in aliases),
-            assigned_aliases=("c1", "c2"),
-        )
-        == expected
-    )
 
 
 def test_unknown_aliases_are_ignored_and_logged_without_their_contents(caplog: pytest.LogCaptureFixture) -> None:

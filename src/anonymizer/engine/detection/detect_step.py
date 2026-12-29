@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from itertools import repeat
@@ -21,10 +21,12 @@ from typing import Any, NewType, cast
 
 import pandas as pd
 
-from anonymizer.engine.cells import to_python
+from anonymizer.config.entity_labels import normalize_entity_label
+from anonymizer.engine.cells import normalize_payload, to_python
 from anonymizer.engine.constants import (
     COL_ADMITTED_CANDIDATES,
     COL_AUGMENTED_CANDIDATES,
+    COL_AUGMENTED_ENTITIES,
     COL_DETECTED_CLAIMS,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
@@ -46,6 +48,7 @@ from anonymizer.engine.graph_core.authoring import (
     mention_problem,
     span_problem,
 )
+from anonymizer.engine.graph_core.execution import Advisory, TargetOutcome
 from anonymizer.engine.graph_core.ports import MENTIONS, TARGET, OperationIO
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.ndd.adapter import FailedRecord
@@ -57,14 +60,147 @@ from anonymizer.engine.schemas import (
     AdmittedCandidates,
     EntitiesByValueSchema,
     EntitiesSchema,
+    EntitySchema,
     LatentEntitiesSchema,
     LatentEntitySchema,
+    PlacedProposals,
+    Placement,
 )
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import MatchMode, count_values, entity_spans, matcher, plain_outside
 
 RecordId = NewType("RecordId", str)
 """The facade's label for one input record, from its ``_anonymizer_record_id``; it lives within one call."""
+
+
+ValuePairs = tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def _items(pairs: ValuePairs) -> list[dict[str, object]]:
+    return [{"value": value, "labels": list(labels)} for value, labels in pairs]
+
+
+@dataclass(frozen=True)
+class DetectionClaims:
+    """What the detector reported before collapse. Only returned spans can form composed names.
+
+    Reconciliation keeps the built-in's observation references on either side of the overlap decision.
+    Discarded candidates restrict identifiers as values only. Older private cells supply only the pairs.
+    A custom DetectorResult supplies no candidate lineage. Never infer an origin from matching text.
+    """
+
+    spans: tuple[EntitySchema, ...] = ()
+    listed: ValuePairs = ()
+    reconciled: tuple[AdmittedCandidate, ...] = ()
+    discarded: tuple[AdmittedCandidate, ...] = ()
+    unlabelled: tuple[str, ...] = ()
+    _legacy_discarded: ValuePairs = ()
+
+    @property
+    def discarded_pairs(self) -> ValuePairs:
+        if self._legacy_discarded:
+            return self._legacy_discarded
+        return tuple(dict.fromkeys((c.value, (c.label,)) for c in self.discarded))
+
+    @classmethod
+    def from_cells(cls, raw: object, listed: object) -> DetectionClaims:
+        """A pre-detected row's original spans and supplied view, without rebuilding either."""
+        return cls(tuple(EntitiesSchema.from_raw(raw).entities), _pairs(listed))
+
+    @classmethod
+    def from_claim_cell(cls, cell: object) -> DetectionClaims:
+        """Read a private claims cell separately so unrelated span lists never form one name."""
+        claims = cls.from_cells(cell, cell)
+        if isinstance(cell, str):
+            try:
+                cell = json.loads(cell)
+            except ValueError:
+                return claims
+        if not isinstance(cell, dict):
+            return claims
+
+        def part(key: str) -> ValuePairs:
+            entries = cell.get(key)
+            return _pairs({"entities_by_value": entries}) if isinstance(entries, list) else ()
+
+        return dataclasses.replace(
+            claims, _legacy_discarded=part("discarded"), unlabelled=tuple(value for value, _ in part("unlabelled"))
+        )
+
+    def as_cell(self) -> dict[str, list[dict[str, object]]]:
+        """Render the private column for legacy consumers without giving discarded candidates offsets."""
+        cell: dict[str, list[dict[str, object]]] = {
+            "entities": [
+                {"value": e.value, "label": e.label, "start_position": e.start_position, "end_position": e.end_position}
+                for e in self.spans
+            ],
+            "entities_by_value": _items(self.listed),
+        }
+        if discarded := self.discarded_pairs:
+            cell["discarded"] = _items(discarded)
+        if self.unlabelled:
+            cell["unlabelled"] = [{"value": value} for value in self.unlabelled]
+        return cell
+
+
+def has_entries(cell: object, key: str) -> bool:
+    """Rewrite routes even a nonempty list whose individual entries cannot be parsed."""
+    payload = normalize_payload(cell)
+    entries = payload.get(key) if isinstance(payload, dict) else None
+    return isinstance(entries, list) and bool(entries)
+
+
+@dataclass(frozen=True)
+class UnlocatedCount:
+    """The augmenter pairs of one row that no tier located and no seed observation knows (``Placement.unlocated``):
+    how many, the configured labels among theirs (in their configured spelling, in order) and how many distinct other
+    labels (a label the model invented in permissive mode). It holds no value and no string the model wrote, so it can
+    name the row's advisory."""
+
+    pairs: int
+    labels: tuple[str, ...]
+    other: int = 0
+
+    @property
+    def cause(self) -> str:
+        """The advisory's cause: the count, the configured labels and the count of other labels."""
+        named = ", ".join(self.labels) or "none configured"
+        rest = f"; {self.other} other" if self.other else ""
+        return f"{self.pairs} augmenter value(s) not found in the text; labels: {named}{rest}"
+
+    @classmethod
+    def of(cls, cell: object, configured: Sequence[str] = ()) -> UnlocatedCount | None:
+        """The count in an ``_augmented_entities`` cell, naming a label only when it is one of ``configured`` (by
+        label key, in the configured spelling); ``None`` when no pair is unlocated or the cell is missing or malformed
+        (no augmenter ran: a custom detector, or no model labels)."""
+        if _absent(cell):
+            return None
+        try:
+            payload = to_python(json.loads(cell) if isinstance(cell, str) else cell)
+            placed = PlacedProposals.model_validate(payload)
+        except (ValueError, TypeError):
+            return None
+        keys = [normalize_entity_label(p.label) for p in placed.entities if p.placement is Placement.unlocated]
+        if not keys:
+            return None
+        spelling = {normalize_entity_label(label): label for label in reversed(configured)}
+        named = tuple(dict.fromkeys(spelling[k] for k in keys if k in spelling))
+        other = len({k for k in keys if k not in spelling})
+        return cls(len(keys), named, other)
+
+
+AUGMENTER_UNLOCATED = "augmenter_unlocated"
+"""The advisory (and the Rewrite review flag) for a row with an ``UnlocatedCount``."""
+
+
+def with_unlocated_advisory(outcome: TargetOutcome, row: RowNormalization) -> TargetOutcome:
+    """``outcome`` with a failed ``augmenter_unlocated`` advisory when ``row`` has an ``UnlocatedCount`` (spec L13:
+    the advisory exists iff the count does); else ``outcome`` unchanged. It never changes qualification or release,
+    and its cause names the count and labels, never a value."""
+    if row.unlocated is None:
+        return outcome
+    advisory = Advisory(AUGMENTER_UNLOCATED, "detect", "failed", row.unlocated.cause)
+    return dataclasses.replace(outcome, advisories=(*outcome.advisories, advisory))
 
 
 @dataclass(frozen=True)
@@ -78,18 +214,27 @@ class RowNormalization:
 
     ``reported`` is what the detector reported without a kept span of its own, as ``(value, labels)``: the
     ``extra_values``, then each value of its by-value view that is neither among them nor a kept span's value, wherever
-    it occurs. It feeds the detection evidence only; the view and the replacement read ``extra_values``.
+    it occurs. It feeds the detection evidence only.
+
+    ``claims.spans`` keeps the original order, so ``covered`` explains which spans lost edit authority. The
+    surviving spans and ``extra_values`` determine ``effective`` when the view is rebuilt. Otherwise the supplied
+    view stands, even for a listed value absent from the text. A failed row may have a view but cannot be routed
+    until its owner passes the graph's acceptance check.
     """
 
     record_id: RecordId
     entities: EntitiesSchema = field(default_factory=EntitiesSchema)
-    extra_values: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    extra_values: ValuePairs = ()
     covered: frozenset[int] = frozenset()  # the positions of the returned entities the collapse drops
     latent: tuple[LatentEntitySchema, ...] = ()  # a missing or malformed latent cell has none
     malformed: bool = False  # its entities payload does not parse
     unspanned: bool = False  # a reported value lies outside every kept span (checked only when ``repeats`` fails)
     straddling: bool = False  # two of its sound kept spans still overlap: after the collapse, they straddle
-    reported: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    reported: ValuePairs = ()
+    claims: DetectionClaims = field(default_factory=DetectionClaims)
+    effective: ValuePairs = ()  # the by-value view after collapse, or the supplied view on a row without spans
+    routes_to_rewrite: bool = False
+    unlocated: UnlocatedCount | None = None  # augmenter pairs no tier located (``UnlocatedCount.of``)
 
     @property
     def rebuilt(self) -> bool:
@@ -103,23 +248,28 @@ class EvidenceStatus(StrEnum):
 
     ANSWERED = auto()  # it reported something: a kept span, a value without a span or a latent entry
     ANSWERED_EMPTY = auto()  # it answered and reported nothing
+    INCOMPLETE = auto()  # the augmenter proposed a value that could not be found in the text (``UnlocatedCount``)
 
 
 @dataclass(frozen=True)
 class DetectionEvidence:
     """What the detector reported for one target beside its mentions: the values without an accepted span
     (``reported``, as ``(value, labels)``), the latent entries and the status. It holds no ``Mention``: the mentions
-    are their own output, rebound onto the graph's datum when accepted."""
+    are their own output, rebound onto the graph's datum when accepted. ``unlocated`` is the row's ``UnlocatedCount``;
+    when there is one the status is ``INCOMPLETE``, whatever else was reported."""
 
     reported: tuple[tuple[str, tuple[str, ...]], ...] = ()
     latent: tuple[LatentEntitySchema, ...] = ()
     status: EvidenceStatus = EvidenceStatus.ANSWERED_EMPTY
+    unlocated: UnlocatedCount | None = None
 
     @classmethod
     def of(cls, row: RowNormalization) -> DetectionEvidence:
         answered = bool(row.entities.entities or row.reported or row.latent)
         status = EvidenceStatus.ANSWERED if answered else EvidenceStatus.ANSWERED_EMPTY
-        return cls(row.reported, row.latent, status)
+        if row.unlocated is not None:
+            status = EvidenceStatus.INCOMPLETE
+        return cls(row.reported, row.latent, status, row.unlocated)
 
 
 DETECTION_EVIDENCE = OperationIO("evidence", register_kind("detection-evidence", DetectionEvidence))
@@ -132,6 +282,7 @@ class NormalizedDetection:
     frame: DetectionFrame
     rows: tuple[RowNormalization, ...]
     owners: tuple[Datum, ...]
+    positions: tuple[int, ...]  # resolved input position of each returned row, including failed rows
 
     def row(self, owner: Datum) -> RowNormalization:
         return self.rows[self.owners.index(owner)]
@@ -153,21 +304,42 @@ class DetectState:
 
 
 def normalize_row(
-    datum: Datum, record_id: RecordId, raw: object, listed: object, latent: object, repeats: RepeatHandling
+    datum: Datum,
+    record_id: RecordId,
+    raw: object,
+    listed: object,
+    latent: object,
+    repeats: RepeatHandling,
+    augmented: object = None,
+    configured: Sequence[str] = (),
 ) -> RowNormalization:
     """Parse one returned row (``raw`` entities, ``listed`` by-value view, ``latent`` cell), collapse its spans, check
-    the span contract and compute its view's extra pairs. The one builder of ``RowNormalization``.
+    the span contract and compute its view's extra pairs; ``augmented`` is its ``_augmented_entities`` cell, read for
+    the ``UnlocatedCount`` only, naming the ``configured`` labels. The one builder of ``RowNormalization``.
 
     Every value the detector reported (its spans' values, collapsed spans included, and its pairs) must lie inside a
     kept span wherever it occurs, unless ``repeats`` is ``"release"``. A span that breaks the contract fails the row
     with its own reason first, so a row is checked for missed repeats only when its spans are sound.
     """
     found = _latent(latent)
+    unlocated = UnlocatedCount.of(augmented, configured)
+    supplied = _pairs(listed, keep_empty=True)
+    pairs = tuple(pair for pair in supplied if pair[0])
+    has_latent = has_entries(latent, "latent_entities")
     try:  # the parse Replace applies, so a malformed payload fails its record in every mode
         entities = EntitiesSchema.from_raw(raw, strict=True)
     except ValueError:
-        return RowNormalization(record_id, latent=found, malformed=True)
-    returned = list(entities.entities)  # before the collapse: a dropped span's value counts too
+        return RowNormalization(
+            record_id,
+            latent=found,
+            malformed=True,
+            unlocated=unlocated,
+            claims=DetectionClaims(listed=pairs),
+            effective=supplied,
+            routes_to_rewrite=has_latent or has_entries(listed, "entities_by_value"),
+        )
+    returned = tuple(entities.entities)  # before the collapse: a dropped span's value counts too
+    original_view = _build_entities_by_value(entities)
     covered = covered_spans(datum, entities)
     # For Rewrite (``"release"``) a dropped span's value stays in the view, so the disposition and the replacement
     # check still see it: a value to replace that the fold put inside an outer span is caught if the output keeps it.
@@ -182,7 +354,6 @@ def normalize_row(
     accepted = mention_entries(datum, entities)
     sound = not mention_problem(accepted)
     straddling = bool(mention_problem(m for m in accepted if not mention_problem((m,))))
-    pairs = _listed_pairs(listed)
     values = [e.value for e in returned] + [value for value, _ in pairs]
     # A returned span that a repeat span (``source="repeat"``, the built-in's missed repeat) contains keeps its value
     # in the view: the Substitute map is asked for every value the detector reported outside its own spans, so a
@@ -197,12 +368,21 @@ def normalize_row(
         and e.label
         and any(r.start_position <= e.start_position and e.end_position <= r.end_position for r in repeats_kept)
     )
-    extras = _extra_pairs(datum.text, _without_repeats(entities), listed, raw) + absorbed + folded
+    kept = _without_repeats(entities)
+    # Keep the two match passes independent, with supplied claims first.
+    extras = (
+        unspanned_pairs(pairs, datum.text, kept)
+        + unspanned_pairs(_pairs(original_view), datum.text, kept)
+        + absorbed
+        + folded
+    )
     unspanned = (
         repeats is not RepeatHandling.RELEASE
         and sound
         and bool(values_outside_spans(datum.text, entities, values, MatchMode.EXACT))
     )
+    kept_view = _build_entities_by_value(entities) if covered else original_view
+    effective = _union(kept_view, extras) if returned else supplied
     return RowNormalization(
         record_id,
         entities,
@@ -212,12 +392,14 @@ def normalize_row(
         unspanned=unspanned,
         straddling=straddling,
         reported=_reported(extras, pairs, entities),
+        claims=DetectionClaims(returned, pairs),
+        effective=effective,
+        routes_to_rewrite=has_latent or (bool(effective) if returned else has_entries(listed, "entities_by_value")),
+        unlocated=unlocated,
     )
 
 
-def _reported(
-    extras: tuple[tuple[str, tuple[str, ...]], ...], listed: list[tuple[str, list[str]]], kept: EntitiesSchema
-) -> tuple[tuple[str, tuple[str, ...]], ...]:
+def _reported(extras: ValuePairs, listed: ValuePairs, kept: EntitiesSchema) -> ValuePairs:
     """``extras`` plus each ``listed`` value that is neither among them nor the value of a ``kept`` span."""
     seen = {value for value, _ in extras} | {e.value for e in kept.entities}
     absent: dict[str, list[str]] = {}
@@ -229,18 +411,29 @@ def _reported(
 
 
 def normalize_rows(
-    frame: pd.DataFrame, datums: Iterable[Datum], record_ids: Iterable[RecordId], repeats: RepeatHandling
+    frame: pd.DataFrame,
+    datums: Iterable[Datum],
+    record_ids: Iterable[RecordId],
+    repeats: RepeatHandling,
+    configured: Sequence[str] = (),
 ) -> list[RowNormalization]:
     """``normalize_row`` over each row of a returned detection ``frame``, owned by ``datums`` and named by
-    ``record_ids``."""
+    ``record_ids``; ``configured`` are the detection's effective labels (``DetectionFrame.labels``)."""
     n = len(frame)
     raw_entities = frame.get(COL_FINAL_ENTITIES, repeat({}, n))
     by_value = frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n))
     latent = frame.get(COL_LATENT_ENTITIES, repeat(None, n))
-    return [
-        normalize_row(datum, record_id, raw, listed, cell, repeats)
-        for datum, record_id, raw, listed, cell in zip(datums, record_ids, raw_entities, by_value, latent)
-    ]
+    augmented = frame.get(COL_AUGMENTED_ENTITIES, repeat(None, n))
+    rows = []
+    for datum, record_id, raw, listed, cell, placed, (kept, discarded) in zip(
+        datums, record_ids, raw_entities, by_value, latent, augmented, candidate_evidence(frame)
+    ):
+        row = normalize_row(datum, record_id, raw, listed, cell, repeats, placed, configured)
+        if kept or discarded:
+            claims = dataclasses.replace(row.claims, reconciled=kept, discarded=discarded)
+            row = dataclasses.replace(row, claims=claims)
+        rows.append(row)
+    return rows
 
 
 def _latent(cell: object) -> tuple[LatentEntitySchema, ...]:
@@ -283,22 +476,21 @@ def detect_step(
         record_ids = [ids[position] for position in positions]
         _check_carried_ids(result.dataframe, record_ids)
         surviving = [target[position] for position in positions]
-        found = normalize_rows(result.dataframe, surviving, record_ids, repeats)
+        found = normalize_rows(result.dataframe, surviving, record_ids, repeats, result.labels)
         rebuilt = {i: set(row.covered) for i, row in enumerate(found) if row.rebuilt}  # row -> the entities it loses
-        extras = {i: row.extra_values for i, row in enumerate(found)}
         # Later steps read the by-value column for every returned row, so it is added even when no row is rebuilt.
         frame = result.dataframe
         if rebuilt or COL_ENTITIES_BY_VALUE not in frame.columns:
-            frame = _with_entities(frame, rebuilt, extras=extras)
+            frame = _with_entities(frame, rebuilt, found)
         # Written for every returned row, rebuilt or not: the claims the collapse and the view drop still restrict
         # Substitute's identifiers.
-        frame = frame.assign(**{COL_DETECTED_CLAIMS: _claims(result.dataframe)})
+        frame = frame.assign(**{COL_DETECTED_CLAIMS: [row.claims.as_cell() for row in found]})
         # Every returned row carries the input record id at its resolved position: later stages name it by that id.
         if RECORD_ID_COLUMN not in frame.columns:
             frame = frame.assign(**{RECORD_ID_COLUMN: pd.Series(record_ids, index=frame.index, dtype=object)})
         if frame is not result.dataframe:
             result = dataclasses.replace(result, dataframe=frame)
-        state.normalized = NormalizedDetection(result, tuple(found), tuple(surviving))
+        state.normalized = NormalizedDetection(result, tuple(found), tuple(surviving), positions)
         # A non-mention entry fails the record with ``invalid_output``; a ``Refusal`` with its own reason.
         mentions: list[tuple[object, ...]] = [
             ("malformed",)
@@ -415,8 +607,7 @@ def fold_detection_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[Failed
     straddling = {row for row, check in enumerate(found) if check.straddling}
     covered = {row: set(check.covered) for row, check in enumerate(found) if check.covered and row not in straddling}
     if covered:
-        extras = {row: found[row].extra_values for row in covered}
-        frame = _with_entities(frame, covered, extras=extras)
+        frame = _with_entities(frame, covered, found)
     failed = [
         FailedRecord(ids[row], FailureStep.DETECT.value, FailureReason.OVERLAPPING_OUTPUT_OWNERSHIP.value)
         for row in sorted(straddling)
@@ -429,7 +620,7 @@ def fold_detection_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[Failed
 def _with_entities(
     frame: pd.DataFrame,
     covered: dict[int, set[int]],
-    extras: dict[int, tuple[tuple[str, tuple[str, ...]], ...]] | None = None,
+    rows: list[RowNormalization] | None = None,
 ) -> pd.DataFrame:
     """A copy of ``frame`` whose rows at the positions in ``covered`` lose those entities, with their by-value view
     rebuilt (the column is added when the detector returned none; a row not in ``covered`` keeps its cell).
@@ -444,7 +635,6 @@ def _with_entities(
     homogeneous column stays homogeneous and the trace can be written to parquet. Seeds do not depend on it: later
     stages encode every seed cell on its own."""
     frame = frame.copy()
-    extras = extras or {}
     has_entities = COL_FINAL_ENTITIES in frame.columns
     given = list(frame[COL_FINAL_ENTITIES]) if has_entities else [None] * len(frame)
     final = [_without(raw, covered[row]) if covered.get(row) else raw for row, raw in enumerate(given)]
@@ -455,10 +645,9 @@ def _with_entities(
     frame[COL_ENTITIES_BY_VALUE] = [
         _encoded_like(
             given[row] if sample is None else sample,
-            _union(
-                _build_entities_by_value(final[row]),
-                extras.get(row, ()),
-            ),
+            {"entities_by_value": _items(rows[row].effective)}
+            if rows is not None
+            else _build_entities_by_value(final[row]),
         )
         if row in covered
         else raw
@@ -473,31 +662,21 @@ def _without_repeats(entities: EntitiesSchema) -> EntitiesSchema:
     return EntitiesSchema(entities=[e for e in entities.entities if e.source != "repeat"])
 
 
-def _extra_pairs(
-    text: str, kept: EntitiesSchema, listed: object, returned: object
-) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """The pairs whose value occurs in ``text`` outside every span of ``kept``: those of the detector's view
-    ``listed``, then those of the spans it ``returned`` before the collapse, so a collapsed span's value is listed
-    wherever no kept span covers it."""
-    candidates = unspanned_pairs(listed, text, kept) + unspanned_pairs(_build_entities_by_value(returned), text, kept)
-    return tuple((value, tuple(labels)) for value, labels in candidates)
-
-
-def _union(derived: dict[str, Any], extras: tuple[tuple[str, tuple[str, ...]], ...]) -> dict[str, Any]:
+def _union(derived: dict[str, Any], extras: ValuePairs) -> ValuePairs:
     """``derived`` plus the row's ``extras`` (``RowNormalization.extra_values``), each label once per value."""
     items = {item["value"]: list(item["labels"]) for item in derived["entities_by_value"]}
     for value, labels in extras:
         merged = items.setdefault(value, [])
         merged.extend(label for label in labels if label not in merged)
-    return {**derived, "entities_by_value": [{"value": v, "labels": labels} for v, labels in items.items()]}
+    return tuple((value, tuple(labels)) for value, labels in items.items())
 
 
-def unspanned_pairs(listed: object, text: str, entities: EntitiesSchema) -> list[tuple[str, list[str]]]:
-    """The pairs of the by-value cell ``listed`` whose value occurs in ``text`` outside every kept span of
+def unspanned_pairs(listed: ValuePairs, text: str, entities: EntitiesSchema) -> ValuePairs:
+    """The pairs of the by-value view ``listed`` whose value occurs in ``text`` outside every kept span of
     ``entities``, case and accents folded (``MatchMode.FOLDED``): values the detector reported that its spans do not
     protect, listed in the view (a variant spelling is listed, not edited or failed)."""
-    outside = values_outside_spans(text, entities, [value for value, _ in _listed_pairs(listed)], MatchMode.FOLDED)
-    return [(value, labels) for value, labels in _listed_pairs(listed) if value in outside]
+    outside = values_outside_spans(text, entities, [value for value, _ in listed], MatchMode.FOLDED)
+    return tuple(pair for pair in listed if pair[0] in outside)
 
 
 def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[str], mode: MatchMode) -> set[str]:
@@ -522,39 +701,14 @@ def values_outside_spans(text: str, entities: EntitiesSchema, values: Iterable[s
     return outside
 
 
-def _claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
-    """Each row's claims as the detector returned them, before any span is dropped (``COL_DETECTED_CLAIMS``): its
-    spans' value, label and offsets, and its by-value pairs. A malformed entities cell has no spans. On the built-in
-    detector, the admitted candidates that reconciling overlaps discarded (``_discarded``) go under ``"discarded"`` as
-    by-value pairs, only when there are any: they are not spans the detector returned, and add no composed name."""
-    n = len(frame)
-    cells = zip(frame.get(COL_FINAL_ENTITIES, repeat({}, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
-    claims: list[dict[str, list[dict[str, object]]]] = []
-    for (raw, listed), discarded in zip(cells, _discarded(frame)):
-        cell: dict[str, list[dict[str, object]]] = {
-            "entities": [
-                {"value": e.value, "label": e.label, "start_position": e.start_position, "end_position": e.end_position}
-                for e in _parsed_entities(raw)
-            ],
-            "entities_by_value": [{"value": value, "labels": labels} for value, labels in _listed_pairs(listed)],
-        }
-        if discarded:
-            cell["discarded"] = discarded
-        claims.append(cell)
-    return claims
-
-
-def _discarded(frame: pd.DataFrame) -> list[list[dict[str, object]]]:
-    """Per row, the built-in detector's admitted candidates (seed and augmented, coalesced as the merge coalesces them)
-    that reconciling overlaps discarded, as by-value pairs. Read from the columns the detection frame already carries;
-    a row without them, or with one that does not parse, has none. A candidate the validator dropped was never
-    admitted, so it is not here."""
-    n = len(frame)
-    if not all(c in frame.columns for c in (COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES)):
-        return [[] for _ in range(n)]
-    if COL_RECONCILED_CANDIDATES not in frame.columns:
-        return [[] for _ in range(n)]
-    out: list[list[dict[str, object]]] = []
+def candidate_evidence(
+    frame: pd.DataFrame,
+) -> Iterator[tuple[tuple[AdmittedCandidate, ...], tuple[AdmittedCandidate, ...]]]:
+    """Preserve the coalesced origins of overlap exclusions. Unadmitted candidates never enter the inventory."""
+    columns = (COL_ADMITTED_CANDIDATES, COL_AUGMENTED_CANDIDATES, COL_RECONCILED_CANDIDATES)
+    if not all(c in frame.columns for c in columns):
+        yield from repeat(((), ()), len(frame))
+        return
     for seed, augmented, reconciled in zip(
         frame[COL_ADMITTED_CANDIDATES], frame[COL_AUGMENTED_CANDIDATES], frame[COL_RECONCILED_CANDIDATES]
     ):
@@ -564,9 +718,7 @@ def _discarded(frame: pd.DataFrame) -> list[list[dict[str, object]]]:
         except ValueError:
             coalesced = ()
         held = {_candidate_key(c) for c in kept}
-        pairs = {(c.value, c.label): None for c in coalesced if _candidate_key(c) not in held}
-        out.append([{"value": value, "labels": [label]} for value, label in pairs])
-    return out
+        yield kept, tuple(c for c in coalesced if _candidate_key(c) not in held)
 
 
 def _candidates(cell: object) -> tuple[AdmittedCandidate, ...]:
@@ -585,6 +737,11 @@ def _candidate_key(candidate: AdmittedCandidate) -> tuple[str, str, int, int]:
 
 
 def dropped_claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]]]]:
+    """The private column for frame callers."""
+    return [claims.as_cell() for claims in dropped_row_claims(frame)]
+
+
+def dropped_row_claims(frame: pd.DataFrame) -> list[DetectionClaims]:
     """The claims (``COL_DETECTED_CLAIMS``) of returned rows dropped before the detect step, one per row of ``frame``:
     rows whose entity payload is malformed or whose spans are unsound. Each entry of the entities and by-value cells is
     read on its own, so one unusable entry does not hide the rest. An entry with a string value and a usable label (a
@@ -593,29 +750,26 @@ def dropped_claims(frame: pd.DataFrame) -> list[dict[str, list[dict[str, object]
     offsets are not trusted, so the row has no spans: it adds no composed name. The raw cells are never passed on."""
     n = len(frame)
     cells = zip(frame.get(COL_FINAL_ENTITIES, repeat(None, n)), frame.get(COL_ENTITIES_BY_VALUE, repeat(None, n)))
-    claims: list[dict[str, list[dict[str, object]]]] = []
+    claims: list[DetectionClaims] = []
     for raw, listed in cells:
-        pairs: list[dict[str, object]] = []
-        unlabelled: list[dict[str, object]] = []
+        pairs: list[tuple[str, tuple[str, ...]]] = []
+        unlabelled: list[str] = []
         for entry in _entries(raw, "entities"):
             value, label = entry.get("value"), entry.get("label")
             if isinstance(value, str) and value:
                 if isinstance(label, str) and label:
-                    pairs.append({"value": value, "labels": [label]})
+                    pairs.append((value, (label,)))
                 else:
-                    unlabelled.append({"value": value})
+                    unlabelled.append(value)
         for entry in _entries(listed, "entities_by_value", "entities"):
             value, labels = entry.get("value"), entry.get("labels")
             if isinstance(value, str) and value:
                 usable = [lab for lab in labels if isinstance(lab, str) and lab] if isinstance(labels, list) else []
                 if usable:
-                    pairs.append({"value": value, "labels": usable})
+                    pairs.append((value, tuple(usable)))
                 else:
-                    unlabelled.append({"value": value})
-        cell: dict[str, list[dict[str, object]]] = {"entities": [], "entities_by_value": pairs}
-        if unlabelled:
-            cell["unlabelled"] = unlabelled
-        claims.append(cell)
+                    unlabelled.append(value)
+        claims.append(DetectionClaims(listed=tuple(pairs), unlabelled=tuple(unlabelled)))
     return claims
 
 
@@ -636,23 +790,14 @@ def _entries(cell: object, key: str, fallback: str | None = None) -> list[dict[s
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
 
-def _parsed_entities(raw: object) -> list[Any]:
-    if _absent(raw):
-        return []
-    try:
-        return list(EntitiesSchema.from_raw(raw).entities)
-    except ValueError:
-        return []
-
-
-def _listed_pairs(listed: object) -> list[tuple[str, list[str]]]:
+def _pairs(listed: object, *, keep_empty: bool = False) -> ValuePairs:
     if _absent(listed):
-        return []
-    return [
-        (item.value, list(item.labels))
+        return ()
+    return tuple(
+        (item.value, tuple(item.labels))
         for item in EntitiesByValueSchema.from_raw(listed).entities_by_value
-        if item.value
-    ]
+        if keep_empty or item.value
+    )
 
 
 def _without(raw: object, covered: set[int]) -> object:

@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, create_model, model_validator
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, AnonymizerInput, Detect, Rewrite
 from anonymizer.config.replace_strategies import ReplaceMethod
+from anonymizer.config.validator import LLMValidator
 
 # One subcommand per mode, from the members of ReplaceMethod (by their ``kind``) plus rewrite.
 MODES: dict[str, type[BaseModel]] = {
@@ -54,7 +55,13 @@ _InputFlags: type[BaseModel] = create_model("_InputFlags", **_INPUT_FIELDS)
 class _DetectFlags(Detect):
     """``Detect`` as the flags fill it: each field is checked as it is parsed, but the checks across fields wait for
     the merge with the ``--config`` file. ``_config`` runs them once, on the merged settings. A flag such as
-    ``--entity-label-examples`` may need ``entity_labels`` from the file."""
+    ``--entity-label-examples`` may need ``entity_labels`` from the file. ``validator`` is narrowed to
+    ``LLMValidator``: a caller's ``EntityValidator`` is a Python object only, so it has no flags."""
+
+    validator: LLMValidator = Field(
+        default_factory=LLMValidator,
+        description=Detect.model_fields["validator"].description,
+    )
 
     @model_validator(mode="after")
     def validate_entity_label_overlap(self) -> _DetectFlags:

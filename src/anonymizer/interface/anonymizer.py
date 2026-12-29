@@ -114,7 +114,12 @@ from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.resolved_input import ResolvedInput
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
-from anonymizer.engine.rewrite.rewrite_workflow import REWRITE_METRICS, RewriteWorkflow, routes_to_rewrite
+from anonymizer.engine.rewrite.rewrite_workflow import (
+    REWRITE_METRICS,
+    RewriteWorkflow,
+    flag_unlocated,
+    routes_to_rewrite,
+)
 from anonymizer.engine.row_partitioning import record_ids, source_positions, with_record_ids
 from anonymizer.interface.errors import InvalidConfigError
 from anonymizer.interface.execution import execute_protection
@@ -1128,7 +1133,8 @@ class Anonymizer:
             returned: object = self._detection_workflow.run(
                 frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
             )
-            return render_detector_result(frame, validate_detector_result(frame, returned))
+            rendered = render_detector_result(frame, validate_detector_result(frame, returned))
+            return dataclasses.replace(rendered, labels=detection.ordered_labels)
 
         t0 = time.perf_counter()
         run = execute_protection(
@@ -1158,6 +1164,8 @@ class Anonymizer:
             declared_checks = run.advisory_checks
             if session is not None and session.mode.stable_replacements:
                 session_changes = SessionCallChanges._of(run.session_changes, run.placeholder_counts)
+        else:
+            final_df = flag_unlocated(final_df, detected_df)
         entity_count = _count_entities(detected_df)
         # Rows the graph rejects at its ``detect`` step come back with the later steps' failures; count them here.
         rejected_at_detect = sum(f.step == "detect" for f in post_detection_failures)
@@ -1212,7 +1220,7 @@ class Anonymizer:
             mode="replace" if config.replace is not None else "rewrite",
             strategy=type(config.replace).__name__ if config.replace is not None else "Rewrite",
             text_column=COL_TEXT,
-            validation_max_entities_per_call=detection.validator.max_entities_per_call,
+            validation_max_entities_per_call=getattr(detection.validator, "max_entities_per_call", None),
         )
         return AnonymizerResult(
             dataframe=_build_user_dataframe(

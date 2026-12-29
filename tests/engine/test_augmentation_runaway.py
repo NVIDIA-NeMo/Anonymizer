@@ -21,17 +21,22 @@ from data_designer.config.run_config import RunConfig
 from data_designer.engine.models.parsers.errors import ParserException
 from data_designer.interface.data_designer import DataDesigner
 
-from anonymizer.engine.constants import COL_ADMITTED_CANDIDATES, COL_AUGMENTED_ENTITIES, COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.constants import COL_AUGMENTED_ENTITIES, COL_SEED_DETECTION_RESULT, COL_TEXT, RECORD_ID_COLUMN
 from anonymizer.engine.detection.augmentation import augment_row_async
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.workflow_columns.detection.config import AugmentationConfig
 from tests.engine.ndd.stub_provider import Reply, stub_provider
 
+_EMPTY_SEED = {
+    "detection_result_id": "seed",
+    "source_view": {"source_text_ref": {"record_id": "r", "field_id": "t"}, "start_position": 0, "end_position": 0},
+    "source_kind": "initial_detector",
+    "source_instance": "gliner",
+}
 _ALIAS = "augmenter-alias"
 _TEXT = "Ask Alice now"
 _ALICE = {"value": "Alice", "label": "first_name", "context_before": "Ask ", "context_after": " now"}
 _GOOD = json.dumps({"entities": [_ALICE]})
-_UNGROUNDED = json.dumps({"entities": [{**_ALICE, "value": "ALICE"}]})
 # A second row that grounds on the first reply, so the run keeps a record when the first row fails.
 _BOB_TEXT = "Ask Bob now"
 _BOB = json.dumps({"entities": [{**_ALICE, "value": "Bob"}]})
@@ -129,11 +134,12 @@ def test_long_legitimate_reply_is_parsed() -> None:
 
     row = _augment(_ScriptedFacade([reply]), max_reply_chars=8 * 8_192)
 
-    assert len(row[COL_AUGMENTED_ENTITIES]["entities"]) == 221
+    assert len(row[COL_AUGMENTED_ENTITIES]["entities"]) == 1  # each distinct pair once
+    assert row[COL_AUGMENTED_ENTITIES]["items"] == 221
 
 
 def _degenerate(_body: dict[str, Any]) -> Reply:
-    """A repair reply that runs into max_tokens, like the K repairs: a started item, then closing brackets."""
+    """A reply that runs into max_tokens, like the K repairs: a started item, then closing brackets."""
     return 200, _RUNAWAY_PREFIX + "]}" * 2_000, "length"
 
 
@@ -144,20 +150,20 @@ def _run(
     restarts: int = 5,
     *,
     max_tokens: int = 16_384,
-    alice_reply: str = _UNGROUNDED,
+    alice_reply: str | None = None,
     model_extra_body: dict[str, Any] | None = None,
     provider_extra_body: dict[str, Any] | None = None,
 ) -> WorkflowRunResult:
-    """Alice's first reply (``alice_reply``, by default one that needs a repair), then ``repair_replies`` for each
-    repair request; Bob's row succeeds."""
+    """Alice's replies: ``alice_reply`` when given, else ``repair_replies`` for each of her requests; Bob's row
+    succeeds."""
 
     def body_script(body: dict[str, Any]) -> Reply:
         prompt = str(body["messages"][-1]["content"])
-        if "Correction required" in prompt:
-            return repair_replies(body)
-        return 200, _BOB if _BOB_TEXT in prompt else alice_reply, "stop"
+        if _BOB_TEXT in prompt:
+            return 200, _BOB, "stop"
+        return (200, alice_reply, "stop") if alice_reply is not None else repair_replies(body)
 
-    df = pd.DataFrame({COL_TEXT: [_TEXT, _BOB_TEXT], COL_ADMITTED_CANDIDATES: [{"candidates": []}] * 2})
+    df = pd.DataFrame({COL_TEXT: [_TEXT, _BOB_TEXT], COL_SEED_DETECTION_RESULT: [_EMPTY_SEED] * 2})
     with stub_provider(lambda *_: (200, _GOOD, "stop"), bodies=bodies, body_script=body_script) as provider:
         if provider_extra_body is not None:
             provider = provider.model_copy(update={"extra_body": provider_extra_body})
@@ -194,7 +200,8 @@ def _run(
 
 
 def _repairs(bodies: list[dict[str, Any]]) -> int:
-    return sum("Correction required" in str(body["messages"][-1]["content"]) for body in bodies)
+    """Alice's requests (conversations and restarts)."""
+    return sum(_TEXT in str(body["messages"][-1]["content"]) for body in bodies)
 
 
 def test_repeated_cut_off_repairs_stop_restarting_and_fail_the_row(tmp_path: Path) -> None:
@@ -263,3 +270,14 @@ def test_the_cut_off_reason_names_the_max_tokens_set_in_extra_body(tmp_path: Pat
 
     assert len(result.failed_records) == 1
     assert "max_tokens 2000" in result.failed_records[0].reason
+
+
+@pytest.mark.parametrize("label", ["", "   "], ids=["empty", "spaces"])
+def test_a_blank_label_makes_the_whole_reply_malformed(label: str) -> None:
+    """A reply with a good item and a blank-label item fails as unparseable; the good item is not kept."""
+    reply = json.dumps({"entities": [_ALICE, {"value": "Bob", "label": label}]})
+
+    with pytest.raises(ParserException) as raised:
+        _augment(_ScriptedFacade([reply]))
+
+    assert "blank label" in str(raised.value)
