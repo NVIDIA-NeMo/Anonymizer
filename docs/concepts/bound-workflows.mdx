@@ -617,3 +617,61 @@ Conflicting answers remain visible. A retry that resolves the conflict can suppl
 without spending a repair attempt. If the final answer remains ambiguous, the privacy check
 cannot qualify the candidate. An earlier pass or a successful subject field cannot authorize
 export of a withheld body. Export from `result.released` only.
+
+### Compare released Rewrite alternatives
+
+Compare two or more completed Rewrite runs on the **same binding**. Keep the
+results, client and callbacks alive in the same process. Pass the original
+objects without editing them or rebuilding the binding. Complete any required
+human review first. Generating each alternative has its own cost. Comparison
+makes no model calls and spends no repair attempts.
+
+Use the same detection policy, detector, privacy goal, risk tolerance,
+preservation labels, entity protection setting, evaluator, verifiers and
+release dependencies. Use the same client for stock detection. Keep the
+original callback objects alive. A callback that cannot be weakly referenced
+can prevent comparison. For example, comparing
+a run with `check_source_names` to a run without that check raises
+`InvalidInputError`. Generation instructions and `targeted_repair` can differ. Check the model
+settings and the suitability of each run yourself.
+
+Suppose your team needs an export at least as long as an accepted
+reference. Measure that reference over the same selected fields. Set the
+floor before examining the alternatives. Use a positive integer for the sum
+of the field lengths in Python characters. Exclude unselected columns.
+
+```python
+import anonymizer as a
+
+
+def choose_export(data, alternatives, minimum_characters):
+    comparison = a.compare_rewrites(
+        data, alternatives, minimum_characters=minimum_characters
+    )
+    if comparison.index is None:
+        return None
+    if comparison.candidates[comparison.index].needs_human_review is not False:
+        return None
+    return alternatives[comparison.index].released
+```
+
+To inspect the ranking, read `comparison.candidates` before returning.
+A score's `needs_human_review` reports whether any field was flagged.
+A flag does not affect ranking. This example holds the result for review
+when the flag is set or unavailable.
+The scores follow input order. Each includes `status`. For complete exports,
+`characters` is the total length and `revisions` lists the final revision of
+each field, with `None` for a field without a review history. A withheld
+field rules out that entire export and leaves its counts unset. A complete
+export below the floor is `below_floor`. Among eligible exports, the
+comparison prefers fewer missing words, then fewer added words. Ties keep input order. It returns one index
+for the whole binding. It never combines fields from different runs or promotes
+a draft from `field.rounds`.
+
+Repeated words count separately within each field. The comparison
+counts runs of letters and numbers after NFC normalization and case folding.
+It omits words from known mention text and independent source-name cues
+from both `missing_words` and `added_words`. An omitted number can matter more
+than a missing sentence. A paraphrase can count as a loss. A missed name
+can survive a privacy check. Review the selected export for facts and remaining identifiers.
+If no alternative qualifies, keep the export on hold.

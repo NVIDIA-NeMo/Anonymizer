@@ -663,6 +663,7 @@ class EntityCoverageWorkflow(_BaseJudgeWorkflow):
             )
             logger.debug("Entity coverage workflow failed.")
             out = dataframe.copy()
+            out[self.RAW_COL] = None
             out[self.VALID_COL] = None
             out[self.INVALID_COL] = [[] for _ in range(len(out))]
             out[self.N_CANDIDATES_COL] = None

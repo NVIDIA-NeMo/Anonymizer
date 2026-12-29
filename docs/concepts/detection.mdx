@@ -10,6 +10,12 @@ position: 2
 
 Entity detection is the first stage of every Anonymizer pipeline. Both replace and rewrite modes depend on it.
 
+To inspect detections without transforming the source, use
+[assessment on bound fields](/concepts/bound-workflows#assess-without-transforming).
+You can check coverage and trace each mention back to its detector reads. For a long source,
+[choose a long-text input shape](/concepts/bound-workflows#choose-a-long-text-input-shape)
+before splitting it into chunks.
+
 ---
 
 ## How it works
@@ -154,7 +160,7 @@ in upper case gives no span to a copy in another case. A name that is also an or
 can still be replaced in all-caps text: if the record keeps "Will" and the detector proposed "WILL" in "THE WILL OF THE
 PEOPLE" and the validator dropped it, that "WILL" is spanned and replaced. In Substitute the copy reuses the kept
 value's replacement without a separate model proposal. It is written in upper case if that preserves the replacement's
-value identity and passes the call-wide identifier check. Otherwise it keeps the replacement's original casing. A name
+value identity and passes the call-wide identifier and text checks. Otherwise it keeps the replacement's original casing. A name
 with a dotless ı works the same way. "IŞIK" is the upper case of "Işık" and the two spellings are one value. A placeholder
 keeps its casing. A custom detector has no validator, so it gets no upper-case copies. `final_entities` can hold spans
 the model did not find (marked `"source": "repeat"`, with an `id` like any other span). In Substitute a union is an ordinary detected
@@ -166,7 +172,8 @@ stays met, but the advisory `undetected_value_kept` fails for it, counted with c
 value, such as `#` in `order #W3916020`, is replaced with it. In Rewrite, the rewriter receives a repeat span like any
 other span, and a missed repeat that has no span, such as a variant spelling, stays in its replacement view.
 
-Custom runners (`replace_runner`, `rewrite_runner`) are an advanced and testing seam. A runner that overrides `run()`
+The custom runner interfaces (`replace_runner`, `rewrite_runner` and `combined_rewrite_runner`) may change in a
+later release. A runner that overrides `run()`
 must keep `_anonymizer_record_id` on every row it returns. A row with no id, an id that is not an input id, or an id
 returned twice is not released, and each input record that no released row answers fails at the runner's step with
 `unplaced_output`. The rows a runner's `evaluate()` returns are matched by record id only; Anonymizer never matches
@@ -248,19 +255,20 @@ whitespace only.
 
 | Check | Where it runs | Rule | What a match does |
 | --- | --- | --- | --- |
-| A substitute its own record holds outside every detected span | Replace (Substitute) | folded | the slot takes a placeholder; under a stable Session the mention first falls back to its own proposal |
-| A substitute the text of a record missing from detection holds | Replace (Substitute) | folded | the slot takes a placeholder; under a stable Session the mention first falls back to its own proposal |
-| Retained source names | Rewrite (opt-in) | NFC whole words, case folded only after an honorific or in a matching name pair | requests a local mask for matched names |
-| Retained email components | Rewrite (opt-in) | NFC and lowercasing for addresses, mailboxes in addresses and complete domains | requests a local mask for matched email components |
 | Repeat spans | detection | exact; a one-character value in a script without spaces matches anywhere | adds a span |
 | `unspanned_value` | detection (Replace) | exact | fails the row at `detect` |
 | Unspanned pairs | detection | folded | listed in the replacement view; nothing is edited |
 | `no_detected_value_added` | Replace | folded | advisory |
 | `undetected_value_kept` | Replace, Rewrite | folded | advisory in Replace, review flag in Rewrite |
 | Another record's identifier in a substitute | Replace (Substitute) | folded; labels compared stripped and casefolded | the mention falls back to its own proposal, and to a placeholder when that holds one too |
+| A substitute its own record holds outside every detected span | Replace (Substitute) | folded | the slot takes a placeholder; under a stable Session the mention first falls back to its own proposal |
+| A substitute the text of a record missing from detection holds | Replace (Substitute) | folded | the slot takes a placeholder; under a stable Session the mention first falls back to its own proposal |
 | `replacements_applied` | Rewrite | folded | fails the check; the text is withheld |
+| Retained source names | Rewrite (opt-in) | NFC whole words, case folded only after an honorific or in a matching name pair | requests a local mask for matched names |
+| Retained email components | Rewrite (opt-in) | NFC and lowercasing for addresses, mailboxes in addresses and complete domains | requests a local mask for matched email components |
 | Rewrite baseline | Rewrite | case-sensitive substring, no word edges | a value to replace that has no span of its own and occurs outside every substitute keeps Rewrite from starting from the replaced text |
 | `result.leftovers(row)` | results | folded | reported |
+| Released alternative comparison | Rewrite (opt-in) | Unicode alphanumeric runs after NFC and case folding | excludes detected terms and source name cues from the comparison |
 | Measured leak count | measurement | folded | metric |
 | Display map fallback, originals | display | folded | highlighted |
 | Display map fallback, substitutes | display | exact | highlighted |
@@ -429,6 +437,49 @@ accepted, unchanged-label regex evidence at the exact source span. A rejected
 regex match cannot authorize another claim. If a validator omits a decision,
 the original regex span can retain fallback protection, but grants no accepted
 authority to other claims.
+
+**Local contact redaction**
+
+For a queue that only needs email and IP address redaction, list those labels
+explicitly and turn off both controls on every rule. The default client then
+skips model setup for detection. Redact applies the matches locally.
+Run this example from the repository root with the SDK installed.
+
+```bash
+NEMO_TELEMETRY_ENABLED=false python examples/graph_sdk/local_contacts.py
+```
+
+```python
+import anonymizer as a
+
+labels = ["email", "ipv4", "ipv6"]
+policy = a.Detect(
+    entity_labels=labels,
+    regex_rules=[
+        a.BuiltinRegex(label=label, validate_matches_with_llm=False, detect_additional_matches=False)
+        for label in labels
+    ],
+)
+tickets = [
+    {"id": 1, "note": "Reply to help@example.test or copy help@example.test."},
+    {"id": 2, "note": "Connect from 192.0.2.35 via 2001:db8::12."},
+]
+sdk = a.Anonymizer(data_designer_run_config=a.RunConfig(otel_metrics_port=None))
+detection = a.bind(tickets, fields=["note"]).detect(policy)
+observed = sdk.execute(detection)
+result = sdk.execute(detection.replace(a.Redact()), observation=observed)
+for key in (1, 2):
+    if key in result.released:
+        print(key, result.released[key])
+    else:
+        print(key, "withheld")
+```
+
+Both occurrences of the address in ticket 1 become `[REDACTED_EMAIL]`.
+Ticket 2 gets one IPv4 and one IPv6 marker. Only export released rows.
+A successful scan can still miss names, unusual spellings or split identifiers.
+Adding a label without a local rule or enabling either model control can
+require a model. Check custom validators separately for network use.
 
 Custom rules may include a synchronous `validator` callable accepting
 `RegexCandidate` and returning `bool` or `RegexValidationResult`. It receives

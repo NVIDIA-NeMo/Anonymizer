@@ -102,9 +102,13 @@ if TYPE_CHECKING:
     )
     from anonymizer.interface.observation import Observation, ObservedField
     from anonymizer.interface.results import SessionCallChanges
+    from anonymizer.interface.rewrite_selection import RewriteComparison, RewriteScore, compare_rewrites
     from anonymizer.logging import LoggingConfig, configure_logging
 
 _EXPORTS = {
+    "RewriteComparison": "anonymizer.interface.rewrite_selection",
+    "RewriteScore": "anonymizer.interface.rewrite_selection",
+    "compare_rewrites": "anonymizer.interface.rewrite_selection",
     "SessionCallChanges": "anonymizer.interface.results",
     "Edit": "anonymizer.engine.edits",
     "NameMatch": "anonymizer.engine.rewrite.name_evidence",
@@ -212,6 +216,9 @@ __all__ = [
     "NameMatch",
     "PrivacyAttempt",
     "RewriteRound",
+    "RewriteComparison",
+    "RewriteScore",
+    "compare_rewrites",
     "ObservationRef",
     "ViewRange",
     "Origin",
