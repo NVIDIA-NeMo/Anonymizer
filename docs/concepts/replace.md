@@ -53,6 +53,42 @@ placeholder. With the default `"record"`, different entities of a record can
 still share an ordinary model-generated substitute; with `"session"`, they never
 do, and placeholders are numbered across the Session.
 
+A substitute that the record's own text already holds outside every detected
+entity also becomes a placeholder: the text holds it undetected, so using it would
+tie the replaced entity to a person or value the detector missed. The match folds
+case, accents and whitespace and is on whole words ("Ann" does not match
+"Annabel"); an occurrence inside a detected entity does not count. Two
+exceptions follow the same match the advisories use: a substitute of at most three
+characters, all uppercase (an ID or a state code), matches only with its case; and
+a single character of a script written without spaces (such as Chinese or Thai) is
+never matched, while a longer one in such a script also matches inside a word. Under
+`"session"`, the entity first falls back to the model's own proposal for that
+record. The same holds for a substitute that the text of another record in the
+call holds, when that record is missing from detection (its detection failed):
+nothing in it was detected, so its whole text counts, and its identifiers would
+otherwise restrict nothing. A record that detection returned adds nothing here.
+A record counts as missing whenever detection did not return it, whether or not
+a failure names it; a record a preview did not reach is not missing. A custom
+`replace_runner` whose `run()` override receives the detection frame gets the
+own-text rule but not this one: the frame holds only the records detection
+returned, so the missing records' text never reaches it.
+These placeholders count under `placeholders_protected`.
+
+In `"record"`, a refused substitute is not given a placeholder at once. Every
+entity whose substitute was refused, by any of the rules above, is asked for once
+more in one further request per record: it lists only those entities and names
+the refused substitutes as values not to use. It carries no refusal reason and no
+other record's text; its list of values not to use holds only the model's own
+refused answers for that record (which can equal another record's identifier or
+words of a missing record's text, since that is why they were refused). An answer that passes is
+used; an entity still refused, or left unanswered, gets the placeholder, with no
+further request. That request passes the same prompt-size check as the first; if
+it is too long, or the model refuses it or replies with something unreadable,
+the entities get placeholders and the record is never failed for it. Under
+`"session"` there is no such request: the entity falls back to the model's own
+proposal for that record, then to a placeholder (a known limit: asking again
+there would change what the Session commits).
+
 Redact, Hash and Substitute results have a `review_findings` column in `dataframe` and `trace_dataframe`: a list
 of the names of what the row's advisory checks found (see [Findings](#findings)), empty when they ran and found
 nothing. A row without an assessment from a check the run performed reads `could_not_assess`. A Parquet file keeps
@@ -74,6 +110,9 @@ value whose first proposal in the Session was refused keeps the placeholder it w
 later calls the `placeholder_in_text` column stays `True` for its rows, while `review_findings` is empty for them. A
 placeholder minted for a value that already holds a Session substitute stays in that record, and later calls use the
 value's own substitute.
+Under a stable Session the two text refusals do the same: a new value whose proposal occurs in its own record's undetected text, or in
+the text of a record missing from detection, gets a placeholder, and that placeholder becomes its assignment for the
+life of the Session.
 
 Before discarding a mapping, Substitute can reconcile a copied original that
 differs only in no-break spaces (`U+00A0`), thin spaces (`U+2009`), narrow no-break
@@ -118,7 +157,7 @@ AnonymizerConfig(replace=Substitute(
 | `instructions` | `None` | Additional instructions for the LLM replacement generator, passed as literal text (template syntax such as `{{ }}` is not interpreted). |
 | `consistency` | `"record"` | `"record"` gives each value (with its case and whitespace variants, under every label it was detected with) one substitute within its record; two different values of a record can get the same substitute. `"session"` gives each value, by label and value, one substitute across the whole call, and two different values never share one. Each call starts a fresh Session; in Python, pass the same stable Session to `run` or `preview` to share it across calls. A substitute equal to a real value of the record is replaced by `[SUBSTITUTE_<LABEL>_<n>]`, in `"record"` named for the label of the value's first mention, and so is one that holds, as a whole word, a value detected in another record of the call that is a name of two or more words (including a first and last name detected side by side), an email, phone number, ID, address or other direct identifier, a value under a name label or a label outside the built-in list that has a space-separated part of four or more characters holding a digit, or a value of two or more words under a label outside the built-in list whose name ends in `name`; a single-word first or last name from another record can still be used. In `"session"`, so is a substitute another value already uses. Two substitutes side by side, or one beside unchanged text, that together spell such a value are caught too: the later of them by position in the text becomes a placeholder at every mention in that record, and the check repeats until none is left; under a stable Session that placeholder stays in the record, and the Session keeps the value's substitute. Such a placeholder is counted as `placeholders_composed` under a stable Session. A record where such a name is still spelled with no substitute left to replace (for example, unchanged text beside a placeholder) is not released. An identifier or name the detector reports only inside a longer span (an account number listed with an address, a first and last name inside an organisation name), or under a second label of the same span, counts as detected, so a substitute holding it is refused too, in its own record as well as in another. This restriction holds for the call that sees that record; nothing is added to the Session. A record withheld at detection (for example one that fails with `unspanned_value`) still restricts the call: its detected values count, though no substitute is requested for it. A record whose entity payload is malformed fails at `replace` and restricts the call the same way: its payload is read entry by entry, and each value counts under its own label as for any other record or, where that label is missing, empty or not text, when the value has two or more words or a space-separated part of four or more characters holding a digit. On the built-in detector, an admitted candidate discarded for overlapping a longer one counts too; a candidate the validator dropped does not. A replace runner that overrides `run()` skips the detect step, so the fix does not apply there either. In `"session"`, a mention can still get a different substitute where the shared one would clash with another value, or another value's substitute, in the same record; this can happen to case or whitespace variants. |
 
-In `"record"`, values match on text alone, ignoring case and whitespace differences, so a value detected under two labels gets one substitute. In `"session"`, they match on label plus text. A value found only inside a longer detected span (`May` inside `May Day`) is replaced with that span and has no entry of its own in the row's replacement map. The dotless ı counts as a case variant of i, because both have the upper case I: `Işık` and `IŞIK` are one value, and so are two values that differ only by ı and i (`kıl` and `kil`). The default `"record"` keeps each record's substitutes independent of other records. `"session"` makes records linkable across the output and preserves how often each value occurs. In `"session"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
+In `"record"`, values match on text alone, ignoring case and whitespace differences, so a value detected under two labels gets one substitute; in `"session"`, they match on label plus text. Both modes treat dotless ı as a case variant of i. This makes `Işık` and `IŞIK` one value, and also `kıl` and `kil`. A value found only inside a longer detected span (`May` inside `May Day`) is replaced with that span and has no entry of its own in the row's replacement map. The default `"record"` keeps each record's substitutes independent of other records. `"session"` makes records linkable across the output and preserves how often each value occurs. In `"session"` mode two different values never share a substitute. Use it only for datasets where joins across related documents are needed and unlinkability is not. Otherwise, use [Hash](#hash) for joins.
 
 On the command line, pass `--consistency session`, or set `replace.consistency: session` in a `--config` file; a flag replaces the file's value in either direction. Each `anonymizer run` or `anonymizer preview` starts a fresh Session.
 

@@ -813,6 +813,16 @@ class StageTableRow(_MetricTableRow):
     entry_count: NonNegativeInt | None = None
     records_with_placeholder: NonNegativeInt | None = None
     fallback_counts: StrictStr | None = None
+    substitute_refusals_claims: NonNegativeInt | None = None
+    substitute_refusals_own_text: NonNegativeInt | None = None
+    substitute_refusals_missing_row: NonNegativeInt | None = None
+    substitute_refusals_other: NonNegativeInt | None = None
+    substitute_refusals_overlap: NonNegativeInt | None = None
+    substitute_redraw_requests: NonNegativeInt | None = None
+    substitute_redraw_recovered: NonNegativeInt | None = None
+    substitute_placeholders_after_redraw: NonNegativeInt | None = None
+    substitute_redraw_skipped_over_limit: NonNegativeInt | None = None
+    substitute_redraw_failed: NonNegativeInt | None = None
 
     @field_validator("terminal_counts", "fallback_counts", mode="before")
     @classmethod
@@ -1198,6 +1208,16 @@ OUTBOUND_FIELD_POLICIES: dict[type[BaseModel], dict[str, FieldPolicy]] = {
         "entry_count",
         "records_with_placeholder",
         "fallback_counts",
+        "substitute_refusals_claims",
+        "substitute_refusals_own_text",
+        "substitute_refusals_missing_row",
+        "substitute_refusals_other",
+        "substitute_refusals_overlap",
+        "substitute_redraw_requests",
+        "substitute_redraw_recovered",
+        "substitute_placeholders_after_redraw",
+        "substitute_redraw_skipped_over_limit",
+        "substitute_redraw_failed",
         exposure=Exposure.table_opt_in,
     ),
     RecordTableRow: _aggregate_policies(

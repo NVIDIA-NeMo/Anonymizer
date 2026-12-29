@@ -42,7 +42,7 @@ What the scan cannot see:
   ``value.strip() in text`` for an unjudged value in
   ``engine/evaluation/entity_coverage_judge.py::_filter_nonliteral_entities``, the fragment test in
   ``engine/ndd/model_loader.py::_quotes_any`` and the ``(original, label)`` map lookup in
-  ``engine/replace/route.py::_patches``;
+  ``engine/replace/strategies.py::exact_edits``;
 - a second call of the same primitive with the same rule in a function that already has that site: a site is
   listed once, whatever its number of calls (``value_matching.py``'s own ``.casefold()`` calls are counted instead);
 - a word edge written without ``\\w``, ``\\W`` or ``\\b`` (``[A-Za-z0-9_]``, ``\\p{L}``), and a fold written with
@@ -87,6 +87,8 @@ PRIMITIVES: dict[str, Rule] = {
     "anonymizer.engine.spans.first_label": Rule.LABEL_KEY,
     "anonymizer.engine.value_matching.normalized": Rule.FOLDED,
     "anonymizer.engine.value_matching.FoldedValues": Rule.FOLDED,
+    "anonymizer.engine.value_matching.TextOccurrences": Rule.FOLDED,
+    "anonymizer.engine.value_matching.occurs_outside": Rule.FOLDED,
     "anonymizer.folds.value_key": Rule.VALUE_KEY,
     "anonymizer.folds.label_key": Rule.LABEL_KEY,
     "anonymizer.engine.value_matching.locate": Rule.LOCATE,

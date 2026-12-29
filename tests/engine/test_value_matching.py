@@ -16,8 +16,7 @@ import pytest
 import regex
 
 from anonymizer.engine import value_matching
-from anonymizer.engine.graph_core.authoring import Assessor, GraphScope, Mention
-from anonymizer.engine.replace.route import _verify_no_original
+from anonymizer.engine.replace.edit_evidence import EditEvidence, assess_leftovers
 from anonymizer.engine.schemas import EntitySchema
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import (
@@ -398,16 +397,14 @@ def test_no_original_check_compiles_no_pattern_per_value(monkeypatch: pytest.Mon
         start = len(source) + len("Customer ")
         source += f"Customer {name} called today. "
         spans.append((start, start + len(name)))
-    scope = GraphScope()
-    target = scope.datum(source)
-    mentions = tuple(Mention(target, Span(a, b), "first_name") for a, b in spans)
+    evidence = EditEvidence.from_map(source, ((Span(a, b), "first_name") for a, b in spans), {})
     text = source
     for j, (a, b) in reversed(list(enumerate(spans))):
         text = text[:a] + f"P{j}" + text[b:]
 
-    assessment = _verify_no_original(text, source, mentions, {}, Assessor(target))
+    checks = assess_leftovers(evidence, text, None, guard_revision=object(), candidate_revision=object())
 
-    assert (assessment.satisfied, assessment.reason) == (True, "")
+    assert checks.added == (True, "")
     assert calls == {"escape": 0, "compile": 0}
 
 

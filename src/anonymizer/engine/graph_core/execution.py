@@ -9,6 +9,7 @@ import contextlib
 import secrets
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -45,7 +46,15 @@ from anonymizer.engine.graph_core.evidence import _derives as _derives
 from anonymizer.engine.graph_core.evidence import _final_candidate as _final_candidate
 from anonymizer.engine.graph_core.evidence import _reached as _reached
 from anonymizer.engine.graph_core.evidence import _versions as _versions
-from anonymizer.engine.graph_core.kernel import KClosed, apply, current_token, execute, initial_state, run_in_frame
+from anonymizer.engine.graph_core.kernel import (
+    KCancelRequested,
+    KClosed,
+    apply,
+    current_token,
+    execute,
+    initial_state,
+    run_in_frame,
+)
 from anonymizer.engine.graph_core.lowering import LoweredNode as LoweredNode
 from anonymizer.engine.graph_core.lowering import _Arms as _Arms
 from anonymizer.engine.graph_core.lowering import _arms as _arms
@@ -75,9 +84,11 @@ from anonymizer.engine.graph_core.result import TargetOutcome as TargetOutcome
 from anonymizer.engine.graph_core.result import Terminal as Terminal
 from anonymizer.engine.graph_core.run import _accept_decisions, _bind, _mention_review
 from anonymizer.engine.graph_core.run import _acceptance_order as _acceptance_order
+from anonymizer.engine.graph_core.run import _decision_uses as _decision_uses
 from anonymizer.engine.graph_core.run import _Projection as _Projection
+from anonymizer.engine.graph_core.run import _projection as _projection
 from anonymizer.engine.graph_core.session import Session
-from anonymizer.engine.graph_core.steps import Limits, Workflow
+from anonymizer.engine.graph_core.steps import Limits, Operation, Workflow
 from anonymizer.engine.graph_core.values import TEXT_KIND, ContextSource, Datum, ProtectionGraph, _reject_bare_string
 from anonymizer.engine.graph_core.verdicts import Assessor, _assessing
 from anonymizer.engine.graph_core.verdicts import _fresh as _fresh
@@ -146,9 +157,52 @@ def protect(
         raise GraphRejection("session_mismatch")
     # Without a Session, a fresh private off/off one: nothing else can hold it, and it accepts nothing.
     session = Session() if session is None else session
-    with session._hold(), _measure("graph_protect", **_counts(prepared)) as m:
-        result = run_in_frame(_protect, prepared, session, token=cancel)
-        m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
+    with session._hold():
+        session._admit_execution()
+        return run_in_frame(_protect, prepared, session, token=cancel)
+
+
+def run_prepared(
+    prepared: PreparedProtection,
+    *,
+    session: Session | None = None,
+    tolerate: tuple[type[BaseException], ...] = (),
+    on_empty: Sequence[Operation] = (),
+) -> ProtectionResult:
+    """Run a stock plan with the same execution and release as low-level protection.
+
+    Frame adapters propagate body errors and may need an admitted phase to see an empty batch.
+    Check the whole list before invoking any of those phases. A callback merely equal to a
+    declared operation may have a different implementation.
+    """
+    empty = []
+    if not prepared.graph.targets and on_empty:
+        declared = iter(prepared._nodes)
+        for op in on_empty:
+            found = next((n for n in declared if n.op is op), None)
+            if found is None:
+                raise GraphRejection("capability_not_admitted", "empty phase")
+            node = prepared.plan.nodes[found.index]
+            if node.scope != "phase_scoped" or node.arms or node.choices or found.repair is not None:
+                raise GraphRejection("capability_not_admitted", "empty phase")
+            empty.append(node)
+    result = protect(prepared, session=session)
+    for node in empty:
+        token = current_token()
+        if result.state.cancelled or (token is not None and token.cancelled):
+            apply(result.state, KCancelRequested())
+            break
+        node.impl(**{name: () for name in node.inputs})
+        if token is not None and token.cancelled:
+            apply(result.state, KCancelRequested())
+            break
+    for entry in result.state.entries:
+        if (
+            entry.error is not None
+            and not prepared._nodes[entry.node].op.is_verifier
+            and not isinstance(entry.error, tolerate)
+        ):
+            raise entry.error
     return result
 
 
@@ -162,6 +216,18 @@ def _measure(stage: str, **fields: Any) -> contextlib.AbstractContextManager[dic
 
 
 def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
+    # Stage sinks can raise or request cancellation, even after the last operation.
+    # No assignment can outlive a call interrupted while recording its result.
+    with _measure("graph_protect", **_counts(p)) as m:
+        result = _execute_graph(p, session)
+        m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
+    token = current_token()
+    if token is not None and token.cancelled:
+        apply(result.state, KCancelRequested())
+    return replace(result, session_changes=_accept_decisions(result, session))
+
+
+def _execute_graph(p: PreparedProtection, session: Session) -> ProtectionResult:
     token = current_token()
     cancelled = (lambda: token.cancelled) if token is not None else (lambda: False)
     g = p.graph
@@ -212,4 +278,4 @@ def _protect(p: PreparedProtection, session: Session) -> ProtectionResult:
     with _measure("graph_reconcile", **_counts(p)) as m:
         result = _reconcile(p, state, tuple(retrievals), run)
         m["terminal_counts"] = dict(Counter(o.terminal for o in result.outcomes))
-    return replace(result, session_changes=_accept_decisions(result, session))
+    return result

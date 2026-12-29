@@ -99,7 +99,7 @@ def test_a_failure_step_counts_under_its_field() -> None:
     assert FailureStep.count_of("rewrite-repair-") == "unknown"
     assert FailureStep.count_of("some-future-step") == "unknown"
     # No run-summary field of their own yet: these count as unknown, as they did before the counts moved here.
-    unknown = {"replace", "rewrite", "verify-no-original", "verify-patches"}
+    unknown = {"identity-resolution", "replace", "rewrite", "verify-no-original", "verify-patches"}
     assert {step for step in FailureStep if step.count_field == "unknown"} == unknown
 
 

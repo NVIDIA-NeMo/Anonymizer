@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A Record whose map request renders past the 512,000-character prompt limit, through a real DataDesigner and a
-loopback provider: the Record is a failed record at ``replace-map-generation`` that names its size, never a raise,
-and the other Records of the call are released as if it were not there."""
+"""Exercise the secure prompt limit through real DataDesigner requests to a loopback provider.
+
+Substitute can read a long source in parts. A single oversized prompt still fails before dispatch.
+The Rewrite map continues to request the whole text.
+"""
 
 from __future__ import annotations
 
@@ -40,25 +42,26 @@ _MODEL = ModelConfig(alias="m", model="stub-model", provider="stub", skip_health
 _SELECTION = ReplaceModelSelection(replacement_generator="m")
 
 
-def _row(record_id: str, text: str, values: list[str]) -> dict[str, object]:
+def _row(record_id: str, text: str, values: list[str], *, label: str = "first_name") -> dict[str, object]:
     entities = []
     cursor = 0
     for value in values:
         start = text.index(value, cursor)
-        entities.append(
-            {"value": value, "label": "first_name", "start_position": start, "end_position": start + len(value)}
-        )
+        entities.append({"value": value, "label": label, "start_position": start, "end_position": start + len(value)})
         cursor = start + len(value)
     return {
         RECORD_ID_COLUMN: record_id,
         COL_TEXT: text,
         COL_TAGGED_TEXT: text,
         COL_FINAL_ENTITIES: {"entities": entities},
-        COL_ENTITIES_BY_VALUE: {"entities_by_value": [{"value": v, "labels": ["first_name"]} for v in values]},
+        COL_ENTITIES_BY_VALUE: {"entities_by_value": [{"value": v, "labels": [label]} for v in values]},
     }
 
 
 LONG = _row("long", _LONG_TEXT, ["Alice"])
+# A label appears in the alias line and the label examples. No smaller read can shorten either.
+_WIDE_LABEL = "oversized_" * (PROMPT_CHAR_LIMIT // len("oversized_") + 1)
+INDIVISIBLE = _row("wide", "Alice sees Bob.", ["Alice"], label=_WIDE_LABEL)
 SHORT = _row("short", "Carol met Dan.", ["Carol", "Dan"])
 Consistency = Literal["record", "session"]
 _NAMES = {"Alice": "Maya", "Carol": "Iris", "Dan": "Omar"}
@@ -109,7 +112,7 @@ def _designer(tmp_path: Path, provider: ModelProvider, **run_config: object) -> 
 
 def _substitute(
     tmp_path: Path, rows: list[dict[str, object]], consistency: Consistency, **run_config: object
-) -> tuple[ReplacementResult, int]:
+) -> tuple[ReplacementResult, list[str]]:
     requests: list[str] = []
     with stub_provider(_reply(requests)) as provider:
         workflow = ReplacementWorkflow(
@@ -122,7 +125,7 @@ def _substitute(
             model_configs=[_MODEL],
             selected_models=_SELECTION,
         )
-    return result, len(requests)
+    return result, requests
 
 
 def test_the_long_text_renders_past_the_prompt_limit() -> None:
@@ -130,33 +133,79 @@ def test_the_long_text_renders_past_the_prompt_limit() -> None:
 
 
 @pytest.mark.parametrize("consistency", ["record", "session"])
-def test_a_lone_record_over_the_prompt_limit_is_a_failed_record_and_sends_nothing(
-    tmp_path: Path, consistency: Consistency
-) -> None:
-    result, requests = _substitute(tmp_path, [LONG], consistency)
+def test_one_indivisible_prompt_over_the_limit_fails_without_sending(tmp_path: Path, consistency: Consistency) -> None:
+    result, requests = _substitute(tmp_path, [INDIVISIBLE], consistency)
 
-    assert requests == 0
+    assert not requests
     assert result.dataframe.empty
-    assert [(f.record_id, f.step) for f in result.failed_records] == [("long", "replace-map-generation")]
+    assert [(f.record_id, f.step) for f in result.failed_records] == [("wide", "replace-map-generation")]
     reason = result.failed_records[0].reason
-    assert reason.startswith("Replacement map request too long: the record has 525,016 characters and its prompt ")
+    assert reason.startswith("Replacement map request too long: the record has 15 characters and its prompt ")
     assert reason.endswith(" over the 512,000-character prompt limit; the record is too long for one map request")
-    assert "Alice" not in reason
+    assert "Alice" not in reason and "oversized_" not in reason
 
 
 @pytest.mark.parametrize("consistency", ["record", "session"])
-def test_a_record_over_the_prompt_limit_leaves_the_other_record_of_the_call_unchanged(
+def test_an_indivisible_request_over_the_limit_leaves_its_sibling_unchanged(
     tmp_path: Path, consistency: Consistency
 ) -> None:
     alone, alone_requests = _substitute(tmp_path / "alone", [SHORT], consistency)
-    result, requests = _substitute(tmp_path / "both", [LONG, SHORT], consistency)
+    result, requests = _substitute(tmp_path / "both", [INDIVISIBLE, SHORT], consistency)
 
-    assert [(f.record_id, f.step) for f in result.failed_records] == [("long", "replace-map-generation")]
-    assert result.failed_records[0].reason.startswith("Replacement map request too long: the record has 525,016 ")
+    assert [(f.record_id, f.step) for f in result.failed_records] == [("wide", "replace-map-generation")]
+    assert result.failed_records[0].reason.startswith("Replacement map request too long: the record has 15 ")
     assert alone.failed_records == []
-    assert requests == alone_requests == 1
+    assert requests == alone_requests and len(requests) == 1
     assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["short"]
     assert result.dataframe[COL_REPLACED_TEXT].tolist() == alone.dataframe[COL_REPLACED_TEXT].tolist()
+    assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["Iris met Omar."]
+
+
+@pytest.mark.parametrize("consistency", ["record", "session"])
+@pytest.mark.parametrize(
+    ("mixed", "engine"),
+    [
+        (False, JinjaRenderingEngine.SECURE),
+        (True, JinjaRenderingEngine.SECURE),
+        (False, JinjaRenderingEngine.NATIVE),
+    ],
+)
+def test_long_source_sends_only_the_occupied_read_and_preserves_all_other_text(
+    tmp_path: Path, consistency: Consistency, mixed: bool, engine: JinjaRenderingEngine
+) -> None:
+    rows = [LONG, SHORT] if mixed else [LONG]
+    result, requests = _substitute(tmp_path, rows, consistency, jinja_rendering_engine=engine)
+
+    assert result.failed_records == []
+    assert len(requests) == len(rows)
+    assert all(len(prompt) < PROMPT_CHAR_LIMIT for prompt in requests)
+    assert sum("Alice" in prompt for prompt in requests) == 1
+    assert result.dataframe[RECORD_ID_COLUMN].tolist() == [row[RECORD_ID_COLUMN] for row in rows]
+    assert result.dataframe[COL_REPLACED_TEXT].tolist() == [_LONG_TEXT.replace("Alice", "Maya")] + (
+        ["Iris met Omar."] if mixed else []
+    )
+
+
+@pytest.mark.parametrize("consistency", ["record", "session"])
+def test_distant_aliases_of_one_record_are_answered_in_separate_reads(tmp_path: Path, consistency: Consistency) -> None:
+    text = _LONG_TEXT + "Carol arrives."
+    result, requests = _substitute(tmp_path, [_row("two", text, ["Alice", "Carol"])], consistency)
+    assert result.failed_records == []
+    assert len(requests) == 2
+    assert all(len(prompt) < PROMPT_CHAR_LIMIT for prompt in requests)
+    assert sorted(("Alice" in prompt, "Carol" in prompt) for prompt in requests) == [(False, True), (True, False)]
+    assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["two"]
+    assert result.dataframe[COL_REPLACED_TEXT].tolist() == [text.replace("Alice", "Maya").replace("Carol", "Iris")]
+
+
+@pytest.mark.parametrize("consistency", ["record", "session"])
+def test_a_span_larger_than_every_read_is_never_truncated(tmp_path: Path, consistency: Consistency) -> None:
+    value = "Alice" * 5_000
+    result, requests = _substitute(tmp_path, [_row("uncut", value, [value]), SHORT], consistency)
+    assert len(requests) == 1 and "Alice" not in requests[0]
+    assert [(f.record_id, f.step) for f in result.failed_records] == [("uncut", "replace-map-generation")]
+    assert "no_complete_view" in result.failed_records[0].reason
+    assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["short"]
     assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["Iris met Omar."]
 
 
@@ -191,16 +240,18 @@ def test_rewrite_map_keeps_the_other_record_when_one_is_over_the_prompt_limit(tm
 
 
 @pytest.mark.parametrize("consistency", ["record", "session"])
-def test_under_the_native_rendering_engine_a_record_over_512000_characters_is_sent(
+def test_native_rendering_sends_an_indivisible_prompt_over_the_secure_limit(
     tmp_path: Path, consistency: Consistency
 ) -> None:
-    # The native engine has no prompt length limit, so the Record goes out as it did before the check.
-    result, requests = _substitute(tmp_path, [LONG], consistency, jinja_rendering_engine=JinjaRenderingEngine.NATIVE)
+    result, requests = _substitute(
+        tmp_path, [INDIVISIBLE], consistency, jinja_rendering_engine=JinjaRenderingEngine.NATIVE
+    )
 
-    assert requests == 1
+    assert len(requests) == 1
+    assert _WIDE_LABEL in requests[0] and len(requests[0]) > PROMPT_CHAR_LIMIT
     assert result.failed_records == []
-    assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["long"]
-    assert result.dataframe[COL_REPLACED_TEXT].iloc[0].startswith("Maya sees Bob. ")
+    assert result.dataframe[RECORD_ID_COLUMN].tolist() == ["wide"]
+    assert result.dataframe[COL_REPLACED_TEXT].tolist() == ["Maya sees Bob."]
 
 
 def test_rewrite_map_of_a_lone_failed_record_logs_no_warning_and_keeps_an_object_map_column(

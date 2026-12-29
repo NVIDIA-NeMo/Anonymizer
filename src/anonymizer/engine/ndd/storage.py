@@ -3,15 +3,17 @@
 
 """Logical JSON storage contracts for workflow seed handoffs.
 
-Only engine-owned structured columns are registered here. User text that happens
+Discover nested seed values alongside registered engine columns. User text that happens
 to contain JSON remains text; existing DD field-level contracts remain intact.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pandas as pd
 from data_designer.config.column_configs import LLMStructuredColumnConfig
 from data_designer.config.utils.storage_encoding import read_dataframe_storage_plan
@@ -47,6 +49,7 @@ from anonymizer.engine.constants import (
     COL_SEED_ENTITIES,
     COL_SEED_VALIDATION_CANDIDATES,
     COL_SENSITIVITY_DISPOSITION,
+    COL_SLOT_REDRAW_FORBIDDEN,
     COL_SLOTS_FOR_REPLACE,
     COL_VALIDATION_CANDIDATES,
     COL_VALIDATION_DECISIONS,
@@ -88,6 +91,7 @@ JSON_STORAGE_COLUMNS = frozenset(
         COL_SEED_DETECTION_RESULT,
         COL_SEED_ENTITIES,
         COL_SEED_VALIDATION_CANDIDATES,
+        COL_SLOT_REDRAW_FORBIDDEN,
         COL_SLOTS_FOR_REPLACE,
         COL_VALIDATION_CANDIDATES,
         COL_VALIDATION_DECISIONS,
@@ -95,6 +99,24 @@ JSON_STORAGE_COLUMNS = frozenset(
         COL_VALIDATION_SKELETON,
     }
 )
+
+
+def _json_value(value: object) -> bool:
+    """Allow only lossless JSON values. Arrow owns native dates, binary data and other typed cells."""
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _json_value(v) for k, v in value.items())
+    if isinstance(value, np.ndarray):
+        # Inspect the original dtype before tolist() can turn nanosecond timestamps into integers.
+        return value.dtype.kind in "biufUO" and all(_json_value(item) for item in value.flat)
+    if isinstance(value, np.generic):
+        if value.dtype.kind not in "biufU":
+            return False
+        value = value.item()
+    if isinstance(value, (list, tuple)):
+        return all(_json_value(v) for v in value)
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return value is None or isinstance(value, (bool, str, int))
 
 
 def prepare_json_storage_seed(
@@ -114,8 +136,16 @@ def prepare_json_storage_seed(
     for name in json_columns:
         if name in frame.columns:
             columns.setdefault(name, [[]])
-    for name in columns:
-        values = [None if is_missing(value) else to_python(value) for value in frame[name].tolist()]
+    for name, series in frame.items():
+        if not isinstance(name, str):
+            continue
+        if name not in columns and not any(isinstance(v, (dict, list, tuple, np.ndarray)) for v in series):
+            continue
+        if name not in columns:
+            if not all(is_missing(value) or _json_value(value) for value in series):
+                continue
+            columns[name] = [[]]
+        values = [None if is_missing(value) else to_python(value) for value in series.tolist()]
         frame[name] = pd.Series(values, index=frame.index, dtype=object)
     if columns:
         frame.attrs[JSON_STORAGE_RUN_KEY] = JsonStoragePlan(columns=columns).model_dump()

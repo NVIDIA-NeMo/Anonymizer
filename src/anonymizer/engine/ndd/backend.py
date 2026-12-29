@@ -17,7 +17,8 @@ from pydantic_core import to_jsonable_python
 
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.authoring import GraphScope, Limits, Operation, ProtectionGraph, Workflow
-from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, run_prepared
+from anonymizer.engine.graph_core.execution import protect as protect
 from anonymizer.engine.graph_core.kernel import current_token
 from anonymizer.engine.graph_core.public_kernel import Kind, register_kind
 from anonymizer.engine.graph_core.session import Session
@@ -95,13 +96,6 @@ def per_target(items: Sequence[T], positions: Sequence[int], size: int) -> list[
     return aligned
 
 
-def call_on_empty_input(graph: ProtectionGraph, *operations: Operation) -> None:
-    """With no targets the operations never ran; call each on the empty input, so its callee still sees it."""
-    if not graph.targets:
-        for operation in operations:
-            operation.fn(())
-
-
 class WorkflowCancelled(AnonymizerWorkflowError):
     """A cooperative cancellation stopped the SDK call."""
 
@@ -114,9 +108,10 @@ def check_cancelled() -> None:
 
 
 def raise_if_cancelled(result: ProtectionResult) -> None:
-    """Raise ``AnonymizerWorkflowError`` when a cancellation stopped any target before its steps finished."""
-    if any(result.outcome(target).terminal == "cancelled" for target in result.targets):
-        raise AnonymizerWorkflowError("The workflow was cancelled before it finished.")
+    """Refuse a cancelled frame, even if cancellation arrived after its last target."""
+    if result.state.cancelled:
+        raise WorkflowCancelled("The workflow was cancelled before it finished.")
+    check_cancelled()
 
 
 def rows_as_graph(texts: Iterable[object], *, none_as_empty: bool = False) -> ProtectionGraph:
@@ -136,13 +131,8 @@ def run_invocation(
     on_empty: Sequence[Operation] = (),
     session: Session | None = None,
 ) -> ProtectionResult:
-    """Run one invocation; raise the first non-verifier error not of a ``tolerate`` type, then a cancellation.
-    ``on_empty`` runs as ``call_on_empty_input`` does; ``session`` is passed to the run."""
-    result = protect(prepare(graph, workflow, limits=limits, session=session), session=session)
-    call_on_empty_input(graph, *on_empty)
-    steps = [step for _, step in workflow.flatten()]
-    for entry in result.state.entries:
-        if entry.error is not None and not steps[entry.node].is_verifier and not isinstance(entry.error, tolerate):
-            raise entry.error
+    """Execute admitted frame operations, then translate cancellation into a workflow error."""
+    prepared = prepare(graph, workflow, limits=limits, session=session)
+    result = run_prepared(prepared, session=session, tolerate=tolerate, on_empty=on_empty)
     raise_if_cancelled(result)
     return result

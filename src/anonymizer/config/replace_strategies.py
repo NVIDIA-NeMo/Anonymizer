@@ -6,11 +6,22 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from string import Formatter
 from typing import Annotated, Any, Literal
 
 import cyclopts
-from pydantic import BeforeValidator, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from anonymizer.config.base import FrozenConfig
 from anonymizer.folds import label_key, value_key
@@ -76,6 +87,28 @@ class ReplaceMethodBase(FrozenConfig):
             raise ValueError(f"template is missing required placeholders: {missing}")
 
 
+@dataclass(frozen=True, repr=False, eq=False)
+class _Pool(Mapping[str, tuple[str, ...]]):
+    """Keep the frozen strategy hashable and safe to copy, including its candidate order."""
+
+    pairs: tuple[tuple[str, tuple[str, ...]], ...]
+
+    def __iter__(self) -> Iterator[str]:
+        return (label for label, _ in self.pairs)
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def __getitem__(self, label: str) -> tuple[str, ...]:
+        for name, options in self.pairs:
+            if name == label:
+                return options
+        raise KeyError(label)
+
+    def __hash__(self) -> int:
+        return hash(self.pairs)
+
+
 class Substitute(ReplaceMethodBase):
     """Replace entities with LLM-generated synthetic values."""
 
@@ -89,9 +122,10 @@ class Substitute(ReplaceMethodBase):
         description=(
             "'record' gives each value (with its case and whitespace variants, under every label it was detected"
             " with) one substitute within its record; two different values of a record can get the same substitute."
-            " 'session' gives each value, by label and value, one substitute across the whole call, and two different"
-            " values never share one. Each call starts a fresh Session; in Python, pass the same stable Session to run"
-            " or preview to share it across calls. A substitute equal to a real value of the record is replaced by"
+            " 'session' shares by normalized value across the call. A bound mention shares by subject, label and"
+            " normalized value. Each call starts a fresh Session. In Python, pass the same stable Session to run"
+            " or preview to share it across calls. A substitute equal to a real value of the record, or one the"
+            " record's text holds outside every detected entity (folded, as whole words), is replaced by"
             " [SUBSTITUTE_<LABEL>_<n>], in 'record' named for the label of the value's first mention, and so is one"
             " that holds, as a whole word, a value detected in another record of the call that is a name of two or"
             " more words, an email, phone number, ID, address or other direct identifier, a value under a name label"
@@ -102,6 +136,47 @@ class Substitute(ReplaceMethodBase):
             " value's substitute, in the same record; this can happen to case or whitespace variants."
         ),
     )
+    fallback_pool: Annotated[Mapping[str, tuple[str, ...]], cyclopts.Parameter(parse=False)] = Field(
+        default=_Pool(()),
+        repr=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Session only. Ordered synthetic alternatives by exact label, tried locally after a refused proposal "
+            "before masking. Provide vetted values suitable for the data and the label."
+        ),
+    )
+
+    @field_validator("fallback_pool", mode="before")
+    @classmethod
+    def _ordered_pool(cls, value: object) -> object:
+        if not isinstance(value, Mapping) or any(
+            not isinstance(label, str)
+            or not label.strip()
+            or label.strip() != label
+            or not isinstance(options, (list, tuple))
+            or any(not isinstance(option, str) for option in options)
+            for label, options in value.items()
+        ):
+            raise ValueError("Expected labels mapped to ordered lists or tuples of synthetic strings.")
+        return value
+
+    @field_validator("fallback_pool")
+    @classmethod
+    def _validated_pool(cls, value: Mapping[str, tuple[str, ...]], info: ValidationInfo) -> _Pool:
+        if value and info.data.get("consistency") != "session":
+            raise ValueError("A fallback pool requires session consistency.")
+        for options in value.values():
+            seen: set[str] = set()
+            for option in options:
+                key = value_key(option)
+                if not key or key in seen or key.startswith("[substitute_") or not option.isprintable():
+                    raise ValueError("Expected distinct, printable, nonblank alternatives without substitute markers.")
+                seen.add(key)
+        return _Pool(tuple(sorted(value.items())))
+
+    @field_serializer("fallback_pool")
+    def _dump_pool(self, value: Mapping[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
+        return dict(value)
 
 
 class Redact(ReplaceMethodBase):

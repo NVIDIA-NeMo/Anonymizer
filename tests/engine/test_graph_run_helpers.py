@@ -220,3 +220,71 @@ def test_rewrite_tolerates_an_unavailable_rewrite() -> None:
 
     graph = rows_as_graph(["a"])
     _protect_rewrite(graph, lambda target: [RewriteUnavailable("no text")], EvaluationCriteria())
+
+
+def test_run_invocation_uses_admitted_nodes_to_classify_callback_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = rows_as_graph(["a"])
+    workflow = _failing(ValueError("callback"), verifier=False)
+
+    def no_second_walk(self: Workflow, prefix: str = "") -> None:
+        raise AssertionError("A second traversal would classify the wrong operation")
+
+    monkeypatch.setattr(Workflow, "flatten", no_second_walk)
+    with pytest.raises(ValueError, match="callback"):
+        run_invocation(graph, workflow, LIMITS)
+
+
+def test_empty_phase_must_be_the_admitted_callback() -> None:
+    from anonymizer.graph import GraphRejection
+
+    calls: list[str] = []
+    admitted = Operation.phase_scoped("body", lambda target: calls.append("accepted") or [], (TARGET,))
+    other = Operation.phase_scoped("body", lambda target: calls.append("other") or [], (TARGET,))
+    with pytest.raises(GraphRejection, match="capability_not_admitted: empty phase"):
+        run_invocation(rows_as_graph([]), Workflow("w", (admitted,)), LIMITS, on_empty=(admitted, other))
+    assert not calls
+
+
+def test_frame_limits_count_nested_declarations_without_running_them() -> None:
+    from anonymizer.engine.graph_core.execution import frame_limits
+
+    graph = rows_as_graph(["a", "bc"])
+    nested = Workflow("inner", (Operation("trim", lambda text: text.strip()),))
+    workflow = Workflow("outer", (nested, Operation("normalize", lambda text: text.lower())))
+    limits = frame_limits(graph, workflow)
+    assert limits == Limits(max_operations=2, max_targets=2, max_mentions=3, max_context_items=0)
+    assert frame_limits(graph, workflow, max_mentions=0).max_mentions == 0
+    assert run_invocation(graph, workflow, limits).prepared.names == ("inner/trim", "normalize")
+
+
+def test_empty_phase_uses_the_compiled_keyword_inputs() -> None:
+    seen: list[tuple[tuple, tuple]] = []
+
+    def body(*, target: tuple, text: tuple) -> list:
+        seen.append((target, text))
+        return []
+
+    phase = Operation.phase_scoped("body", body, (TARGET, TEXT))
+    run_invocation(rows_as_graph([]), Workflow("w", (phase,)), LIMITS, on_empty=(phase,))
+    assert seen == [((), ())]
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_empty_phases_stop_at_parent_cancellation(before: bool) -> None:
+    token = CancelToken()
+    calls: list[str] = []
+
+    def first(target: tuple) -> list:
+        calls.append("first")
+        token.cancel()
+        return []
+
+    if before:
+        token.cancel()
+    phases = (
+        Operation.phase_scoped("first", first, (TARGET,)),
+        Operation.phase_scoped("second", lambda target: calls.append("second") or [], (TARGET,)),
+    )
+    with pytest.raises(AnonymizerWorkflowError, match="cancelled"):
+        run_in_frame(run_invocation, rows_as_graph([]), Workflow("w", phases), LIMITS, on_empty=phases, token=token)
+    assert calls == ([] if before else ["first"])

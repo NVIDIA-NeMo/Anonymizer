@@ -13,7 +13,7 @@ import logging
 import random
 import unicodedata
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from unittest.mock import Mock, patch
 
 import pandas as pd
@@ -112,6 +112,13 @@ SHAPES: dict[str, tuple[list[dict[str, Any]], str]] = {
 }
 
 
+def _paired_source(tmp_path: Path) -> Path:
+    """Put the row under test first and the independent control second."""
+    source = tmp_path / "in.csv"
+    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    return source
+
+
 def _rid(source: Path, row: int) -> str:
     """The input record id of ``source``'s row ``row``: the seam's uuid5, as every failure names it."""
     return input_record_ids(AnonymizerInput(source=str(source)))[row]
@@ -182,8 +189,7 @@ class _Detector(_FrameDetector):
 @pytest.mark.parametrize("shape", list(SHAPES))
 def test_custom_detector_span_shape(shape: str, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     entities, expected = SHAPES[shape]
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _Detector(entities)))
     with caplog.at_level(logging.DEBUG, logger="anonymizer"):
         result = anonymizer.run(config=AnonymizerConfig(replace=Redact()), data=AnonymizerInput(source=str(source)))
@@ -255,11 +261,23 @@ def _substitute_map(df: pd.DataFrame) -> list[dict[str, Any]]:
     ]
 
 
+def _config(mode: str) -> AnonymizerConfig:
+    if mode in ("rewrite", "combined"):
+        return AnonymizerConfig(rewrite=Rewrite() if mode == "rewrite" else Rewrite(use_combined_graph=True))
+    method = {"redact": Redact(), "hash": Hash(key="s3cr3t"), "annotate": Annotate(), "substitute": Substitute()}[mode]
+    return AnonymizerConfig(replace=method)
+
+
+def _map_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
+    out = df.copy().reset_index(drop=True)
+    out[COL_REPLACEMENT_MAP] = _substitute_map(out)
+    return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
+
+
 @pytest.mark.parametrize("strategy", ["redact", "hash", "substitute"])
 @pytest.mark.parametrize("shape", ACCEPTED)
 def test_accepted_shapes_are_protected_and_collapsed_in_the_output(shape: str, strategy: str, tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     requested: list[set[tuple[str, str]]] = []
 
     def run_workflow(self: NddAdapter, df: pd.DataFrame, *, workflow_name: str, **_: Any) -> WorkflowRunResult:
@@ -283,8 +301,7 @@ def test_accepted_shapes_are_protected_and_collapsed_in_the_output(shape: str, s
 
 @pytest.mark.parametrize("shape", ACCEPTED)
 def test_rewrite_sees_the_collapsed_spans_and_applies_its_replacements(shape: str, tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     seen: list[dict[str, Any]] = []
 
     class StubRewrite(RewriteWorkflow):
@@ -337,8 +354,7 @@ class _StringDetector(_Detector):
 
 
 def _string_payload_anonymizer(tmp_path: Path, **kwargs: Any) -> tuple[Anonymizer, AnonymizerInput]:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)  # the collapsed row comes first
+    source = _paired_source(tmp_path)  # the collapsed row comes first
     detector = _StringDetector(SHAPES["nested_inner_first"][0])
     return Anonymizer(detection_workflow=_as_builtin(detector), **kwargs), AnonymizerInput(source=str(source))
 
@@ -413,16 +429,10 @@ def test_a_wrapped_entities_model_is_collapsed_not_emptied() -> None:
 
 
 def test_an_unlabelled_span_fails_its_record_under_substitute(tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
-
-    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
-        out = df.copy().reset_index(drop=True)
-        out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
+    source = _paired_source(tmp_path)
 
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _Detector(SHAPES["unlabelled"][0])))
-    with patch.object(NddAdapter, "run_workflow", run_workflow):
+    with patch.object(NddAdapter, "run_workflow", _map_workflow):
         result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=AnonymizerInput(source=str(source)))
 
     assert result.failed_records == [FailedRecord(_rid(source, 0), "detect", "mention_unlabelled")]
@@ -447,8 +457,7 @@ class _NoByValueDetector(_Detector):
 
 @pytest.mark.parametrize("drop_column", [False, True], ids=["cell", "column"])
 def test_rows_without_a_by_value_view_are_rewritten_not_passed_through(drop_column: bool, tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     seen: list[dict[str, Any]] = []
 
     class StubRewrite(RewriteWorkflow):
@@ -475,17 +484,11 @@ def test_rows_without_a_by_value_view_are_rewritten_not_passed_through(drop_colu
 
 
 def test_a_detector_without_a_by_value_column_gets_its_substitute_map(tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
-
-    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
-        out = df.copy().reset_index(drop=True)
-        out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
+    source = _paired_source(tmp_path)
 
     detector = _NoByValueDetector([NAME, CITY], drop_column=True)
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, detector))
-    with patch.object(NddAdapter, "run_workflow", run_workflow):
+    with patch.object(NddAdapter, "run_workflow", _map_workflow):
         result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=AnonymizerInput(source=str(source)))
 
     assert result.failed_records == []
@@ -515,7 +518,10 @@ class _StaleByValueDetector(_Detector):
         return result
 
 
-def _capturing(runner: RewriteWorkflow, frames: list[pd.DataFrame]) -> RewriteWorkflow:
+_Runner = TypeVar("_Runner", bound=RewriteWorkflow)
+
+
+def _capturing(runner: _Runner, frames: list[pd.DataFrame]) -> _Runner:
     """``runner`` with its producing step replaced by one that records the rows it is given and fakes a rewrite."""
 
     def _produce(rows: Any, **options: Any) -> Any:
@@ -532,11 +538,21 @@ def _capturing(runner: RewriteWorkflow, frames: list[pd.DataFrame]) -> RewriteWo
     return runner
 
 
+def _capture_rewrites(
+    detector: EntityDetectionWorkflow, frames: list[pd.DataFrame], replace_runner: ReplacementWorkflow | None = None
+) -> Anonymizer:
+    return Anonymizer(
+        detection_workflow=detector,
+        rewrite_runner=_capturing(RewriteWorkflow(Mock()), frames),
+        combined_rewrite_runner=_capturing(CombinedRewriteWorkflow(Mock()), frames),
+        replace_runner=replace_runner,
+    )
+
+
 @pytest.mark.parametrize("mode", ["rewrite", "combined", "substitute"])
 @pytest.mark.parametrize("cell", list(STALE_CELLS))
 def test_an_empty_or_stale_by_value_cell_is_rebuilt(cell: str, mode: str, tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     frames: list[pd.DataFrame] = []
 
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
@@ -545,16 +561,8 @@ def test_an_empty_or_stale_by_value_cell_is_rebuilt(cell: str, mode: str, tmp_pa
         out[COL_REPLACEMENT_MAP] = _substitute_map(out)
         return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
-    anonymizer = Anonymizer(
-        detection_workflow=cast(EntityDetectionWorkflow, _StaleByValueDetector(STALE_CELLS[cell])),
-        rewrite_runner=_capturing(RewriteWorkflow(Mock()), frames),
-        combined_rewrite_runner=cast(CombinedRewriteWorkflow, _capturing(CombinedRewriteWorkflow(Mock()), frames)),
-    )
-    config = {
-        "rewrite": AnonymizerConfig(rewrite=Rewrite()),
-        "combined": AnonymizerConfig(rewrite=Rewrite(use_combined_graph=True)),
-        "substitute": AnonymizerConfig(replace=Substitute()),
-    }[mode]
+    anonymizer = _capture_rewrites(cast(EntityDetectionWorkflow, _StaleByValueDetector(STALE_CELLS[cell])), frames)
+    config = _config(mode)
     with patch.object(NddAdapter, "run_workflow", run_workflow):
         result = anonymizer.run(config=config, data=AnonymizerInput(source=str(source)))
 
@@ -568,8 +576,7 @@ def test_an_empty_or_stale_by_value_cell_is_rebuilt(cell: str, mode: str, tmp_pa
 
 @pytest.mark.parametrize("bad", ["label_null", "offset_text"])
 def test_a_malformed_span_payload_fails_its_record_at_detect_in_rewrite(bad: str, tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     broken = {**CITY, "label": None} if bad == "label_null" else {**CITY, "start_position": "x"}
     seen: list[dict[str, Any]] = []
 
@@ -611,14 +618,9 @@ class _MixedByValueDetector(_Detector):
 @pytest.mark.parametrize("mode", ["rewrite", "combined"])
 @pytest.mark.parametrize("missing", [0, 1], ids=["missing_first", "missing_second"])
 def test_a_rebuilt_by_value_cell_reaches_the_seed_in_either_order(missing: int, mode: str, tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     frames: list[pd.DataFrame] = []
-    anonymizer = Anonymizer(
-        detection_workflow=cast(EntityDetectionWorkflow, _MixedByValueDetector(missing)),
-        rewrite_runner=_capturing(RewriteWorkflow(Mock()), frames),
-        combined_rewrite_runner=cast(CombinedRewriteWorkflow, _capturing(CombinedRewriteWorkflow(Mock()), frames)),
-    )
+    anonymizer = _capture_rewrites(cast(EntityDetectionWorkflow, _MixedByValueDetector(missing)), frames)
     result = anonymizer.run(
         config=AnonymizerConfig(rewrite=Rewrite(use_combined_graph=mode == "combined")),
         data=AnonymizerInput(source=str(source)),
@@ -685,11 +687,7 @@ def test_every_kept_row_reaches_the_rewrite_seed_whatever_the_encoding_mix(
     source = tmp_path / "in.csv"
     pd.DataFrame({"text": [TEXT, CONTROL, THIRD]}).to_csv(source, index=False)
     frames: list[pd.DataFrame] = []
-    anonymizer = Anonymizer(
-        detection_workflow=cast(EntityDetectionWorkflow, _MixedEncodingDetector(case)),
-        rewrite_runner=_capturing(RewriteWorkflow(Mock()), frames),
-        combined_rewrite_runner=cast(CombinedRewriteWorkflow, _capturing(CombinedRewriteWorkflow(Mock()), frames)),
-    )
+    anonymizer = _capture_rewrites(cast(EntityDetectionWorkflow, _MixedEncodingDetector(case)), frames)
     result = anonymizer.run(
         config=AnonymizerConfig(rewrite=Rewrite(use_combined_graph=mode == "combined")),
         data=AnonymizerInput(source=str(source)),
@@ -756,27 +754,12 @@ def _expected_without_by_value(shape: str, mode: str, ids: list[str]) -> tuple[l
 def test_a_detector_without_a_by_value_column_completes_whatever_its_rows(
     shape: str, mode: str, tmp_path: Path
 ) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     frames: list[pd.DataFrame] = []
 
-    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
-        out = df.copy().reset_index(drop=True)
-        out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
-
-    anonymizer = Anonymizer(
-        detection_workflow=_as_builtin(_ShapeWithoutByValueDetector(shape)),
-        rewrite_runner=_capturing(RewriteWorkflow(Mock()), frames),
-        combined_rewrite_runner=cast(CombinedRewriteWorkflow, _capturing(CombinedRewriteWorkflow(Mock()), frames)),
-    )
-    config = {
-        "redact": AnonymizerConfig(replace=Redact()),
-        "substitute": AnonymizerConfig(replace=Substitute()),
-        "rewrite": AnonymizerConfig(rewrite=Rewrite()),
-        "combined": AnonymizerConfig(rewrite=Rewrite(use_combined_graph=True)),
-    }[mode]
-    with patch.object(NddAdapter, "run_workflow", run_workflow):
+    anonymizer = _capture_rewrites(_as_builtin(_ShapeWithoutByValueDetector(shape)), frames)
+    config = _config(mode)
+    with patch.object(NddAdapter, "run_workflow", _map_workflow):
         result = anonymizer.run(config=config, data=AnonymizerInput(source=str(source)))
 
     texts, failed = _expected_without_by_value(shape, mode, [_rid(source, 0), _rid(source, 1)])
@@ -802,8 +785,7 @@ def test_a_by_value_view_keeps_the_extra_pairs_that_occur_in_the_text(shape: str
             result.dataframe[COL_ENTITIES_BY_VALUE] = [view, *result.dataframe[COL_ENTITIES_BY_VALUE].iloc[1:]]
             return result
 
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     frames: list[pd.DataFrame] = []
     anonymizer = Anonymizer(
         detection_workflow=cast(EntityDetectionWorkflow, ExtraPairDetector(entities)),
@@ -837,24 +819,14 @@ def test_a_by_value_view_keeps_the_extra_pairs_that_occur_in_the_text(shape: str
 
 @pytest.mark.parametrize("mode", ["redact", "substitute", "rewrite"])
 def test_the_trace_of_a_rebuilt_by_value_cell_writes_to_parquet(mode: str, tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
-
-    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
-        out = df.copy().reset_index(drop=True)
-        out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
+    source = _paired_source(tmp_path)
 
     anonymizer = Anonymizer(
         detection_workflow=_as_builtin(_MixedByValueDetector(0)),
         rewrite_runner=_capturing(RewriteWorkflow(Mock()), []),
     )
-    config = {
-        "redact": AnonymizerConfig(replace=Redact()),
-        "substitute": AnonymizerConfig(replace=Substitute()),
-        "rewrite": AnonymizerConfig(rewrite=Rewrite()),
-    }[mode]
-    with patch.object(NddAdapter, "run_workflow", run_workflow):
+    config = _config(mode)
+    with patch.object(NddAdapter, "run_workflow", _map_workflow):
         result = anonymizer.run(config=config, data=AnonymizerInput(source=str(source)))
 
     result.trace_dataframe.to_parquet(tmp_path / "trace.parquet")
@@ -871,14 +843,9 @@ def test_a_missing_by_value_cell_on_a_malformed_row_fails_only_that_row(mode: st
             )
             return result
 
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     frames: list[pd.DataFrame] = []
-    anonymizer = Anonymizer(
-        detection_workflow=_as_builtin(NaByValueDetector(NULL_LABEL)),
-        rewrite_runner=_capturing(RewriteWorkflow(Mock()), frames),
-        combined_rewrite_runner=cast(CombinedRewriteWorkflow, _capturing(CombinedRewriteWorkflow(Mock()), frames)),
-    )
+    anonymizer = _capture_rewrites(_as_builtin(NaByValueDetector(NULL_LABEL)), frames)
     result = anonymizer.run(
         config=AnonymizerConfig(rewrite=Rewrite(use_combined_graph=mode == "combined")),
         data=AnonymizerInput(source=str(source)),
@@ -901,8 +868,7 @@ def test_a_spans_row_and_a_spans_free_row_in_one_batch_both_keep_their_reported_
             frame[COL_ENTITIES_BY_VALUE] = [with_extra, control_view]
             return DetectionFrame(frame, [], tuple(range(len(frame))))
 
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
+    source = _paired_source(tmp_path)
     frames: list[pd.DataFrame] = []
     anonymizer = Anonymizer(
         detection_workflow=cast(EntityDetectionWorkflow, BothShapesDetector([])),
@@ -950,17 +916,11 @@ class _UnspannedDetector(_Detector):
 @pytest.mark.parametrize("strategy", ["redact", "hash", "substitute"])
 @pytest.mark.parametrize("shape", list(UNSPANNED))
 def test_replace_fails_a_row_whose_reported_value_has_no_span(shape: str, strategy: str, tmp_path: Path) -> None:
-    source = tmp_path / "in.csv"
-    pd.DataFrame({"text": [TEXT, CONTROL]}).to_csv(source, index=False)
-
-    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
-        out = df.copy().reset_index(drop=True)
-        out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
+    source = _paired_source(tmp_path)
 
     replace = {"redact": Redact(), "hash": Hash(key="s3cr3t"), "substitute": Substitute()}[strategy]
     anonymizer = Anonymizer(detection_workflow=cast(EntityDetectionWorkflow, _UnspannedDetector(shape)))
-    with patch.object(NddAdapter, "run_workflow", run_workflow):
+    with patch.object(NddAdapter, "run_workflow", _map_workflow):
         result = anonymizer.run(config=AnonymizerConfig(replace=replace), data=AnonymizerInput(source=str(source)))
 
     control_kept = shape != "no_entities_column"
@@ -993,30 +953,16 @@ def _one_row_run(
             frame[COL_ENTITIES_BY_VALUE] = pd.Series([view], index=frame.index, dtype=object)
             return DetectionFrame(frame, [], (0,))
 
-    def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
-        out = df.copy().reset_index(drop=True)
-        out[COL_REPLACEMENT_MAP] = _substitute_map(out)
-        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
-
     frames: list[pd.DataFrame] = []
-    anonymizer = Anonymizer(
-        # The built-in leg: the built-in workflow with this frame as its pipeline's, so it spans its own repeats.
-        detection_workflow=cast(EntityDetectionWorkflow, Detector())
+    # The built-in leg spans its own repeats.
+    detector = (
+        cast(EntityDetectionWorkflow, Detector())
         if custom
-        else builtin_stub(lambda dataframe, **_: Detector().frame(dataframe)),
-        rewrite_runner=_capturing(RewriteWorkflow(Mock()), frames),
-        combined_rewrite_runner=cast(CombinedRewriteWorkflow, _capturing(CombinedRewriteWorkflow(Mock()), frames)),
-        **({"replace_runner": replace_runner} if replace_runner is not None else {}),
+        else builtin_stub(lambda dataframe, **_: Detector().frame(dataframe))
     )
-    config = {
-        "redact": AnonymizerConfig(replace=Redact()),
-        "hash": AnonymizerConfig(replace=Hash(key="s3cr3t")),
-        "annotate": AnonymizerConfig(replace=Annotate()),
-        "substitute": AnonymizerConfig(replace=Substitute()),
-        "rewrite": AnonymizerConfig(rewrite=Rewrite()),
-        "combined": AnonymizerConfig(rewrite=Rewrite(use_combined_graph=True)),
-    }[mode]
-    with patch.object(NddAdapter, "run_workflow", run_workflow):
+    anonymizer = _capture_rewrites(detector, frames, replace_runner)
+    config = _config(mode)
+    with patch.object(NddAdapter, "run_workflow", _map_workflow):
         return anonymizer.run(config=config, data=AnonymizerInput(source=str(source))), frames
 
 

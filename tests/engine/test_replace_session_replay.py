@@ -122,7 +122,7 @@ _CASES = {
         {"Alice met ALICE, Alice.": [("Alice", "first_name"), ("ALICE", "first_name"), ("Alice", "last_name")]},
         [("Alice", "first_name", "Işıl"), ("ALICE", "first_name", "Işıl"), ("Alice", "last_name", "Işıl")],
         ["Işıl met IŞIL, Işıl."],
-        2,
+        1,
     ),
     # The spellings in two rows: target order, not the detector's row order, picks the casing reference.
     "two-rows": (
@@ -201,4 +201,5 @@ def test_a_genuine_collision_still_reserves_a_fallback(tmp_path: Path) -> None:
     entries = [("Alice", "first_name", "Zoe"), ("Bob", "first_name", "Carl")]
     second = _run(tmp_path, [text], _Detector(mentions), entries, session)
     assert list(second.dataframe["text_replaced"]) == ["Zoe met Carl."]
-    assert second.session_changes == SessionCallChanges(added=1, reused=1, fallbacks=1)
+    # Alice's held Bob is not rendered in this call, so it is not counted as reused.
+    assert second.session_changes == SessionCallChanges(added=1, fallbacks=1)

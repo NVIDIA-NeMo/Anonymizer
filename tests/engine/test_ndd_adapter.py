@@ -28,7 +28,7 @@ from data_designer.interface.errors import (
 
 from anonymizer.engine.constants import RECORD_ID_COLUMN
 from anonymizer.engine.ndd import adapter as ndd_adapter
-from anonymizer.engine.ndd._source_frame import WorkflowSourceFrame
+from anonymizer.engine.ndd._source_frame import WorkflowSourceFrame, source_ordinal, source_ordinals
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_response import _RUN_STOP, RunStop
 from anonymizer.interface.errors import AnonymizerWorkflowError
@@ -75,6 +75,28 @@ def _make_columns() -> list[ColumnConfigT]:
             model_alias="test-model-alias",
         ),
     ]
+
+
+def test_source_ordinals_follow_private_keys_only_for_their_own_submission() -> None:
+    """Neither a duplicate record ID nor the position after a drop identifies a review target."""
+    frame = pd.DataFrame({RECORD_ID_COLUMN: [7, 7, 7]})
+    first = WorkflowSourceFrame.capture(frame)
+    second = WorkflowSourceFrame.capture(frame)
+    kept = first.seed().iloc[[2, 0]]
+    records = kept.to_dict("records")
+    with source_ordinals((9, 1, 5)), first.bind_generators(SimpleNamespace()):
+        assert [source_ordinal(row) for row in records] == [5, 9]
+        with pytest.raises(AnonymizerWorkflowError, match="invalid source correspondence"):
+            source_ordinal({RECORD_ID_COLUMN: 7})
+        with second.bind_generators(SimpleNamespace()):
+            assert source_ordinal(records[0]) is None
+        assert source_ordinal(records[0]) == 5
+    assert source_ordinal(records[0]) is None
+    assert first.project(kept)[1] == (0, 2)
+    with source_ordinals((8, 6, 3)), second.bind_generators(SimpleNamespace()):
+        with pytest.raises(AnonymizerWorkflowError, match="invalid source correspondence"):
+            source_ordinal(records[0])
+        assert [source_ordinal(row) for row in second.seed().to_dict("records")] == [8, 6, 3]
 
 
 def test_as_alias_list_drops_none_items_before_stringifying() -> None:

@@ -37,6 +37,7 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.session import BY_VALUE, SessionMode, SessionView
+from anonymizer.engine.graph_core.span import Span
 from anonymizer.engine.ndd.adapter import RECORD_ID_COLUMN, FailedRecord, WorkflowRunResult
 from anonymizer.engine.ndd.prompt_size import rendered_prompt_chars
 from anonymizer.engine.protection_policy import FailureStep
@@ -50,10 +51,9 @@ from anonymizer.engine.replace.llm_replace_workflow import (
     SlotAssignmentResult,
     _get_replacement_mapping_prompt,
 )
-from anonymizer.engine.replace.occurrence_plan import bind
+from anonymizer.engine.replace.occurrence_plan import bind, build_request
 from anonymizer.engine.rewrite.combined_rewrite_workflow import CombinedRewriteWorkflow
 from anonymizer.engine.schemas.replace import SlotReplacement, SlotReplacementMap
-from anonymizer.engine.spans import Span
 from anonymizer.graph import Datum, GraphScope, Mention
 
 FN = "first_name"
@@ -737,14 +737,15 @@ def _run_capped(
 def test_a_request_at_the_prompt_limit_is_sent_and_one_character_over_is_a_failed_record(
     stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
 ) -> None:
+    single = ("r1", TWO[0][1], ["Alice"])
     measured = _Adapter(_by_alias())
-    _run(measured, _records(TWO[0]), stub_model_configs, stub_replace_model_selection)
+    _run(measured, _records(single), stub_model_configs, stub_replace_model_selection)
     size = _prompt_chars(measured, 0)
 
     at_limit = _Adapter(_by_alias())
-    sent = _run_capped(at_limit, _records(TWO[0]), stub_model_configs, stub_replace_model_selection, size)
+    sent = _run_capped(at_limit, _records(single), stub_model_configs, stub_replace_model_selection, size)
     over = _Adapter(_by_alias())
-    refused = _run_capped(over, _records(TWO[0]), stub_model_configs, stub_replace_model_selection, size - 1)
+    refused = _run_capped(over, _records(single), stub_model_configs, stub_replace_model_selection, size - 1)
 
     assert len(at_limit.frames) == 1 and sent.failed_records == [] and sent.source_positions == (0,)
     assert over.frames == [] and refused.source_positions == () and refused.answered == ()
@@ -756,6 +757,22 @@ def test_a_request_at_the_prompt_limit_is_sent_and_one_character_over_is_a_faile
             f"characters, over the {size - 1:,}-character prompt limit; the record is too long for one map request",
         )
     ]
+
+
+def test_a_divisible_request_one_character_over_is_sent_as_two_fitting_parts(
+    stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
+) -> None:
+    measured = _Adapter(_by_alias())
+    whole = _run(measured, _records(TWO[0]), stub_model_configs, stub_replace_model_selection)
+    limit = _prompt_chars(measured, 0) - 1
+    adapter = _Adapter(_by_alias())
+    split = _run_capped(adapter, _records(TWO[0]), stub_model_configs, stub_replace_model_selection, limit)
+    assert len(adapter.frames) == 1 and len(adapter.frames[0]) == 2
+    assert _answers(split) == _answers(whole)
+    assert split.failed_records == [] and split.source_positions == (0,)
+    for _, row in adapter.frames[0].iterrows():
+        size = rendered_prompt_chars(adapter.columns[0].prompt, row.to_dict())
+        assert size is not None and size <= limit
 
 
 def test_a_retry_request_over_the_prompt_limit_fails_its_record_with_the_retry_reason(
@@ -782,3 +799,28 @@ def test_a_retry_request_over_the_prompt_limit_fails_its_record_with_the_retry_r
             "map request",
         )
     ]
+
+
+def test_preselected_entries_do_not_rebuild_covered_aliases(
+    stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
+) -> None:
+    adapter = _Adapter(_by_alias(skip=["Carol"]))
+    records = _records(("r1", "Alice Bob Carol", ["Alice", "Bob", "Carol"]))
+    _, targets, mentions = records
+    request = build_request(
+        "scope",
+        0,
+        targets[0],
+        mentions,
+        bind(mentions, (), "session"),
+        include={(BY_VALUE, "", "bob"), (BY_VALUE, "", "carol")},
+    )
+    result = _run(adapter, records, stub_model_configs, stub_replace_model_selection, requests=[request])
+    assert [[item["value"] for item in frame[COL_SLOTS_FOR_REPLACE].iloc[0]] for frame in adapter.frames] == [
+        ["Bob", "Carol"],
+        ["Carol"],
+    ]
+    assert result.source_positions == ()
+    assert len(result.failed_records) == 1
+    assert result.partial == ((request, {"c2": "Noah"}),)
+    assert "Alice" not in adapter.frames[1][COL_REPLACEMENT_RETRY_CONTEXT].iloc[0]

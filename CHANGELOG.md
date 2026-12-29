@@ -337,7 +337,7 @@ letters long ("Dana", "O'Brien", "Smith-Jones"), also gets a span at an all-uppe
 "SMITH-JONES") with the detected value's label, but only where the detector proposed a span at exactly that copy and the
 validator dropped it (the augmenter's suggestions are not validated, so they never count). Substitute reuses the same
 replacement without asking the model for the copy. It writes "CAROL" for "Carol" when the upper-case form keeps the
-same value identity and passes the call-wide identifier check. A placeholder keeps its casing. Before, the copy kept
+same value identity and passes the call-wide identifier and text checks. A placeholder keeps its casing. Before, the copy kept
 its text and the advisory `undetected_value_kept` failed for the row. A copy nobody proposed still keeps its text and
 the advisory still flags it, and so does a copy of a name shorter than three letters
 ("AL" for "Al"); letters are counted without accents, apostrophes or hyphens. Where the detection trace does not record
@@ -497,20 +497,17 @@ the request by label and value until a later change.
 - What to do: read `result.replacement_map(row)`: a value detected under two labels has an entry per label with the
   same substitute. Measurement's `replacement_missing_final_entity_count` counts a value found only inside a longer
   span as missing.
-- Changed in: #513.
 
 **A map workflow's `generate_validated_maps()` override is rejected under Substitute.** A custom replacement-map
 workflow is not supported in record mode, which asks for one substitute per value, by id. A custom replace runner whose
 map workflow overrides `generate_validated_maps()` now raises `InvalidConfigError` before detection without a
 stable Session too, instead of being skipped. Under a stable Session it was already rejected.
 - What to do: remove the override; to change the replace model, set it through `model_configs`.
-- Changed in: #513.
 
 **`Replacement.placeholder` reads across a value's labels.** It is true when the substitute has the shape of a
 placeholder for any label among the row's entries with the same original and substitute, so every entry of a value
 detected under two labels reads true for its one placeholder.
 - What to do: nothing, unless you compared `placeholder` with the entry's own label.
-- Changed in: #513.
 
 **Variants of a value share one substitute within a record.** Case, whitespace and Unicode-space variants of a value
 (for example `Paris`, `PARIS`, and a value spelled with a narrow no-break space) get one substitute, re-cased to each
@@ -523,8 +520,8 @@ would clash with another value of the record.
 assignments) case-folds a value, and Python's case folding keeps the dotless ı apart from i although both have the
 upper case I. So "Işık" and its upper case "IŞIK" were two values: two substitutes or two tokens in one record, and
 under a stable Session a second substitute when one call saw "IŞIK" as an upper-case copy and another detected it. The
-dotless ı now folds to i, so a value and any re-casing of it are one value: one substitute per label in a record and
-across the calls of a Session, in either order, and one `Hash` token. It is the only character whose upper case
+dotless ı now folds to i, so a value and any re-casing of it are one value: one substitute per value in record mode,
+one per label and value across the calls of a Session, in either order, and one `Hash` token. It is the only character whose upper case
 folded to another value.
 - Values that differ only by ı and i ("kıl" and "kil") are now one value and share a substitute or a token, as their
   upper-case forms ("KIL") already did. A substitute that equals a value of the record but for ı and i is replaced by
@@ -653,7 +650,7 @@ uses a held substitute, even after an earlier call found it as a real value; and
 earlier call detected as a separate first and last name is not matched as a full name, so a later call can still use
 that full name as a substitute.
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
-- Changed in: #503, #513.
+- Changed in: #503.
 
 **Substitute also refuses an identifier reported only inside a longer span.** When a detector reports an identifier or
 a name only inside a longer kept span (an account number listed by value with an address, or as its own span nested in
@@ -672,7 +669,6 @@ too; a candidate the validator dropped does not. The trace carries the detector'
 collapse, and the built-in detector's discarded candidates, in a new private column, `_detected_claims`. Known limits:
 a replace runner that overrides `ReplacementWorkflow.run()` skips the detect step, so the fix does not apply there.
 - What to do: nothing; expect an occasional placeholder where the model reuses an identifier from elsewhere in the input.
-- Changed in: #515.
 
 ### Rewrite
 
@@ -1054,6 +1050,15 @@ other failure of every record, such as an invalid API key, an unknown model or a
 so does a mix of causes, except the mix the next entry describes.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
 - Changed in: #465.
+
+**DataDesigner's early shutdown of a larger all-failed batch still raises.** The two entries around this one give a
+failed record per row only for a batch small enough that DataDesigner does not shut it down early. When it does shut a
+larger batch down, the run still raises `AnonymizerWorkflowError`: the records the shutdown never reached have no
+outcome of their own, and Anonymizer does not invent one. This is unchanged, and now documented in the troubleshooting
+guide.
+- What to do: to get a failed record per row, set `disable_early_shutdown=True` in `data_designer_run_config`, or run
+  fewer records per call.
+- Changed in: #TBD.
 
 **Every record failing on an input over the model's context width is no longer a workflow error, in a small
 batch.** When the model refuses every record's request because its input exceeds the context width, each record is

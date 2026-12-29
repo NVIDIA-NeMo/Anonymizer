@@ -6,7 +6,6 @@ Redact, Annotate and Hash leave the Session unchanged; Rewrite and overriding ru
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import json
@@ -40,6 +39,7 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, DetectorRow, _build_entities_by_value
+from anonymizer.engine.graph_core.public_kernel import GraphRejection
 from anonymizer.engine.graph_core.session import FALLBACK, Session, SessionChanges, SessionView, normalize
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.engine.replace.llm_replace_workflow import (
@@ -147,9 +147,11 @@ def _protect(
 
 
 def _slots(session: Session, subject: str = "by-value") -> dict[tuple[str, str], str]:
-    """The snapshot's slots under ``subject``, as (label, normalized value) to assignment."""
+    """The snapshot's slots under ``subject``, as (shaping label, normalized value) to assignment."""
     slots = json.loads(session.snapshot().to_bytes())["slots"]
-    return {(s["label"], s["value"]): s["assignment"] for s in slots if s["subject"] == subject}
+    if subject == "by-value":
+        assert all(s["label"] == "" for s in slots if s["subject"] == subject)
+    return {(s["shaping_label"] or s["label"], s["value"]): s["assignment"] for s in slots if s["subject"] == subject}
 
 
 @pytest.mark.parametrize("preview", [False, True], ids=["run", "preview"])
@@ -195,9 +197,15 @@ def test_a_substitute_assigned_in_an_earlier_call_is_not_given_to_another_value(
     _protect(tmp_path, ["Alice lives here."], {"Alice": "Bob"}, session, results)
     # The model proposes, for another value, the substitute Alice already holds.
     uncovered = patch.object(SessionView, "assigned_to_other_value", lambda *_: False)
-    with contextlib.nullcontext() if cover else uncovered:
-        second = _protect(tmp_path, ["Carol lives here."], {"Carol": "bob"}, session, results)
-    carol = "[SUBSTITUTE_FIRST_NAME_1]" if cover else "bob"  # without the cover, the two values share one
+    if not cover:
+        # The state layer independently rejects a planner that bypasses reservation checks.
+        before = session.snapshot().to_bytes()
+        with uncovered, pytest.raises(GraphRejection, match="invalid_decision"):
+            _protect(tmp_path, ["Carol lives here."], {"Carol": "bob"}, session, results)
+        assert session.snapshot().to_bytes() == before
+        return
+    second = _protect(tmp_path, ["Carol lives here."], {"Carol": "bob"}, session, results)
+    carol = "[SUBSTITUTE_FIRST_NAME_1]"
     assert list(second["text_replaced"]) == [f"{carol} lives here."]
     assert _slots(session) == {("first_name", "alice"): "Bob", ("first_name", "carol"): carol}
 
@@ -279,10 +287,11 @@ def test_a_record_local_fallback_is_given_to_no_value_in_a_later_call(tmp_path: 
         ("first_name", "[substitute_first_name_2]"),
     }
     # Call 2 adds Bob's slot and the Zed marker; call 3 Carol's slot and the placeholder marker. Only the Session
-    # rules Zed out in call 3, so both placeholders count under that cause.
+    # rules Zed out in call 3, so both placeholders count under that cause. Alice's held Bob is rendered in neither
+    # call, so it is not counted as reused; call 3 renders Bob's held Carl.
     assert results[1:] == [
-        SessionCallChanges(added=1, reused=1, fallbacks=1),
-        SessionCallChanges(added=1, reused=2, fallbacks=1, placeholders_session=2),
+        SessionCallChanges(added=1, fallbacks=1),
+        SessionCallChanges(added=1, reused=1, fallbacks=1, placeholders_session=2),
     ]
     # A real Zed, whose original is the marker's substitute, gets an assignment of its own, never the marker's.
     fourth = _protect(tmp_path, ["Zed is here."], {"Zed": "Yuri"}, session, results)
@@ -968,9 +977,10 @@ def test_one_value_under_two_labels_keeps_one_substitute_across_calls(tmp_path: 
         tmp_path, [f"{_USER} wrote again as {_USER}."], {**proposals, _USER: "max_roe_2207"}, session, results
     )
     assert list(second["text_replaced"]) == ["kim_park_1180 wrote again as kim_park_1180."]
-    assert _slots(session) == {("user_name", _USER): "kim_park_1180", ("customer_id", _USER): "kim_park_1180"}
+    assert _slots(session) == {("user_name", _USER): "kim_park_1180"}
+    assert session.label_counts() == {"user_name": 1, "customer_id": 1}
     assert _slots(session, "substitute-fallback") == {}
-    assert results == [SessionCallChanges(added=2), SessionCallChanges(reused=2)]
+    assert results == [SessionCallChanges(added=1), SessionCallChanges(reused=1)]
 
 
 @pytest.mark.usefixtures("two_labels")
@@ -985,7 +995,7 @@ def test_different_values_still_never_share_a_substitute_with_a_two_label_value(
         tmp_path, [f"{_USER} ({_USER}) and Carol."], {_USER: "x_1", "Carol": "KIM_PARK_1180"}, session, results
     )
     assert list(second["text_replaced"]) == ["kim_park_1180 (kim_park_1180) and [SUBSTITUTE_FIRST_NAME_2]."]
-    assert results == [SessionCallChanges(added=1, reused=2, placeholders_taken=1)]
+    assert results == [SessionCallChanges(added=1, reused=1, placeholders_taken=1)]
 
 
 @pytest.mark.usefixtures("two_labels")
@@ -1008,7 +1018,7 @@ def test_a_later_call_with_one_label_of_the_value_keeps_its_substitute(
         later = _protect(tmp_path, [f"{_USER} wrote again."], {_USER: proposal}, session, results)
         assert list(later["text_replaced"]) == ["Kim_Park_1180 wrote again."]
     assert _slots(session, "substitute-fallback") == {}
-    assert results == [SessionCallChanges(added=2), SessionCallChanges(reused=1), SessionCallChanges(reused=1)]
+    assert results == [SessionCallChanges(added=1), SessionCallChanges(reused=1), SessionCallChanges(reused=1)]
 
 
 def test_a_placeholder_after_the_same_value_emitted_its_substitute_is_tallied_as_session() -> None:
@@ -1034,29 +1044,15 @@ def test_a_placeholder_after_the_same_value_emitted_its_substitute_is_tallied_as
 
 
 @pytest.mark.usefixtures("two_labels")
-@pytest.mark.parametrize("alone", [False, True], ids=["both-labels", "one-label"])
-def test_a_restored_snapshot_with_one_substitute_for_two_values_is_not_hidden(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alone: bool
-) -> None:
-    session, results = Session(stable_replacements=True), []
-    _protect(tmp_path, [f"{_USER} is {_USER}."], {_USER: "kim_park_1180"}, session)
-    # An edited snapshot gives Bob the user's substitute too: a state the fold never writes.
+@pytest.mark.parametrize("text", [f"{_USER} is {_USER}.", f"{_USER} alone."])
+def test_a_snapshot_sharing_one_substitute_across_values_is_rejected(tmp_path: Path, text: str) -> None:
+    session = Session(stable_replacements=True)
+    _protect(tmp_path, [text], {_USER: "kim_park_1180"}, session)
     data = json.loads(session.snapshot().to_bytes())
-    [slot] = [s for s in data["slots"] if s["label"] == "customer_id"]
-    data["slots"].append({**slot, "label": "first_name", "value": "bob"})
-    restored = Session.restore(SessionSnapshot.from_bytes(json.dumps(data).encode()))
-
-    def one_label(text: str) -> dict[str, Any]:
-        start = text.index(_USER)
-        span = {"value": _USER, "label": "user_name", "start_position": start, "end_position": start + len(_USER)}
-        return {"entities": [{"id": "0", **span}]}
-
-    if alone:
-        monkeypatch.setattr(f"{__name__}._entities", one_label)
-    text = f"{_USER} wrote again." if alone else f"{_USER} wrote again as {_USER}."
-    later = _protect(tmp_path, [text], {_USER: "kim_park_1180"}, restored, results)
-    assert "kim_park_1180" not in later["text_replaced"][0]
-    assert results[0].placeholders_session == (1 if alone else 2)
+    [slot] = data["slots"]
+    data["slots"].append({**slot, "value": "bob"})
+    with pytest.raises(GraphRejection, match="snapshot_incompatible"):
+        Session.restore(SessionSnapshot.from_bytes(json.dumps(data).encode()))
 
 
 def test_assigned_to_other_value_ignores_the_same_value_under_another_label() -> None:
@@ -1104,18 +1100,17 @@ _OCTAVIA = {"Octavia": "Mira", "Lumen": "Nora"}
 @pytest.mark.parametrize(
     ("calls", "expected"),
     [
-        ([["Lumen and Octavia.", "Account Octavia."]], ["Nora and Mira.", "Account [SUBSTITUTE_ACCOUNT_ID_1]."]),
-        ([["Account Octavia.", "Lumen and Octavia."]], ["Account Mira.", "Nora and [SUBSTITUTE_FIRST_NAME_1]."]),
-        ([["Lumen and Octavia, account Octavia."]], ["Nora and Mira, account [SUBSTITUTE_ACCOUNT_ID_1]."]),
-        ([["Account Octavia."], ["Lumen and Octavia."]], ["Nora and [SUBSTITUTE_FIRST_NAME_1]."]),
+        ([["Lumen and Octavia.", "Account Octavia."]], ["Nora and Mira.", "Account Lumen."]),
+        ([["Account Octavia.", "Lumen and Octavia."]], ["Account Lumen.", "Nora and Mira."]),
+        ([["Lumen and Octavia, account Octavia."]], ["Nora and Mira, account Mira."]),
+        ([["Account Octavia."], ["Lumen and Octavia."]], ["Nora and Mira."]),
     ],
     ids=["fallback-row-first", "account-row-first", "one-record", "across-calls"],
 )
 def test_a_value_under_two_labels_is_never_both_a_fallback_and_an_assignment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[list[str]], expected: list[str]
 ) -> None:
-    """Octavia holds Lumen as a first name; Lumen in the record sends her first name to the fallback Mira, while her
-    account id proposes Mira too. Mira is one of the two, never both, so replays are a fixed point."""
+    """Both labels use Lumen where safe, and share one fallback where Lumen conflicts."""
     monkeypatch.setattr(f"{__name__}._entities", _octavia_entities)
     session = Session(stable_replacements=True)
     _protect(tmp_path, ["Octavia."], {"Octavia": "Lumen"}, session)
@@ -1127,9 +1122,10 @@ def test_a_value_under_two_labels_is_never_both_a_fallback_and_an_assignment(
     replayed, results = [], []
     for _ in range(2):
         before = restored.snapshot().to_bytes()
+        observed = "account_id" in restored.label_counts()
         replayed += list(_protect(tmp_path, ["Account Octavia."], _OCTAVIA, restored, results)["text_replaced"])
-        assert restored.snapshot().to_bytes() == before
-    assert replayed[0] == replayed[1]
+        assert (restored.snapshot().to_bytes() == before) == observed
+    assert replayed == ["Account Lumen."] * 2
     assert [r.added for r in results] == [0, 0]
 
 
@@ -1158,7 +1154,7 @@ def test_a_replay_keeps_the_first_calls_spelling_of_each_substitute(
     first = list(_scripted(tmp_path, texts, answers, session)["text_replaced"])
     assert first == ["IBM hired bob.", "BOB met dana lee."]
     for _ in range(2):
-        assert list(_scripted(tmp_path, texts, answers, session)["text_replaced"]) == first
+        assert list(_scripted(tmp_path, texts, [], session)["text_replaced"]) == first
 
 
 def test_a_row_that_needs_a_fallback_gets_a_new_placeholder_on_each_replay(
@@ -1273,7 +1269,7 @@ def test_a_pair_the_session_holds_is_not_retried_when_the_model_omits_it(tmp_pat
     # The model omits Alice, whom the Session holds; one model call, no retry and no failed record.
     second = _scripted(tmp_path, ["Alice met Carol."], [{"Carol": "Dana"}], session, requests, kept)
     assert list(second["text_replaced"]) == ["Bob met Dana."]
-    assert [[values for values, _ in call] for call in requests] == [[["Alice", "Carol"]]]
+    assert [[values for values, _ in call] for call in requests] == [[["Carol"]]]
     assert kept[0].failed_records == []
     assert kept[0].session_changes == SessionCallChanges(added=1, reused=1)
 
@@ -1311,9 +1307,9 @@ def test_the_retry_requests_only_pairs_the_session_does_not_hold(tmp_path: Path)
     second = _scripted(
         tmp_path, ["Alice met Carol and Dave."], [{"Carol": "Dana"}, {"Dave": "Eve"}], session, requests, kept
     )
-    assert [[values for values, _ in call] for call in requests] == [[["Alice", "Carol", "Dave"]], [["Dave"]]]
+    assert [[values for values, _ in call] for call in requests] == [[["Carol", "Dave"]], [["Dave"]]]
     context = json.loads(requests[1][0][1])
-    assert {"original": "Alice", "label": "first_name", "synthetic": "Bob"} in context["replacements"]
+    assert context["replacements"] == [{"original": "Carol", "labels": ["first_name"], "synthetic": "Dana"}]
     assert list(second["text_replaced"]) == ["Bob met Dana and Eve."]
     assert kept[0].session_changes == SessionCallChanges(added=2, reused=1)
 
@@ -1339,14 +1335,13 @@ def test_decisions_follow_kept_rows_when_a_middle_row_fails(tmp_path: Path) -> N
     assert _slots(session) == {("first_name", "alice"): "Eve", ("first_name", "bob"): "Finn"}
 
 
-def test_a_placeholder_shown_only_in_the_retry_context_is_not_counted(tmp_path: Path) -> None:
+def test_an_unused_held_proposal_never_reaches_the_retry_context(tmp_path: Path) -> None:
     session, kept, requests = Session(stable_replacements=True), [], []
     _scripted(tmp_path, ["Alice lives here."], [{"Alice": "Bob"}], session)
-    # Alice's proposal is Carol, a value in the record, so the record-level retry context shows a placeholder; the
-    # final fold gives Alice the Session's Bob instead.
+    # The scripted model has an answer for Alice. Its slot is covered before prompting.
     answers = [{"Alice": "Carol", "Carol": "Dana"}, {"Dave": "Eve"}]
     second = _scripted(tmp_path, ["Alice met Carol and Dave."], answers, session, requests, kept)
-    assert "[SUBSTITUTE_FIRST_NAME_1]" in requests[1][0][1]
+    assert "Alice" not in requests[1][0][1] and "[SUBSTITUTE_FIRST_NAME_1]" not in requests[1][0][1]
     assert list(second["text_replaced"]) == ["Bob met Dana and Eve."]
     assert kept[0].session_changes == SessionCallChanges(added=2, reused=1)
 
@@ -1364,10 +1359,8 @@ def test_a_unicode_space_variant_reuses_the_session_substitute(tmp_path: Path, m
     monkeypatch.setitem(LABELS, "Acme\u00a0Corp", "organization")
     session, kept, requests = Session(stable_replacements=True), [], []
     _scripted(tmp_path, ["Acme Corp hired."], [{"Acme Corp": "Nova Labs"}], session)
-    # The model echoes the no-break-space value with a plain space; it is reconciled to the requested original.
-    answers = [{"Acme\u00a0Corp": ("Acme Corp", "Other Inc")}]
-    second = _scripted(tmp_path, ["Acme\u00a0Corp hired."], answers, session, requests, kept)
-    assert len(requests) == 1
+    second = _scripted(tmp_path, ["Acme\u00a0Corp hired."], [], session, requests, kept)
+    assert requests == []
     assert list(second["text_replaced"]) == ["Nova Labs hired."]
     assert kept[0].session_changes == SessionCallChanges(reused=1)
     assert _slots(session) == {("organization", "acme corp"): "Nova Labs"}
@@ -1458,16 +1451,14 @@ def test_stable_session_substitutes_stay_unique_and_fixed_across_retried_calls(
 
 
 @pytest.mark.usefixtures("two_labels")
-def test_the_cover_fills_only_from_the_session_never_from_the_response(tmp_path: Path) -> None:
+def test_a_single_answer_covers_both_labels_of_one_unbound_slot(tmp_path: Path) -> None:
     session, kept, requests = Session(stable_replacements=True), [], []
-    # The model answers the value under one label only; the Session holds nothing, so the other label is retried
-    # and, omitted again, fails the record rather than taking the response's substitute for the same value.
-    answers = [{(_USER, "user_name"): "Maya"}, {}]
-    output = _scripted(tmp_path, [f"{_USER} and {_USER}."], answers, session, requests, kept)
-    assert [[values for values, _ in call] for call in requests] == [[[_USER]], [[_USER]]]
-    assert list(output["text_replaced"]) == []
-    assert len(kept[0].failed_records) == 1
-    assert _slots(session) == {}
+    output = _scripted(tmp_path, [f"{_USER} and {_USER}."], [{(_USER, "user_name"): "Maya"}], session, requests, kept)
+    assert [[values for values, _ in call] for call in requests] == [[[_USER]]]
+    assert list(output["text_replaced"]) == ["Maya and Maya."]
+    assert not kept[0].failed_records
+    assert _slots(session) == {("user_name", _USER): "Maya"}
+    assert session.label_counts() == {"user_name": 1, "customer_id": 1}
 
 
 def test_placeholders_are_counted_once_per_call_in_run_mode(tmp_path: Path) -> None:
@@ -1570,3 +1561,38 @@ def test_validate_config_checks_the_session_that_session_consistency_starts(cons
         assert message.endswith("pass no stable Session and, for Substitute, use consistency 'record'.")
         assert "\n" not in message
     assert _Detector.calls == before
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_a_stored_mask_keeps_its_shape_across_label_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preview: bool
+) -> None:
+    session = Session(stable_replacements=True)
+    _protect(tmp_path, ["Alice."], {"Alice": "Alice"}, session)
+    session = Session.restore(SessionSnapshot.from_bytes(session.snapshot().to_bytes()))
+    monkeypatch.setitem(LABELS, "ALICE", "user_name")
+    kept: list[Any] = []
+    frame = _protect(tmp_path, ["ALICE."], {}, session, preview=preview, kept=kept)
+    assert frame["text_replaced"].tolist() == ["[SUBSTITUTE_FIRST_NAME_1]."]
+    assert frame["placeholder_in_text"].tolist() == [True]
+    assert kept[0].replacement_map(0)[0].placeholder
+    assert kept[0].findings(0) == ()
+    assert kept[0].session_changes == SessionCallChanges(reused=1)
+    assert session.label_counts() == {"first_name": 1, "user_name": 1}
+    assert session.revision == 2
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_a_held_placeholder_label_is_excluded_from_inserted_value_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preview: bool
+) -> None:
+    session = Session(stable_replacements=True)
+    monkeypatch.setitem(LABELS, "Court", "court_name")
+    _protect(tmp_path, ["Court."], {"Court": "Court"}, session)
+    session = Session.restore(SessionSnapshot.from_bytes(session.snapshot().to_bytes()))
+    monkeypatch.setitem(LABELS, "Court", "user_name")
+    kept: list[Any] = []
+    _protect(tmp_path, ["Court."], {}, session, preview=preview, kept=kept)
+    assert kept[0].replacement_map(0)[0].placeholder
+    assert kept[0].findings(0) == ()
+    assert not kept[0].leftovers(0)[0].output_spans

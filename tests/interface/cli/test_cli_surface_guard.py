@@ -20,6 +20,7 @@ from anonymizer.interface.cli.params import MODES, _DetectFlags
 
 # Fields with no flag of their own, and why. See CHANGELOG "CLI and config surface".
 NOT_A_FLAG: dict[tuple[str, str], str] = {
+    ("Substitute", "fallback_pool"): "ordered synthetic alternatives supplied by SDK callers",
     ("Rewrite", "evaluator"): "Python callable",
     ("Rewrite", "repair"): "Python callable",
     ("Rewrite", "preserve"): "label selection for the Python evaluator",

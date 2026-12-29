@@ -47,6 +47,8 @@ class MatchSite(StrEnum):
     REPLACE_ADVISORY = "replace_advisory"
     SUBSTITUTE_IDENTIFIERS = "substitute_identifiers"
     SUBSTITUTE_IDENTIFIER_OVERLAP = "substitute_identifier_overlap"
+    SUBSTITUTE_BINDING = "substitute_binding"
+    SUBSTITUTE_TEXT = "substitute_text"
     REWRITE_NAMES = "rewrite_names"
     REWRITE_LEFTOVERS = "rewrite_leftovers"
     REWRITE_BASELINE = "rewrite_baseline"
@@ -56,6 +58,7 @@ class MatchSite(StrEnum):
     DISPLAY_ORIGINALS = "display_originals"
     DISPLAY_SUBSTITUTES = "display_substitutes"
     JUDGE_LITERAL = "judge_literal"
+    JUDGE_APPLIED_PAIRS = "judge_applied_pairs"
     GROUNDING = "grounding"
     VALUE_IDENTITY = "value_identity"
     LABEL_IDENTITY = "label_identity"
@@ -121,8 +124,31 @@ CHECKS: dict[MatchSite, Check] = {
             ),
         ),
     ),
+    S.SUBSTITUTE_TEXT: Check(
+        frozenset({R.FOLDED, R.SLICE}),
+        (
+            (
+                "A substitute its own record holds outside every detected span",
+                "Replace (Substitute)",
+                "folded",
+                "the slot takes a placeholder; under a stable Session the mention first falls back to its own proposal",
+            ),
+            (
+                "A substitute the text of a record missing from detection holds",
+                "Replace (Substitute)",
+                "folded",
+                "the slot takes a placeholder; under a stable Session the mention first falls back to its own proposal",
+            ),
+        ),
+    ),
     # Which placed substitute an identifier match in the rendered record overlaps (record mode).
     S.SUBSTITUTE_IDENTIFIER_OVERLAP: Check(frozenset({R.GEOMETRY})),
+    # Which identity declarations touch a Substitute mention before assignment.
+    S.SUBSTITUTE_BINDING: Check(frozenset({R.GEOMETRY})),
+    S.REWRITE_LEFTOVERS: Check(
+        frozenset({R.FOLDED, R.SLICE}),
+        (("`replacements_applied`", "Rewrite", "folded", "fails the check; the text is withheld"),),
+    ),
     S.REWRITE_NAMES: Check(
         frozenset({R.NARROW, R.NFC, R.CASEFOLD}),
         (
@@ -139,10 +165,6 @@ CHECKS: dict[MatchSite, Check] = {
                 "requests a local mask for matched email components",
             ),
         ),
-    ),
-    S.REWRITE_LEFTOVERS: Check(
-        frozenset({R.FOLDED, R.SLICE}),
-        (("`replacements_applied`", "Rewrite", "folded", "fails the check; the text is withheld"),),
     ),
     S.REWRITE_BASELINE: Check(
         frozenset({R.PLAIN}),
@@ -167,6 +189,7 @@ CHECKS: dict[MatchSite, Check] = {
     S.DISPLAY_SUBSTITUTES: Check(
         frozenset({R.EXACT}), (("Display map fallback, substitutes", "display", "exact", "highlighted"),)
     ),
+    S.JUDGE_APPLIED_PAIRS: Check(frozenset({R.SLICE})),
     S.JUDGE_LITERAL: Check(
         frozenset({R.CASELESS, R.WORD_REGEX, R.CASEFOLD, R.VALUE_KEY}),
         (
@@ -232,6 +255,7 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
     "config/entity_labels.py": (("normalize_entity_label", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),),
     "config/replace_strategies.py": (
         ("Hash.replace", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("Substitute._validated_pool", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("names_the_key", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),
     ),
     "engine/detection/augmentation.py": (
@@ -289,12 +313,18 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_deduplicate_candidate_values", "value_key", R.VALUE_KEY, S.JUDGE_LITERAL),
         ("_filter_nonliteral_entities", "matcher", R.CASELESS, S.JUDGE_LITERAL),
     ),
+    "engine/evaluation/replace/replace_judge.py": (("applied_pairs", "entity_spans", R.SLICE, S.JUDGE_APPLIED_PAIRS),),
     "engine/graph_core/session.py": (
         ("SessionView.__init__", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("SessionView.assigned_elsewhere", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("SessionView.assigned_to_other_value", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("SessionView.is_original", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("SubstituteDecision.__post_init__", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),
+        ("SubstituteDecision.__post_init__", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_check_reservations", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("_validate_entry", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
     ),
+    # Repeat detection excludes occurrences already covered and expands across straddling spans.
     "engine/graph_core/span.py": (
         ("Spans.crossing", "straddlers", R.GEOMETRY, S.REPEAT),
         ("Spans.uncovered", ".container_of", R.GEOMETRY, S.REPEAT),
@@ -305,11 +335,14 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("_scalar_texts", "value_key", R.VALUE_KEY, S.ERROR_REDACTION),
     ),
     "engine/prompt_utils.py": (("<module>", "re.compile", R.WORD_REGEX, S.NOT_A_VALUE_MATCH),),
+    "engine/replace/edit_evidence.py": (("assess_leftovers", "count_values", R.FOLDED, S.REPLACE_ADVISORY),),
     "engine/replace/llm_replace_workflow.py": (
         ("LlmReplaceWorkflow.generate_validated_maps", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("LlmReplaceWorkflow.generate_validated_maps", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_collision_safe_synthetic", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_composed_names", "label_key", R.LABEL_KEY, S.SUBSTITUTE_IDENTIFIERS),
+        ("_own_texts", "TextOccurrences", R.FOLDED, S.SUBSTITUTE_TEXT),
+        ("_own_texts", "entity_spans", R.SLICE, S.SUBSTITUTE_TEXT),
         ("_fold_replacement_maps", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_fold_replacement_maps.collides_in_view", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_fold_replacement_maps.render", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
@@ -326,10 +359,14 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
     "engine/replace/inserted_labels.py": (("_placeholder_spans", "occurrences", R.PLAIN, S.INSERTED_LABEL),),
     "engine/replace/occurrence_plan.py": (
         ("_name_pairs", "label_key", R.LABEL_KEY, S.SUBSTITUTE_IDENTIFIERS),
+        ("match_answers", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("missing_texts", "TextOccurrences", R.FOLDED, S.SUBSTITUTE_TEXT),
+        ("own_text", "TextOccurrences", R.FOLDED, S.SUBSTITUTE_TEXT),
         ("_refusal", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_render_value", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_still_held", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("adjacent_refusals", ".overlaps", R.GEOMETRY, S.SUBSTITUTE_IDENTIFIER_OVERLAP),
+        ("bind", ".overlaps", R.GEOMETRY, S.SUBSTITUTE_BINDING),
         ("adjacent_refusals", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("check", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("check_answers", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
@@ -338,21 +375,27 @@ _SITES: dict[str, tuple[tuple[str, str, Rule, MatchSite], ...]] = {
         ("identifier_hits", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("plan_uses", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("render_copy", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("slot_of", "label_key", R.LABEL_KEY, S.LABEL_IDENTITY),
         ("slot_of", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("values_in", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
     ),
     "engine/replace/route.py": (
-        ("_adjacent_placeholders", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
-        ("_adjacent_placeholders.mint", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_answer_identifiers", "count_values", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
-        ("_protect_rows.merged_inventory", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+        ("_project_guard", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_record_identifiers", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
         ("_record_outputs", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
         ("_record_outputs.mint", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
-        ("_slot_map_step.generate_uses", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
-        ("_substitute_map_step.generate_maps", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
-        ("_verify_patches", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
-        ("_leftovers", "count_values", R.FOLDED, S.REPLACE_ADVISORY),
+        ("<module>", "FoldedValues", R.FOLDED, S.SUBSTITUTE_IDENTIFIERS),
+    ),
+    "engine/replace/session_use.py": (
+        ("SessionPlan._alternative", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("SessionPlan._eligible", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("SessionPlan._eligible", "FoldedValues", R.FOLDED, S.SUBSTITUTE_TEXT),
+        ("SessionPlan.refusal", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("SessionPlan.prepare", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("SessionPlan.settle", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("SessionPlan.settle.mask", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
+        ("decisions_for_uses", "value_key", R.VALUE_KEY, S.VALUE_IDENTITY),
     ),
     "engine/rewrite/email_evidence.py": (("_key", "unicodedata.normalize", R.NFC, S.REWRITE_NAMES),),
     "engine/rewrite/name_evidence.py": (

@@ -29,19 +29,22 @@ from anonymizer.engine.constants import (
 )
 from anonymizer.engine.detection.detect_step import mention_entries
 from anonymizer.engine.detection.result import DetectionFrame
+from anonymizer.engine.edits import Edit
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
 from anonymizer.engine.evaluation.judge_base import _BaseJudgeWorkflow
 from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import AttributeFidelityJudgeWorkflow
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
+from anonymizer.engine.evaluation.replace.replace_judge import OccurrenceEdits, _ReplaceJudgeWorkflow
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
-from anonymizer.engine.graph_core.authoring import GraphScope, ProtectionGraph, mention_problem
+from anonymizer.engine.graph_core.authoring import GraphScope, Mention, ProtectionGraph, mention_problem
 from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.graph_core.session import Session, SessionChanges
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.workflow_utils import run_columns
 from anonymizer.engine.protection_policy import FailureStep
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
+from anonymizer.engine.replace.occurrence_plan import Binding
 from anonymizer.engine.replace.strategies import apply_local_replace_strategy
 from anonymizer.engine.row_partitioning import cell_text, restore_diagnostic_columns
 from anonymizer.engine.schemas import EntitiesSchema
@@ -64,6 +67,9 @@ class ReplacementResult:
     advisory_checks: tuple[str, ...] | None = None
     session_changes: SessionChanges = SessionChanges()
     placeholder_counts: dict[str, int] = field(default_factory=dict)  # Substitute placeholders minted, by cause
+    # Exact patches for bound homonyms, where a (value, label) pair can have more than one substitute.
+    occurrence_edits: tuple[tuple[Edit, ...], ...] = field(default=(), repr=False)
+    shaping_labels: tuple[tuple[str, ...], ...] = field(default=(), repr=False)
 
 
 def _drop_malformed_entities(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
@@ -196,6 +202,7 @@ class ReplacementWorkflow:
                 failed_records=failed_records,
                 session_changes=changes,
                 placeholder_counts=placeholders,
+                shaping_labels=substituted.shaping_labels if isinstance(replace_method, Substitute) else (),
             )
             measurement.update(
                 output_row_count=len(result.dataframe),
@@ -214,6 +221,8 @@ class ReplacementWorkflow:
         preview_num_records: int | None = None,
         session: Session | None = None,
         binding_graph: ProtectionGraph | None = None,
+        proposal_workflow: LlmReplaceWorkflow | None = None,
+        resolver: Callable[[Mention, Binding], Binding] | None = None,
     ) -> ReplacementResult:
         """Detect entities with ``detect`` and apply the replacement strategy as one graph invocation; ``session``
         goes to that invocation. A reported value that occurs outside every kept span fails its row at ``detect``."""
@@ -223,7 +232,8 @@ class ReplacementWorkflow:
             dataframe,
             detect=detect,
             replace_method=replace_method,
-            llm_workflow=self._llm_workflow,
+            llm_workflow=self._llm_workflow if proposal_workflow is None else proposal_workflow,
+            resolver=resolver,
             map_arguments=dict(
                 model_configs=model_configs, selected_models=selected_models, preview_num_records=preview_num_records
             ),
@@ -244,6 +254,7 @@ class ReplacementWorkflow:
         excluded_entity_labels: list[str] | None = None,
         compute_detection_validity: bool = False,
         data_summary: str | None = None,
+        occurrence_edits: OccurrenceEdits = (),
     ) -> ReplacementResult:
         """Run the LLM evaluation judges on an already-replaced dataframe.
 
@@ -292,6 +303,7 @@ class ReplacementWorkflow:
             selected_models=selected_models,
             preview_num_records=preview_num_records,
             failed_records=failed_records,
+            occurrence_edits=occurrence_edits,
         )
         return ReplacementResult(dataframe=judged_df, failed_records=failed_records)
 
@@ -310,6 +322,7 @@ class ReplacementWorkflow:
         selected_models: EvaluateModelSelection,
         preview_num_records: int | None,
         failed_records: list[FailedRecord],
+        occurrence_edits: OccurrenceEdits = (),
     ) -> pd.DataFrame:
         """Run each active replace judge as its own DD workflow.
 
@@ -336,11 +349,18 @@ class ReplacementWorkflow:
 
         prepared = dataframe
         for judge in active:
-            prepared = judge.prepare(prepared)
+            if occurrence_edits and isinstance(judge, _ReplaceJudgeWorkflow):
+                prepared = judge.prepare(prepared, occurrence_edits=occurrence_edits)
+            else:
+                prepared = judge.prepare(prepared)
         # Retain the adapter's record-ID column in the public trace. Diagnostic
         # correspondence uses source positions, including when IDs repeat.
         adapter = cast(NddAdapter, self._adapter)
         prepared = adapter._attach_record_ids(prepared)
+        # Each active judge owns its raw answer for this call: an earlier
+        # evaluation's answer must not stand in for a miss, a dropped row or
+        # a failed judge now. Unanswered rows read as unavailable.
+        prepared = prepared.assign(**dict.fromkeys((judge.RAW_COL for judge in active), None))
 
         judged_df = prepared
         # One workflow per judge: DataDesigner drops a row when any of its
@@ -357,11 +377,12 @@ class ReplacementWorkflow:
                     preview_num_records=preview_num_records,
                 )
                 failed_records.extend(run_result.failed_records)
-                new_cols = [c for c in run_result.dataframe.columns if c not in judged_df.columns]
+                outputs = [c for c in run_result.dataframe.columns if c not in judged_df.columns]
+                outputs.append(judge.RAW_COL)
                 judged_df = restore_diagnostic_columns(
                     judged_df,
                     run_result.dataframe,
-                    dict.fromkeys(new_cols),
+                    dict.fromkeys(outputs),
                     source_positions=run_result.source_positions,
                 ).reset_index(drop=True)
             except Exception as exc:

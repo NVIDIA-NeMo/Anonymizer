@@ -7,11 +7,13 @@ no policy module, so they run against a tree that predates it."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
+from data_designer.interface.data_designer import DataDesigner
 
 from anonymizer.config.anonymizer_config import AnonymizerConfig, Rewrite, TextRecord, TextRecordsInput
 from anonymizer.config.replace_strategies import Redact, Substitute
@@ -27,6 +29,7 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
+from anonymizer.engine.ndd.model_loader import load_default_model_providers
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.engine.rewrite.rewrite_workflow import RewriteResult, RewriteWorkflow
@@ -146,12 +149,17 @@ def test_a_valid_id_returned_twice_places_neither_row(mode: str) -> None:
 
 
 @pytest.mark.parametrize("runner", ["forwarding-run", "built-in"])
-def test_a_forwarding_run_override_flags_a_kept_placeholder_like_the_built_in_runner(runner: str) -> None:
+def test_a_forwarding_run_override_flags_a_kept_placeholder_like_the_built_in_runner(
+    runner: str, tmp_path: Path
+) -> None:
     """A custom runner whose ``run()`` forwards to ``super().run()`` takes the Substitute route without detection;
     it must set ``placeholder_in_text`` as the built-in runner does."""
 
+    forwarded: list[str] = []
+
     class Forwarding(ReplacementWorkflow):
         def run(self, dataframe: pd.DataFrame, **kwargs: Any) -> ReplacementResult:
+            forwarded.extend(dataframe[COL_TEXT])
             return super().run(dataframe, **kwargs)
 
     def run_workflow(self: NddAdapter, df: pd.DataFrame, **_: Any) -> WorkflowRunResult:
@@ -162,9 +170,11 @@ def test_a_forwarding_run_override_flags_a_kept_placeholder_like_the_built_in_ru
         ] * len(out)
         return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
-    kwargs: dict[str, Any] = {}
+    # Size the real Substitute prompt on both paths before the scripted reply.
+    designer = DataDesigner(artifact_path=tmp_path, model_providers=load_default_model_providers())
+    kwargs: dict[str, Any] = {"data_designer": designer}
     if runner == "forwarding-run":
-        kwargs["replace_runner"] = Forwarding(llm_workflow=LlmReplaceWorkflow(adapter=NddAdapter(Mock())))
+        kwargs["replace_runner"] = Forwarding(llm_workflow=LlmReplaceWorkflow(adapter=NddAdapter(designer)))
     data = TextRecordsInput(records=[TextRecord(id="r", text="Alice wrote.")])
     with patch.object(NddAdapter, "run_workflow", run_workflow):
         result = Anonymizer(detection_workflow=builtin_stub(_alice), **kwargs).run(
@@ -172,6 +182,8 @@ def test_a_forwarding_run_override_flags_a_kept_placeholder_like_the_built_in_ru
         )
     assert result.failed_records == []
     assert list(result.dataframe["placeholder_in_text"]) == [True]
+    assert result.dataframe["text_replaced"].tolist() == ["[SUBSTITUTE_FIRST_NAME_1] wrote."]
+    assert forwarded == (["Alice wrote."] if runner == "forwarding-run" else [])
 
 
 # --- spans on the runner-override paths ---------------------------------------------------------------------------------

@@ -15,7 +15,7 @@ from string import Formatter
 from anonymizer.config.replace_strategies import Hash, Redact, Substitute, _format_label_for_redaction
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.replace.llm_replace_workflow import _label_token, is_placeholder
-from anonymizer.engine.replace.strategies import _parse_replacements
+from anonymizer.engine.replace.strategies import _parse_replacements, exact_edits
 from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import occurrences
 
@@ -140,6 +140,8 @@ def label_spans(
     replacement_map: object,
     output: str,
     rule: LabelRule | None,
+    *,
+    shaping_labels: Sequence[str] = (),
 ) -> Spans:
     """The output spans where a patch spells its entity's label, at the offsets ``rule`` gives; empty without a rule. Each entity with a span is patched by the map entry
     with its exact text and label (``_verify_patches``'s rule); when those edits do not rebuild ``output``, the label
@@ -147,22 +149,28 @@ def label_spans(
     if rule is None:
         return Spans()
     try:
-        patches = {(r.original, r.label): r.synthetic for r in _parse_replacements(replacement_map)}
-        edits = Edits(
-            source,
-            (
-                Edit(span, patch, label)
-                for span, label in entities
-                if span is not None and (patch := patches.get((source[span.slice], label))) is not None
-            ),
-        )
+        edits = exact_edits(source, entities, _parse_replacements(replacement_map))
     except (ValueError, TypeError):
         return Spans()
-    if edits.apply() != output:
+    return label_spans_for_edits(edits, output, rule, shaping_labels=shaping_labels)
+
+
+def label_spans_for_edits(edits: Edits, output: str, rule: LabelRule, *, shaping_labels: Sequence[str] = ()) -> Spans:
+    """Locate inserted labels only if the exact occurrence edits reproduce the output."""
+    applied = edits.applied()
+    if applied.source != output:
         return Spans()
-    found = [
-        Span(edit.span.start + start, edit.span.start + end)
-        for edit in edits.applied()
-        for start, end in rule(edit.label, edit.replacement)
-    ]
+
+    # Stable shaping labels follow the map projection, which collapses repeated
+    # identical triples in source order. Keep the exact output offset of every copy.
+    def key(edit: Edit) -> tuple[str, str, str]:
+        return edits.source[edit.span.slice], edit.label, edit.replacement
+
+    shaped = dict(zip(dict.fromkeys(map(key, edits)), shaping_labels)) if shaping_labels else {}
+    found = []
+    for original, placed in zip(edits, applied):
+        spans = rule(placed.label, placed.replacement)
+        if not spans and shaped and (label := shaped.get(key(original))):
+            spans = rule(label, placed.replacement)
+        found.extend(Span(placed.span.start + start, placed.span.start + end) for start, end in spans)
     return Spans(found)

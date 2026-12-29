@@ -9,13 +9,12 @@ from collections.abc import Callable, Sequence
 
 from anonymizer.engine.graph_core.authoring import (
     GraphScope,
-    Limits,
     Operation,
     ProtectionGraph,
     Requests,
     Workflow,
 )
-from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+from anonymizer.engine.graph_core.execution import ProtectionResult, frame_limits, prepare, run_prepared
 from anonymizer.engine.graph_core.ports import TARGET, OperationIO
 from anonymizer.engine.graph_core.public_kernel import register_kind
 
@@ -40,9 +39,4 @@ def run_stages(name: str, stages: Sequence[tuple[str, Callable[[], None]]]) -> P
     scope = GraphScope()
     graph = ProtectionGraph(scope, (scope.datum(""),))
     workflow = Workflow(name, tuple(operation(*stage) for stage in stages))
-    limits = Limits(max_operations=len(stages), max_targets=1, max_mentions=0, max_context_items=0)
-    result = protect(prepare(graph, workflow, limits=limits))
-    for entry in result.state.entries:
-        if entry.error is not None:
-            raise entry.error
-    return result
+    return run_prepared(prepare(graph, workflow, limits=frame_limits(graph, workflow, max_mentions=0)))

@@ -17,7 +17,7 @@ from anonymizer.engine.constants import (
     ENTITY_LABEL_EXAMPLES,
 )
 from anonymizer.engine.evaluation.judge_base import _VerdictSchema
-from anonymizer.engine.evaluation.replace.replace_judge import _ReplaceJudgeWorkflow
+from anonymizer.engine.evaluation.replace.replace_judge import OccurrenceEdits, _ReplaceJudgeWorkflow
 from anonymizer.engine.prompt_utils import substitute_placeholders
 from anonymizer.engine.workflow_columns.evaluation.judge.config import JudgeKind
 
@@ -262,8 +262,8 @@ class TypeFidelityJudgeWorkflow(_ReplaceJudgeWorkflow):
     PAIRS_COL: ClassVar[str] = _REPLACEMENTS_FOR_JUDGE_COL
     WORKFLOW_NAME: ClassVar[str] = "replace-type-fidelity-judge"
 
-    def prepare(self, dataframe: pd.DataFrame) -> pd.DataFrame:
-        working_df = super().prepare(dataframe)
+    def prepare(self, dataframe: pd.DataFrame, *, occurrence_edits: OccurrenceEdits = ()) -> pd.DataFrame:
+        working_df = super().prepare(dataframe, occurrence_edits=occurrence_edits)
         working_df[_EXAMPLES_FOR_JUDGE_COL] = working_df[_REPLACEMENTS_FOR_JUDGE_COL].apply(_label_examples_for_judge)
         return working_df
 

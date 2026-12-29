@@ -21,7 +21,8 @@ from anonymizer.engine.graph_core.public_kernel import kind
 from anonymizer.engine.graph_core.release import _release_subset
 from anonymizer.engine.graph_core.result import ContextItem, ProtectionResult, Retrieval, TargetOutcome
 from anonymizer.engine.graph_core.session import DECISIONS, Decision, Session, SessionChanges
-from anonymizer.engine.graph_core.steps import Limits
+from anonymizer.engine.graph_core.steps import Limits, Workflow
+from anonymizer.engine.graph_core.stock import _Stock
 from anonymizer.engine.graph_core.values import (
     ContextSource,
     Datum,
@@ -47,7 +48,7 @@ class _Projection:
 
     graph: ProtectionGraph
     session: Session | None
-
+    stock: _Stock | None = field(default=None, kw_only=True)
     needs_edits: bool = field(default=False, kw_only=True)
     candidates: dict[Datum, tuple[str, TargetOutcome]] = field(default_factory=dict, init=False)
     _uses: list[tuple[Datum, Decision, str]] = field(default_factory=list, init=False)
@@ -67,6 +68,21 @@ class _Projection:
             and not active._captured
             and active._owner == threading.get_ident()
         )
+
+    @staticmethod
+    def stock_for(graph: ProtectionGraph) -> _Stock | None:
+        active = _current_projection()
+        if active is None or not _Projection.collecting_for(graph):
+            return None
+        return active.stock
+
+    @staticmethod
+    def compose(graph: ProtectionGraph, workflow: Workflow) -> Workflow:
+        """Apply extensions only to their own bound invocation."""
+        stock = _Projection.stock_for(graph)
+        if stock is None:
+            return workflow
+        return stock._extend(graph, workflow)
 
     @contextlib.contextmanager
     def collecting(self) -> Generator[ProtectionGraph]:
@@ -140,6 +156,7 @@ class _Projection:
         if not found:
             return SessionChanges()
         with self.session._hold():
+            self.session._admit_execution()
             return self.session._accept(list(found))
 
 
