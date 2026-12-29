@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import pandas as pd
@@ -196,6 +197,21 @@ def _resolve_synthetic(
     if allow_value_fallback and len(value_synthetics) == 1:
         return next(iter(value_synthetics))
     return None
+
+
+def exact_edits(
+    source: str, entities: Sequence[tuple[Span | None, str]], replacements: Sequence[ReplacementEntry]
+) -> Edits:
+    """Reconstruct the verification edits by exact source spelling and label, without value fallback."""
+    patches = {(r.original, r.label): r.synthetic for r in replacements}
+    return Edits(
+        source,
+        (
+            Edit(span, patch, label)
+            for span, label in entities
+            if span is not None and (patch := patches.get((source[span.slice], label))) is not None
+        ),
+    )
 
 
 def _parse_replacements(raw: str | dict | object) -> list[ReplacementEntry]:

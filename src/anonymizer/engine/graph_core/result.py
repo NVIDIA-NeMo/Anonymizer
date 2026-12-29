@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, Literal, cast, overload
@@ -40,7 +41,8 @@ class Retrieval:
 @dataclass(frozen=True)
 class Attempt:
     """The public view of a kernel :class:`~anonymizer.engine.graph_core.kernel.KEntry`: one per actual dispatch, by
-    target and operation name rather than unit and node index."""
+    target and operation name. A phase-scoped batch contributes one entry per participating target, even when
+    a single callback handles the whole batch. These are graph operations, independent of provider traffic."""
 
     target: Datum
     operation: str
@@ -93,6 +95,9 @@ class TargetOutcome:
     error: BaseException | None = field(default=None, repr=False, compare=False)
     withheld_by: tuple[Datum, ...] = ()
     advisories: tuple[Advisory, ...] = ()
+    # A failed terminal preempts qualification. Keep any actual check evidence separate
+    # from the terminal reason so it can explain the interruption without granting release.
+    _interrupted: tuple[Reason, ...] = field(default=(), kw_only=True, repr=False, compare=False)
 
     @property
     def reason(self) -> str:
@@ -147,10 +152,16 @@ class ProtectionResult(Assembly):
             raise GraphRejection("unavailable_input", o.reason or o.terminal)
         return self._final(target)
 
+    def _candidates(self, *, protected_only: bool) -> Iterator[tuple[Datum, tuple[str, TargetOutcome]]]:
+        for d, outcome in zip(self.targets, self.outcomes, strict=True):
+            visible = outcome.protected if protected_only else outcome.available
+            if visible:
+                yield d, (self._final(d), outcome)
+
     @property
     def protected(self) -> dict[Datum, str]:
         """Only qualified, releasable output."""
-        return {d: self._final(d) for d, o in zip(self.targets, self.outcomes) if o.protected}
+        return {d: text for d, (text, _) in self._candidates(protected_only=True)}
 
     def producer(self, target: Datum, io: OperationIO[Any] = TEXT) -> str | None:
         """The operation whose ``io`` output a later reader of ``io`` gets for ``target`` after the last

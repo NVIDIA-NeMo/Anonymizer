@@ -5,19 +5,26 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
+from collections.abc import Generator
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import Any
 
 from anonymizer.engine.graph_core.admission import PreparedProtection, _static_text
-from anonymizer.engine.graph_core.evidence import _NOT_ENTERED
-from anonymizer.engine.graph_core.kernel import KReview, KState
+from anonymizer.engine.graph_core.evidence import _NOT_ENTERED, NodeText, _final_candidate
+from anonymizer.engine.graph_core.kernel import KReview
 from anonymizer.engine.graph_core.ports import MENTIONS
 from anonymizer.engine.graph_core.public_kernel import kind
-from anonymizer.engine.graph_core.result import ContextItem, Retrieval
+from anonymizer.engine.graph_core.release import _release_subset
+from anonymizer.engine.graph_core.result import ContextItem, ProtectionResult, Retrieval, TargetOutcome
 from anonymizer.engine.graph_core.session import DECISIONS, Decision, Session, SessionChanges
 from anonymizer.engine.graph_core.steps import Limits
 from anonymizer.engine.graph_core.values import (
     ContextSource,
+    Datum,
     ProtectionGraph,
     mention_problem,
     rebound,
@@ -30,27 +37,169 @@ def _acceptance_order(graph: ProtectionGraph) -> range:
     return range(len(graph.targets))
 
 
-def _accept_decisions(p: PreparedProtection, state: KState, consistent: bool, session: Session) -> SessionChanges:
-    """Accept the ``decisions`` outputs of every succeeded operation, whatever the release; a cancelled or
-    inconsistent invocation accepts nothing. Order: target, then operation, then the emitted tuple.
+@dataclass(repr=False)
+class _Projection:
+    """One stock graph whose caller returns a projection of its protected targets.
+
+    Keep only final candidates, verdicts and dependencies until the caller has checked
+    its own output. An earlier, withheld use must not consume a shared decision.
+    """
+
+    graph: ProtectionGraph
+    session: Session | None
+
+    needs_edits: bool = field(default=False, kw_only=True)
+    candidates: dict[Datum, tuple[str, TargetOutcome]] = field(default_factory=dict, init=False)
+    _uses: list[tuple[Datum, Decision, str]] = field(default_factory=list, init=False)
+    _owner: int = field(default_factory=threading.get_ident, init=False)
+    _captured: bool = field(default=False, init=False)
+    _accepted: bool = field(default=False, init=False)
+    _partial_release: bool = field(default=False, init=False)
+
+    @staticmethod
+    def collecting_for(graph: ProtectionGraph, *, edits: bool = False) -> bool:
+        """Only the owner of this invocation may bind a stock adapter to the active graph."""
+        active = _current_projection()
+        return (
+            active is not None
+            and active.graph is graph
+            and (not edits or active.needs_edits)
+            and not active._captured
+            and active._owner == threading.get_ident()
+        )
+
+    @contextlib.contextmanager
+    def collecting(self) -> Generator[ProtectionGraph]:
+        scope = _ProjectionScope(self)
+        token = _projection.set(scope)
+        try:
+            yield self.graph
+            if not self._captured:
+                raise RuntimeError("Missing graph projection")
+        finally:
+            scope.active = None
+            _projection.reset(token)
+
+    def capture(self, result: ProtectionResult, session: Session) -> None:
+        stable = session if session.mode.stable_replacements else None
+        if self._owner != threading.get_ident() or self._captured or stable is not self.session:
+            raise RuntimeError("Unexpected graph projection")
+        self._captured = True
+        self._partial_release = result.prepared.partial_release
+        if result.state.cancelled or not result.consistent:
+            return
+        self.candidates = dict(result._candidates(protected_only=False))
+        if self.session is not None:
+            self._uses.extend(_decision_uses(result, projected=True))
+
+    def projected_text(self, visible: set[Datum]) -> dict[Datum, str]:
+        """A narrower projection can withhold more, but cannot split a release unit or grant protection."""
+        protected = {d for d, (_, outcome) in self.candidates.items() if outcome.protected}
+        if not protected.issubset(visible):
+            protected, _ = _release_subset(self.graph, protected & visible, self._partial_release)
+        return {d: text for d, (text, _) in self.candidates.items() if d in protected}
+
+    def resolved(self, target: Datum, text: str, outcome: TargetOutcome) -> bool:
+        """Validate a projected field against its own final text and verdict.
+
+        A detector may append advisory evidence. A met sibling withheld by its Record remains
+        resolved for inventory only, since the directly failed member prevents reconstruction.
+        """
+        candidate = self.candidates.get(target)
+        if candidate is None or candidate[0] != text:
+            return False
+        original = candidate[1]
+        if outcome != original and outcome != replace(original, advisories=outcome.advisories):
+            return False
+        if (
+            outcome.terminal != "success"
+            or outcome.qualification != "met"
+            or outcome.available is not True
+            or outcome.protected is not original.protected
+            or outcome.error is not None
+        ):
+            return False
+        if outcome.protected:
+            return not outcome.withheld_by
+        if not outcome.withheld_by:
+            return False
+        cause = outcome.withheld_by[0]
+        failed = self.candidates.get(cause)
+        return self.graph.record_of(cause) is self.graph.record_of(target) and (
+            failed is None or failed[1].qualification != "met"
+        )
+
+    def accept(self, released: set[Datum]) -> SessionChanges:
+        if not self._captured or self._accepted or self._owner != threading.get_ident():
+            raise RuntimeError("Missing graph projection")
+        self._accepted = True
+        if self.session is None or not self._uses:
+            return SessionChanges()
+        delivered = self.projected_text(released)
+        found = dict.fromkeys((d, by) for target, d, by in self._uses if target in delivered)
+        if not found:
+            return SessionChanges()
+        with self.session._hold():
+            return self.session._accept(list(found))
+
+
+@dataclass(repr=False)
+class _ProjectionScope:
+    """A copied async context can outlive a call. Release its binding when collection ends."""
+
+    active: _Projection | None
+
+
+_projection: ContextVar[_ProjectionScope | None] = ContextVar("_projection", default=None)
+
+
+def _current_projection() -> _Projection | None:
+    scope = _projection.get()
+    return scope.active if scope is not None else None
+
+
+def _accept_decisions(result: ProtectionResult, session: Session) -> SessionChanges:
+    """Accept the ``decisions`` outputs of the succeeded operations of every target whose output is available; a
+    cancelled or inconsistent invocation accepts nothing. Order: target, then operation, then the emitted tuple.
+
+    A target without an available output hands the caller nothing, so its decisions are not kept: an assignment
+    reaches the Session only when a returned output depends on it. A target that depends on a decision another
+    target emitted emits the same decision again; a decision equal to one already read in this invocation is
+    read once.
 
     A target that entered a repair round (iteration 1 or later) of any Repair contributes no decisions, from any
     step: which candidate a decision is about is not known, so its substitutes are decided again on a later call.
     """
-    if state.cancelled or not consistent:
+    projection = _current_projection()
+    if projection is not None and projection.graph is result.prepared.graph:
+        projection.capture(result, session)
         return SessionChanges()
+    if result.state.cancelled or not result.consistent:
+        return SessionChanges()
+    return session._accept(list(dict.fromkeys((d, by) for _, d, by in _decision_uses(result))))
+
+
+def _decision_uses(result: ProtectionResult, *, projected: bool = False) -> Generator[tuple[Datum, Decision, str]]:
+    """Ordered eligible uses before deduplication. Stock projections require a
+    protected candidate and the decisions emitted alongside that final text."""
+    p = result.prepared
     decision_outputs = [
         [output for output, name in node.outputs.items() if name == DECISIONS.name] for node in p.plan.nodes
     ]
-    found: list[tuple[Decision, str]] = []
     for u in _acceptance_order(p.graph):
-        row = state.rows[u]
+        row = result.state.rows[u]
+        outcome = result.outcomes[u]
+        if not outcome.available or (projected and not outcome.protected):
+            continue
         if any(r.rounds and row.status[r.rounds[0]] not in _NOT_ENTERED for r in p._repairs):
             continue
-        outputs = row.outputs
-        for i in sorted(outputs):
-            found += [(d, p.names[i]) for output in decision_outputs[i] for d in outputs[i][output]]
-    return session._accept(found)
+        final = _final_candidate(p, row) if projected else None
+        for i in sorted(row.outputs):
+            if projected and (not isinstance(final, NodeText) or final.node != i):
+                continue
+            for output in decision_outputs[i]:
+                for decision in row.outputs[i][output]:
+                    yield p.graph.targets[u], decision, p.names[i]
 
 
 def _mention_review(p: PreparedProtection) -> KReview:

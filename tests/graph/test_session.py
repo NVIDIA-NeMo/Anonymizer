@@ -5,17 +5,20 @@
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import pickle
 import subprocess
 import sys
+import weakref
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 import anonymizer.graph as graph
+from anonymizer.engine.graph_core.execution import _Projection
 from anonymizer.engine.graph_core.session import BY_VALUE, FALLBACK, SessionChanges
 
 ORIGINAL = "Alice"
@@ -508,3 +511,23 @@ def test_a_failure_while_accepting_leaves_the_session_as_it_was(monkeypatch: pyt
         graph.protect(prepared_graph, session=session)
     assert (session.size, session.revision) == (0, 0)
     graph.SessionSnapshot.from_bytes(session.snapshot().to_bytes())
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_copied_context_releases_a_projection_when_collection_ends(interrupt: bool) -> None:
+    session = graph.Session(stable_replacements=True)
+    plan = prepared(fold(), check(), session=session)
+    projection = _Projection(plan.graph, session)
+    reference = weakref.ref(projection)
+    try:
+        with projection.collecting():
+            copied = contextvars.copy_context()
+            assert copied.run(_Projection.collecting_for, plan.graph)
+            if interrupt:
+                raise InterruptedError
+            graph.protect(plan, session=session)
+    except InterruptedError:
+        assert interrupt
+    assert not copied.run(_Projection.collecting_for, plan.graph)
+    del projection
+    assert reference() is None

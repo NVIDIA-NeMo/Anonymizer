@@ -126,6 +126,7 @@ from anonymizer.engine.replace.substitute_text import _recase
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntitySchema
 from anonymizer.engine.value_matching import FoldedValues, Leftover, MatchMode, count_values, format_cause
+from anonymizer.interface.errors import InvalidInputError
 from anonymizer.logging import ProgressTracker
 from anonymizer.measurement import record_stage, stage_timer
 
@@ -690,6 +691,7 @@ def run_replace_pipeline(
     llm_workflow: LlmReplaceWorkflow | None,
     map_arguments: dict[str, Any],
     session: Session | None = None,
+    binding_graph: ProtectionGraph | None = None,
 ) -> ReplacementResult:
     """Run ``detect``, the Substitute map step and the per-target replace and verify as one invocation.
 
@@ -698,7 +700,11 @@ def run_replace_pipeline(
     (which that step's workflow already reports) is returned as a failed record naming the step and the reason.
     """
     scope = GraphScope()
-    graph = ProtectionGraph(scope, tuple(scope.datum(cell_text(text)) for text in dataframe[COL_TEXT]))
+    graph = binding_graph or ProtectionGraph(scope, tuple(scope.datum(cell_text(text)) for text in dataframe[COL_TEXT]))
+    if binding_graph is not None and tuple(d.text for d in graph.targets) != tuple(
+        cell_text(t) for t in dataframe[COL_TEXT]
+    ):
+        raise InvalidInputError("Expected bound fields in source order.")
     state = DetectState()
     failures, elapsed = state.failures, state.elapsed
     malformed: list[FailedRecord] = []
