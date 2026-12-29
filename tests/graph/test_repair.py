@@ -353,7 +353,7 @@ def test_a_mock_operation_is_not_admitted() -> None:
 def test_evidence_check_is_linear_in_a_chain_of_two_input_operations(monkeypatch: Any) -> None:
     """Each resolved source is derived once per target: a chain of non-text operations that each read and replace
     two inputs does not re-walk its predecessors per input."""
-    from anonymizer.engine.graph_core import execution as ex
+    from anonymizer.engine.graph_core import evidence as ex
     from anonymizer.engine.graph_core.authoring import Limits
 
     first = Operation("first", lambda text: {"a": text, "b": text}, outputs={"a": "text", "b": "text"})
@@ -420,7 +420,7 @@ def test_prepare_is_linear_in_a_chain_of_repairs(monkeypatch: Any) -> None:
     """Sequential repairs, and a repair after branches whose arms leave ``text`` alone, walk each ``KChoice`` once."""
     import time
 
-    from anonymizer.engine.graph_core import execution as ex
+    from anonymizer.engine.graph_core import evidence as ex
 
     calls = Calls()
 
