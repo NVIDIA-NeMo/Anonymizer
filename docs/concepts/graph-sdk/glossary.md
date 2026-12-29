@@ -5,10 +5,6 @@
 
 Each term used in the graph SDK pages, defined once. Code names are given where a term has one.
 
-!!! warning "Provisional"
-
-    The graph SDK is provisional. Names, signatures and default values may change in a later release.
-
 | Term | Meaning |
 |---|---|
 | Advisory (`Advisory`) | The verdict of a verifier of the final candidate on a check the workflow does not require. Reported on the outcome; never changes qualification or release. |

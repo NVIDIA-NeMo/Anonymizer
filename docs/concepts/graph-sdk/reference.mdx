@@ -10,12 +10,7 @@ description: ""
 This page lists every public name in `anonymizer.graph`, the fields of the values you receive, the limits, and every
 rejection code. Use it to look things up; the [guides](/concepts/graph-sdk#where-to-go-next) explain how to use them.
 
-<Warning title="Provisional">
-The graph SDK is provisional. Items marked (provisional) below are marked so in the code itself; everything else
-may also change before the SDK is declared stable.
-</Warning>
-
-Import the module as `from anonymizer import graph as g`.
+Import the module as `from anonymizer import graph as g`. The public names below are part of the v1 API.
 
 ## Public names
 
@@ -32,8 +27,27 @@ Import the module as `from anonymizer import graph as g`.
 | `RecordRef` | A hashable grouping key. The `record` input supplies `record.ref`, which has no member data. |
 | `Record` | A group of targets that belong together. Made only by `GraphScope.record`. Released all together or not at all; `prepare(..., partial_release=True)` releases each member on its own checks. |
 | `ProtectionGraph` | The targets of one run and their relations. |
+| `Span` | A half-open character range shared by mentions, identities and context views. |
+| `OperationIO` | A named handle for a value of a registered kind. |
+| `TEXT` | The current candidate. A new text output replaces it. |
+| `SOURCE` | The original target text. |
+| `TARGET` | The target datum. |
+| `MENTIONS` | The target's tuple of mentions. |
+| `IDENTITIES` | The target's tuple of subject declarations. |
+| `RECORD` | The target's text-free grouping key. |
+| `CONTEXT` | Text context for this target. |
+| `context_of` | Construct a context handle for a registered item kind. |
+| `ContextItem` | One item delivered through a context handle. |
+| `SESSION` | Read-only assignment state for an operation. |
+| `DECISIONS` | Assignment decisions proposed by an operation. |
+| `ARM` | The selector or repair decision. |
+| `REMAINING` | The number of repairs still available after the current one. |
+| `Attempt` | A target's execution evidence for one operation. |
 | `Operation` | One step. Also `Operation.verifier` and `Operation.phase_scoped`. |
 | `Workflow` | An ordered sequence of operations, nested workflows and branches. |
+| `StockWorkflow` | A built-in bound workflow with optional additional required verifiers. |
+| `StockInspection` | A description of that workflow before execution. |
+| `StockStep` | One step in the description, including its declared inputs, outputs and checks. |
 | `Branch` | A per-target choice between workflows, made by a selector operation. |
 | `Repair` | A bounded evaluate, decide and repair loop, expanded once per iteration. |
 | `Requests` | A step's declared external requests per call. |
@@ -52,7 +66,7 @@ Import the module as `from anonymizer import graph as g`.
 | `GraphRejection` | The error raised for invalid declarations and workflows. |
 | `Kind` | Registered value name and runtime type. |
 | `register_kind` | Register a value kind for operation inputs and outputs. |
-| `Session` | Caller-held state that keeps assignments across runs (provisional). |
+| `Session` | Caller-held state that keeps assignments across runs. |
 | `SessionMode` | The mode of a `Session`. |
 | `SessionView` | The read-only view of a `Session` an operation receives. |
 | `SessionSnapshot` | A Session's state as bytes, for moving it between processes. |
@@ -232,7 +246,7 @@ The built-in kinds are `text`, `mentions`, `context[text]`, `datum`, `assessment
 | `mentions` | `mentions` | Mentions declared on the graph for the target, by start offset |
 | `context` | `context[text]` for text, otherwise `context[item_kind]` | Tuple of context items |
 | `target` | `datum` | The target |
-| `session` | `session-view` | A read-only view of the run's Session (see [Session](#session-provisional)) |
+| `session` | `session-view` | A read-only view of the run's Session (see [Session](#session)) |
 | `identities` | `identities` | The target's identity declarations |
 | `record` | `record` | The target's `RecordRef` |
 | `assess` | `assessor` | The `Assessor` for this verifier call; verifiers only |
@@ -249,7 +263,7 @@ to everything its inputs trace to. A verifier counts for required checks only wh
 final candidate.
 
 A verifier with neither `checks` nor `subject` is allowed and answers no check. A verifier of earlier text is a
-diagnostic: its assessment is readable with `value(target, "assessment", producer=name)` but answers no required
+diagnostic: its assessment is readable with `value(target, verifier.outputs[0], producer=name)` but answers no required
 check. `prepare` checks the declaration, not what the callback reads: a verifier that declares `text` as its subject
 but bases its verdict on an earlier value is still accepted. To stop a target early, raise from an operation.
 
@@ -294,10 +308,10 @@ output.
 
 **`CancelToken()`**: `cancel()`, settable from any thread; `cancelled` property. Checked before each call.
 
-## Session (provisional)
+## Session
 
-A `Session` is caller-held state that lets an assignment outlive one `protect` call; it is provisional and may
-change. Pass the same object to `prepare(..., session=s)` and `protect(prepared, session=s)`.
+A `Session` keeps assignments across calls to `protect`. Snapshot compatibility depends on the format,
+normalization policy and version. Pass the same object to `prepare(..., session=s)` and `protect(prepared, session=s)`.
 
 - `Session()` retains nothing; `Session(stable_replacements=True)` keeps each assignment an operation decides, so a
   later call can reuse it. An invalid mode raises `session_mode_invalid`. `SessionMode` is the mode of a Session.
@@ -317,9 +331,15 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 - Operations change the Session only by returning a tuple of `Decision(slot, value, supersedes=False)` values on an
   output of kind `decisions` (`invalid_decision` otherwise). `protect` finds decisions by kind: it accepts every
   output of kind `decisions`, whatever its name, and ignores an output named `decisions` of another kind. It
-  accepts them once, after the run, in target order: the first decision fixes a new slot, a different later one is
-  ignored unless it sets `supersedes=True`, and `result.session_changes` counts what happened. A cancelled or
-  inconsistent run accepts nothing; a withheld target's decisions are still accepted.
+  accepts them once, when it returns, in target order, from every target whose output is available: the first
+  decision fixes a new slot, a different later one is ignored unless it sets `supersedes=True`, and
+  `result.session_changes` counts what happened. A cancelled or inconsistent run accepts nothing, and a target with
+  no available output contributes no decisions, so an assignment reaches the Session only when an output the result
+  hands back depends on it. An operation whose target depends on a decision another target emitted must emit the
+  same decision for that target too, as built-in Substitute does; equal decisions in one run are read once. A
+  withheld target whose output is still available keeps its decisions in a direct `g.protect` call.
+  Bound Substitute applies a stricter rule at delivery. Only assignments used by released Records
+  update the Session, including when an added verifier or dependency withholds another Record.
 - A target that needed a repair does not update the Session; its substitutes are decided again on a later call. A
   target that entered a repair round of any `Repair` contributes no decisions, from any step before, inside or after
   the loop; a `Repair` in a `Branch` arm the target did not take does not count. A target withheld without entering a
@@ -361,7 +381,7 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 | `attempts` | One `Attempt` per target for each step call that happened; a phase-scoped call records one per target it received |
 | `retrievals` | One `Retrieval` per context source |
 | `summary()` | `InspectionSummary` |
-| `session_changes` | What the run's decisions did to its Session (see [Session](#session-provisional)) |
+| `session_changes` | What the run's decisions did to its Session (see [Session](#session)) |
 
 The read methods (`content`, `value`, `compose`, `reconstruct`, `assemble_regions`, `ledger`) read the saved
 result and never run a callback again. `assemble_regions` keeps the text outside the listed ranges, and ranges
@@ -430,16 +450,65 @@ repair or retry your own function makes inside one call is part of that call: it
 counts only through the requests the step reports. The two rows read `unknown`, not `exact 0`, once a step that can
 make requests has run, because such a step may retry internally.
 
-### Values without an exported type
+### Returned values
 
-These arrive from the SDK but their classes are not exported. Read their fields; do not construct them.
+Read these fields on SDK results. Import `Attempt` and `ContextItem` from `anonymizer.graph` for annotations.
 
 | Value | Where | Fields |
 |---|---|---|
 | Context item | Elements of the `context` input | `source` (source name, `"datum"` or `"view"`), `index`, `text` (a value of kind `kind`), `kind` |
 | Retrieval | `ProtectionResult.retrievals` | `source`, `status` (`ok`, `failed`, `overflow`, `over_byte_ceiling`, `invalid_item`, `not_started`), `declared_max_items`, `observed_items`, `observed_bytes` |
-| Attempt | `ProtectionResult.attempts` | `target`, `operation`, `status` (`succeeded` or `failed`; the type also names `running`, `blocked` and `cancelled`, which a finished result does not contain), `reason`, `ref` (a random identifier for the entry), `iteration` (the `Repair` iteration, 0 outside one) |
+| Attempt | `ProtectionResult.attempts`, `BoundResult.attempts` | `target`, `operation`, `status` (`succeeded` or `failed`; the type also names `running`, `blocked` and `cancelled`, which a finished result does not contain), `reason`, `ref` (a random identifier for the entry), `iteration` (the `Repair` iteration, 0 outside one) |
 | Count | `planned_requests`, `observed` | `value` (`int` or `None`), `bound` (`exact`, `upper`, `lower`, `unknown`); prints as `exact 3` or `unknown` |
+
+## Built-in workflows
+
+Use `sdk.stock(plan)` on a bound Replace or Rewrite plan to get a `StockWorkflow`.
+This requires the built-in runner and a protection plan for bound fields. It excludes traces,
+detection alone, assessment and Annotate.
+See [the executable verifier example](/concepts/graph-sdk/guide-verify-and-require-checks#require-an-extra-check-on-a-built-in-workflow).
+
+- `workflow.verify(operation)` returns a new workflow requiring all of the supplied verifier's
+  checks in addition to the built-in requirements. Use a target-scoped `Operation.verifier`
+  with a fresh operation name, one or more fresh check names and `subject=(g.TEXT,)`.
+  Include `g.TEXT` in its inputs. Optional inputs are `g.SOURCE`, `g.TARGET` and `g.MENTIONS`.
+  The SDK supplies the assessor. The verifier checks the final candidate after any repairs.
+- `workflow.depend(*dependencies)` returns a new workflow with additional release dependencies.
+  Create each `Dependency(dependent, on)` from the original bound input's `datum(row_id, name)` values.
+- `workflow.inspect(session=None, observation=None)` returns a `StockInspection` with `name`, `steps`, `requires`,
+  `release`, `limits`, `dependencies`, `records`, `session_mode` and a planned request count
+  (`planned`). Each `StockStep` describes a step's `name`, `inputs`, `outputs`, `checks`,
+  `subject`, `scope` and `requests`. Use `after` for ordering, `sources` for input producers
+  (`None` means a seed) and `covers_final` to identify verifiers of the final candidate.
+- `sdk.execute(workflow)` returns the bound result. Pass `session=` to both inspection and
+  execution for a Session plan. Both accept a compatible `observation=` for Replace.
+  Read `released` for export and `field(row_id, name)` for diagnostics.
+
+For Replace, pass the same observation to both calls. Inspection checks the source fields,
+detection policy and detector choice, including custom callback identity. Execution also checks
+the consuming client. A true `reuses_observation` means the detect step will place existing
+evidence. The declared request count can still be unknown.
+
+For bound Substitute, `inspection.require_bound` reports whether the workflow requires
+a subject for every detected mention. The flag describes the policy. Read the field
+associations after execution to check which identities resolved.
+
+With `require_bound=True`, an unresolved field reports its own reason, such as
+`identity_required` or `ambiguous`. Other fields skipped
+because they share its Record report `withheld`. Their `outcome.withheld_by` lists the
+blocking fields in Record order. The log counts one `identity-resolution` failure per
+blocking field, even when several mentions lack a subject in that field. The graph
+attempt still reports `missing_output` because no map was produced. Use the field
+reason and blocking references to decide which identities need review.
+
+After execution, read `result.attempts` for each graph dispatch. Match its `target` to
+`data.datum(row_id, name)`. For the reverse lookup, `data.sources[attempt.target]`
+returns the original `FieldSource` with its typed `row_id` and field `name`.
+Use the same mapping for each datum in `outcome.withheld_by` to locate a blocking
+field, which can belong to a different row. A dispatch can reuse evidence or share a batch, so count provider
+requests at the provider boundary. A verifier can run successfully and deny release.
+Read the field checks for the verdict and `released` for exportable text. A denial reports
+`failed`. A verifier exception reports `raised` with its type, such as `TimeoutError`, as the cause.
 
 ## In the `Anonymizer` class
 
@@ -471,7 +540,10 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `kind_conflict` | `register_kind` | The name already has a different definition. |
 | `invalid_kind` | `register_kind` | Provide a nonempty name, a runtime type and callable hooks. |
 | `invalid_scope` | `Operation` | Use `target` or `phase_scoped`. |
+| `invalid_stock_dependency` | `StockWorkflow.depend` | Supply one `Dependency` per argument. |
+| `invalid_stock_verifier` | `StockWorkflow` | An added verifier has an unsupported shape or reuses an operation or check name. |
 | `signature_mismatch` | `Operation` | A declared keyword or required parameter cannot bind, or a resolved input annotation rejects its runtime class. Grouped inputs receive tuples. |
+| `not_callable` | Detail of `signature_mismatch` | Supply a callable operation. |
 | `input_not_a_parameter`, `parameter_not_an_input` | Details of `signature_mismatch` | An input has no matching keyword or a required parameter has no input. |
 | `phase_param_not_tuple`, `input_type_mismatch` | Details of `signature_mismatch` | A grouped input cannot receive a tuple or an input cannot receive its declared value class. |
 | `verifier_io` | `Operation` | An `assessment` output alongside other outputs or under another name, an output named `assessment` of another kind, a verifier without `assess` among its inputs, or another operation with an `assess` input. |
@@ -528,7 +600,7 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `invalid_partial_release` | `partial_release` is not a bool. |
 | `session_mode_unsupported` | A Session with `identity_matching=True`. |
 | `session_mismatch` | At `protect`: a Session of another mode than the one prepared. |
-| `session_busy` | At `protect` or `snapshot`: another execution is using the Session. |
+| `session_busy` | At `protect` or `snapshot`: another execution is using the Session. At `Anonymizer.run` or `preview`: another call on the same Session is in progress. |
 
 **At `protect`**
 

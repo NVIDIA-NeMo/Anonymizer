@@ -10,10 +10,6 @@ description: ""
 After reading this page you can wrap any Python function as a step, give it the inputs it needs, return more than
 one value from it, and handle a step that fails.
 
-<Warning title="Provisional">
-The graph SDK is provisional. Names, signatures and default values may change in a later release.
-</Warning>
-
 ## The function, its inputs and its outputs
 
 An operation calls your function with keyword arguments, one per input, so the parameter names must match the
@@ -45,6 +41,10 @@ success 'Hello World'
 The operation checks its function signature at construction. Each input must bind to a keyword parameter
 or to `**kwargs`. Extra required parameters and incompatible resolved input classes raise `signature_mismatch`.
 For instance, wrap `str.strip` as `lambda text: text.strip()` to accept the keyword `text`.
+A grouped operation receives a tuple for each input. Annotate a batch of text as `tuple[str, ...]`.
+The constructor checks callable objects and partial functions too. An unresolved annotation skips
+the class check for that input. The other inputs are still checked. If Python cannot inspect a
+callable's signature, test it directly with the declared keywords before using it.
 
 To read other values, declare a tuple of handles such as `inputs=(g.TEXT, g.TARGET)`. Any input that no earlier step
 outputs is filled from a seed: `text` (current candidate), `source` (original text), `mentions`, `context`,

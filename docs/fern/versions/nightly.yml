@@ -22,6 +22,9 @@ navigation:
   - page: Choosing a Strategy
     path: ../../concepts/choosing-a-strategy.mdx
     slug: choosing-a-strategy
+  - page: Bound workflows
+    path: ../../concepts/bound-workflows.mdx
+    slug: bound-workflows
   - page: Evaluation
     path: ../../concepts/evaluation.mdx
     slug: evaluation

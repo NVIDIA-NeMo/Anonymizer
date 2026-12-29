@@ -11,24 +11,36 @@ v1.0.0 may break compatibility with v0.6.0. Each entry says what changed, where 
 
 ### Graph SDK
 
+**The graph SDK's public names are part of the v1 API.** The exports of `anonymizer.graph` remain
+available. For earlier graph declarations, see the [migration guide](docs/concepts/graph-sdk.md#migrate-graph-workflows-to-v1).
+The default limits and the precise rules for tracing verifier evidence can still change.
+
+**Custom runner interfaces may change.** This applies to the `replace_runner`, `rewrite_runner` and
+`combined_rewrite_runner` overrides on `Anonymizer`. For an additional required check on a built-in
+bound workflow, use `sdk.stock(plan).verify(operation)`.
+
 **Graph declarations reject altered datum copies.** Create a new datum for changed text. An altered copy
 now raises `datum_text_conflict` when declaring a graph. Identity comparisons and result lookups are unchanged.
 
-**Repair loops can use the candidate directly.** Omit `findings` to expose only `TEXT` after a loop. Body steps
-can request `REMAINING` for the number of later repairs. Remove synthetic `/bound` names from capability lists.
+**Repair findings are optional.** Pass a typed output handle to `Repair(findings=...)` to expose findings to
+the decision and repair steps. Omit `findings` to expose only `TEXT` after the loop.
+
+**The loop supplies the remaining count.** Replace `Repair.bound(iteration)` with a `REMAINING` input
+on the body step. It counts later repairs. Remove synthetic `/bound` names from capability lists.
 The expanded operation count drops by one for each allowed repair.
 
 **One handle name has one kind throughout a workflow.** `prepare` reports `io_kind_conflict` for conflicts,
-including those previously reported as `final_text_not_text`. Use `result.producer(target)` to find the step
-that produced the selected text. The plan no longer has a `final_text` field.
+including those previously reported as `final_text_not_text`.
 
-**Operation callbacks are checked at construction.** `signature_mismatch` means a declared input cannot bind
-to a keyword, a required parameter has no input, or a resolved annotation rejects the declared input class.
+**The plan no longer has `PreparedProtection.final_text`.** Use `result.producer(target)` after execution
+to find the operation that produced the selected text.
+
+**Operation callbacks are checked at construction.** `signature_mismatch` means the callback is not callable,
+a declared input cannot bind to a keyword, a required parameter has no input, or a resolved annotation rejects
+the declared input class. Each input is checked independently, including on callable objects and partial functions.
 
 **Graph inputs and outputs require handles.** String maps and name-only reads now raise `io_not_handle`.
-Use `Operation.verifier(..., scope="phase_scoped")` for a verifier that checks a batch of targets.
-
-**Operations use typed handles.** Declare inputs, outputs, verifier subjects and branch outputs with
+Declare inputs, outputs, verifier subjects and branch outputs with
 tuples such as `(g.TEXT,)`. Use `(g.ARM,)` for a selector. Omit `assess` from verifier inputs.
 Pass the same handle to `value` and `producer`. For a custom output, declare `g.OperationIO("name", kind)`.
 Supply a registered kind to `ContextSource` and read it with `g.context_of(kind)`.
@@ -492,8 +504,8 @@ detected span (`May` inside `May Day`, or a part absorbed when a repeat is merge
 longer requested and has no entry in the row's replacement map; it was
 never applied. A substitute refused because it equals a value of the record becomes one placeholder for all of the
 value's mentions, named for the label of the value's first mention. An id the model still answers more than once
-after the retry, with different substitutes, takes its first answer, and the record is kept. `consistency="session"` and a stable Session keep
-the request by label and value until a later change.
+after the retry, with different substitutes, takes its first answer, and the record is kept.
+Stable Sessions resolve held assignments before requesting new ones.
 - What to do: read `result.replacement_map(row)`: a value detected under two labels has an entry per label with the
   same substitute. Measurement's `replacement_missing_final_entity_count` counts a value found only inside a longer
   span as missing.
@@ -561,7 +573,8 @@ there (see "Detection contract"), and a repeat that crosses a kept span's edge i
 - Changed in: #432, #451.
 
 **`Substitute.consistency` takes `"record"` or `"session"`.** `"record"` stays the default.
-`"session"` gives each value, by label and value, one substitute across the call: each `run` or `preview` call starts a
+`"session"` shares a substitute by normalized value. A bound mention shares by subject, label and normalized
+value. Without a supplied Session each `run` or `preview` call starts a
 fresh `Session(stable_replacements=True)`, and each CLI invocation starts its own. A stable Session passed with
 `session=` is kept, whatever `consistency` says, and `"session"` with a Session whose `stable_replacements` is off is
 refused before detection. Because a `"session"` call runs under that Session, it returns `result.session_changes` and
@@ -972,11 +985,19 @@ unchanged: each row is its own Record.
 
 **`session=` on `run` and `preview`.** A `Session` from `anonymizer.graph` keeps substitutes stable across calls.
 Under a stable session, `run` and `preview` reject Rewrite and a custom replace runner that overrides `run()`. The
-session and its snapshots are provisional.
+snapshot format is versioned. An incompatible snapshot raises `snapshot_incompatible`.
 - Under a stable Session, including the fresh one that `consistency="session"` starts, a value detected under two
   labels can keep one substitute; for such a value, record-mode (default) output is unchanged from v0.6.0.
 - What to do: under a stable Session, to see each label's substitute, read `result.replacement_map(row)`, whose
   entries carry each label and its substitute.
+- A stable Session changes when `run` or `preview` returns. It takes a new assignment or record-local fallback entry
+  only when a returned record's replacement map uses it, and a call that raises leaves the Session and its snapshot
+  unchanged. `protect` called directly takes decisions at its own return, from targets whose output is available; a
+  target that depends on another target's decision emits it again. In `result.session_changes`, `reused` counts the
+  held assignments the returned records rendered: a held assignment that a record replaced with a record-local
+  fallback is no longer counted. A new value whose only record shows a `placeholders_composed` placeholder is no
+  longer stored or counted in `added`; a later call decides it again. `run` and `preview` raise `session_busy` when
+  another call on the same Session is in progress.
 - Without a stable session, including `Session()`, a custom replace runner's `run()` is called as before `session`
   existed, so an override with the older signature keeps working. A `run_with_detection()` override must also accept
   `detector` (or `**kwargs`); one that does not raises `InvalidConfigError` before detection (see "Detection
@@ -1086,6 +1107,53 @@ and sends the request as before.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
 - Changed in: #TBD.
 
+**Substitute refuses a substitute that the record's own text already holds outside every detected entity.** When
+the model proposes, for one entity, a value that occurs elsewhere in the same record undetected (for example a
+surname the detector missed), the entity gets a `[SUBSTITUTE_<LABEL>_<n>]` placeholder instead, and the row stays
+`met`. The match is the one the `undetected_value_kept` advisory counts with: case, accents and whitespace folded,
+whole words only, with no minimum length; an occurrence inside a detected entity does not count. Under
+`consistency="session"` the entity first falls back to the model's own proposal for that record. The placeholders
+count under `placeholders_protected`. Before, such a substitute was used, linking the replaced entity to a person or
+value the detector missed.
+- What to do: nothing; expect a few more placeholders on records where detection missed a value.
+- Changed in: #TBD.
+
+**Substitute refuses a substitute that the text of a record missing from detection holds.** When detection fails a
+record in a call (for example a long record with a view whose reply could not be read), that record restricts
+nothing through its detected values, so another record could be given one of its real identifiers. Its input text
+now refuses such a substitute for every other record of the call, by the same folded whole-word match, with nothing
+excluded; the entity gets a placeholder and the row stays `met`. A record counts as missing whenever detection did not
+return it, whether or not a failure names it; a record that detection returned, or that a preview did not reach, adds
+no such refusal. The placeholders count under `placeholders_protected`. A custom `replace_runner` whose `run()`
+override receives the detection frame gets the own-text rule but not this one (known limit): that frame holds only
+the records detection returned, so the missing records' text does not reach it.
+- What to do: nothing.
+- Changed in: #TBD.
+
+**Substitute asks once more for a refused substitute before it uses a placeholder, in `"record"` consistency.** When
+a record's substitute is refused (it equals a value of the record, holds another record's identifier, alone or beside
+another substitute, or occurs in the record's or a missing record's text), the model is asked once more for those
+entities, in one request per record that names the refused substitutes as values not to use. The request carries no
+refusal reason and no other record's text; its list of values not to use holds only the model's own refused answers. A passing answer is used; otherwise the entity gets the placeholder as before. This request passes the
+same prompt-size check; when it is too long, refused, or unreadable, the entities get placeholders and the record is
+not failed. So `"record"` runs make at most one more map request per record with a refusal. Under
+`consistency="session"` there is no such request (known limit): the fallback to the record's own proposal, then the
+placeholder, is unchanged. With measurement on, the `LlmReplaceWorkflow.fold` stage record adds count-only fields:
+refused entities by first cause (`substitute_refusals_claims`, `_own_text`, `_missing_row`, `_other`, and
+`_overlap`), and `substitute_redraw_requests`, `substitute_redraw_recovered`, `substitute_placeholders_after_redraw`,
+`substitute_redraw_skipped_over_limit` and `substitute_redraw_failed`. `substitute_redraw_recovered` counts the
+slots whose redraw answer passed; `substitute_placeholders_after_redraw` counts the slots that hold a placeholder in
+the end, and is not the refused count minus the recovered one: when the adjacent-identifier rule then moves a
+placeholder onto another slot of the same name, it can stay equal to the refused count. The unit differs by mode:
+`"record"` counts per slot (one value of the record, with all its spellings and labels); a stable Session counts per
+key of its fold (label and folded value), so one value under two labels counts twice there. Under a stable Session,
+the placeholders minted after the fold for a substitute that spells another record's identifier beside a neighbour
+(cause `composed`) are in no cause field and not in `substitute_placeholders_after_redraw`. So the cause fields add up
+to the refused total within each mode, not across modes.
+- What to do: expect fewer placeholders in `"record"` mode, and one more model request for each record with a refused
+  substitute.
+- Changed in: #TBD.
+
 **Measurement records gain graph stages.** With a measurement session active, each run also records the stages
 `graph_prepare`, `graph_protect` and `graph_reconcile`, and the Replace stages `ReplacementWorkflow.run` and
 `LlmReplaceWorkflow.fold`. These records carry counts and timings only.
@@ -1127,12 +1195,24 @@ These change no public name and no behaviour for supported input.
   (#430).
 - **The detect step publishes detection evidence.** Beside each target's `mentions`, the detect step publishes an
   internal `evidence` output: the values the detector reported without an accepted span, its latent entries and
-  whether it answered with anything. Nothing public reads it yet, and failures are unchanged.
+  whether it answered with anything. Bound fields expose coverage and supporting reads for kept mentions.
 
 ### New public names
 
 These are additions and break nothing.
 
+- `bind` snapshots selected fields from a table or mapping rows. Use `group_by` and `order_by` for ordered
+  chunks. Preview selects whole Records. `BoundResult.released` contains only complete protected groups.
+  Field diagnostics can contain source text and withheld candidates.
+  Unselected strings remain visible unless explicitly dropped.
+- `Anonymizer.execute` runs a composed plan. `Anonymizer.assess` checks detections without generating text.
+  Python field callbacks receive `DetectorInput`, `Proposal` or `AssessmentInput`. Substitute requests only
+  unresolved values and keeps stock collision and patch verification.
+- Use `BoundInput.resolve` for declared subjects, accepted external associations or exact directory matches.
+  Integer subject keys use their decimal spelling. Ambiguous matches withhold the Record.
+- Python `Rewrite` accepts `evaluator`, `preserve` and `repair`. `RewriteReview` and `RewriteFinding` bind each
+  local verdict to one candidate revision. Stock privacy checks still apply. The CLI `--preserve` flag continues
+  to describe the privacy goal.
 - `result.outcome(row)`, `result.detection_scope` and `result.effective_entity_labels` on `run()` and `preview()`
   results (#319, #385).
 - `Substitute(consistency="record" | "session")`. `"record"` is the default and matches v0.6.0. `"session"` keeps one
@@ -1141,12 +1221,11 @@ These are additions and break nothing.
 - `DetectedSpan`, `DetectorRow`, `DetectorResult`, `FailedRecord`, `InvalidDetectorResultError` and `TEXT_COLUMN`,
   exported from `anonymizer` for custom detectors (#445).
 - `session=` on `run()` and `preview()`, with `Session` from `anonymizer.graph` (#408).
-- `anonymizer.graph`, the graph SDK (#319). It is provisional, and its names may change. `prepare` rejects two
+- `anonymizer.graph`, the graph SDK (#319). `prepare` rejects two
   operations with the same flattened name (`duplicate_operation_name`), an operation input that no earlier output or
   seed fills (`unbound_input`), and an input whose kind differs from the value it would receive
   (`input_kind_mismatch`). `Operation` rejects an operation whose inputs or outputs break the verifier rules
-  (`verifier_io`). `ProtectionResult.value(target, io)` reads an operation output by name
-  (#480).
+  (`verifier_io`). `ProtectionResult.value(target, io)` reads an operation output by handle.
 - `result.leftovers(row)` on `run()` and `preview()` results. It returns the counted values of a row as `Leftover`
   records, in the order of the check's `cause`, for auditing; it holds record text. It raises `ValueError` for an
   Annotate result, and for a Rewrite row whose rewritten text is null, which has no output to count. `outcome(row)`

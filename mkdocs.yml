@@ -163,6 +163,7 @@ nav:
       - Replace: concepts/replace.md
       - Rewrite: concepts/rewrite.md
       - Choosing a Strategy: concepts/choosing-a-strategy.md
+      - Bound workflows: concepts/bound-workflows.md
       - Evaluation: concepts/evaluation.md
       - Self-hosting GLiNER: concepts/self-hosting-gliner.md
       - Graph SDK:

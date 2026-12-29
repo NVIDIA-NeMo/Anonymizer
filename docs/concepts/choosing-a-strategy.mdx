@@ -14,6 +14,11 @@ It is also the primary reference for AI agents that drive the Anonymizer skill: 
 
 `AnonymizerConfig`, everything inside it, `AnonymizerInput` and `TextRecordsInput` reject unknown keys: a misspelled or removed field raises a `ValidationError` that names the key and the model. A `TextRecord` ignores extra keys, so records can carry fields of their own.
 
+First decide which fields must be released together. Use [bound workflows](/concepts/bound-workflows)
+for a multi-field ticket or ordered chunks of a book. One failed field
+can withhold the whole group. Use opaque row IDs and review any unselected data separately.
+For one independent text per row, follow the decision flow below.
+
 ---
 
 ## Decision flow
@@ -184,8 +189,8 @@ The four strategies are summarised in [Replace](/concepts/replace#strategy-compa
 
 Keep instructions short (one or two sentences). Long instructions compete with the per-entity context and degrade quality.
 
-<Note title="Substitute is per-row by default">
-Within a single row, repeated mentions of the same value get one consistent replacement (entities are grouped by value before the LLM call). **Across rows the LLM has no shared memory** — each row has an independent request context, so "Alice" in row 1 and "Alice" in row 47 will likely get different replacements. If you need stable cross-row mappings (e.g. to re-join records by an identifier), use `Hash`, or `Substitute(consistency="session")` when linking records across the output is acceptable (it also preserves value frequencies).
+<Note title="Substitute is per Record by default">
+Repeated mentions of an unbound value share one substitute within a Record. A Record is normally one row. Bound workflows can group fields and ordered rows into one Record. Different Records can give the same spelling different substitutes. Use `Hash` or `Substitute(consistency="session")` only when linking Records across the output is acceptable.
 </Note>
 
 ---

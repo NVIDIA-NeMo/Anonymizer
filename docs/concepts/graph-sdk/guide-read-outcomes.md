@@ -6,10 +6,6 @@
 After reading this page you can read a result for one target or for a whole run, tell a failed step from a failed
 check from a withholding, and see which step ran for which target.
 
-!!! warning "Provisional"
-
-    The graph SDK is provisional. Names, signatures and default values may change in a later release.
-
 ## One program, three kinds of failure
 
 Alice's text passes. Bob's text runs but fails the check. Carol's text makes the step raise.

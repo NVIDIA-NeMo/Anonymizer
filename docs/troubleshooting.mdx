@@ -225,6 +225,13 @@ Symptom: every record uses all `max_repair_iterations` and still ends up flagged
 
 Start with each failed record's step and reason in [Did the run actually complete cleanly?](#did-the-run-actually-complete-cleanly). Provider errors may require changes to `models.yaml` / `providers.yaml`; incomplete Substitute maps follow the validation and retry behavior below. A workflow-wide error can instead raise `AnonymizerWorkflowError`.
 
+When every record of a batch fails at one model step for a cause of its own (a reply that could not be parsed, or an
+input over the model's context width), each record is listed in `failed_records`, as long as the batch is small
+enough that DataDesigner does not shut it down early. DataDesigner's early shutdown of a larger all-failed batch still
+raises `AnonymizerWorkflowError`: the run stops before every record has an outcome of its own, and Anonymizer does not
+invent one for the records the shutdown never reached. To get a failed record per row instead, set
+`disable_early_shutdown=True` in `data_designer_run_config`, or run fewer records per call.
+
 ### Incomplete Substitute mappings
 
 Substitute compares the schema-valid, filtered map with the unique `(entity value,

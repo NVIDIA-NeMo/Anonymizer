@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Provider-free example of one local graph workflow: declare, prepare, protect, read the outcomes."""
+"""Provider-free example of local graph workflows: declare, prepare, protect, read the outcomes."""
 
 from __future__ import annotations
 
@@ -17,6 +17,38 @@ def redact_alice(text: str) -> str:
 def check_names(text: str, assess: g.Assessor) -> g.Assessment:
     """A verifier that is separate from the transform and checks the candidate it produced."""
     return assess(not any(name in text for name in NAMES))
+
+
+def repair_one_at_a_time() -> None:
+    """Mask one occurrence per round and require a fresh check of the final text."""
+    scope = g.GraphScope()
+    target = scope.datum("Ada called Ada")
+    graph = g.ProtectionGraph(scope, (target,))
+    budget: list[int] = []
+
+    def redact(text: str, remaining: int) -> str:
+        budget.append(remaining)
+        return text.replace("Ada", "[NAME]", 1)
+
+    def verify(text: str, assess: g.Assessor) -> g.Assessment:
+        return assess("Ada" not in text)
+
+    def decide(text: str) -> str:
+        return "repair" if "Ada" in text else "pass"
+
+    body = g.Operation("mask", redact, inputs=(g.TEXT, g.REMAINING))
+    loop = g.Repair(
+        "fix",
+        body=g.Workflow("body", (body,)),
+        evaluate=g.Operation.verifier("check", verify, checks=("clean",), subject=(g.TEXT,)),
+        decide=g.Operation("choose", decide, outputs=(g.ARM,)),
+        max_iterations=2,
+    )
+    workflow = g.Workflow("remove-name", (loop,), requires=("clean",))
+    result = g.protect(g.prepare(graph, workflow))
+    assert budget == [1, 0]
+    assert result.producer(target, g.TEXT) == "fix/2/mask"
+    assert result.protected[target] == "[NAME] called [NAME]"
 
 
 def main() -> None:
@@ -54,3 +86,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    repair_one_at_a_time()

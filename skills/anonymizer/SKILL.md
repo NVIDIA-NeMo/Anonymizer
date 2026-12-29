@@ -31,16 +31,25 @@ regulatory and business context.
 # Rules
 
 - **Always preview before running the full pipeline.** Preview is cheap; a full run can be expensive and slow.
-- **If `result.failed_records` is non-empty after preview, inspect each failure's `step` and `reason` before quality tuning.** Failed rows can indicate model/provider/infra issues (rate limits, auth, etc.) or invalid or incomplete substitution maps. Treat them as failed records, not successful anonymization. See `docs/troubleshooting.md` "Did the run actually complete cleanly?" or the [published troubleshooting guide](https://nvidia-nemo.github.io/Anonymizer/dev/troubleshooting/).
+- **For ordinary inputs, if `result.failed_records` is non-empty after preview, inspect each failure's `step` and `reason` before quality tuning.** Failed rows can indicate model/provider/infra issues (rate limits, auth, etc.) or invalid or incomplete substitution maps. Treat them as failed records, not successful anonymization. See `docs/troubleshooting.md` "Did the run actually complete cleanly?" or the [published troubleshooting guide](https://nvidia-nemo.github.io/Anonymizer/dev/troubleshooting/).
 - **Ask the user which mode.** Briefly describe both: Replace detects entities and replaces each in place (faster, cheaper, keeps shape); Rewrite transforms the full text to also remove inferable identifiers (more expensive, may restructure). Use the data shape as a hint — free-text with implicit identifiers (clinical notes, biographies, depositions) leans Rewrite; structured records / log lines lean Replace — but the user picks.
-- **For cross-record consistency** (same value → same replacement everywhere), use `Hash` (it needs a secret key: write `Hash(key=os.environ["ANONYMIZER_HASH_KEY"])` and never put the key itself in the script), or `Substitute(consistency="session")` when linking records across the output is acceptable. Default `Substitute` is consistent within a row only.
+- **For cross-record consistency** across eligible occurrences, use `Hash` (it needs a secret key: write `Hash(key=os.environ["ANONYMIZER_HASH_KEY"])` and never put the key itself in the script), or `Substitute(consistency="session")` when linking records across the output is acceptable. Default `Substitute` is consistent within a Record. A Record can contain multiple selected fields or rows.
+- For Session substitution in Python, offer `fallback_pool` only with approved synthetic alternatives by label.
+  A collision can still yield a placeholder, and the pool cannot supply a missing answer. Review released values
+  even after restore because the Session can reuse placeholders.
 - **In Replace mode, default to `Substitute`** if the user hasn't specified a strategy. It's the most general-purpose choice and matches the bulk of production usage.
 - **`Substitute` can fail a record whose replacement map stays incomplete.** If the model omits an entity, Anonymizer retries the missing entities once; a record still incomplete is reported in `failed_records` with step `replace-map-generation`. Re-run those records; don't treat them as anonymized. A custom map workflow that overrides `generate_validated_maps()` is rejected with `InvalidConfigError` before detection.
 - **`Annotate` is for inspection, not production.** Its output keeps the original entity text and is not privacy-safe. Use it during iteration to confirm detection is working, then switch.
-- **Evaluation is opt-in and runs as a separate step** (Replace and Rewrite modes). After `preview()` / `run()`, call `anonymizer.evaluate(result)` to score the output with LLM-as-judge. **Entity coverage always runs** in both modes — it reports detection recall over the judge's unique candidate values (`entity_coverage` + `missed_entities`). On top of that: Replace `Substitute` adds three quality judges (type fidelity, relational consistency, attribute fidelity); Rewrite adds the holistic privacy/quality/style judge. Detection validity is **opt-in** via `EvaluateConfig(compute_detection_validity=True)` (off by default). Evaluation is diagnostic — it scores quality, it does not change the anonymized output.
-- **Always set `data_summary` on the input**, even briefly. It is the single cheapest quality lever and it improves both detection and rewrite.
-- **Use `TextRecordsInput` when text is already in memory.** Give every `TextRecord` a unique caller ID; completed rows and `failed_records` retain it. Keep `AnonymizerInput` for CSV or Parquet sources.
+- **Evaluation of ordinary Replace and Rewrite results is opt-in and runs as a separate step.** After `preview()` / `run()`, call `anonymizer.evaluate(result)` to score the output with LLM-as-judge. **Entity coverage always runs** in both modes — it reports detection recall over the judge's unique candidate values (`entity_coverage` + `missed_entities`). On top of that: Replace `Substitute` adds three quality judges (type fidelity, relational consistency, attribute fidelity); Rewrite adds the holistic privacy/quality/style judge. Detection validity is **opt-in** via `EvaluateConfig(compute_detection_validity=True)` (off by default). Evaluation is diagnostic — it scores quality, it does not change the anonymized output.
+- **Set `data_summary` on inputs that support it**, even briefly. It is the single cheapest quality lever and it improves both detection and rewrite.
+- **Use `TextRecordsInput` for independent texts in memory.** Give every `TextRecord` a unique caller ID; completed rows and `failed_records` retain it. Keep `AnonymizerInput` for CSV or Parquet sources.
 - **Never claim privacy guarantees.** Anonymizer is best-effort. Outputs may need human review depending on `risk_tolerance`. Tell the user this when you finalize.
+
+- For custom Python checks, use the public `anonymizer.graph` names and the built-in bound workflow.
+  Attach a verifier with `sdk.stock(plan).verify(operation)`. Declare inputs and subjects with handles such
+  as `(g.TEXT,)` and accept matching keyword arguments. Export only released Records.
+  Custom runner interfaces can change in later releases. Use them only when the requested workflow needs
+  an override, and check the installed version.
 
 # Usage Tips and Common Pitfalls
 
@@ -62,6 +71,57 @@ regulatory and business context.
 - **Verdict columns are null when the judge was unavailable** — `None` means "unscored", never a pass. `entity_coverage` is a `0–1` float (`1.0` = no missed candidate values or no PII found) or `None`; `missed_entities` lists unique candidate values the anonymizer failed to detect. Replace verdict columns (`type_fidelity_valid`, etc.) are `True` / `False` / `None`. Rewrite `detection_valid` is a `0–1` float fraction (or `None` if unscored). Inspect verdicts per record with `evaluated.display_record(i)`.
 - **`EvaluateConfig` has one knob today: `compute_detection_validity`** (default `False`). Plain `anonymizer.evaluate(result)` runs entity coverage + the mode's quality judges; pass `EvaluateConfig(compute_detection_validity=True)` only to additionally score detection validity (an internal-facing tag-precision metric).
 
+# Selected fields and grouped release
+
+Use this Python pattern when several fields must be protected together. Keep the ordinary output template
+below for independent texts. Confirm which fields are in scope, which rows belong together, and whether
+linking repeated values across Records is acceptable. Choose opaque unique row IDs. Unselected values
+stay outside the transformation and can still contain identifiers.
+
+```python
+import anonymizer as a
+
+
+def protect_tickets(sdk, rows, *, preview=True):
+    data = a.bind(rows, fields=["subject", "body"], id_column="id")
+    config = a.AnonymizerConfig(detect=a.Detect(), replace=a.Substitute())
+    if preview:
+        return sdk.preview(config=config, data=data, num_records=3)
+    return sdk.run(config=config, data=data)
+
+
+def export_tickets(result):
+    return result.released
+
+
+def inspect_tickets(sdk, rows):
+    data = a.bind(rows, fields=["subject", "body"])
+    return sdk.assess(data=data, detect=a.Detect(), check=lambda field: len(field.mentions))
+```
+
+- Adapt the fields, labels and strategy to the user's policy. Inspect `result.field(row_id, field_name)`
+  for coverage, checks and reasons in a trusted environment. Review the preview before running with
+  `preview=False`. Only export complete groups from `result.released`. A candidate or a successful
+  sibling can still belong to a withheld group.
+- Use `group_by` and `order_by` for ordered rows of one Record.
+- Assessment can make detection calls. It returns findings without transforming text or releasing output.
+  Read `field.coverage` with `field.assessment`. A zero count does not prove the input is safe.
+- For a required check on the final text, use `sdk.stock(plan).verify(operation)` with a bound protection plan.
+  Execute the returned workflow. Inspect `field.observation` and `field.occurrences` privately.
+- For an exact retention rule in Rewrite, confirm that keeping the identifier is authorized. The Python
+  `Rewrite(preserve=("email",), evaluator=...)` checks detected spans. The CLI's `--preserve` sets prose
+  guidance. A missing detection can leave the rule with nothing to check.
+- To check for names after titles or in case citations, see the optional Python
+  [check for retained names](../../docs/concepts/rewrite.md#check-for-names-that-survive-rewrite)
+  or the [published guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/rewrite/#check-for-names-that-survive-rewrite).
+  It also checks retained email components. It can miss identifiers and mask unrelated words or shared
+  domains. Confirm that masking is authorized.
+- For stock Rewrite, `Rewrite(targeted_repair=True)` asks the repair model for exact edits to the
+  current draft. Check important facts against the source and review withheld groups before export.
+
+To reuse detection for assessment and replacement, pass the observation from `sdk.observe(...)` as `observation=` with the same binding, detector and detection settings.
+See [bound workflows](../../docs/concepts/bound-workflows.md) or the [published guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/bound-workflows/) for examples of custom detection, proposals, assessment and repair.
+
 # Reference Docs
 
 The agent should consult these as it goes — *do not* try to enumerate field reference inline:
@@ -81,6 +141,7 @@ read `docs/troubleshooting.md` or the
 
 - **`anonymizer` not installed:** Tell the user `nemo-anonymizer` is not in this Python environment (requires Python ≥ 3.11). Ask if they want you to install it (`pip install nemo-anonymizer`) or do it themselves. Do not install without permission.
 - **Model/provider setup:** Plain `Anonymizer()` ships with bundled `models.yaml` and `providers.yaml` (see `src/anonymizer/config/default_model_configs/`). For the default path, confirm `OPENROUTER_API_KEY` is set. Pass custom `model_configs` or `model_providers` only for non-default endpoints or model pools. A custom setup is two objects: `model_providers` (name, endpoint, API key) and `model_configs` (aliases that each name a provider). A custom `model_providers` replaces the bundled list, so keep `local-gliner2` in it as long as any model config, including the bundled detector entry, uses that provider. Reasoning models need a larger `inference_parameters.max_tokens` than non-reasoning ones because hidden reasoning spends the budget; the bundled configs use 8192-16384. Raise it when dropped rows' reason names `max_tokens`. Pair a large budget with `inference_parameters.timeout` (the bundled configs use 300 seconds; unset, requests time out after 60), and raise the timeout when dropped rows' reason says `timed out`. See `docs/concepts/models.md` or the [published models guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/models/).
+- For a known deployment window and tokenizer, see the Python deployment sizing example in `docs/concepts/models.md`. Never infer token capacity from the model name or character ratios. The payload counter receives sensitive text and must run locally.
 - **LLM calls failing at preview:** Check for a missing or invalid API key, a network problem, or a wrong endpoint URL. See `docs/troubleshooting.md` "Validation passed but `preview` errors at LLM call" or the [published troubleshooting guide](https://nvidia-nemo.github.io/Anonymizer/dev/troubleshooting/).
 - **Local / on-prem GLiNER2:** For native development, install the notebook extra and use `native_runtime(device="auto")` as a context manager. For an existing service, pass its URL, served model, and credential environment-variable name through `GlinerEndpoint`. Do not call `stop_local_runtime()` for external endpoints; their launcher owns shutdown. A wrong endpoint or stopped service fails when detection sends its request. See [`docs/concepts/self-hosting-gliner.md`](../../docs/concepts/self-hosting-gliner.md) or the [published self-hosting guide](https://nvidia-nemo.github.io/Anonymizer/dev/concepts/self-hosting-gliner/).
 

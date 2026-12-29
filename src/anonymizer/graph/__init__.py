@@ -37,6 +37,7 @@ from anonymizer.engine.graph_core.authoring import (
 )
 from anonymizer.engine.graph_core.execution import (
     Advisory,
+    Attempt,
     InspectionSummary,
     PreparedProtection,
     ProtectionResult,
@@ -70,7 +71,9 @@ from anonymizer.engine.graph_core.session import (
     SubjectKey,
 )
 from anonymizer.engine.graph_core.span import Span
+from anonymizer.engine.graph_core.stock import StockInspection, StockStep
 from anonymizer.engine.graph_core.values import ContextItem
+from anonymizer.graph.stock import StockWorkflow
 
 __all__ = [
     "TEXT",
@@ -90,6 +93,7 @@ __all__ = [
     "Advisory",
     "Assessment",
     "Assessor",
+    "Attempt",
     "Branch",
     "CancelToken",
     "ContextScope",
@@ -120,6 +124,9 @@ __all__ = [
     "SessionSnapshot",
     "SessionView",
     "Span",
+    "StockInspection",
+    "StockStep",
+    "StockWorkflow",
     "SubjectKey",
     "TargetOutcome",
     "Workflow",
