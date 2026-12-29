@@ -31,7 +31,10 @@ class _FakeDistribution:
     name: str
 
 
-@pytest.mark.parametrize("prefix", ["ordinary prose " * 22000, "漢字仮名交じり文" * 1000])
+@pytest.mark.parametrize(
+    "prefix",
+    ["ordinary prose " * 22000, "漢字仮名交じり文" * 1000, "x@ " * 20000, "@" * 35000, "x@." * 20000, "@x." * 20000],
+)
 @pytest.mark.parametrize("validate_with_llm", [False, True])
 def test_builtin_email_search_handles_long_records(prefix: str, validate_with_llm: bool) -> None:
     text = prefix + "\nContact: support@example.org"
@@ -64,6 +67,9 @@ def test_builtin_email_anchored_search_matches_full_scan_spans() -> None:
         "x@" + "a." * 160 + "org",
         "@",
         "x@a",
+        "x@a@用户@example.公司@x@y",
+        "a@b.c@d.e@f.g",
+        "x@.x@x.com @x.用户@example.公司",
         "a@b@example.org",
         "plain text",
         "漢" * 70 + "@example.orgx@उदाहरण.भारत; x@उदाहरण.भारत",
@@ -1134,6 +1140,21 @@ def test_export_ignores_callable_validator_on_disabled_custom_rule() -> None:
     validate_exportable_regex_rules([RegexRule(label="ticket", pattern=r"TKT-\d+", validator=validator, enabled=False)])
 
 
+def test_builtin_card_keeps_overlapping_candidates_after_long_unicode_prefix() -> None:
+    prefix = "📝 No update. " * 5000 + "１２"
+    # Non-ASCII digits are boundaries. The first candidate fails Luhn, but
+    # the second starts inside it and must reach validation at its own offset.
+    text = prefix + "1001 4111 1111 1111 1111٤"
+    rules = resolve_regex_rules(labels=["credit_debit_card"], builtin_regexes=True, rules=[])
+    result = detect_regex_entities(text, rules=rules)
+    start = len(prefix)
+    assert [(v.start, v.end, v.valid) for v in result.validation_trace] == [
+        (start, start + 19, False),
+        (start + 5, start + 24, True),
+    ]
+    assert [entity.value for entity in result.llm_entities] == ["4111 1111 1111 1111"]
+
+
 @pytest.mark.parametrize("llm_validation", [False, True])
 @pytest.mark.parametrize(
     ("value", "suffix"),
@@ -1321,6 +1342,80 @@ def test_malformed_local_validation_result_fails_without_echoing_values(
         detect_regex_entities("private-token", rules=rules)
     assert "private-token" not in str(exc.value)
     assert "private-token" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("label", "first", "second"),
+    [
+        ("ipv6", "abcd::1", "::ffff:192.0.2.1"),
+        ("mac_address", "aAbB.1122.33cc", "aa-bb-11-22-33-cc"),
+        ("mac_address", "aa:bb:11:22:33:cc", "aAbB.1122.33cc"),
+        ("url", "WwW.example.org", "https://example.com"),
+        ("url", "HTTPS://example.com", "Www.example.org"),
+    ],
+)
+def test_builtin_literal_search_preserves_leftmost_candidate_and_unicode_offsets(
+    label: str, first: str, second: str
+) -> None:
+    prefix = "📝 read. " * 30
+    text = f"{prefix}{first} {second}"
+    rules = resolve_regex_rules(labels=[label], builtin_regexes=True, rules=[])
+    result = detect_regex_entities(text, rules=rules)
+    assert [(v.start, v.end) for v in result.validation_trace] == [
+        (len(prefix), len(prefix) + len(first)),
+        (len(text) - len(second), len(text)),
+    ]
+    assert [item.value for item in result.llm_entities] == [first, second]
+
+
+def test_mac_beyond_dense_punctuation_still_matches() -> None:
+    text = ".x" * 5000 + " abcd.0123.4567"
+    rules = resolve_regex_rules(labels=["mac_address"], builtin_regexes=True, rules=[])
+    result = detect_regex_entities(text, rules=rules)
+    assert [item.value for item in result.llm_entities] == ["abcd.0123.4567"]
+
+
+@pytest.mark.parametrize("label", ["ipv6", "mac_address", "url"])
+def test_literal_requirements_do_not_follow_a_label_or_rule_id(label: str) -> None:
+    custom, stock = resolve_regex_rules(
+        labels=[label], builtin_regexes=True, rules=[RegexRule(label=label, pattern="ticket")]
+    )
+    changed = stock.model_copy(update={"pattern": "ticket", "validator_id": None})
+    for rule in (custom, changed):
+        result = detect_regex_entities("ticket", rules=[rule])
+        assert [item.value for item in result.llm_entities] == ["ticket"]
+
+
+def test_only_stock_rules_can_stop_after_an_underfull_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    custom, stock = resolve_regex_rules(
+        labels=["ipv4"], builtin_regexes=True, rules=[RegexRule(label="ipv4", pattern="192")]
+    )
+    scan = regex_detection._scan_batch
+    positions: list[int] = []
+
+    def record(*args: Any, **kwargs: Any) -> list[Any]:
+        positions.append(args[3])
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(regex_detection, "_scan_batch", record)
+    text = "192.0.2.1" + " tail" * 100
+    assert len(detect_regex_entities(text, rules=[stock]).llm_entities) == 1
+    assert positions == [0]
+    positions.clear()
+    assert len(detect_regex_entities(text, rules=[custom]).llm_entities) == 1
+    assert positions == [0, 3]
+
+
+def test_email_literal_filter_needs_current_pattern_and_plain_text() -> None:
+    class Wrapped(str):
+        def rfind(self, *args: Any, **kwargs: Any) -> int:
+            raise AssertionError("Unexpected use of the domain shortcut")
+
+    (rule,) = resolve_regex_rules(labels=["email"], builtin_regexes=True, rules=[])
+    drifted = rule.model_copy(update={"pattern": "staff@office", "validator_id": None})
+    for text, pattern in (("staff@office", drifted), (Wrapped("staff@example.org"), rule)):
+        result = detect_regex_entities(text, rules=[pattern])
+        assert [item.value for item in result.llm_entities] == [text]
 
 
 def test_regex_detection_config_json_schema_omits_local_validator() -> None:

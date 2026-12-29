@@ -20,9 +20,9 @@ from types import MappingProxyType
 from typing import Any
 
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
-from anonymizer.folds import value_key as normalize  # the ``casefold-whitespace-v1`` normalization
+from anonymizer.folds import value_key as normalize  # the ``casefold-dotless-i-whitespace-v2`` normalization
 
-NORMALIZATIONS = frozenset({"casefold-whitespace-v1"})
+NORMALIZATIONS = frozenset({"casefold-dotless-i-whitespace-v2"})
 _FORMAT, _VERSION = "anonymizer.session", 1
 
 
@@ -83,7 +83,7 @@ class SessionMode:
 
     stable_replacements: bool = False
     identity_matching: bool = False
-    normalization: str = "casefold-whitespace-v1"
+    normalization: str = "casefold-dotless-i-whitespace-v2"
 
 
 def _mode_valid(stable: object, matching: object) -> bool:

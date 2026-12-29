@@ -316,3 +316,28 @@ def test_validator_time_between_batches_does_not_count_toward_the_wall_clock_cei
     result = detect_regex_entities("TKT-123 " * 5, rules=rules, timeout_seconds=0.05)
     assert len(result.llm_entities) == 5
     assert clock[0] == 5.0
+
+
+@pytest.mark.parametrize("label", ["ipv6", "mac_address", "url"])
+def test_missing_builtin_literals_skip_the_scan_but_charge_the_budget(
+    label: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "Unrelated prose. " * 800
+    rules = resolve_regex_rules(labels=[label], builtin_regexes=True, rules=[])
+    now = [0.0]
+    find_start = regex_detection._first_possible_start
+
+    def charged_start(value: str, name: str) -> int:
+        now[0] += 0.01
+        return find_start(value, name)
+
+    class MustNotScan:
+        def finditer(self, *args: object, **kwargs: object) -> None:
+            pytest.fail("Impossible built-in reached the regex matcher")
+
+    monkeypatch.setattr(regex_detection, "_compile_pattern", lambda pattern: MustNotScan())
+    monkeypatch.setattr(regex_detection, "_rule_cpu_time", lambda: now[0])
+    monkeypatch.setattr(regex_detection, "_first_possible_start", charged_start)
+    assert detect_regex_entities(text, rules=rules).validation_trace == []
+    with pytest.raises(RuntimeError, match="timed out"):
+        detect_regex_entities(text, rules=rules, timeout_seconds=0.005)
