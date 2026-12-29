@@ -56,8 +56,18 @@ def _anonymizer(options: RunOptions) -> Anonymizer:
 def _output_path(data: AnonymizerInput, mode: str, output: str | None) -> str:
     if output is None:
         source = Path(data.source)
-        suffix = "_rewritten" if mode == "rewrite" else "_anonymized"
-        output = str(source.parent / f"{source.stem}{suffix}{source.suffix}")
+        annotated = source.with_name(f"{source.stem}_annotated{source.suffix}")
+        replaced = source.with_name(f"{source.stem}_anonymized{source.suffix}")
+        rewritten = source.with_name(f"{source.stem}_rewritten{source.suffix}")
+        if mode == "annotate":
+            path = annotated
+            aliases = (replaced, rewritten)
+        else:
+            path = rewritten if mode == "rewrite" else replaced
+            aliases = (annotated,)
+        if any(same_file(path, other) for other in aliases):
+            raise InvalidConfigError("The default Annotate path must differ from the protected output path.")
+        output = str(path)
     output_path = Path(output).resolve()
     if output_path.suffix.lower() not in SUPPORTED_IO_FORMATS:
         raise InvalidConfigError(
@@ -151,7 +161,7 @@ VERBS: dict[str, Verb] = {
                         "Output file (.csv or .parquet) holding one column: the anonymized text of each released "
                         "record, in input order. Ids, source text, and withheld or failed records are left out. "
                         "Annotate keeps original values and writes the whole table. Defaults to the source name "
-                        "with _anonymized (replace) or _rewritten (rewrite)."
+                        "with _annotated for Annotate, _rewritten for Rewrite, or _anonymized otherwise."
                     ),
                 ),
             ],

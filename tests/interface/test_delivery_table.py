@@ -301,11 +301,35 @@ def test_writer_checks_for_aliases_at_write_time(sdk: a.Anonymizer, source: Path
     assert private.read_bytes() == public.read_bytes() == b"existing public file"
 
 
+@pytest.mark.parametrize("first", ["redact", "annotate"])
+def test_cli_default_files_stay_separate_in_either_order(source: Path, tmp_path: Path, first: str) -> None:
+    released = tmp_path / "rows_anonymized.csv"
+    annotated = tmp_path / "rows_annotated.csv"
+    _cli(source, tmp_path, mode=first)
+    existing, other = (released, annotated) if first == "redact" else (annotated, released)
+    before = existing.read_bytes()
+    assert not other.exists()
+    _cli(source, tmp_path, mode="annotate" if first == "redact" else "redact")
+    assert existing.read_bytes() == before
+    assert released.read_text() == _FILE
+    assert pd.read_csv(annotated)["text"].tolist() == [_OVERLAP, _SIBLING, _THIRD]
+
+
+@pytest.mark.parametrize("mode", ["redact", "annotate"])
+def test_cli_refuses_linked_default_files(source: Path, tmp_path: Path, mode: str) -> None:
+    released = tmp_path / "rows_anonymized.csv"
+    annotated = tmp_path / "rows_annotated.csv"
+    released.write_text(_FILE)
+    annotated.hardlink_to(released)
+    _cli(source, tmp_path, mode=mode, code=2)
+    assert released.read_text() == annotated.read_text() == _FILE
+
+
 def test_cli_annotate_writes_the_whole_table_with_a_notice(
     source: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _cli(source, tmp_path, mode="annotate")
-    written = pd.read_csv(tmp_path / "rows_anonymized.csv")
+    written = pd.read_csv(tmp_path / "rows_annotated.csv")
     assert written["id"].tolist() == _IDS and written["text"].tolist() == [_OVERLAP, _SIBLING, _THIRD]
     printed = capsys.readouterr().out
     assert "Annotate output keeps the original values. Treat this file as private." in printed
