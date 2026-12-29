@@ -14,7 +14,7 @@ from typing import TypedDict
 
 import pandas as pd
 
-from anonymizer.config.anonymizer_config import AnonymizerConfig
+from anonymizer.config.anonymizer_config import AnonymizerConfig, Rewrite
 from anonymizer.config.options import RunContext
 from anonymizer.engine.constants import RECORD_ID_COLUMN
 from anonymizer.engine.detection.detect_step import fold_detection_frame
@@ -79,6 +79,7 @@ class _ReplacementOptions(TypedDict, total=False):
 
 class _RewriteOptions(TypedDict, total=False):
     instructions: str
+    rewrite_config: Rewrite
 
 
 def execute_protection(
@@ -119,6 +120,8 @@ def execute_protection(
         extra: _RewriteOptions = {}
         if rewrite.instructions:
             extra["instructions"] = rewrite.instructions
+        if rewrite.evaluator is not None or rewrite.targeted_repair:
+            extra["rewrite_config"] = rewrite
         override = rewrite_runner.__class__.run not in (RewriteWorkflow.run, CombinedRewriteWorkflow.run)
         invoke = partial(
             rewrite_runner.run if override else rewrite_runner.run_with_detection,

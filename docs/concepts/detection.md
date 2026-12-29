@@ -243,6 +243,8 @@ whitespace only.
 
 | Check | Where it runs | Rule | What a match does |
 | --- | --- | --- | --- |
+| Retained source names | Rewrite (opt-in) | NFC whole words, case folded only after an honorific or in a matching name pair | requests a local mask for matched names |
+| Retained email components | Rewrite (opt-in) | NFC and lowercasing for addresses, mailboxes in addresses and complete domains | requests a local mask for matched email components |
 | Repeat spans | detection | exact; a one-character value in a script without spaces matches anywhere | adds a span |
 | `unspanned_value` | detection (Replace) | exact | fails the row at `detect` |
 | Unspanned pairs | detection | folded | listed in the replacement view; nothing is edited |

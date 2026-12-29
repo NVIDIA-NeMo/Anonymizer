@@ -82,6 +82,20 @@ from anonymizer.engine.graph_core.verdicts import Assessor, _assessing
 from anonymizer.engine.graph_core.verdicts import _fresh as _fresh
 
 
+def frame_limits(graph: ProtectionGraph, workflow: Workflow, *, max_mentions: int | None = None) -> Limits:
+    """Size the stock frame workflows for the declared operations and the supplied input.
+
+    Detection can publish at most one non-overlapping mention per source character. A judge-only
+    workflow can supply zero. These workflows take no external context.
+    """
+    return Limits(
+        max_operations=_size(workflow.steps),
+        max_targets=len(graph.targets),
+        max_mentions=sum(len(d.text) for d in graph.targets) if max_mentions is None else max_mentions,
+        max_context_items=0,
+    )
+
+
 def prepare(
     graph: ProtectionGraph,
     workflow: Workflow,

@@ -9,8 +9,9 @@ from typing import Any, cast
 from data_designer.config import custom_column_generator
 from data_designer.config.column_configs import CustomColumnConfig
 from data_designer.config.column_types import ColumnConfigT
+from data_designer.engine.models.parsers.errors import ParserException
 from data_designer.engine.models.recipes.response_recipes import PydanticResponseRecipe
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from anonymizer.config.models import RewriteModelSelection
 from anonymizer.config.rewrite import PrivacyGoal
@@ -26,6 +27,8 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     COL_UTILITY_SCORE,
 )
+from anonymizer.engine.edits import Conflicting, Edit, Edits, Gap
+from anonymizer.engine.graph_core.span import Span
 from anonymizer.engine.ndd.adapter import NddAdapter
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
 from anonymizer.engine.ndd.model_response import RetryBudget, ask, log_unavailable, no_response, row_key
@@ -34,6 +37,7 @@ from anonymizer.engine.rewrite.parsers import (
     parse_privacy_answers,
     parse_privacy_qa,
 )
+from anonymizer.engine.rewrite.review import ReviewRun
 from anonymizer.engine.schemas.rewrite import (
     PrivacyAnswer,
     PrivacyAnswerItemSchema,
@@ -49,6 +53,59 @@ REPAIR_BUDGET = RetryBudget(corrections=3, restarts=0)
 # ---------------------------------------------------------------------------
 # Generator params
 # ---------------------------------------------------------------------------
+
+
+def _keeps_word(edits: Edits) -> bool:
+    """At least one entire alphanumeric run in the draft must lie outside every edit."""
+    text = edits.source
+    for gap in edits.pieces():
+        if not isinstance(gap, Gap):
+            continue
+        left, right = gap.span.start, gap.span.end
+        # Ignore partial words where a quote cuts through an alphanumeric run.
+        while left < right and left and text[left - 1].isalnum() and text[left].isalnum():
+            left += 1
+        while left < right < len(text) and text[right].isalnum() and text[right - 1].isalnum():
+            right -= 1
+        if any(map(str.isalnum, text[left:right])):
+            return True
+    return False
+
+
+class _Edit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    before: str
+    after: str
+
+
+class _TargetedRepair(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    edits: list[_Edit] = Field(min_length=1)
+
+    def apply(self, candidate: str) -> str:
+        """Resolve every quote against one evaluated draft, never against another edit."""
+        changes = []
+        for edit in self.edits:
+            before = edit.before
+            if not before.strip() or before == edit.after:
+                raise ParserException("Each edit must change a nonblank quote.")
+            if any("".join(part.splitlines()) != part for part in (before, edit.after)):
+                raise ParserException("Use separate edits per line. Neither string may contain a line break.")
+            start = candidate.find(before)
+            if start < 0 or candidate.find(before, start + 1) >= 0:
+                raise ParserException("Each before quote must match exactly once in previous_rewrite.")
+            changes.append(Edit(Span(start, start + len(before)), edit.after))
+
+        try:
+            edits = Edits(candidate, changes)
+        except Conflicting:
+            raise ParserException("The before quotes must not overlap.") from None
+        if not _keeps_word(edits):
+            raise ParserException("Quote only affected phrases and leave complete words outside the edits.")
+        result = edits.apply()
+        if result == candidate:
+            raise ParserException("The edits must change the draft.")
+        return result
 
 
 class RepairParams(BaseModel):
@@ -85,7 +142,7 @@ def _leaked_items_text(
     return "\n".join(lines)
 
 
-def _render_repair_prompt(row: dict[str, Any], params: RepairParams) -> str:
+def _render_repair_prompt(row: dict[str, Any], params: RepairParams, *, targeted: bool = False) -> str:
     """Build the repair prompt from row values (no Jinja2)."""
     prompt = """You are helping to rewrite text for privacy protection.
 
@@ -142,7 +199,26 @@ A privacy issue is FIXED only if:
 If the attribute is still the most natural conclusion, the issue is NOT fixed.
 </success_criteria>
 
-<task>
+"""
+    if targeted:
+        prompt += """<targeted_edits>
+Fix every privacy issue above by editing only the phrases in <previous_rewrite> that enable the inference.
+Break combinations of clues. Preserve unrelated facts, numbers, dates, actions, sequence, and wording.
+Maintain coherence and naturalness (utility score: <<UTILITY_SCORE>>).
+
+Return only an edits array in the requested JSON object. Each edit has two strings:
+- before: copy an exact, nonblank quote from <previous_rewrite>, including case, punctuation and whitespace.
+  It must occur exactly once. Include nearby words if needed to make it unique.
+- after: replace just that quote with safe wording. Keep any unrelated words you included for uniqueness.
+  Use an empty string for deletion if appropriate.
+
+All edits refer to the same draft. Use separate, non-overlapping quotes. Each must change the draft.
+Use one line per edit. Neither string may contain a line break.
+Leave unrelated text, including at least one complete word, outside the quotes. Do not return a full rewrite.
+</targeted_edits>
+"""
+    else:
+        prompt += """<task>
 Fix the privacy leaks by suppressing inference.
 
 Before rewriting, internally identify all leakage patterns and how they arise (phrases, combinations, narrative implications). Use this to guide your rewrite. Do NOT output this analysis.
@@ -171,7 +247,7 @@ Provide ONLY the rewritten text.
 </task>
 """
     baseline = row.get(COL_REWRITE_BASELINE_TEXT)
-    if baseline is None:
+    if no_response(baseline):
         baseline = row.get(COL_TEXT, "")
     utility = row.get(COL_UTILITY_SCORE, 0.0)
     replacements = {
@@ -204,7 +280,7 @@ def _inject_leaked_items_column(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _make_repair_column(repairer_alias: str) -> Any:
+def _make_repair_column(repairer_alias: str, review: ReviewRun | None = None, revision: int = 0) -> Any:
     """Factory that creates a repair column generator bound to a resolved model alias."""
 
     @custom_column_generator(
@@ -220,11 +296,41 @@ def _make_repair_column(repairer_alias: str) -> Any:
         model_aliases=[repairer_alias],
     )
     async def _repair_column(row: dict[str, Any], generator_params: RepairParams, models: dict) -> dict[str, Any]:
-        recipe = PydanticResponseRecipe(data_type=RewriteOutputSchema)
-        prompt = recipe.apply_recipe_to_user_prompt(_render_repair_prompt(row, generator_params))
+        decision = None
+        candidate = None
+        if review is not None:
+            claim = review.claim(review.order(row), revision, row)
+            if claim is None:
+                row[COL_REWRITTEN_TEXT_NEXT] = None
+                return row
+            current, decision = claim
+            if decision.repair == "local":
+                decision.next_candidate = review.repair(current)
+                row[COL_REWRITTEN_TEXT_NEXT] = decision.next_candidate
+                return row
+            if review.config is not None and review.config.targeted_repair:
+                candidate = current.candidate
+            if current.requests_repair and current.finding and not current.finding.name_matches:
+                finding = current.finding
+                instruction = "Restore the preserved source content in the candidate."
+                if finding.original is not None:
+                    instruction += f" Keep this original text exactly: {finding.original!r}."
+                if finding.candidate_span is not None:
+                    span = finding.candidate_span
+                    instruction += f" Replace candidate characters [{span.start}, {span.end})."
+                generator_params = generator_params.model_copy(
+                    update={"instructions": "\n".join(filter(None, (generator_params.instructions, instruction)))}
+                )
+        targeted = candidate is not None
+        recipe = PydanticResponseRecipe(data_type=_TargetedRepair if targeted else RewriteOutputSchema)
+        prompt = recipe.apply_recipe_to_user_prompt(_render_repair_prompt(row, generator_params, targeted=targeted))
 
         def parse(text: str) -> tuple[RewriteOutputSchema, bool]:
-            return cast(RewriteOutputSchema, recipe.parse(text)), False
+            response = recipe.parse(text)
+            if candidate is None:
+                return cast(RewriteOutputSchema, response), False
+            patched = cast(_TargetedRepair, response).apply(candidate)
+            return RewriteOutputSchema(rewritten_text=patched), False
 
         response = await ask(
             models[repairer_alias], prompt, parse, REPAIR_BUDGET, step=COL_REWRITTEN_TEXT_NEXT, key=row_key(row)
@@ -234,6 +340,8 @@ def _make_repair_column(repairer_alias: str) -> Any:
             log_unavailable(logger, COL_REWRITTEN_TEXT_NEXT, response, kept="the row and withholding its rewrite")
             row[COL_REWRITTEN_TEXT_NEXT] = None
             return row
+        if decision is not None:
+            decision.next_candidate = response.value.rewritten_text
         row[COL_REWRITTEN_TEXT_NEXT] = response.value.rewritten_text
         return row
 
@@ -249,8 +357,8 @@ class RepairWorkflow:
     """Repair rewritten text that failed privacy evaluation.
 
     The orchestrator is responsible for filtering to rows where
-    _needs_repair=True before calling this workflow. Every row
-    processed here receives an unconditional repair LLM call.
+    _needs_repair=True before calling this workflow. A local repair callback can
+    handle a requested correction in place of the model.
     """
 
     def __init__(self, adapter: NddAdapter) -> None:
@@ -263,6 +371,8 @@ class RepairWorkflow:
         privacy_goal: PrivacyGoal,
         effective_threshold: float,
         instructions: str | None = None,
+        review: ReviewRun | None = None,
+        revision: int = 0,
     ) -> list[ColumnConfigT]:
         repairer_alias = resolve_model_alias("repairer", selected_models)
 
@@ -275,7 +385,7 @@ class RepairWorkflow:
             # Step 2 -- Repair rewritten text (LLM via custom column)
             CustomColumnConfig(
                 name=COL_REWRITTEN_TEXT_NEXT,
-                generator_function=_make_repair_column(repairer_alias),
+                generator_function=_make_repair_column(repairer_alias, review, revision),
                 generator_params=RepairParams(
                     privacy_goal_str=privacy_goal.to_prompt_string(),
                     max_privacy_leak=effective_threshold,

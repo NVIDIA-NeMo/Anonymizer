@@ -55,21 +55,18 @@ from anonymizer.engine.replace.llm_replace_workflow import (
     _get_replacement_mapping_prompt,
     _requested_values,
 )
-from anonymizer.engine.rewrite.domain_classification import DomainClassificationWorkflow
 from anonymizer.engine.rewrite.evaluate import EvaluateWorkflow
 from anonymizer.engine.rewrite.parsers import normalize_payload
-from anonymizer.engine.rewrite.qa_generation import QAGenerationWorkflow
 from anonymizer.engine.rewrite.repair import RepairWorkflow
 from anonymizer.engine.rewrite.response_summary import evaluation_unavailable
-from anonymizer.engine.rewrite.rewrite_generation import (
-    RewriteGenerationWorkflow,
-)
+from anonymizer.engine.rewrite.review import ReviewRun
 from anonymizer.engine.rewrite.rewrite_workflow import (
+    _EVALUATION_PAYLOAD_COLUMNS,
     RewriteWorkflow,
     _join_new_columns,
     _Rows,
 )
-from anonymizer.engine.rewrite.sensitivity_disposition import SensitivityDispositionWorkflow
+from anonymizer.engine.row_partitioning import ROW_ORDER_COL
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntityReplacementMapSchema
 
 logger = logging.getLogger("anonymizer.rewrite.combined_workflow")
@@ -88,6 +85,21 @@ class EvaluationState:
     weighted_leakage_rate: str
     any_high_leaked: str
     needs_repair: str
+
+    def columns(self) -> dict[str, str]:
+        """Canonical names to this round's columns, in dependency order."""
+        return {
+            COL_REWRITTEN_TEXT: self.rewritten_text,
+            COL_QUALITY_QA_REANSWER: self.quality_reanswer,
+            COL_PRIVACY_QA_REANSWER: self.privacy_reanswer,
+            COL_PRIVACY_ITEMS_OMITTED: self.privacy_omitted,
+            COL_QUALITY_QA_COMPARE: self.quality_compare,
+            COL_UTILITY_SCORE: self.utility_score,
+            COL_LEAKAGE_MASS: self.leakage_mass,
+            COL_WEIGHTED_LEAKAGE_RATE: self.weighted_leakage_rate,
+            COL_ANY_HIGH_LEAKED: self.any_high_leaked,
+            COL_NEEDS_REPAIR: self.needs_repair,
+        }
 
 
 @dataclass(frozen=True)
@@ -192,17 +204,6 @@ def _canonical_row(row: dict[str, Any], mapping: dict[str, str]) -> dict[str, An
     return canonical
 
 
-def _copy_remapped_outputs(
-    row: dict[str, Any],
-    generated: dict[str, Any],
-    outputs: list[str],
-    mapping: dict[str, str],
-) -> dict[str, Any]:
-    for output in outputs:
-        row[mapping.get(output, output)] = generated.get(output)
-    return row
-
-
 def _remap_custom_column(
     column: ColumnConfigT,
     mapping: dict[str, str],
@@ -214,42 +215,38 @@ def _remap_custom_column(
 
     generator = column.generator_function
     metadata = generator.custom_column_metadata
-    required_columns = [mapping.get(name, name) for name in metadata["required_columns"]]
-    side_effect_columns = [mapping.get(name, name) for name in metadata["side_effect_columns"]]
-    model_aliases = list(metadata["model_aliases"])
-    outputs = [column.name, *metadata["side_effect_columns"]]
+    aliases = list(metadata["model_aliases"])
+    outputs = {name: mapping.get(name, name) for name in (column.name, *metadata["side_effect_columns"])}
+    remapped = custom_column_generator(
+        required_columns=[mapping.get(name, name) for name in metadata["required_columns"]],
+        side_effect_columns=[outputs[name] for name in metadata["side_effect_columns"]],
+        model_aliases=aliases,
+    )
 
-    if model_aliases:
+    def publish(row: dict[str, Any], generated: dict[str, Any]) -> dict[str, Any]:
+        for original, renamed in outputs.items():
+            row[renamed] = generated.get(original)
+        return row
 
-        @custom_column_generator(
-            required_columns=required_columns,
-            side_effect_columns=side_effect_columns,
-            model_aliases=model_aliases,
-        )
+    if aliases:
+
+        @remapped
         async def remapped_generator(row: dict[str, Any], generator_params: Any, models: dict) -> dict[str, Any]:
             with step_names(mapping):  # each round's requests count in that round's window
                 generated = await generator(_canonical_row(row, mapping), generator_params, models)
-            return _copy_remapped_outputs(row, generated, outputs, mapping)
+            return publish(row, generated)
 
     elif column.generator_params is not None:
 
-        @custom_column_generator(
-            required_columns=required_columns,
-            side_effect_columns=side_effect_columns,
-        )
+        @remapped
         def remapped_generator(row: dict[str, Any], generator_params: Any) -> dict[str, Any]:
-            generated = generator(_canonical_row(row, mapping), generator_params)
-            return _copy_remapped_outputs(row, generated, outputs, mapping)
+            return publish(row, generator(_canonical_row(row, mapping), generator_params))
 
     else:
 
-        @custom_column_generator(
-            required_columns=required_columns,
-            side_effect_columns=side_effect_columns,
-        )
+        @remapped
         def remapped_generator(row: dict[str, Any]) -> dict[str, Any]:
-            generated = generator(_canonical_row(row, mapping))
-            return _copy_remapped_outputs(row, generated, outputs, mapping)
+            return publish(row, generator(_canonical_row(row, mapping)))
 
     updates: dict[str, Any] = {
         "name": mapping.get(column.name, column.name),
@@ -266,24 +263,16 @@ def _evaluation_columns(
     selected_models: RewriteModelSelection,
     evaluation: EvaluationCriteria,
     state: EvaluationState,
+    review: ReviewRun | None = None,
 ) -> list[ColumnConfigT]:
-    mapping = {
-        COL_REWRITTEN_TEXT: state.rewritten_text,
-        COL_QUALITY_QA_REANSWER: state.quality_reanswer,
-        COL_PRIVACY_QA_REANSWER: state.privacy_reanswer,
-        COL_PRIVACY_ITEMS_OMITTED: state.privacy_omitted,  # one marker per round; ``finalize`` reads the chosen one
-        COL_QUALITY_QA_COMPARE: state.quality_compare,
-        COL_UTILITY_SCORE: state.utility_score,
-        COL_LEAKAGE_MASS: state.leakage_mass,
-        COL_WEIGHTED_LEAKAGE_RATE: state.weighted_leakage_rate,
-        COL_ANY_HIGH_LEAKED: state.any_high_leaked,
-        COL_NEEDS_REPAIR: state.needs_repair,
-    }
+    mapping = state.columns()
     return [
         _remap_custom_column(column, mapping)
         for column in EvaluateWorkflow(adapter).columns(
             selected_models=selected_models,
             evaluation=evaluation,
+            review=review,
+            revision=state.iteration,
         )
     ]
 
@@ -297,6 +286,7 @@ def _repair_columns(
     previous: EvaluationState,
     state: RepairState,
     instructions: str | None = None,
+    review: ReviewRun | None = None,
 ) -> list[ColumnConfigT]:
     mapping = {
         COL_PRIVACY_QA_REANSWER: previous.privacy_reanswer,
@@ -313,6 +303,8 @@ def _repair_columns(
         privacy_goal=privacy_goal,
         effective_threshold=evaluation.repair_threshold,
         instructions=instructions,
+        review=review,
+        revision=previous.iteration,
     )
     condition = SkipConfig(when=f"{{{{ not {previous.needs_repair} }}}}")
     return [
@@ -322,24 +314,8 @@ def _repair_columns(
 
 
 def _finalization_column(states: list[EvaluationState]) -> CustomColumnConfig:
-    required_columns = list(
-        dict.fromkeys(
-            column
-            for state in states
-            for column in (
-                state.rewritten_text,
-                state.quality_reanswer,
-                state.privacy_reanswer,
-                state.privacy_omitted,
-                state.quality_compare,
-                state.utility_score,
-                state.leakage_mass,
-                state.weighted_leakage_rate,
-                state.any_high_leaked,
-                state.needs_repair,
-            )
-        )
-    )
+    mappings = [state.columns() for state in states]
+    required_columns = list(dict.fromkeys(name for mapping in mappings for name in mapping.values()))
     required_columns.append(COL_REWRITE_REPLACEMENT_READY)
     side_effect_columns = [
         COL_EVALUATION_UNAVAILABLE,
@@ -362,14 +338,12 @@ def _finalization_column(states: list[EvaluationState]) -> CustomColumnConfig:
         side_effect_columns=side_effect_columns,
     )
     def finalize(row: dict[str, Any]) -> dict[str, Any]:
-        state = next(
-            (candidate for candidate in reversed(states) if row.get(candidate.needs_repair) is not None),
-            states[0],
-        )
+        chosen = next((i for i in reversed(range(len(states))) if row.get(states[i].needs_repair) is not None), 0)
+        state = states[chosen]
         # The rounds before the chosen one are dropped with the internal columns: keep which steps had no response.
         # ``_quality_qa`` is not required: the evaluation columns already wait for it, and a graph may lack it.
         unavailable = 0
-        for earlier in states[: states.index(state) + 1]:
+        for earlier in states[: chosen + 1]:
             unavailable |= evaluation_unavailable(
                 row,
                 rewritten_text=earlier.rewritten_text,
@@ -380,20 +354,13 @@ def _finalization_column(states: list[EvaluationState]) -> CustomColumnConfig:
             )
         row[COL_EVALUATION_UNAVAILABLE] = unavailable
         # Only the chosen round's omission counts against its candidate; earlier ones are in the summary bit above.
-        row[COL_PRIVACY_ITEMS_OMITTED] = row.get(state.privacy_omitted)
-        row[COL_REWRITTEN_TEXT] = row.get(state.rewritten_text)
-        row[COL_QUALITY_QA_REANSWER] = normalize_payload(row.get(state.quality_reanswer))
-        row[COL_PRIVACY_QA_REANSWER] = normalize_payload(row.get(state.privacy_reanswer))
-        row[COL_QUALITY_QA_COMPARE] = normalize_payload(row.get(state.quality_compare))
-        row[COL_UTILITY_SCORE] = row.get(state.utility_score)
-        row[COL_LEAKAGE_MASS] = row.get(state.leakage_mass)
-        row[COL_WEIGHTED_LEAKAGE_RATE] = row.get(state.weighted_leakage_rate)
-        row[COL_ANY_HIGH_LEAKED] = row.get(state.any_high_leaked)
-        row[COL_NEEDS_REPAIR] = row.get(state.needs_repair)
+        for name, column in mappings[chosen].items():
+            value = row.get(column)
+            row[name] = normalize_payload(value) if name in _EVALUATION_PAYLOAD_COLUMNS else value
         row[COL_REPAIR_ITERATIONS] = state.iteration
         # As staged keeps ``_rewritten_text__next``: the candidate of the round chosen above, None before any repair.
-        row[COL_REWRITTEN_TEXT_NEXT] = row.get(state.rewritten_text) if state.iteration > 0 else None
-        # A placeholder that keeps the column's place and type: ``_flag_review`` assigns the flag after the final checks.
+        row[COL_REWRITTEN_TEXT_NEXT] = row[COL_REWRITTEN_TEXT] if state.iteration > 0 else None
+        # A placeholder that keeps the column's place and type: ``_finish_rows`` assigns the flag after the final checks.
         row[COL_NEEDS_HUMAN_REVIEW] = False
         return row
 
@@ -409,9 +376,6 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
 
     _stage = "CombinedRewriteWorkflow.run"
 
-    def __init__(self, adapter: NddAdapter) -> None:
-        super().__init__(adapter)
-
     def build_graph(
         self,
         *,
@@ -422,86 +386,71 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
         data_summary: str | None = None,
         strict_entity_protection: bool = False,
         instructions: str | None = None,
+        review: ReviewRun | None = None,
     ) -> CombinedRewriteGraph:
         columns = _replacement_columns(replace_model_selection)
-        columns.extend(
-            DomainClassificationWorkflow().columns(selected_models=selected_models, data_summary=data_summary)
-        )
-        columns.extend(
-            SensitivityDispositionWorkflow().columns(
-                selected_models=selected_models,
-                privacy_goal=privacy_goal,
-                strict_entity_protection=strict_entity_protection,
-                data_summary=data_summary,
-            )
-        )
-        columns.extend(QAGenerationWorkflow().columns(selected_models=selected_models))
-
-        rewrite_columns = RewriteGenerationWorkflow().columns(
-            selected_models=selected_models,
-            privacy_goal=privacy_goal,
-            data_summary=data_summary,
-            instructions=instructions,
+        pipeline = self._pipeline_columns(
+            selected_models, privacy_goal, data_summary, strict_entity_protection, instructions
         )
         columns.extend(
             _remap_custom_column(column, {COL_REWRITTEN_TEXT: COL_REWRITTEN_TEXT_INITIAL})
             if column.name == COL_REWRITTEN_TEXT
             else column
-            for column in rewrite_columns
+            for column in pipeline
+        )
+        loop = self._evaluation_graph(selected_models, privacy_goal, evaluation, instructions, review)
+        internal = [
+            COL_ENTITY_EXAMPLES,
+            COL_ENTITIES_FOR_REPLACE,
+            COL_ENTITIES_FOR_REPLACE_JSON,
+            COL_REPLACEMENT_MAP_RAW,
+        ]
+        return CombinedRewriteGraph(
+            columns + loop.columns, loop.evaluation_states, loop.repair_states, internal + loop.internal_columns
         )
 
-        evaluation_states = [_evaluation_state(0, COL_REWRITTEN_TEXT_INITIAL)]
-        repair_states: list[RepairState] = []
-        columns.extend(
-            _evaluation_columns(
-                self._adapter,
-                selected_models=selected_models,
-                evaluation=evaluation,
-                state=evaluation_states[0],
+    def _evaluation_graph(
+        self,
+        selected_models: RewriteModelSelection,
+        privacy_goal: PrivacyGoal,
+        evaluation: EvaluationCriteria,
+        instructions: str | None,
+        review: ReviewRun | None,
+    ) -> CombinedRewriteGraph:
+        """Each repair consumes the preceding evaluation and feeds one more evaluation."""
+        columns: list[ColumnConfigT] = []
+        states: list[EvaluationState] = []
+        repairs: list[RepairState] = []
+        text = COL_REWRITTEN_TEXT_INITIAL
+        for iteration in range(evaluation.max_repair_iterations + 1):
+            state = _evaluation_state(iteration, text)
+            states.append(state)
+            columns.extend(
+                _evaluation_columns(
+                    self._adapter, selected_models=selected_models, evaluation=evaluation, state=state, review=review
+                )
             )
-        )
-
-        for iteration in range(evaluation.max_repair_iterations):
-            repair_state = _repair_state(iteration)
-            repair_states.append(repair_state)
+            if iteration == evaluation.max_repair_iterations:
+                break
+            repair = _repair_state(iteration)
+            repairs.append(repair)
             columns.extend(
                 _repair_columns(
                     self._adapter,
                     selected_models=selected_models,
                     privacy_goal=privacy_goal,
                     evaluation=evaluation,
-                    previous=evaluation_states[-1],
-                    state=repair_state,
+                    previous=state,
+                    state=repair,
+                    review=review,
                     instructions=instructions,
                 )
             )
-            evaluation_state = _evaluation_state(iteration + 1, repair_state.rewritten_text)
-            evaluation_states.append(evaluation_state)
-            columns.extend(
-                _evaluation_columns(
-                    self._adapter,
-                    selected_models=selected_models,
-                    evaluation=evaluation,
-                    state=evaluation_state,
-                )
-            )
-
-        columns.append(_finalization_column(evaluation_states))
-        internal_columns = [
-            COL_ENTITY_EXAMPLES,
-            COL_ENTITIES_FOR_REPLACE,
-            COL_ENTITIES_FOR_REPLACE_JSON,
-            COL_REPLACEMENT_MAP_RAW,
-            COL_REWRITTEN_TEXT_INITIAL,
-            *(column for state in evaluation_states for column in state.__dict__.values() if isinstance(column, str)),
-            *(column for state in repair_states for column in state.__dict__.values() if isinstance(column, str)),
-        ]
-        return CombinedRewriteGraph(
-            columns=columns,
-            evaluation_states=evaluation_states,
-            repair_states=repair_states,
-            internal_columns=list(dict.fromkeys(internal_columns)),
-        )
+            text = repair.rewritten_text
+        columns.append(_finalization_column(states))
+        internal = [name for state in states for name in state.columns().values()]
+        internal.extend(repair.leaked_items for repair in repairs)
+        return CombinedRewriteGraph(columns, states, repairs, internal)
 
     def _produce(
         self,
@@ -524,6 +473,9 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
             self._entity_classification_wf.classify_rows(
                 rows.frame, adapter=self._adapter, model_configs=model_configs, selected_models=selected_models
             )
+            extra: dict[str, Any] = {}
+            if rows.review and type(self).build_graph is CombinedRewriteWorkflow.build_graph:
+                extra["review"] = rows.review
             graph = self.build_graph(
                 selected_models=selected_models,
                 replace_model_selection=replace_model_selection,
@@ -531,6 +483,7 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
                 evaluation=evaluation,
                 data_summary=data_summary,
                 strict_entity_protection=strict_entity_protection,
+                **extra,
                 # Only when set: a caller's build_graph override may keep the 0.4.0 signature, which lacks it.
                 **({"instructions": instructions} if instructions else {}),
             )
@@ -540,6 +493,7 @@ class CombinedRewriteWorkflow(RewriteWorkflow):
                 graph.columns,
                 model_configs=model_configs,
                 workflow_name="rewrite-combined",
+                ordinals=tuple(rows.frame[ROW_ORDER_COL]) if rows.review else None,
                 preview_num_records=preview_num_records,
             )
             rows.frame = _join_new_columns(

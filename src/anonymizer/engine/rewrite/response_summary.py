@@ -67,15 +67,30 @@ def evaluation_unavailable(
 
 def mark_evaluation_unavailable(frame: pd.DataFrame) -> None:
     """OR this round's ``evaluation_unavailable`` flags into the row's marker, which later rounds do not overwrite."""
-    current = pd.Series([evaluation_unavailable(row) for row in frame.to_dict("records")], index=frame.index)
-    earlier = _marker(frame)
-    frame[COL_EVALUATION_UNAVAILABLE] = (earlier | current).astype(int)
+    frame[COL_EVALUATION_UNAVAILABLE] = _marker(frame)
 
 
 def _marker(frame: pd.DataFrame) -> pd.Series:
-    if COL_EVALUATION_UNAVAILABLE not in frame.columns:
-        return pd.Series(0, index=frame.index, dtype=int)
-    return frame[COL_EVALUATION_UNAVAILABLE].fillna(0).astype(int)
+    """Combine the stored bits with this round without materializing unrelated columns."""
+    inputs = frame.filter(
+        items=[
+            COL_REWRITTEN_TEXT,
+            COL_QUALITY_QA,
+            COL_QUALITY_QA_REANSWER,
+            COL_QUALITY_QA_COMPARE,
+            COL_PRIVACY_QA_REANSWER,
+            COL_PRIVACY_ITEMS_OMITTED,
+        ]
+    )
+    prior = (
+        frame[COL_EVALUATION_UNAVAILABLE].fillna(0).astype(int)
+        if COL_EVALUATION_UNAVAILABLE in frame
+        else pd.Series(0, index=frame.index, dtype=int)
+    )
+    if inputs.empty:
+        return prior
+    current = [evaluation_unavailable(row) for row in inputs.to_dict("records")]
+    return prior | pd.Series(current, index=frame.index, dtype=int)
 
 
 def warn_kept_without_response(frame: pd.DataFrame) -> None:
@@ -103,9 +118,7 @@ def warn_kept_without_response(frame: pd.DataFrame) -> None:
         if COL_DOMAIN_UNAVAILABLE in frame.columns
         else pd.Series(False, index=frame.index)
     )
-    evaluation = _marker(frame) | pd.Series(
-        [evaluation_unavailable(row) for row in frame.to_dict("records")], index=frame.index, dtype=int
-    )
+    evaluation = _marker(frame)
     frame.drop(columns=[COL_EVALUATION_UNAVAILABLE, COL_PRIVACY_ITEMS_OMITTED], errors="ignore", inplace=True)
     # Only an unparsed repair response leaves a repaired row without text; the rewrite step's rows are never repaired.
     repaired = (

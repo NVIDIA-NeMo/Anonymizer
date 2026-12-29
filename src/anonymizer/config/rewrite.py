@@ -141,9 +141,9 @@ class EvaluationCriteria(BaseModel):
     thresholds for flagging records for human review. See `RiskTolerance`
     for preset descriptions.
 
-    `max_repair_iterations` caps how many repair rounds are attempted
-    (each round = one LLM call per failing row). Set to 0 to disable repair
-    while still producing evaluation metrics.
+    `max_repair_iterations` caps the repair rounds for each row. A round
+    may use a local callback or a model. Each revised candidate needs fresh
+    evaluation. Set the cap to 0 to evaluate without repair.
     """
 
     risk_tolerance: RiskTolerance = Field(

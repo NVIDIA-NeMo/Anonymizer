@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from data_designer.config import custom_column_generator
@@ -48,6 +49,7 @@ from anonymizer.engine.rewrite.parsers import (
     parse_quality_compare,
     parse_quality_qa,
 )
+from anonymizer.engine.rewrite.review import ReviewRun
 from anonymizer.engine.schemas.rewrite import (
     NULL_PRIVACY_ANSWER_REASON,
     PrivacyAnswer,
@@ -262,38 +264,99 @@ def _make_quality_answer_parser(
 
 
 _OMITTED_PRIVACY_ANSWER_REASON = "Model omitted this item; defaulted to highest-confidence leak."
-_UNANSWERED_REASONS = frozenset({_OMITTED_PRIVACY_ANSWER_REASON, NULL_PRIVACY_ANSWER_REASON})
+_CONFLICTING_PRIVACY_ANSWER_REASON = (
+    "Model gave conflicting answers to this item; defaulted to highest-confidence leak."
+)
 
 
-def _unanswered(answers: PrivacyAnswersSchema) -> list[int]:
-    """The ids of ``answers`` the parser defaulted: omitted by the response or answered with null."""
-    return [item.id for item in answers.answers if item.reason in _UNANSWERED_REASONS]
+@dataclass(frozen=True, slots=True)
+class PrivacyAttempt:
+    """One requested question in one reply, scoped to its target and candidate revision.
+
+    Request, parser attempt and original item ordinal are zero-based. A default used for
+    conservative scoring has no scoring ordinal. Null answers retain no synthetic yes.
+    """
+
+    question: int
+    request: int
+    attempt: int
+    entries: tuple[tuple[int, str | None, float | None], ...]
+    status: str
+    scoring_ordinal: int | None
+
+    def scored(self, answer: object, confidence: object) -> bool:
+        """Check the merged verdict against its chosen copy or the conservative unresolved score."""
+        if isinstance(confidence, bool):
+            return False
+        if self.status != "valid":
+            return self.scoring_ordinal is None and answer == "yes" and confidence == 1.0
+        return any(
+            ordinal == self.scoring_ordinal and (answer, confidence) == (value, score)
+            for ordinal, value, score in self.entries
+        )
+
+
+def _resolve_conflicts(
+    raw: PrivacyAnswersSchema, expected_ids: list[int], request: int, attempt: int
+) -> tuple[PrivacyAnswersSchema, list[PrivacyAttempt]]:
+    """Resolve each requested ID once. Keep every copy's original ordinal beside the decision.
+
+    Neither a model-supplied reason nor the synthetic leak used to score an unresolved
+    question determines which IDs may be retried.
+    """
+    copies: dict[int, list[tuple[int, PrivacyAnswerItemSchema]]] = {}
+    for ordinal, item in enumerate(raw.answers):
+        copies.setdefault(item.id, []).append((ordinal, item))
+    attempts = []
+    resolved = []
+    for question in expected_ids:
+        items = copies.get(question, [])
+        entries = tuple(
+            (index, None, None) if item.was_null else (index, str(item.answer), item.confidence)
+            for index, item in items
+        )
+        origin = None
+        if not items:
+            status = "missing"
+            result = _unanswered_item(question, _OMITTED_PRIVACY_ANSWER_REASON)
+        elif any(item.was_null for _, item in items):
+            status = "null"
+            result = _unanswered_item(question, NULL_PRIVACY_ANSWER_REASON)
+        elif len({entry[1:] for entry in entries}) > 1:
+            status = "conflicting"
+            result = _unanswered_item(question, _CONFLICTING_PRIVACY_ANSWER_REASON)
+        else:
+            status = "valid"
+            origin, chosen = min(items, key=lambda pair: (pair[1].reason, pair[1].evidence))
+            result = chosen.model_dump()
+        resolved.append(result)
+        attempts.append(PrivacyAttempt(question, request, attempt, entries, status, origin))
+    missing = len(set(expected_ids) - copies.keys())
+    extras = len(copies.keys() - set(expected_ids))
+    if missing or extras:
+        logger.warning("Malformed privacy answer set with %d missing and %d extra IDs.", missing, extras)
+    answers = PrivacyAnswersSchema.model_validate({"answers": resolved}, context={"expected_ids": expected_ids})
+    return answers, attempts
 
 
 def _make_privacy_answer_parser(
     recipe: PydanticResponseRecipe,
     expected_ids: list[int],
+    *,
+    history: list[PrivacyAttempt] | None = None,
+    request: int = 0,
 ) -> Any:
+    attempt = -1
+
     def parser(response: str) -> tuple[PrivacyAnswersSchema, bool]:
+        nonlocal attempt
+        attempt += 1
         obj = recipe.parse(response)
-        payload = obj.model_dump() if hasattr(obj, "model_dump") else obj
-        omitted = _omits(payload.get("answers"), expected_ids)
-        payload["answers"] = _normalize_answer_items(
-            payload.get("answers"),
-            expected_ids=expected_ids,
-            label="privacy answer",
-            default_item_factory=lambda item_id: {
-                "id": item_id,
-                "answer": "yes",
-                "confidence": 1.0,
-                "reason": _OMITTED_PRIVACY_ANSWER_REASON,
-                "evidence": [],
-            },
-        )
-        # An explicit null answer leaves the question as unanswered as an omitted id: both count as defaulted. Only the
-        # kept items count: normalization drops ids nobody asked about and every copy of a duplicate id but the first.
-        defaulted = omitted or _null_answer(payload["answers"])
-        return PrivacyAnswersSchema.model_validate(payload, context={"expected_ids": expected_ids}), defaulted
+        raw = PrivacyAnswersSchema.model_validate(obj)
+        answers, attempts = _resolve_conflicts(raw, expected_ids, request, attempt)
+        if history is not None:
+            history[:] = attempts
+        return answers, any(item.status != "valid" for item in attempts)
 
     return parser
 
@@ -327,12 +390,8 @@ def _omits(raw_items: Any, expected_ids: list[int]) -> bool:
     return not set(expected_ids) <= given
 
 
-def _null_answer(items: Any) -> bool:
-    """Whether the normalized items of a privacy response hold one whose explicit null ``answer`` the schema
-    defaulted."""
-    return isinstance(items, list) and any(
-        isinstance(item, dict) and item.get("reason") == NULL_PRIVACY_ANSWER_REASON for item in items
-    )
+def _unanswered_item(item_id: int, reason: str) -> dict[str, Any]:
+    return {"id": item_id, "answer": "yes", "confidence": 1.0, "reason": reason, "evidence": []}
 
 
 def _normalize_answer_items(
@@ -482,7 +541,7 @@ def _make_quality_reanswer_column(evaluator_alias: str) -> Any:
     return _quality_reanswer
 
 
-def _make_privacy_reanswer_column(evaluator_alias: str) -> Any:
+def _make_privacy_reanswer_column(evaluator_alias: str, review: ReviewRun | None = None, revision: int = 0) -> Any:
     @custom_column_generator(
         required_columns=[COL_PRIVACY_QA, COL_REWRITTEN_TEXT],
         side_effect_columns=[COL_PRIVACY_ITEMS_OMITTED],
@@ -499,7 +558,10 @@ def _make_privacy_reanswer_column(evaluator_alias: str) -> Any:
         qa = parse_privacy_qa(row.get(COL_PRIVACY_QA))
         expected_ids = [item.id for item in qa.items]
 
-        response = await _ask_privacy(models[evaluator_alias], row, expected_ids)
+        history: list[PrivacyAttempt] = []
+        response = await _ask_privacy(models[evaluator_alias], row, expected_ids, history=history)
+        if review is not None:
+            review.record_privacy(review.order(row), revision, row[COL_REWRITTEN_TEXT], tuple(history))
         row[COL_PRIVACY_QA_REANSWER] = _stored(response, COL_PRIVACY_QA_REANSWER)
         if response.value is not None:
             row[COL_PRIVACY_ITEMS_OMITTED] = response.state == "defaulted"
@@ -508,7 +570,9 @@ def _make_privacy_reanswer_column(evaluator_alias: str) -> Any:
     return _privacy_reanswer
 
 
-async def _ask_privacy(model: Any, row: dict[str, Any], ids: list[int]) -> ModelResponse[Any]:
+async def _ask_privacy(
+    model: Any, row: dict[str, Any], ids: list[int], *, history: list[PrivacyAttempt] | None = None
+) -> ModelResponse[Any]:
     """Ask ``row``'s privacy questions, then once more for the ids the response left unanswered (omitted or null).
 
     The second request asks only those ids, with the same budget; each answer it gives replaces that id's
@@ -518,22 +582,31 @@ async def _ask_privacy(model: Any, row: dict[str, Any], ids: list[int]) -> Model
     """
     recipe = PydanticResponseRecipe(data_type=PrivacyAnswersSchema)
 
-    async def ask_ids(ids: list[int], *, counted: bool = True) -> ModelResponse[PrivacyAnswersSchema]:
+    async def ask_ids(ids: list[int], *, counted: bool = True) -> tuple[ModelResponse[PrivacyAnswersSchema], list[int]]:
         prompt = recipe.apply_recipe_to_user_prompt(_render_privacy_reanswer_prompt(row, ids))
-        parser = _make_privacy_answer_parser(recipe, ids)
+        request = 0 if counted else 1
+        attempts: list[PrivacyAttempt] = []
+        parser = _make_privacy_answer_parser(recipe, ids, history=attempts, request=request)
         key = row_key(row)
-        return await ask(model, prompt, parser, EVALUATE_BUDGET, step=COL_PRIVACY_QA_REANSWER, key=key, counted=counted)
+        result = await ask(
+            model, prompt, parser, EVALUATE_BUDGET, step=COL_PRIVACY_QA_REANSWER, key=key, counted=counted
+        )
+        if result.value is None:
+            attempts = [
+                PrivacyAttempt(question, request, result.requests - 1, (), "unavailable", None) for question in ids
+            ]
+        if history is not None:
+            history.extend(attempts)
+        return result, [item.question for item in attempts if item.status != "valid"]
 
-    first = await ask_ids(ids)
-    missing = _unanswered(first.value) if first.state == "defaulted" and first.value is not None else []
+    first, missing = await ask_ids(ids)
     if not missing or first.value is None:
         return first
     logger.debug("%s asking again for %d unanswered items.", COL_PRIVACY_QA_REANSWER, len(missing))
-    second = await ask_ids(missing, counted=False)  # the row counted once, with its first response
+    second, still_unanswered = await ask_ids(missing, counted=False)  # the row counted once, with its first response
     requests = first.requests + second.requests
     if second.value is None:
         return ModelResponse("defaulted", first.value, first.cause, requests)
-    still_unanswered = set(_unanswered(second.value))
     answered = {item.id: item for item in second.value.answers if item.id not in still_unanswered}
     merged = [answered.get(item.id, item) for item in first.value.answers]
     value = first.value.model_copy(update={"answers": merged})
@@ -620,6 +693,25 @@ def _determine_repair_needs_column(row: dict[str, Any], generator_params: Evalua
 # ---------------------------------------------------------------------------
 
 
+def _review_column(review: ReviewRun, revision: int) -> Any:
+    @custom_column_generator(
+        required_columns=[
+            COL_REWRITTEN_TEXT,
+            COL_ANY_HIGH_LEAKED,
+            COL_LEAKAGE_MASS,
+            COL_PRIVACY_ITEMS_OMITTED,
+            COL_WEIGHTED_LEAKAGE_RATE,
+            COL_PRIVACY_QA_REANSWER,
+            COL_UTILITY_SCORE,
+        ]
+    )
+    def decide(row: dict[str, Any], generator_params: EvaluationCriteria) -> dict[str, Any]:
+        row[COL_NEEDS_REPAIR] = review.observe(review.order(row), row, revision, generated=True)
+        return row
+
+    return decide
+
+
 class EvaluateWorkflow:
     """Evaluate rewritten text for quality preservation and privacy leakage.
 
@@ -643,6 +735,8 @@ class EvaluateWorkflow:
         *,
         selected_models: RewriteModelSelection,
         evaluation: EvaluationCriteria,
+        review: ReviewRun | None = None,
+        revision: int = 0,
     ) -> list[ColumnConfigT]:
         evaluator_alias = resolve_model_alias("evaluator", selected_models)
 
@@ -655,7 +749,7 @@ class EvaluateWorkflow:
             # Step 2 -- Privacy re-answer (LLM with context-validated parser)
             CustomColumnConfig(
                 name=COL_PRIVACY_QA_REANSWER,
-                generator_function=_make_privacy_reanswer_column(evaluator_alias),
+                generator_function=_make_privacy_reanswer_column(evaluator_alias, review, revision),
             ),
             # Step 3 -- Quality comparison (LLM with context-validated parser)
             CustomColumnConfig(
@@ -671,7 +765,7 @@ class EvaluateWorkflow:
             # Step 5 -- Determine repair needs (pure Python)
             CustomColumnConfig(
                 name=COL_NEEDS_REPAIR,
-                generator_function=_determine_repair_needs_column,
+                generator_function=_review_column(review, revision) if review else _determine_repair_needs_column,
                 generator_params=evaluation,
             ),
         ]

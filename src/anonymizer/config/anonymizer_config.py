@@ -12,7 +12,8 @@ from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import cyclopts
-from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import ConfigDict, Field, ValidationInfo, field_serializer, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from anonymizer.config.base import FrozenConfig, HiddenInputModel
 from anonymizer.config.entity_labels import (
@@ -30,6 +31,13 @@ from anonymizer.config.rewrite import (
     EvaluationCriteria,
     PrivacyGoal,
     RiskTolerance,
+)
+from anonymizer.config.rewrite_review import (
+    RewriteEvaluator,
+    RewriteRepair,
+    check_callback,
+    check_source_names,
+    mask_source_names,
 )
 from anonymizer.config.validator import (
     REMOVED_DETECT_FIELDS,
@@ -508,10 +516,51 @@ class Rewrite(FrozenConfig):
         default=False,
         description="Run rewrite and conditional repair iterations in one Data Designer graph.",
     )
+    targeted_repair: bool = Field(
+        default=False,
+        strict=True,
+        exclude_if=lambda value: not value,
+        description="Ask the model for exact edits to the current draft during repair. Each revision is evaluated again.",
+    )
     strict_entity_protection: bool = Field(
         default=False,
         description="If True, requires every entity to receive a protective disposition during sensitivity analysis.",
     )
+
+    preserve: Annotated[SkipJsonSchema[tuple[str, ...]], cyclopts.Parameter(parse=False)] = Field(
+        default=(), repr=False, exclude_if=lambda v: not v
+    )
+    evaluator: Annotated[SkipJsonSchema[RewriteEvaluator | None], cyclopts.Parameter(parse=False)] = Field(
+        default=None, repr=False, exclude_if=lambda v: v is None
+    )
+    repair: Annotated[SkipJsonSchema[RewriteRepair | None], cyclopts.Parameter(parse=False)] = Field(
+        default=None, repr=False, exclude_if=lambda v: v is None
+    )
+
+    @field_serializer("evaluator", "repair", when_used="json")
+    def local_callback(self, value: object) -> None:
+        if value is not None:
+            raise ValueError("Rewrite callbacks run in process and cannot be serialized to JSON")
+
+    @field_validator("preserve")
+    @classmethod
+    def preservation_labels(cls, labels: tuple[str, ...]) -> tuple[str, ...]:
+        keys = tuple(normalize_entity_label(label) for label in labels)
+        if not all(keys) or len(set(keys)) != len(keys):
+            raise ValueError("Preserved labels must be nonempty and distinct")
+        return tuple(reject_reserved_entity_label(key) for key in keys)
+
+    @model_validator(mode="after")
+    def validate_review(self) -> Rewrite:
+        if self.evaluator is None and (self.preserve or self.repair is not None):
+            raise ValueError("Rewrite preservation or local repair requires an evaluator")
+        if self.evaluator is check_source_names and self.preserve:
+            raise ValueError("Source name review cannot be combined with preserved labels")
+        if self.repair is mask_source_names and self.evaluator is not check_source_names:
+            raise ValueError("mask_source_names requires check_source_names")
+        check_callback(self.evaluator, 1)
+        check_callback(self.repair, 3)
+        return self
 
     @field_validator("privacy_goal", mode="before")
     @classmethod

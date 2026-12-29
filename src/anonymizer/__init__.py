@@ -41,6 +41,14 @@ if TYPE_CHECKING:
     )
     from anonymizer.config.replace_strategies import Annotate, Hash, Redact, Substitute
     from anonymizer.config.rewrite import PrivacyGoal
+    from anonymizer.config.rewrite_review import (
+        RewriteEvaluator,
+        RewriteFinding,
+        RewriteRepair,
+        RewriteReview,
+        check_source_names,
+        mask_source_names,
+    )
     from anonymizer.config.validator import EntityDecision, EntityValidator, LLMValidator, ValidationCandidate
     from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
     from anonymizer.engine.ndd.context_budget import deployment_budgets
@@ -91,6 +99,12 @@ _EXPORTS = {
     "DeploymentBudget": "anonymizer.engine.ndd.request_size",
     "RequestSize": "anonymizer.engine.ndd.request_size",
     "deployment_budgets": "anonymizer.engine.ndd.context_budget",
+    "RewriteEvaluator": "anonymizer.config.rewrite_review",
+    "RewriteFinding": "anonymizer.config.rewrite_review",
+    "RewriteRepair": "anonymizer.config.rewrite_review",
+    "RewriteReview": "anonymizer.config.rewrite_review",
+    "check_source_names": "anonymizer.config.rewrite_review",
+    "mask_source_names": "anonymizer.config.rewrite_review",
     "LLMValidator": "anonymizer.config.validator",
     "ValidationCandidate": "anonymizer.config.validator",
     "AnonymizerError": "anonymizer.interface.errors",
@@ -160,6 +174,12 @@ __all__ = [
     "DeploymentBudget",
     "RequestSize",
     "deployment_budgets",
+    "RewriteEvaluator",
+    "RewriteFinding",
+    "RewriteRepair",
+    "RewriteReview",
+    "check_source_names",
+    "mask_source_names",
     "LLMValidator",
     "ValidationCandidate",
     "Leftover",

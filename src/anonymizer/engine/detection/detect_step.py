@@ -36,13 +36,15 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.detection.candidates import coalesce_exact_candidates
+from anonymizer.engine.detection.origins import Origin, ReadIndex, read_origins
 from anonymizer.engine.detection.result import DetectionFrame, _build_entities_by_value
-from anonymizer.engine.errors import AnonymizerWorkflowError
+from anonymizer.engine.errors import AnonymizerWorkflowError, InvalidInputError
 from anonymizer.engine.graph_core.authoring import (
     Datum,
     GraphScope,
     Mention,
     Operation,
+    ProtectionGraph,
     Refusal,
     Requests,
     mention_problem,
@@ -52,7 +54,7 @@ from anonymizer.engine.graph_core.execution import Advisory, TargetOutcome
 from anonymizer.engine.graph_core.ports import MENTIONS, TARGET, OperationIO
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.ndd.adapter import FailedRecord
-from anonymizer.engine.ndd.backend import per_target
+from anonymizer.engine.ndd.backend import per_target, rows_as_graph
 from anonymizer.engine.protection_policy import FailureReason, FailureStep, RepeatHandling
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import (
@@ -193,7 +195,7 @@ AUGMENTER_UNLOCATED = "augmenter_unlocated"
 """The advisory (and the Rewrite review flag) for a row with an ``UnlocatedCount``."""
 
 
-def with_unlocated_advisory(outcome: TargetOutcome, row: RowNormalization) -> TargetOutcome:
+def with_unlocated_advisory(outcome: TargetOutcome, row: RowNormalization | DetectionEvidence) -> TargetOutcome:
     """``outcome`` with a failed ``augmenter_unlocated`` advisory when ``row`` has an ``UnlocatedCount`` (spec L13:
     the advisory exists iff the count does); else ``outcome`` unchanged. It never changes qualification or release,
     and its cause names the count and labels, never a value."""
@@ -262,14 +264,28 @@ class DetectionEvidence:
     latent: tuple[LatentEntitySchema, ...] = ()
     status: EvidenceStatus = EvidenceStatus.ANSWERED_EMPTY
     unlocated: UnlocatedCount | None = None
+    origins: tuple[tuple[int, int, str, tuple[Origin, ...]], ...] = field(default=(), repr=False)
 
     @classmethod
-    def of(cls, row: RowNormalization) -> DetectionEvidence:
+    def of(cls, row: RowNormalization, reads: ReadIndex | None = None) -> DetectionEvidence:
         answered = bool(row.entities.entities or row.reported or row.latent)
         status = EvidenceStatus.ANSWERED if answered else EvidenceStatus.ANSWERED_EMPTY
         if row.unlocated is not None:
             status = EvidenceStatus.INCOMPLETE
-        return cls(row.reported, row.latent, status, row.unlocated)
+        origins = (
+            ()
+            if reads is None
+            else tuple(
+                (
+                    c.start_position,
+                    c.end_position,
+                    c.label,
+                    tuple(origin for ref in c.lineage for origin in (reads.get(ref) or [Origin(ref)])),
+                )
+                for c in row.claims.reconciled
+            )
+        )
+        return cls(row.reported, row.latent, status, row.unlocated, origins)
 
 
 DETECTION_EVIDENCE = OperationIO("evidence", register_kind("detection-evidence", DetectionEvidence))
@@ -301,6 +317,43 @@ class DetectState:
         if self.normalized is None:
             raise AnonymizerWorkflowError("The detect step has not run")
         return self.normalized
+
+
+@dataclass(frozen=True)
+class DetectionStage:
+    """Pair the detector operation with its evidence on one ordered set of targets."""
+
+    graph: ProtectionGraph
+    operation: Operation
+    state: DetectState
+
+    @classmethod
+    def bind(
+        cls,
+        frame: pd.DataFrame,
+        detect: Callable[[pd.DataFrame], DetectionFrame],
+        graph: ProtectionGraph | None,
+        *,
+        repeats: RepeatHandling,
+        rewrite: bool = False,
+    ) -> DetectionStage:
+        """Preserve explicit Record and target identities even for equal text."""
+        if graph is None:
+            graph = rows_as_graph(frame[COL_TEXT])
+        else:
+            extra = bool(graph.mentions or graph.context or graph.groups or graph.dependencies)
+            if (
+                extra
+                or (rewrite and graph.identities)
+                or tuple(d.text for d in graph.targets) != tuple(cell_text(text) for text in frame[COL_TEXT])
+            ):
+                if rewrite:
+                    raise InvalidInputError("Rewrite requires input targets in text order with only Record bindings")
+                if extra:
+                    raise InvalidInputError("Supply only input targets, Records and identity declarations")
+                raise InvalidInputError("Binding targets must match the input text in input order")
+        state = DetectState()
+        return cls(graph, detect_step(frame, detect, state, repeats=repeats), state)
 
 
 def normalize_row(
@@ -500,11 +553,17 @@ def detect_step(
             else tuple(mention_entries(d, row.entities))
             for d, row in zip(surviving, found)
         ]
+        support = read_origins(frame) if result.include_origins else repeat(None, len(found))
         published: list[dict[str, object]] = [
-            {"mentions": entry, "evidence": DetectionEvidence.of(row)} for entry, row in zip(mentions, found)
+            {"mentions": entry, "evidence": DetectionEvidence.of(row, reads)}
+            for entry, row, reads in zip(mentions, found, support, strict=True)
         ]
         return per_target(published, positions, len(target))
 
+    return detection_operation(run_detection)
+
+
+def detection_operation(run_detection: Callable[..., Any]) -> Operation:
     return Operation.phase_scoped(
         "detect",
         run_detection,

@@ -20,6 +20,9 @@ from anonymizer.interface.cli.params import MODES, _DetectFlags
 
 # Fields with no flag of their own, and why. See CHANGELOG "CLI and config surface".
 NOT_A_FLAG: dict[tuple[str, str], str] = {
+    ("Rewrite", "evaluator"): "Python callable",
+    ("Rewrite", "repair"): "Python callable",
+    ("Rewrite", "preserve"): "label selection for the Python evaluator",
     **{(cls.__name__, "kind"): "the subcommand picks the strategy" for cls in MODES.values() if cls is not Rewrite},
     ("Hash", "key"): "read from ANONYMIZER_HASH_KEY only, to keep the key out of argv",
     ("AnonymizerConfig", "replace"): "the subcommand; its model is walked as the mode",
@@ -107,7 +110,10 @@ def test_listed_fields_have_no_flag() -> None:
         flags = _flags("run", mode)
         listed = [*_expected_flags(Detect, listed=True), *_expected_flags(cls, listed=True)]
         overlaps = [entry for entry in listed if entry[2] in flags]
-        assert not overlaps, mode
+        if cls is Rewrite:
+            assert overlaps == [("Rewrite", "preserve", "--preserve")]
+        else:
+            assert not overlaps, mode
         assert "--validator.kind" not in flags, mode
 
 
