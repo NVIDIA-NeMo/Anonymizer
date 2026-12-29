@@ -234,7 +234,7 @@ def _read_parquet_partial(source: str, *, nrows: int | None = None) -> pd.DataFr
     return table.slice(0, nrows).to_pandas()
 
 
-def _reject_nul_bytes(source: str, converters: dict[Hashable, Callable[[str], str]] | None) -> None:
+def _reject_nul_bytes(source: str) -> None:
     """Refuse a local CSV file holding a NUL byte, naming its column and 1-based row but never the value: pandas' C
     reader ends a field at a NUL, so an id could equal another row's and a text cell would be cut short. A file
     without one is scanned once, in blocks; only a file with one is read again, by the slower python reader, to find
@@ -246,7 +246,7 @@ def _reject_nul_bytes(source: str, converters: dict[Hashable, Callable[[str], st
         if not any(b"\0" in block for block in iter(lambda: handle.read(1 << 20), b"")):
             return
     where = "a column name"
-    frame = pd.read_csv(source, engine="python", converters=converters, dtype=str, keep_default_na=False)
+    frame = pd.read_csv(source, engine="python", dtype=str, keep_default_na=False)
     for column in frame.columns:
         rows = [row for row, value in enumerate(frame[column], start=1) if "\0" in str(value)]
         if rows:
@@ -265,12 +265,14 @@ def _load_dataframe(input_data: AnonymizerInput, *, nrows: int | None = None) ->
         logger.debug("nrows=%d; returning empty DataFrame", nrows)
     try:
         if suffix == ".csv":
-            # Ids keep their exact text: "001" and "1" stay two ids, and "NA" or "null" is an id, not a missing
-            # value. A converter skips pandas' missing-value reading for that column only; an empty cell reads as
-            # "", which _read_record_ids refuses.
-            id_column = input_data.id_column
-            converters: dict[Hashable, Callable[[str], str]] | None = None if id_column is None else {id_column: str}
-            _reject_nul_bytes(source_str, converters)
+            _reject_nul_bytes(source_str)
+            # Match against the text as written, even when every cell looks numeric or like a missing
+            # value. Empty text cells stay missing. IDs keep their spelling and reject blanks below.
+            converters: dict[Hashable, Callable[[str], str | float]] = {
+                input_data.text_column: lambda cell: cell or float("nan")
+            }
+            if input_data.id_column is not None:
+                converters[input_data.id_column] = str
             df = pd.read_csv(source_str, nrows=nrows, converters=converters)
         else:
             df = _read_parquet_partial(source_str, nrows=nrows)

@@ -621,6 +621,14 @@ def test_read_input_rejects_an_unusable_id_column(tmp_path: Path, frame: pd.Data
         read_input(inp)
 
 
+def test_csv_text_distinguishes_empty_cells_from_literal_tokens(tmp_path: Path) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text('body,note\nNA,NA\n"null",null\n,0\n"",1\n"  ",2\n', encoding="utf-8")
+    frame = read_input(AnonymizerInput(source=str(path), text_column="body")).dataframe
+    assert frame[COL_TEXT].fillna("<missing>").tolist() == ["NA", "null", "<missing>", "<missing>", "  "]
+    assert frame["note"].isna().tolist() == [True, True, False, False, False]
+
+
 def test_read_input_keeps_csv_ids_as_written(tmp_path: Path) -> None:
     path = tmp_path / "data.csv"
     path.write_text("doc,text\n001,a\n1,b\n", encoding="utf-8")
@@ -644,7 +652,7 @@ def test_read_input_refuses_a_whitespace_csv_id(tmp_path: Path) -> None:
 
 
 def test_read_input_keeps_csv_ids_that_pandas_reads_as_missing(tmp_path: Path) -> None:
-    """Only the id column is read as written; other columns keep pandas' missing-value reading."""
+    """Ancillary columns keep pandas' missing-value reading."""
     path = tmp_path / "data.csv"
     path.write_text('doc,text,note\nNA,a,NA\nnull,b,null\nN/A,c,x\nNaN,d,x\n"None",e,x\n', encoding="utf-8")
     resolved = read_input(AnonymizerInput(source=str(path), id_column="doc"))

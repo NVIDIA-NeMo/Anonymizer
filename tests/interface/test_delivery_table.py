@@ -61,6 +61,33 @@ def _holds_original(text: str) -> bool:
     return any(original in text for original in _ORIGINALS)
 
 
+@pytest.mark.parametrize("cells", ["00031415", '"00031415"', "00031415\n1,ordinary", "00031415\n1,NA"])
+def test_csv_matches_string_parquet_in_preview_and_run(sdk: a.Anonymizer, tmp_path: Path, cells: str) -> None:
+    csv = tmp_path / "input.csv"
+    csv.write_text(f"id,body\n001,{cells}\n")
+    parquet = tmp_path / "input.parquet"
+    expected = pd.read_csv(csv, dtype=str, keep_default_na=False)
+    expected.to_parquet(parquet, index=False)
+    rule = a.RegexRule(
+        label="code", pattern="00031415|NA", validate_matches_with_llm=False, detect_additional_matches=False
+    )
+    config = a.AnonymizerConfig(
+        detect=a.Detect(entity_labels=["code"], builtin_regexes=False, regex_rules=[rule]),
+        replace=a.Redact(),
+        emit_telemetry=False,
+    )
+    for path in (csv, parquet):
+        data = a.AnonymizerInput(source=str(path), text_column="body", id_column="id")
+        preview = sdk.preview(config=config, data=data, num_records=1)
+        result = sdk.run(config=config, data=data)
+        assert preview.delivery()["body_replaced"].tolist() == ["[REDACTED_CODE]"]
+        assert result.dataframe["id"].tolist() == expected["id"].tolist()
+        assert result.dataframe["body"].tolist() == expected["body"].tolist()
+        assert result.delivery()["body_replaced"].tolist() == [
+            "ordinary" if value == "ordinary" else "[REDACTED_CODE]" for value in expected["body"]
+        ]
+
+
 def test_table_withholds_the_failed_candidate_and_keeps_it_in_the_trace(sdk: a.Anonymizer, source: Path) -> None:
     result = _run(sdk, source)
     assert [result.outcome(row).qualification for row in range(3)] == ["not_met", "met", "met"]
