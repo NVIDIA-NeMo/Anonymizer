@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -197,3 +198,44 @@ def test_check_detects_missing_and_obsolete_images(fixture_exporter: Path) -> No
     assert "Obsolete Fern notebook assets" in result.stderr
     assert image.name in result.stderr
     assert image.read_bytes() == expected_image
+
+
+@pytest.mark.parametrize("assets_dir", ["docs/fern", "docs/fern/../outside"])
+def test_export_requires_assets_directory_under_fern_root(fixture_exporter: Path, assets_dir: str) -> None:
+    result = _run_exporter(fixture_exporter, "--include-outputs", "--assets-dir", assets_dir)
+
+    # argparse rejects invalid asset directories before writing the page.
+    assert result.returncode == 2
+    assert "--assets-dir must be a subdirectory of docs/fern" in result.stderr
+    assert not (fixture_exporter.parents[2] / "docs/tutorials/example.mdx").exists()
+
+
+def test_export_uses_unique_url_safe_image_names_in_custom_directory(fixture_exporter: Path) -> None:
+    root = fixture_exporter.parents[2]
+    notebook = root / "docs/tutorials/example.ipynb"
+    data = json.loads(notebook.read_text(encoding="utf-8"))
+    # Exercise duplicate basenames in different directories and a filename with a space.
+    image_names = ("train/plot.png", "test/plot.png", "my plot.png")
+    data["cells"][1]["outputs"] = [
+        {"output_type": "display_data", "data": {"image/png": PNG_BASE64}, "metadata": {"filename": name}}
+        for name in image_names
+    ]
+    notebook.write_text(json.dumps(data), encoding="utf-8")
+
+    # The exporter derives the link prefix from the custom directory.
+    args = ("--include-outputs", "--assets-dir", "docs/fern/assets/custom images")
+    result = _run_exporter(fixture_exporter, *args)
+    assert result.returncode == 0, result.stderr
+
+    # Each image link must use a unique, URL-safe name and match a file on disk.
+    content = notebook.with_suffix(".mdx").read_text(encoding="utf-8")
+    linked_names = re.findall(r"!\[png\]\(/assets/custom%20images/example/([A-Za-z0-9_-]+\.png)\)", content)
+    assert len(linked_names) == len(set(linked_names)) == len(image_names)
+    image_dir = root / "docs/fern/assets/custom images/example"
+    assert {path.name for path in image_dir.iterdir()} == set(linked_names)
+    for name in linked_names:
+        assert (image_dir / name).read_bytes() == base64.b64decode(PNG_BASE64)
+
+    # A second render in check mode must produce identical links and assets.
+    result = _run_exporter(fixture_exporter, *args, "--check")
+    assert result.returncode == 0, result.stderr

@@ -13,12 +13,15 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 from posixpath import join, normpath
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import nbformat
 from bs4 import BeautifulSoup
 from markdownify import markdownify
 from nbconvert import MarkdownExporter
+
+FERN_ROOT = Path("docs/fern")
+DEFAULT_ASSETS_DIR = FERN_ROOT / "assets/notebooks"
 
 HEADER = """---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -105,11 +108,19 @@ def convert_html_output(output: nbformat.NotebookNode) -> None:
     data["text/markdown"] = markdownify(str(soup), heading_style="ATX")
 
 
+def prepare_cell_outputs(cell: nbformat.NotebookNode, cell_index: int) -> None:
+    """Convert saved HTML and assign unique, URL-safe output names within a notebook."""
+    for output_index, output in enumerate(cell.get("outputs", [])):
+        convert_html_output(output)
+        if "metadata" in output:
+            # nbconvert adds the extension for each extracted MIME type.
+            output.metadata["filename"] = f"output_{cell_index}_{output_index}"
+
+
 def prepare_outputs(notebook: nbformat.NotebookNode) -> None:
-    """Convert saved HTML outputs to static Markdown."""
-    for cell in notebook.cells:
-        for output in cell.get("outputs", []):
-            convert_html_output(output)
+    """Prepare saved outputs for static rendering."""
+    for cell_index, cell in enumerate(notebook.cells):
+        prepare_cell_outputs(cell, cell_index)
 
 
 def render_notebook(
@@ -118,6 +129,7 @@ def render_notebook(
     aliases: Mapping[str, str],
     intro: str,
     include_outputs: bool,
+    assets_url_prefix: str,
 ) -> tuple[str, dict[str, bytes]]:
     """Render a notebook and return the page and its extracted assets."""
     notebook = nbformat.read(path, as_version=4)
@@ -143,11 +155,15 @@ def render_notebook(
     if include_outputs:
         prepare_outputs(notebook)
 
-    exporter = MarkdownExporter(exclude_output=not include_outputs, raw_template=CODE_FENCE_TEMPLATE)
+    assets_url = f"{assets_url_prefix.rstrip('/')}/{quote(path.stem, safe='')}"
+    # The Markdown template passes extracted filenames through path2url.
+    exporter = MarkdownExporter(
+        exclude_output=not include_outputs,
+        raw_template=CODE_FENCE_TEMPLATE,
+        filters={"path2url": lambda name: f"{assets_url}/{name}"},
+    )
     text, resources = exporter.from_notebook_node(notebook)
     files: dict[str, bytes] = resources.get("outputs", {}) if include_outputs else {}
-    for name in files:
-        text = text.replace(f"]({name})", f"](/assets/notebooks/{path.stem}/{name})")
 
     content = HEADER + f"title: {json.dumps(title)}\n---\n\n"
     content += "{/* Generated from the notebook by mise run docs:fern:notebooks. */}\n\n"
@@ -195,12 +211,22 @@ def main() -> int:
     parser.add_argument("--intro", default="", help="Markdown to append after the runnable notebook link.")
     parser.add_argument("--link-alias", action="append", type=link_alias, default=[], metavar="SOURCE=/fern/route")
     parser.add_argument("--include-outputs", action="store_true", help="Render saved cell outputs without executing.")
-    parser.add_argument("--assets-dir", type=Path, default=Path("docs/fern/assets/notebooks"))
+    parser.add_argument(
+        "--assets-dir",
+        type=Path,
+        default=DEFAULT_ASSETS_DIR,
+        help="Dedicated directory for extracted images under docs/fern.",
+    )
     parser.add_argument("--check", action="store_true", help="Fail if generated pages or assets are missing or stale.")
     args = parser.parse_args()
     directory = args.notebook_dir.resolve()
     aliases = dict(args.link_alias)
     assets_dir = args.assets_dir.resolve()
+    fern_root = FERN_ROOT.resolve()
+    if assets_dir == fern_root or not assets_dir.is_relative_to(fern_root):
+        parser.error("--assets-dir must be a subdirectory of docs/fern")
+    # Fern resolves image paths starting with / relative to its configuration directory.
+    assets_url_prefix = "/" + quote(assets_dir.relative_to(fern_root).as_posix())
     notebooks = sorted(directory.glob("*.ipynb"))
     if not notebooks:
         print(f"No notebooks found in {directory}.", file=sys.stderr)
@@ -213,9 +239,15 @@ def main() -> int:
         intro = f"[Open the runnable notebook on GitHub]({notebook_url})."
         if args.intro:
             intro += f" {args.intro}"
-        content, images = render_notebook(notebook, aliases=aliases, intro=intro, include_outputs=args.include_outputs)
+        content, images = render_notebook(
+            notebook,
+            aliases=aliases,
+            intro=intro,
+            include_outputs=args.include_outputs,
+            assets_url_prefix=assets_url_prefix,
+        )
         files = {notebook.with_suffix(".mdx"): content.encode("utf-8")}
-        assets = {assets_dir / notebook.stem / Path(name).name: data for name, data in images.items()}
+        assets = {assets_dir / notebook.stem / name: data for name, data in images.items()}
         files.update(assets)
         expected_assets.update(assets)
         stale.extend(update_generated_files(files, check=args.check))
