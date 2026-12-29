@@ -5,10 +5,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from anonymizer.config.replace_strategies import Annotate
 from anonymizer.engine.io.writer import write_output
 from anonymizer.interface.errors import InvalidConfigError
-from anonymizer.interface.results import AnonymizerResult, PreviewResult
+from anonymizer.interface.results import AnonymizerResult, PreviewResult, _NoDelivery
 
 
 def same_file(left: str | Path, right: str | Path) -> bool:
@@ -39,7 +38,7 @@ def write_result(
         ValueError: the result carries no outcome for each row, so nothing says what was approved. No file is
             written, the working file included.
     """
-    annotate = isinstance(result.replace_method, Annotate)
+    annotate = result._delivery is _NoDelivery.ANNOTATE
     table = result.dataframe if annotate else result.delivery()
     if working_path is not None:
         check_output_paths(output_path, working_path)

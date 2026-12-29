@@ -4,13 +4,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from enum import Enum
 
 import pandas as pd
 
 from anonymizer.config.anonymizer_config import DetectionScope
 from anonymizer.config.replace_strategies import Annotate, Hash, ReplaceMethod
 from anonymizer.config.rewrite import PrivacyGoal
-from anonymizer.engine.constants import COL_FINAL_ENTITIES, COL_REPLACEMENT_MAP, COL_SENSITIVITY_DISPOSITION
+from anonymizer.engine.constants import (
+    COL_FINAL_ENTITIES,
+    COL_REPLACEMENT_MAP,
+    COL_SENSITIVITY_DISPOSITION,
+    RECORD_ID_COLUMN,
+)
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.graph_core.session import SessionChanges, normalize
@@ -19,7 +25,7 @@ from anonymizer.engine.protection_policy import ReviewFinding, findings_of
 from anonymizer.engine.replace.inserted_labels import label_rule, label_spans, label_spans_for_edits
 from anonymizer.engine.replace.llm_replace_workflow import is_placeholder
 from anonymizer.engine.rewrite.rewrite_workflow import rewrite_leftovers
-from anonymizer.engine.row_partitioning import cell_text
+from anonymizer.engine.row_partitioning import cell_text, source_positions
 from anonymizer.engine.schemas import EntitiesSchema
 from anonymizer.engine.value_matching import Leftover, MatchMode, count_values, entity_spans
 from anonymizer.interface.display import _normalize_replacement_map, render_record_html
@@ -79,6 +85,21 @@ def _without_secrets(method: ReplaceMethod | None) -> ReplaceMethod | None:
     return method.without_key() if isinstance(method, Hash) and method.key is not None else method
 
 
+class _NoDelivery(Enum):
+    ANNOTATE = "Annotate output keeps the original values, so it has no delivery table."
+    NO_OUTCOMES = "This result carries no protection outcome for each row, so it has no delivery table."
+    NO_OUTPUT = "This result has no output text column, so it has no delivery table."
+    LEGACY = "This result has no saved delivery values. Run anonymization again before exporting."
+
+
+@dataclass(frozen=True)
+class _Delivery:
+    """Approved text in outcome order. Keep empty slots for placing evaluated rows by record ID."""
+
+    column: str
+    values: tuple[str | None, ...]
+
+
 class _DisplayMixin:
     """Shared ``display_record`` behavior for result types."""
 
@@ -86,10 +107,52 @@ class _DisplayMixin:
     trace_dataframe: pd.DataFrame
     resolved_text_column: str
     _display_cycle_index: int
+    _delivery: _Delivery | _NoDelivery | None
+    _outcome_ids: tuple[str, ...] | None
+    replace_method: ReplaceMethod | None
     _outcomes: tuple[TargetOutcome, ...] | None
     # Kept only on bound results. Older results and unplaced judge rows have no occurrence metadata.
     _occurrence_edits: tuple[tuple[Edit, ...] | None, ...] = ()
     _shaping_labels: tuple[tuple[str, ...], ...] = ()
+
+    def __post_init__(self) -> None:
+        self.replace_method = _without_secrets(self.replace_method)
+        if self._delivery is None:
+            self._delivery = self._capture_delivery()
+
+    def _capture_delivery(self) -> _Delivery | _NoDelivery:
+        if isinstance(self.replace_method, Annotate):
+            return _NoDelivery.ANNOTATE
+        outcomes = self._outcomes
+        frame, text = self.dataframe, self.resolved_text_column
+        if outcomes is None or len(outcomes) != len(frame):
+            return _NoDelivery.NO_OUTCOMES
+        output = next((c for c in (f"{text}_rewritten", f"{text}_replaced") if c in frame.columns), None)
+        if output is None:
+            return _NoDelivery.NO_OUTPUT
+        return _Delivery(
+            output,
+            tuple(
+                value if outcome.protected and outcome.available and isinstance(value, str) else None
+                for outcome, value in zip(outcomes, frame[output])
+            ),
+        )
+
+    def _evaluated_delivery(self, judged: pd.DataFrame, outcomes: tuple[TargetOutcome, ...]) -> _Delivery | _NoDelivery:
+        """Judges can reorder or drop rows. Their working text can never become approved text."""
+        saved = self._delivery
+        if not isinstance(saved, _Delivery):
+            return saved or _NoDelivery.LEGACY
+        if self._outcome_ids is None or len(self._outcome_ids) != len(saved.values):
+            return _NoDelivery.NO_OUTCOMES
+        positions = source_positions(pd.DataFrame({RECORD_ID_COLUMN: self._outcome_ids}), judged)
+        return _Delivery(
+            saved.column,
+            tuple(
+                saved.values[p] if p is not None and outcome.protected and outcome.available else None
+                for p, outcome in zip(positions, outcomes)
+            ),
+        )
 
     def outcome(self, row: int) -> TargetOutcome:
         """The protection outcome of output row ``row``: its ``qualification`` and the ``reasons`` behind it.
@@ -130,26 +193,19 @@ class _DisplayMixin:
         protected and available. Every other row is left out, and so is every other column: ids, the source text,
         tagged text, detected entities, scores and findings stay in ``dataframe`` and ``trace_dataframe``, which are
         private working data. The delivery table has a fresh index and no source metadata.
-        Use ``outcome`` on the private result to inspect individual rows.
+        Each call returns a fresh copy of the approved values. Editing or reordering either working table
+        leaves delivery unchanged. Use ``outcome`` on the private result to inspect individual rows.
 
         Raises:
             ValueError: the result carries no outcomes or not one per row (a custom runner's or hand-built
                 result), so nothing says which rows were approved; an Annotate result, whose output keeps the
-                original values by design; or a result with no output text column (detection only).
+                original values by design; a result with no output text column (detection only); or a result saved
+                before approved values were recorded.
         """
-        outcomes = getattr(self, "_outcomes", None)
-        frame, text = self.dataframe, self.resolved_text_column
-        if outcomes is None or len(outcomes) != len(frame):
-            raise ValueError("This result carries no protection outcome for each row, so it has no delivery table.")
-        if isinstance(getattr(self, "replace_method", None), Annotate):
-            raise ValueError("Annotate output keeps the original values, so it has no delivery table.")
-        output = next((c for c in (f"{text}_rewritten", f"{text}_replaced") if c in frame.columns), None)
-        if output is None:
-            raise ValueError("This result has no output text column, so it has no delivery table.")
-        approved = pd.Series([o.protected and o.available for o in outcomes], index=frame.index)
-        approved &= frame[output].notna()
-        # Selecting a subframe would also export index labels, axis names and attrs.
-        return pd.DataFrame({output: frame.loc[approved, output].to_numpy(copy=True)})
+        saved = self._delivery or _NoDelivery.LEGACY
+        if isinstance(saved, _NoDelivery):
+            raise ValueError(saved.value)
+        return pd.DataFrame({saved.column: [value for value in saved.values if value is not None]}, dtype=object)
 
     def findings(self, row: int) -> tuple[ReviewFinding, ...]:
         """What the advisory checks of output row ``row`` found, each once, in ``ReviewFinding`` declaration order
@@ -310,8 +366,7 @@ class _ResultMetadata:
     # ``findings(row)`` raises. A result pickled before this field existed reads this empty default, the safe one.
     _advisory_checks: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        self.replace_method = _without_secrets(self.replace_method)
+    _delivery: _Delivery | _NoDelivery | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass

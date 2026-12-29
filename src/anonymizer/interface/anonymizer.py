@@ -1509,6 +1509,7 @@ class Anonymizer:
             data_summary=data_summary,
             _outcomes=outcomes,
             _outcome_ids=record_ids(judged_df),
+            _delivery=output._evaluated_delivery(judged_df, outcomes),
             _advisory_checks=advisory_checks,
         )
         result._occurrence_edits = placed_edits(judged_df)

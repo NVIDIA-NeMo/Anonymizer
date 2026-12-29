@@ -20,6 +20,7 @@ import pytest
 
 import anonymizer as a
 from anonymizer.engine.replace import route
+from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
 from anonymizer.interface.cli._output import write_result
 from anonymizer.interface.cli.main import main
 from anonymizer.interface.results import AnonymizerResult
@@ -104,6 +105,45 @@ def test_delivery_holds_only_approved_text(sdk: a.Anonymizer, source: Path, meth
     assert delivery.index.equals(pd.RangeIndex(2))
     assert delivery["text_replaced"].tolist() == result.dataframe["text_replaced"].tolist()[1:]
     assert not _holds_original(delivery.to_csv())
+
+
+def test_delivery_ignores_working_edits_and_strategy_changes(sdk: a.Anonymizer, source: Path, tmp_path: Path) -> None:
+    result = _run(sdk, source)
+    result.dataframe.loc[1, "text_replaced"] = _SIBLING
+    assert result.delivery()["text_replaced"].tolist() == _RELEASED
+    result.dataframe.sort_values("id", ascending=False, inplace=True)
+    result.dataframe["text_replaced"] = result.dataframe["text_replaced"].fillna(result.dataframe["text"])
+    result.dataframe["text_rewritten"] = result.dataframe["text"]
+    result.trace_dataframe["text_replaced"] = _OVERLAP
+    result.resolved_text_column = "id"
+    result.replace_method = a.Annotate()
+    exported = result.delivery()
+    exported.iloc[0, 0] = _THIRD
+    assert write_result(result, tmp_path / "out.csv").read_text() == _FILE
+
+
+def test_preview_and_evaluation_keep_the_values_approved_for_each_id(sdk: a.Anonymizer, source: Path) -> None:
+    config = a.AnonymizerConfig(detect=_POLICY, replace=a.Redact(), emit_telemetry=False)
+    data = a.AnonymizerInput(source=str(source), text_column="text", id_column="id")
+    source.write_text(source.read_text().replace(_THIRD, "also " + _THIRD))
+    preview = sdk.preview(config=config, data=data, num_records=3)
+    preview.dataframe["text_replaced"] = preview.dataframe["text"]
+    preview.trace_dataframe["text_replaced"] = preview.trace_dataframe["text"]
+    assert preview.delivery()["text_replaced"].tolist() == [_RELEASED[0], "also " + _RELEASED[1]]
+
+    def judge(self: ReplacementWorkflow, dataframe: pd.DataFrame, **_: Any) -> ReplacementResult:
+        return ReplacementResult(dataframe.iloc[[2, 0]].reset_index(drop=True), [])
+
+    with patch.object(ReplacementWorkflow, "evaluate", judge):
+        evaluated = sdk.evaluate(preview)
+    assert evaluated.delivery()["text_replaced"].tolist() == ["also " + _RELEASED[1]]
+
+
+def test_result_without_saved_values_cannot_rebuild_delivery_from_working_data(sdk: a.Anonymizer, source: Path) -> None:
+    result = _run(sdk, source)
+    del result._delivery  # Simulate a result pickled before approved values were saved.
+    with pytest.raises(ValueError, match="no saved delivery values"):
+        result.delivery()
 
 
 def test_delivery_drops_private_index_and_metadata(sdk: a.Anonymizer, tmp_path: Path) -> None:
