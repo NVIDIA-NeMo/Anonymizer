@@ -330,6 +330,9 @@ These are not checked in and are included in the upload to the final fern site.
 Edit the Jupytext `.py` source to make changes to the associated `.mdx` file or rendered docs page.
 Use `mise run docs:fern:notebooks -- --check` to compare the existing `.mdx` files against a fresh export.
 
+The exporter's formatting rules cover the current tutorials. Extend them when
+a tutorial exposes a new Markdown or saved output formatting case.
+
 Check notebook reading pages, saved outputs, code formatting, and dataset and
 notebook download links in the preview.
 
