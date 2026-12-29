@@ -13,6 +13,7 @@ calls.
 
 from __future__ import annotations
 
+from anonymizer.engine.graph_core.admission import InspectionDiagnostic
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
@@ -105,6 +106,7 @@ __all__ = [
     "GraphRejection",
     "GraphScope",
     "Identity",
+    "InspectionDiagnostic",
     "InspectionSummary",
     "Kind",
     "Limits",

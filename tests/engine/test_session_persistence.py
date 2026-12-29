@@ -14,11 +14,13 @@ from unittest.mock import patch
 
 import pytest
 
+import anonymizer as a
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.replace import route
 from anonymizer.graph import SessionSnapshot
 from anonymizer.interface.anonymizer import Anonymizer
-from anonymizer.interface.results import SessionCallChanges
+from anonymizer.interface.results import AnonymizerResult, SessionCallChanges
+from tests.engine.slot_answers import SlotAnswers
 from tests.engine.test_replace_session import _protect, _slots
 
 HOLD = "HOLD"
@@ -197,3 +199,43 @@ def test_an_interrupt_while_the_call_reports_telemetry_leaves_the_session_unchan
     assert session.snapshot().to_bytes() == before
     released, changes = _call(tmp_path, ["Alice."], {"Alice": "Ivy"}, session)
     assert (released, changes) == (["Ivy."], SessionCallChanges(added=1))
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_flat_session_requires_a_protected_use_after_verification(tmp_path: Path, shared: bool) -> None:
+    """Rendering succeeded, but the chosen email edit leaves part of a validated card visible."""
+    email = "1111@helpdesk.example.test"
+    crossing = "pay 4111 1111 1111 " + email
+    sibling = "public@example.test"
+    labels = ["credit_debit_card", "email"]
+    rules = [a.BuiltinRegex(label=k, validate_matches_with_llm=False, detect_additional_matches=False) for k in labels]
+    config = a.AnonymizerConfig(
+        detect=a.Detect(entity_labels=labels, regex_rules=rules), replace=a.Substitute(consistency="session")
+    )
+    client = Anonymizer(artifact_path=tmp_path, data_designer_run_config=a.RunConfig(otel_metrics_port=None))
+    session = Session(stable_replacements=True)
+    answers = SlotAnswers({email: "first@example.test", sibling: "safe@example.test"})
+
+    def run(rows: list[tuple[str, str]]) -> AnonymizerResult:
+        data = a.TextRecordsInput(records=[a.TextRecord(id=key, text=text) for key, text in rows])
+        with patch.object(client._replace_runner, "_llm_workflow", answers):
+            return client.run(data=data, config=config, session=session)
+
+    rows = [("risk", crossing), ("ok", sibling)]
+    if shared:
+        rows.append(("shared", email))
+    first = run(rows)
+    assert not first.outcome(0).protected and first.outcome(1).protected
+    assert first.session_changes == SessionCallChanges(added=2 if shared else 1)
+    before = session.snapshot().to_bytes()
+    session = Session.restore(SessionSnapshot.from_bytes(before))
+    answers.names[email] = "fresh@example.test"
+    retry = run(rows[::-1])
+    assert not retry.outcome(len(rows) - 1).protected
+    assert session.snapshot().to_bytes() == before
+    failed_only = run(rows[:1])
+    assert failed_only.session_changes == SessionCallChanges()
+    assert session.snapshot().to_bytes() == before
+    corrected = run([("risk", email)])
+    assert corrected.outcome(0).protected
+    assert _slots(session)[("email", email)] == ("first@example.test" if shared else "fresh@example.test")

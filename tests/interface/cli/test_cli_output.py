@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
+from anonymizer.engine.graph_core.execution import TargetOutcome
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.interface.cli._output import write_result
 from anonymizer.interface.cli.app import app
@@ -25,6 +26,7 @@ def _make_result(num_rows: int = 2, num_failures: int = 0) -> AnonymizerResult:
         trace_dataframe=df.copy(),
         resolved_text_column="bio",
         failed_records=failures,
+        _outcomes=tuple(TargetOutcome("success", "met", True, True) for _ in range(num_rows)),
     )
 
 
@@ -41,26 +43,26 @@ def csv_source(tmp_path: Path) -> Path:
 
 
 def test_write_result_csv(tmp_path: Path) -> None:
-    """write_result writes a CSV file that can be read back."""
+    """write_result writes the delivery table as a CSV file that can be read back."""
     result = _make_result(num_rows=2)
     out_path = tmp_path / "out.csv"
     returned = write_result(result, out_path)
     assert out_path.exists()
     assert returned == out_path
     loaded = pd.read_csv(out_path)
-    assert list(loaded.columns) == list(result.dataframe.columns)
+    assert list(loaded.columns) == ["bio_replaced"]
     assert len(loaded) == 2
 
 
 def test_write_result_parquet(tmp_path: Path) -> None:
-    """write_result writes a Parquet file that can be read back."""
+    """write_result writes the delivery table as a Parquet file that can be read back."""
     result = _make_result(num_rows=2)
     out_path = tmp_path / "out.parquet"
     returned = write_result(result, out_path)
     assert out_path.exists()
     assert returned == out_path
     loaded = pd.read_parquet(out_path)
-    assert list(loaded.columns) == list(result.dataframe.columns)
+    assert list(loaded.columns) == ["bio_replaced"]
     assert len(loaded) == 2
 
 

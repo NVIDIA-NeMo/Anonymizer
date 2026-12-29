@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -38,16 +38,28 @@ Candidate: TypeAlias = NodeText | SourceText
 _NO_CANDIDATE_SEEDS = frozenset(s.io.name for s in _SEED_TABLE if not s.about_source)
 
 
-def _versions(source: KSource | KChoice, memo: dict[int, frozenset[Candidate]] | None = None) -> frozenset[Candidate]:
+def _versions(
+    source: KSource | KChoice,
+    memo: dict[int, frozenset[Candidate]] | None = None,
+    selected: Mapping[int, str] | None = None,
+) -> frozenset[Candidate]:
     """The candidates a bound input can read on some path (a seed reads the source text).
 
     Memoized by ``id`` of each ``KChoice``: arms that all leave an output alone share one alternative, so sequential
-    branches form a DAG whose paths double per branch. Not by value: a ``KChoice``'s own hash walks the same DAG."""
+    branches form a DAG whose paths double per branch. Not by value: a ``KChoice``'s own hash walks the same DAG.
+    A walk can fix some arm selections; its memo is specific to those selections.
+    """
     if not isinstance(source, KChoice):
         return frozenset({SOURCE_TEXT if source.node is None else NodeText(source.node)})
     memo = {} if memo is None else memo
     if id(source) not in memo:
-        memo[id(source)] = frozenset().union(*(_versions(alt, memo) for _, _, alt in source.alternatives))
+        memo[id(source)] = frozenset().union(
+            *(
+                _versions(alt, memo, selected)
+                for selector, arm, alt in source.alternatives
+                if selected is None or selected.get(selector, arm) == arm
+            )
+        )
     return memo[id(source)]
 
 

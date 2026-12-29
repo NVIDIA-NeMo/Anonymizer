@@ -49,6 +49,18 @@ def test_cancel_legacy_dispatch(when: str) -> None:
     assert calls == {"before": [], "detect": ["detect"], "run": ["detect", "run"]}[when]
 
 
+def test_cancel_empty_trace_before_release() -> None:
+    token = g.CancelToken()
+    token.cancel()
+    with pytest.raises(AnonymizerWorkflowError, match="cancelled"):
+        run_in_frame(
+            a.Anonymizer().preview,
+            config=a.AnonymizerConfig(replace=a.Redact()),
+            data=a.TraceInput([[" "]]),
+            token=token,
+        )
+
+
 def test_preview_constructor_order_and_shallow_projection() -> None:
     full = list(inspect.signature(AnonymizerResult).parameters)
     assert list(inspect.signature(PreviewResult).parameters) == [*full[:4], "preview_num_records", *full[4:]]
@@ -111,3 +123,22 @@ def test_wrapped_cancellation_retains_exception_and_reports_stop() -> None:
         )
     assert exc.value is failure
     assert emit.call_args.kwargs["status"] == TaskStatusEnum.CANCELED
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_reuse_log_counts_selected_values_inside_one_group(trace: bool) -> None:
+    class Detector:
+        def run(self, dataframe: pd.DataFrame, **kwargs: object) -> a.DetectorResult:
+            return a.DetectorResult(tuple(a.DetectorRow(key) for key in dataframe[RECORD_ID_COLUMN]))
+
+    sdk = a.Anonymizer(detection_workflow=Detector())
+    data = (
+        a.TraceInput([["left", "right"]])
+        if trace
+        else a.bind([{"id": 1, "subject": "left", "body": "right"}], fields=["subject", "body"])
+    )
+    config = a.AnonymizerConfig(replace=a.Redact())
+    observed = sdk.observe(data=data, detect=config.detect)
+    with patch.object(facade.logger, "info") as info:
+        sdk.run(config=config, data=data, observation=observed)
+    info.assert_any_call("Reusing detection observation for %d %s", 2, "trace leaves" if trace else "selected fields")

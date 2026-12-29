@@ -103,7 +103,9 @@ def inspect_tickets(sdk, rows):
   for coverage, checks and reasons in a trusted environment. Review the preview before running with
   `preview=False`. Only export complete groups from `result.released`. A candidate or a successful
   sibling can still belong to a withheld group.
-- Use `group_by` and `order_by` for ordered rows of one Record.
+- Use `group_by` and `order_by` for ordered rows of one Record. For nested traces use `a.bind_traces`
+  and review unselected structural values before sharing `result.traces`. For serialized tool arguments,
+  declare trusted JSON paths with `TraceInput.structured` and check for sensitive object keys, which stay unchanged.
 - Assessment can make detection calls. It returns findings without transforming text or releasing output.
   Read `field.coverage` with `field.assessment`. A zero count does not prove the input is safe.
 - For a required check on the final text, use `sdk.stock(plan).verify(operation)` with a bound protection plan.

@@ -101,9 +101,10 @@ def _dropped_from(original: pd.DataFrame, kept: pd.DataFrame) -> tuple[list[int]
         return list(range(len(original))), []
     returned = original.reset_index(drop=True)
     survivors, _ = _drop_malformed_entities(returned)
-    survivors, _ = _drop_unsound_spans(survivors)
-    positions = [int(position) for position in survivors.index]
-    return positions, dropped_rows(returned, returned, tuple(range(len(returned))), positions)
+    sound, _ = _drop_unsound_spans(survivors)
+    positions = [int(position) for position in sound.index]
+    unsound = survivors.index.difference(sound.index)
+    return positions, dropped_rows(returned, returned, tuple(range(len(returned))), positions, unsound=unsound)
 
 
 def _drop_unsound_spans(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:

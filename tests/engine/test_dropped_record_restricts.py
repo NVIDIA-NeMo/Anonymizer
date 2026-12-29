@@ -22,8 +22,11 @@ from data_designer.config.models import ModelConfig
 from anonymizer.config.models import ReplaceModelSelection
 from anonymizer.config.replace_strategies import Substitute
 from anonymizer.engine.constants import (
+    COL_ADMITTED_CANDIDATES,
+    COL_AUGMENTED_CANDIDATES,
     COL_ENTITIES_BY_VALUE,
     COL_FINAL_ENTITIES,
+    COL_RECONCILED_CANDIDATES,
     COL_REPLACED_TEXT,
     COL_TEXT,
     RECORD_ID_COLUMN,
@@ -131,16 +134,81 @@ def test_a_dropped_record_fails_at_replace_and_still_refuses_its_value_to_anothe
     assert "ZX9917" not in _offered(backend)  # A's value reaches the fold and the checks, never a map request
 
 
+@pytest.mark.parametrize("pre_detected", [False, True], ids=["detection", "pre-detected"])
 @pytest.mark.parametrize("stable", [False, True], ids=["record", "stable"])
-def test_a_dropped_record_with_nothing_usable_restricts_nothing_and_does_not_raise(
-    stable: bool, models: tuple[list[ModelConfig], ReplaceModelSelection]
+@pytest.mark.parametrize(
+    ("cell", "blocked", "failures"),
+    [
+        ("not json {", True, [("A", "replace")]),
+        ({"entities": []}, False, []),
+        (
+            {"entities": [{**GOOD_A, "value": "AB7700"}, {"value": 5}]},
+            False,
+            [("A", "replace")],
+        ),
+    ],
+    ids=["unreadable", "answered-empty", "salvaged-different-identifier"],
+)
+def test_only_a_malformed_row_without_usable_claims_falls_back_to_its_text(
+    pre_detected: bool,
+    stable: bool,
+    cell: object,
+    blocked: bool,
+    failures: list[tuple[str, str]],
+    models: tuple[list[ModelConfig], ReplaceModelSelection],
 ) -> None:
     backend = _Backend(REPLIES)
     session = Session(stable_replacements=True) if stable else None
-    cell = {"entities": [{"value": 5, "label": "account_number"}, "ZX9917", None, {"label": "account_number"}]}
-    result = _in_graph(_frame(cell, "not json {"), backend, session, models)
-    assert [(f.record_id, f.step) for f in result.failed_records] == [("A", "replace")]
-    assert _outputs(result) == {"B": "ZX9917"}
+    frame = _frame(cell, None)
+    if pre_detected:
+        result = _workflow(backend).run(
+            frame,
+            replace_method=Substitute(),
+            model_configs=models[0],
+            selected_models=models[1],
+            session=session,
+        )
+    else:
+        result = _in_graph(frame, backend, session, models)
+    assert [(f.record_id, f.step) for f in result.failed_records] == failures
+    out = _outputs(result)["B"]
+    if blocked:
+        assert out.startswith("[SUBSTITUTE_ACCOUNT_NUMBER")
+    else:
+        assert out == "ZX9917"
+    assert "ZX9917" not in _offered(backend)
+
+
+@pytest.mark.parametrize("pre_detected", [False, True], ids=["detection", "pre-detected"])
+@pytest.mark.parametrize("stable", [False, True], ids=["record", "stable"])
+@pytest.mark.parametrize("due", [False, True], ids=["outside-preview", "inside-preview"])
+def test_preview_malformed_guard_uses_due_position_and_input_text(
+    pre_detected: bool, stable: bool, due: bool, models: tuple[list[ModelConfig], ReplaceModelSelection]
+) -> None:
+    source = _frame("not json {", None).iloc[[1, 0]].reset_index(drop=True)
+    workflow = _workflow(_Backend(REPLIES))
+    kwargs: dict[str, Any] = dict(
+        replace_method=Substitute(),
+        model_configs=models[0],
+        selected_models=models[1],
+        preview_num_records=2 if due else 1,
+        session=Session(stable_replacements=True) if stable else None,
+    )
+    if pre_detected:
+        result = workflow.run(source, **kwargs)
+    else:
+        returned = source.iloc[::-1].reset_index(drop=True)
+        returned.loc[0, COL_TEXT] = "different returned text"
+        result = workflow.run_with_detection(
+            source[[COL_TEXT, RECORD_ID_COLUMN]],
+            detect=_detect(returned, (1, 0)),
+            **kwargs,
+        )
+    out = _outputs(result)["B"]
+    if due:
+        assert out.startswith("[SUBSTITUTE_ACCOUNT_NUMBER")
+    else:
+        assert out == "ZX9917"
 
 
 @pytest.mark.parametrize(
@@ -185,7 +253,7 @@ def test_a_dropped_record_reaches_no_session_snapshot_and_no_later_call(
     B's assignment on a later call without A (today's pair fold, left for the Session work); a call without a Session
     and without A releases B's proposal."""
     session = Session(stable_replacements=True)
-    first = _in_graph(_frame(*DROPPED["no label, pairs listed"]), _Backend(REPLIES), session, models)
+    first = _in_graph(_frame("not json {", None), _Backend(REPLIES), session, models)
     placeholder = _outputs(first)["B"]
     assert placeholder.startswith("[SUBSTITUTE_ACCOUNT_NUMBER")
     saved = session.snapshot().to_bytes()
@@ -262,7 +330,7 @@ NAME_ENTRY = {"value": "Alice Stone", "start_position": 0, "end_position": 11}
         (NAME_ENTRY, True),  # no label key
         ({**NAME_ENTRY, "label": ""}, True),
         ({**NAME_ENTRY, "label": "first_name"}, True),  # control: a usable label
-        ({"value": "Alice", "label": None, "start_position": 0, "end_position": 5}, False),  # one word, no ID token
+        ({"value": "Alice", "label": None, "start_position": 0, "end_position": 5}, True),  # entire-text fallback
     ],
     ids=["label None", "label missing", "label empty", "control first_name", "one word"],
 )
@@ -271,7 +339,7 @@ def test_a_dropped_value_without_a_usable_label_counts_with_two_words_or_an_id_t
     entry: dict[str, object], refused: bool, stable: bool, models: tuple[list[ModelConfig], ReplaceModelSelection]
 ) -> None:
     """A dropped Record's entry whose own label is unusable counts when its value has two or more words or an ID-like
-    token; under a usable label the label's rule applies, as for any Record."""
+    token; under a usable label the label's rule applies. With no usable claim the input text restricts the call."""
     value = str(entry["value"])
     malformed = {"entities": [entry, {"value": 5}]}  # the second entry fails the strict parse
     backend = _Backend({"QR3344": value})
@@ -304,3 +372,65 @@ def test_a_typed_detector_cannot_hand_over_a_malformed_span(
     with pytest.raises(InvalidDetectorResultError, match="malformed span 0: label is NoneType"):
         anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=data)
     assert backend.offered == []
+
+
+@pytest.mark.parametrize("reconciled", [False, True], ids=["overlap-discarded", "reconciled"])
+@pytest.mark.parametrize("stable", [False, True], ids=["record", "stable"])
+@pytest.mark.parametrize("evidence", ["complete", "missing-column", "unrelated-conflict"])
+def test_a_dropped_row_keeps_admitted_identifier_restrictions(
+    reconciled: bool, stable: bool, evidence: str, models: tuple[list[ModelConfig], ReplaceModelSelection]
+) -> None:
+    frame = _frame("not json {", None)
+    frame.loc[0, COL_TEXT] = "xZX9917y xXY8811y"  # text fallback only tests whole words
+    account = {
+        **GOOD_A,
+        "start_position": 1,
+        "end_position": 7,
+        "source_text_ref": {"record_id": "A", "field_id": COL_TEXT},
+        "lineage": [{"detection_result_id": "d", "observation_id": "acct"}],
+        "has_fallback_protection": True,
+    }
+    candidates = [account]
+    if evidence == "unrelated-conflict":
+        candidates.extend(
+            {**account, "value": value, "start_position": 10, "end_position": 16} for value in ("XY8811", "XY8822")
+        )
+    frame[COL_ADMITTED_CANDIDATES] = [{"candidates": candidates}, None]
+    if evidence != "missing-column":
+        frame[COL_AUGMENTED_CANDIDATES] = [None, None]
+    frame[COL_RECONCILED_CANDIDATES] = [{"candidates": [account]} if reconciled else None, None]
+    backend = _Backend(REPLIES)
+    session = Session(stable_replacements=True) if stable else None
+    result = _in_graph(frame, backend, session, models)
+    assert [(f.record_id, f.step) for f in result.failed_records] == [("A", "replace")]
+    assert _outputs(result)["B"].startswith("[SUBSTITUTE_ACCOUNT_NUMBER")
+    assert "ZX9917" not in _offered(backend)
+
+
+@pytest.mark.parametrize("proposal", ["ZX9917", "XY8811"], ids=["valid-sibling", "bare-pair"])
+@pytest.mark.parametrize("column", [COL_ADMITTED_CANDIDATES, COL_RECONCILED_CANDIDATES])
+@pytest.mark.parametrize("dropped", [False, True], ids=["answered", "dropped"])
+def test_a_malformed_candidate_cell_only_salvages_validated_entries_on_a_dropped_row(
+    proposal: str, column: str, dropped: bool, models: tuple[list[ModelConfig], ReplaceModelSelection]
+) -> None:
+    frame = _frame("not json {" if dropped else {"entities": []}, None)
+    frame.loc[0, COL_TEXT] = "xZX9917y xXY8811y"
+    account = {
+        **GOOD_A,
+        "start_position": 1,
+        "end_position": 7,
+        "source_text_ref": {"record_id": "A", "field_id": COL_TEXT},
+        "lineage": [{"detection_result_id": "d", "observation_id": "acct"}],
+        "has_fallback_protection": True,
+    }
+    frame[COL_ADMITTED_CANDIDATES] = [None, None]
+    frame[COL_AUGMENTED_CANDIDATES] = [None, None]
+    frame[COL_RECONCILED_CANDIDATES] = [None, None]
+    frame[column] = [{"candidates": [account, {"value": "XY8811", "label": "account_number"}]}, None]
+    result = _in_graph(frame, _Backend({"QR3344": proposal}), None, models)
+    assert [(f.record_id, f.step) for f in result.failed_records] == ([("A", "replace")] if dropped else [])
+    out = _outputs(result)["B"]
+    if dropped and proposal == "ZX9917":
+        assert out.startswith("[SUBSTITUTE_ACCOUNT_NUMBER")
+    else:
+        assert out == proposal

@@ -17,7 +17,7 @@ import cyclopts
 from anonymizer.config.anonymizer_config import AnonymizerInput
 from anonymizer.engine.io.constants import SUPPORTED_IO_FORMATS
 from anonymizer.interface.anonymizer import Anonymizer
-from anonymizer.interface.cli._output import write_result
+from anonymizer.interface.cli._output import check_output_paths, same_file, write_result
 from anonymizer.interface.cli.config_file import _config
 from anonymizer.interface.cli.errors import Arguments, _cli_error_handler
 from anonymizer.interface.cli.params import (
@@ -56,14 +56,24 @@ def _anonymizer(options: RunOptions) -> Anonymizer:
 def _output_path(data: AnonymizerInput, mode: str, output: str | None) -> str:
     if output is None:
         source = Path(data.source)
-        suffix = "_rewritten" if mode == "rewrite" else "_anonymized"
-        output = str(source.parent / f"{source.stem}{suffix}{source.suffix}")
+        annotated = source.with_name(f"{source.stem}_annotated{source.suffix}")
+        replaced = source.with_name(f"{source.stem}_anonymized{source.suffix}")
+        rewritten = source.with_name(f"{source.stem}_rewritten{source.suffix}")
+        if mode == "annotate":
+            path = annotated
+            aliases = (replaced, rewritten)
+        else:
+            path = rewritten if mode == "rewrite" else replaced
+            aliases = (annotated,)
+        if any(same_file(path, other) for other in aliases):
+            raise InvalidConfigError("The default Annotate path must differ from the protected output path.")
+        output = str(path)
     output_path = Path(output).resolve()
     if output_path.suffix.lower() not in SUPPORTED_IO_FORMATS:
         raise InvalidConfigError(
             f"Unsupported output format: {output_path.suffix!r}. Use one of {SUPPORTED_IO_FORMATS}"
         )
-    if output_path == Path(data.source).resolve():
+    if same_file(output_path, data.source):
         raise InvalidConfigError(f"Output path must differ from source: {output_path}")
     return output
 
@@ -72,13 +82,38 @@ def _output_path(data: AnonymizerInput, mode: str, output: str | None) -> str:
 
 
 def _run(
-    mode: str, arguments: Arguments, *, data=None, strategy=None, detect=None, options=RunOptions(), output=None
+    mode: str,
+    arguments: Arguments,
+    *,
+    data=None,
+    strategy=None,
+    detect=None,
+    options=RunOptions(),
+    output=None,
+    working_file=None,
 ) -> None:
     config, data = _config(arguments, mode, data, strategy, detect, options)
     path = _output_path(data, mode, output)
+    if working_file is not None:
+        working_file = _output_path(data, mode, working_file)
+        check_output_paths(path, working_file)
     _configure_logging(options)
     result = _anonymizer(options).run(config=config, data=data)
-    print(f"Output written to: {write_result(result, path)}")
+    written = write_result(result, path, working_file)
+    print(f"Output written to: {written}")
+    if mode == "annotate":
+        print("Annotate output keeps the original values. Treat this file as private.")
+    else:
+        released = len(result.delivery())
+        withheld, failed = len(result.dataframe) - released, len(result.failed_records)
+        print(f"Records released: {released}. Withheld: {withheld}. Failed: {failed}.")
+        if withheld or failed:
+            print(
+                "Partial output: the file holds the released records only. "
+                "Use --working-file to inspect withheld rows privately. Failed rows may be absent."
+            )
+    if working_file is not None:
+        print(f"Private working table written to: {working_file}")
 
 
 def _preview(
@@ -123,11 +158,23 @@ VERBS: dict[str, Verb] = {
                 cyclopts.Parameter(
                     group=INPUT_GROUP,
                     help=(
-                        "Output file (.csv or .parquet) holding the input columns plus the anonymized text and the "
-                        "result columns. Defaults to the source name with _anonymized (replace) or _rewritten (rewrite)."
+                        "Output file (.csv or .parquet) holding one column: the anonymized text of each released "
+                        "record, in input order. Ids, source text, and withheld or failed records are left out. "
+                        "Annotate keeps original values and writes the whole table. Defaults to the source name "
+                        "with _annotated for Annotate, _rewritten for Rewrite, or _anonymized otherwise."
                     ),
                 ),
-            ]
+            ],
+            "working_file": Annotated[
+                str | None,
+                cyclopts.Parameter(
+                    group=INPUT_GROUP,
+                    help=(
+                        "Also write a private working table (.csv or .parquet) with ids, source text and detections. "
+                        "It includes withheld rows. Failed rows may be absent."
+                    ),
+                ),
+            ],
         },
         "Run the full pipeline",
         "Run the full anonymization pipeline (detection + replacement or rewrite).",
@@ -136,7 +183,7 @@ VERBS: dict[str, Verb] = {
         _preview,
         {"num_records": Annotated[int, cyclopts.Parameter(group=INPUT_GROUP, help="Number of records to preview.")]},
         "Run the pipeline on the first records for quick inspection",
-        "Run the pipeline on a subset of records for quick inspection.",
+        "Run the pipeline on a subset of records and print the working table, which holds original values.",
     ),
     "validate": Verb(
         _validate,

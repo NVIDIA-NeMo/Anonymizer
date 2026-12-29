@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -13,6 +14,7 @@ import pytest
 import anonymizer as a
 from anonymizer import graph as g
 from anonymizer.engine.constants import RECORD_ID_COLUMN
+from anonymizer.interface.trace_records import Binding
 
 
 def _completed(log: pytest.LogCaptureFixture) -> list[str]:
@@ -73,3 +75,28 @@ def test_preview_counts_only_selected_whole_records(caplog: pytest.LogCaptureFix
     assert _completed(caplog) == [
         "4 selected fields processed, 0 processing failures, 1 Record (1 released, 0 withheld)"
     ]
+
+
+def test_trace_counts_nonblank_work_and_all_outputs(caplog: pytest.LogCaptureFixture) -> None:
+    sdk = a.Anonymizer(detection_workflow=_Detector())
+    config = a.AnonymizerConfig(replace=a.Redact())
+    with caplog.at_level(logging.INFO, logger="anonymizer"):
+        sdk.run(config=config, data=a.TraceInput([[" ", "body"], [""]]))
+        sdk.run(config=config, data=a.TraceInput([[" ", ""]]))
+    assert _completed(caplog) == [
+        "1 trace leaf processed, 0 processing failures, 2 traces (2 released, 0 withheld)",
+        "0 trace leaves processed, 0 processing failures, 1 trace (1 released, 0 withheld)",
+    ]
+
+
+@pytest.mark.parametrize("during", ["projection", "telemetry"])
+def test_no_completion_when_submission_raises(during: str, caplog: pytest.LogCaptureFixture) -> None:
+    sdk = a.Anonymizer(detection_workflow=_Detector())
+    target, method = (Binding, "finish") if during == "projection" else (sdk, "_maybe_emit_telemetry")
+    with (
+        caplog.at_level(logging.INFO, logger="anonymizer"),
+        patch.object(target, method, side_effect=RuntimeError),
+        pytest.raises(RuntimeError),
+    ):
+        sdk.run(config=a.AnonymizerConfig(replace=a.Redact()), data=a.TraceInput([["value"]]))
+    assert not _completed(caplog)

@@ -7,7 +7,9 @@ Symptom-first guide to common problems and how to fix them. Each entry says how 
 
 For a controlled campaign that establishes quality thresholds before testing concurrency, see [Tune quality before throughput](tuning.md).
 
-When something looks wrong, **first inspect `failed_records`**. Records can be excluded because of model/provider failures, invalid generated responses, or unresolved Substitute mappings. Use each record's `step` and `reason` to distinguish these cases. Once you know the pipeline ran, **run `preview` and inspect rows with quality issues** (`needs_human_review=True`) — the trace columns it produces are where to start.
+For bound fields, inspect `result.released` and `result.field(row_id, name)` as in the [missed name example](#a-name-survives-redact-despite-a-passed-check).
+
+For table results, **first inspect `failed_records`**. Records can be excluded because of model/provider failures, invalid generated responses, or unresolved Substitute mappings. Use each record's `step` and `reason` to distinguish these cases. Once you know the pipeline ran, **run `preview` and inspect rows with quality issues** (`needs_human_review=True`) — the trace columns it produces are where to start.
 
 !!! note "This guide is written against the Python API"
 
@@ -21,7 +23,7 @@ Most fixes start with one of these.
 
 ### Did the run actually complete cleanly?
 
-Before debugging quality, inspect workflow and substitution-validation failures. Anonymizer logs a WARNING with the number of failed records, and every reported failed record appears on `result.failed_records` with its step and reason:
+For tables, inspect workflow and substitution-validation failures. Anonymizer logs a WARNING with the number of failed records, and every reported failed record appears on `result.failed_records` with its step and reason:
 
 ```python
 for fr in result.failed_records:
@@ -54,7 +56,7 @@ Fix in this order:
 1. **If failures are at `step="entity-detection"`, add aliases to the validator pool** in `models.yaml`. The validator is the only role that supports a pool — set `entity_validator` to a list of aliases and chunked validation will round-robin across them, giving you failover when one provider rate-limits. Every other role (detector, augmenter, rewriter, evaluator, etc.) is a single alias.
 2. **Lower `validator.max_entities_per_call`** (default `100`) on `Detect` if individual validator requests exceed a context or per-request token limit. This is a batching target: an overlapping group larger than the target stays intact in one request and emits a warning. Smaller batches create more calls, each repeating the full resolved label/example section, so they can increase total tokens and may not help with a tokens-per-minute limit.
 3. **Switch the heavy alias to a different `provider`** in `providers.yaml`. If you're hammering one tenant's quota, moving to a second deployment of the same model helps more than tuning batch sizes. This is the only lever for non-validator stages (rewrite, evaluate, etc.) since they don't have pools.
-4. **Re-run on just the failed records** — filter the input dataframe to those `record_id`s and call `anonymizer.run` again. Failures are usually transient.
+4. **Retry only pending keys** after addressing the cause. Use the original private input and the procedure below.
 
 See [Models](concepts/models.md) and [Validator pools](concepts/models.md#validator-pools) for the config shape.
 
@@ -137,6 +139,65 @@ Verify by re-running `preview` with `Annotate` and confirming the entity now app
 Repeated text is handled occurrence by occurrence. A detected `John Smith` does not automatically create a separate `John` finding elsewhere, and accepting one `May` does not accept every `May`. Inspect the missed occurrence's source context rather than assuming that value propagation or name splitting will fill it in. A grounded augmenter suggestion may match more than one occurrence only when its exact surrounding context also matches.
 
 For augmentation misses, inspect `_augmentation_attempts` in `result.trace_dataframe`. Grounding failures receive one targeted correction attempt; still-ungrounded suggestions are dropped while valid suggestions and existing admitted detections are retained. Check `result.failed_records` separately for delivery or schema failures; a failed record is not a successful output with a missed entity.
+
+### A name survives Redact despite a passed check
+
+A custom detector must report each occurrence. Try this standalone [bound workflow](concepts/bound-workflows.md)
+with synthetic text and `NEMO_TELEMETRY_ENABLED=false` set before starting Python. It uses no
+model. Both notes have two names, but the first detector returns only the first span.
+
+```python
+import re
+
+import anonymizer as a
+
+
+def all_names(field):
+    return tuple(
+        a.DetectedSpan(m.start(), m.end(), "first_name", m.group())
+        for m in re.finditer(r"\bAlice\b", field.text, re.IGNORECASE)
+    )
+
+
+def first_only(field):
+    return all_names(field)[:1]
+
+
+sdk = a.Anonymizer(data_designer_run_config=a.RunConfig(otel_metrics_port=None))
+data = a.bind(
+    [{"id": "mixed", "note": "Alice called aLiCe"}, {"id": "exact", "note": "Alice called Alice"}],
+    fields=["note"],
+)
+names = a.Detect(entity_labels=["first_name"], builtin_regexes=False)
+result = sdk.execute(data.detect(names, detector=first_only).replace(a.Redact()))
+
+mixed = result.field("mixed", "note")
+assert mixed.coverage == "complete" and len(mixed.mentions) == len(mixed.edits) == 1
+assert {c.check: c.status for c in mixed.checks}["replacements_applied"] == "passed"
+assert {c.check: c.status for c in mixed.outcome.advisories}["undetected_value_kept"] == "failed"
+assert result.released["mixed"]["note"] == "[REDACTED_FIRST_NAME] called aLiCe"
+assert "exact" not in result.released
+assert result.field("exact", "note").reason == "unspanned_value"
+
+fixed = sdk.execute(data.detect(names, detector=all_names).replace(a.Redact()))
+for key in ("mixed", "exact"):
+    assert len(fixed.field(key, "note").edits) == 2
+    assert fixed.released[key]["note"] == "[REDACTED_FIRST_NAME] called [REDACTED_FIRST_NAME]"
+```
+
+- **Mixed case.** Complete coverage means the detector answered. The required
+  `replacements_applied` check verifies the edit for the one reported span. A separate
+  case-folded check finds a surviving copy. Its failed `undetected_value_kept` advisory
+  leaves the Record in `released`. Hold it for review before export.
+- **Exact repeat.** The missed whole-word `Alice` matches the reported spelling.
+  Replace withholds this Record at detection with `unspanned_value`. No edit can fix
+  the missing evidence during replacement.
+
+Check source offsets, mentions, edits and advisories privately. Return each intended match
+with its original spelling and character offsets, then run detection again. The example
+recognizes only one name. Even passing advisories cannot establish that every identifier
+was found. If a surviving value must block release, [require a verifier](concepts/graph-sdk/guide-verify-and-require-checks.md#require-an-extra-check-on-a-built-in-workflow)
+on the final text.
 
 ### Too many false-positive entities
 
@@ -224,8 +285,26 @@ When every record of a batch fails at one model step for a cause of its own (a r
 input over the model's context width), each record is listed in `failed_records`, as long as the batch is small
 enough that DataDesigner does not shut it down early. DataDesigner's early shutdown of a larger all-failed batch still
 raises `AnonymizerWorkflowError`: the run stops before every record has an outcome of its own, and Anonymizer does not
-invent one for the records the shutdown never reached. To get a failed record per row instead, set
-`disable_early_shutdown=True` in `data_designer_run_config`, or run fewer records per call.
+invent one for the records the shutdown never reached. For those model failures, you can reduce early shutdown by setting
+`disable_early_shutdown=True` in `data_designer_run_config` or running fewer records per call.
+
+### Retry by occurrence
+
+Before the first file run, persist a unique opaque string key per input row, including identical rows.
+Set `AnonymizerInput(..., id_column="rid")` if that column is named `rid`. Keep the input and keys private.
+A repeated dataframe index, the text itself and a generated ID from a reordered file can all select the wrong rows.
+
+- For each returned `FailedRecord`, `cause` may identify a local regex match cap (`regex_match_limit`)
+  or a regex validator exception (`regex_validator_raised`). Check the limit or fix the validator before retrying.
+  `None` means no specific code is available. Keep diagnostics private. A code alone does not establish retryability.
+- Check that every requested key is accounted for and that no failed key is delivered. Check protection
+  outcomes even for returned rows. Record delivery by key in an idempotent sink. Restoring a Session reuses
+  assignments and can still return previously delivered rows.
+- Filter the saved input to pending keys, keep the same ID column and retry whole records after correction.
+  A missing proposal can withhold a record. A thrown proposer exception can abort the call.
+  Even a small failed-only regex retry can raise an `AnonymizerError` without per-row results.
+  On abort, keep pending keys pending and reconcile with the sink before retrying. Never assign the
+  exception's cause to every row or append an entire replay to prior output.
 
 ### Incomplete Substitute mappings
 

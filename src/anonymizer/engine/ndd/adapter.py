@@ -55,6 +55,7 @@ from anonymizer.engine.graph_core.observe import report_requests
 from anonymizer.engine.ndd._source_frame import WorkflowSourceFrame, _restore_attribute, designer_hook
 from anonymizer.engine.ndd.context_budget import has_deployments, install_guard, should_trace, trace_checked_calls
 from anonymizer.engine.ndd.failed_record import FailedRecord as FailedRecord
+from anonymizer.engine.ndd.failed_record import FailureCause
 from anonymizer.engine.ndd.model_response import STOPPED_EARLY, Refusals, RunStop, run_stop
 from anonymizer.engine.ndd.request_size import reply_limit, resolve_payload
 from anonymizer.engine.ndd.slot_column import SlotColumn, bind_slot_generators
@@ -1001,35 +1002,29 @@ def _missing_records(
     naming that step, unless its traces recorded another failure, whose reason it keeps.
     """
     refused = refused or {}
-    reasons = _failure_reasons_by_position(
-        record_count=len(record_ids),
-        task_traces=task_traces,
-        buffer_size=buffer_size or len(record_ids),
-        column_models=column_models or {},
-    )
+    buffer_size = buffer_size or len(record_ids)
+    errors = _unrecovered_errors(record_count=len(record_ids), task_traces=task_traces, buffer_size=buffer_size)
+    # Use the same earliest unrecovered column for the human reason and the optional row cause.
+    first = {position: next(iter(columns.values())) for position, columns in errors.items()}
     missing = [position for position in range(len(record_ids)) if position not in surviving_positions]
-    untraced = [position for position in missing if position not in reasons and position not in refused]
-    if untraced and reasons:
+    untraced = [position for position in missing if position not in first and position not in refused]
+    if untraced and first:
         # Log lines omit model aliases, so the cause is summarized again without the aliases the reasons name.
-        log_reasons = _failure_reasons_by_position(
-            record_count=len(record_ids),
-            task_traces=task_traces,
-            buffer_size=buffer_size or len(record_ids),
-            column_models={},
-        )
+        log_reasons = [_failure_reason(trace) for trace in first.values()]
         logger.warning(
             "%d record(s) in '%s' failed with no recorded error; the run's most common failure was: %s",
             len(untraced),
             workflow_name,
-            _most_common_cause(list(log_reasons.values())),
+            _most_common_cause(log_reasons),
         )
-    untraced_reason = _UNTRACED_REASON if reasons else _MISSING_RECORD_REASON
+    untraced_reason = _UNTRACED_REASON if first else _MISSING_RECORD_REASON
     failed = [
         FailedRecord(
             record_id=record_ids[position],
             step=workflow_name,
-            reason=reasons[position]
-            if position in reasons
+            cause=_regex_cause(first[position], buffer_size) if position in first else None,
+            reason=_failure_reason(first[position], column_models=column_models)
+            if position in first
             else f"{STOPPED_EARLY} ({refused[position]})"
             if position in refused
             else untraced_reason,
@@ -1050,19 +1045,29 @@ def _run_buffer_size(data_designer: DataDesigner) -> int | None:
     return buffer_size if isinstance(buffer_size, int) else None
 
 
-def _failure_reasons_by_position(
-    *,
-    record_count: int,
-    task_traces: list[_TaskTrace],
-    buffer_size: int,
-    column_models: Mapping[str, _ColumnModel],
-) -> dict[int, str]:
-    """Map each row position to the reason of its earliest failed column, leaving out columns that later recovered."""
-    errors = _unrecovered_errors(record_count=record_count, task_traces=task_traces, buffer_size=buffer_size)
-    return {
-        position: _failure_reason(next(iter(by_column.values())), column_models=column_models)
-        for position, by_column in errors.items()
-    }
+def _regex_cause(trace: _TaskTrace, buffer_size: int) -> FailureCause | None:
+    """Recognize only the stock cell errors. A group failure cannot identify a particular occurrence."""
+    row = _trace_attr(trace, "row_index")
+    group = _trace_attr(trace, "row_group")
+    if type(row) is not int or not 0 <= row < buffer_size or type(group) is not int or group < 0:
+        return None
+    if _trace_attr(trace, "column") != COL_REGEX_ENTITIES:
+        return None
+    prefix = f"Generator failed for column '{COL_REGEX_ENTITIES}' during cell generation: "
+    error = str(_trace_attr(trace, "error") or "")
+    if not error.startswith(prefix):
+        return None
+    message = error[len(prefix) :]
+    if re.fullmatch(r"Regex validator '[^'\n]+' failed for rule '[^'\n]+' with \w+\.", message):
+        return "regex_validator_raised"
+    if re.fullmatch(
+        r"Regex rule '[^'\n]+' exceeded the maximum of [0-9]+ locally validated matches for one record\. "
+        r"If this volume is expected, increase detect\.regex_limits\.max_matches_per_rule\. "
+        r"The record failed; no partial regex result was returned\.",
+        message,
+    ):
+        return "regex_match_limit"
+    return None
 
 
 def _unrecovered_errors(

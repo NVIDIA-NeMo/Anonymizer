@@ -22,6 +22,7 @@ from anonymizer import (
     FailedRecord,
     InvalidConfigError,
     Redact,
+    RegexRule,
 )
 from anonymizer.config.options import RunContext
 from anonymizer.engine.constants import (
@@ -34,6 +35,8 @@ from anonymizer.engine.constants import (
 from anonymizer.engine.detection.result import render_detector_result
 from anonymizer.interface.binding import bind
 from anonymizer.interface.observation import create_observation, reuse_observation, validate_observation
+from anonymizer.interface.trace_records import TraceInput
+from anonymizer.interface.trace_records import bind as bind_trace
 
 
 def test_ordered_inspection_retains_an_isolated_uncollapsed_response() -> None:
@@ -132,6 +135,47 @@ class _Validator:
         raise AssertionError("Comparing validator objects may have side effects.")
 
 
+def test_policy_snapshot_preserves_validator_identity_and_freezes_nested_settings() -> None:
+    data = bind([{"id": "one", "ticket": "tag"}], fields=["ticket"])
+    frame = pd.DataFrame({COL_TEXT: ["tag"], RECORD_ID_COLUMN: ["0"]})
+    validator = _Validator()
+    rule = RegexRule(label="ticket_id", pattern="tag", validator=validator)
+    config = Detect(entity_labels=["ticket_id"], regex_rules=[rule], entity_label_examples={"ticket_id": ["tag"]})
+    workflow = object()
+    response = render_detector_result(frame, DetectorResult((DetectorRow("0"),)))
+    observation = create_observation(data, config, None, workflow, frame, lambda _: response)
+    validate_observation(observation, data, data.detect(config).config, None, workflow)
+    validate_observation(observation, data, TraceInput([]).detect(config).config, None, workflow)
+    assert validator.calls == 0
+    validator(object())
+    validate_observation(observation, data, config, None, workflow)
+    assert validator.calls == 1
+    alternate = rule.model_copy(update={"validator": _Validator()})
+    changed = config.validator.model_copy(update={"max_entities_per_call": 12})
+    for patch in ({"regex_rules": [alternate]}, {"validator": changed}):
+        with pytest.raises(InvalidConfigError):
+            validate_observation(observation, data, config.model_copy(update=patch), None, workflow)
+    config.entity_label_examples["ticket_id"].append("later")
+    with pytest.raises(InvalidConfigError):
+        validate_observation(observation, data, config, None, workflow)
+
+
+def test_trace_blanks_keep_original_leaf_coordinates_and_do_not_require_a_detector() -> None:
+    data = TraceInput([["  ", "secret"]], {(0, (1,)): "drop"})
+    config = Detect()
+    workflow = object()
+    observation = create_observation(data, config, None, workflow, None, None, binding=bind_trace(data))
+    assert observation.leaf(0, (0,)).status == "blank"
+    with pytest.raises(KeyError):
+        observation.leaf(0, (1,))
+    with pytest.raises(KeyError):
+        observation.leaf(0, (False,))
+    validate_observation(observation, data.detect(config).data, config, None, workflow)
+    data.traces.append([])
+    with pytest.raises(InvalidConfigError):
+        validate_observation(observation, data, config, None, workflow)
+
+
 def test_source_uses_graph_order_and_checks_both_typed_field_indexes() -> None:
     data = bind([{"id": 1, "a": "same", "b": "same"}], fields=["a", "b"])
     frame = pd.DataFrame({COL_TEXT: ["same", "same"], RECORD_ID_COLUMN: ["0", "1"]})
@@ -154,6 +198,16 @@ def test_source_uses_graph_order_and_checks_both_typed_field_indexes() -> None:
             )
     object.__setattr__(data.sources[a], "row_id", 2)
     assert observation.field(1, "a") is observation.fields[0]
+    with pytest.raises(InvalidConfigError):
+        validate_observation(observation, data, config, None, workflow)
+
+
+def test_explicit_trace_replay_compares_original_scalars_without_surrogate_aliasing() -> None:
+    data = TraceInput([["  ", "\U0001f552"]], {(0, (1,)): "preserve"})
+    config = Detect()
+    workflow = object()
+    observation = create_observation(data, config, None, workflow, None, None, binding=bind_trace(data))
+    data.traces[0] = ["  ", "\ud83d\udd52"]
     with pytest.raises(InvalidConfigError):
         validate_observation(observation, data, config, None, workflow)
 

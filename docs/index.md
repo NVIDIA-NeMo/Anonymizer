@@ -61,6 +61,14 @@ By default, Anonymizer runs GLiNER2 detection locally and uses OpenRouter for LL
 
 ## Anonymize
 
+**Choose where working files go before processing real data.** The SDK and CLI can leave original values
+in Parquet files under `.anonymizer-artifacts` in the working directory, even with telemetry off.
+Use `artifact_path` in Python or `--artifact-path` on the CLI to select a directory with the same
+access and retention controls as the input. Check who can read it and whether it is shared, synced
+or backed up. Remove working files when you no longer need them. If you supply a DataDesigner
+instance, configure storage on that instance.
+
+
 === "Python"
 
     ```python
@@ -111,6 +119,24 @@ By default, Anonymizer runs GLiNER2 detection locally and uses OpenRouter for LL
 !!! note "`data_summary` improves detection"
 
     `data_summary` is optional but recommended for domain-specific data. It helps the LLM find more entities and reduce false drops.
+
+### What the CLI writes
+
+The output file of `anonymizer run` holds one column: the transformed text of each released record, in input
+order. Ids, source text, detections, and withheld or failed records are left out. The command prints
+`Records released: N. Withheld: N. Failed: N.` and exits 0 even when the output is partial, so read the counts.
+Add `--working-file working.csv` to inspect ids, originals and withheld rows privately. Failed rows may be
+absent from the working table. Use distinct files for the input, output and working table.
+
+For `rows.csv`, the default output is `rows_anonymized.csv` for Redact, Hash and Substitute, or
+`rows_rewritten.csv` for Rewrite. Annotate keeps original values and writes the private working table to
+`rows_annotated.csv` by default. Keep explicit diagnostic paths separate from protected files across runs.
+`anonymizer preview` prints the working table too. Both preview and run preserve leading zeros and literal
+`NA` in the selected CSV text column. Empty text cells are missing.
+
+In Python, `result.delivery()` returns the approved values with a fresh index. Edits to the private working
+table (`result.dataframe`) or trace leave those values and their order unchanged. Rerun anonymization to
+approve changed text. Older saved results without the approved values also require a rerun before delivery.
 
 ### Keep CLI settings in a file
 

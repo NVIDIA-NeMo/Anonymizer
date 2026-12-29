@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     from anonymizer.interface.observation import Observation, ObservedField
     from anonymizer.interface.results import SessionCallChanges
     from anonymizer.interface.rewrite_selection import RewriteComparison, RewriteScore, compare_rewrites
+    from anonymizer.interface.trace_records import TraceInput, TraceResult, bind_traces
     from anonymizer.logging import LoggingConfig, configure_logging
 
 _EXPORTS = {
@@ -139,6 +140,9 @@ _EXPORTS = {
     "BoundResult": "anonymizer.interface.bound_run",
     "Observation": "anonymizer.interface.observation",
     "ObservedField": "anonymizer.interface.observation",
+    "bind_traces": "anonymizer.interface.trace_records",
+    "TraceInput": "anonymizer.interface.trace_records",
+    "TraceResult": "anonymizer.interface.trace_records",
     "AnonymizerConfig": "anonymizer.config.anonymizer_config",
     "AnonymizerInput": "anonymizer.config.anonymizer_config",
     "AugmenterValues": "anonymizer.config.anonymizer_config",
@@ -291,8 +295,11 @@ __all__ = [
     "TEXT_COLUMN",
     "TextRecord",
     "TextRecordsInput",
+    "TraceInput",
+    "TraceResult",
     "ValidationCandidate",
     "bind",
+    "bind_traces",
     "check_source_names",
     "configure_logging",
     "deployment_budgets",

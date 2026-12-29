@@ -5,16 +5,19 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from typing import TYPE_CHECKING
 
+from anonymizer.engine.edits import Gap
 from anonymizer.engine.graph_core.authoring import Datum, Mention
 from anonymizer.engine.graph_core.session import (
     BY_VALUE,
     FALLBACK,
     CompositionDecision,
     Decision,
+    HeldAssignment,
     Slot,
     SubstituteDecision,
     normalize,
@@ -41,6 +44,10 @@ from anonymizer.engine.replace.occurrence_plan import (
     mention_text,
 )
 from anonymizer.engine.value_matching import FoldedValues, _term_ranges
+
+if TYPE_CHECKING:
+    from anonymizer.engine.edits import Edit, Edits
+    from anonymizer.engine.spans import Span
 
 
 @dataclass(frozen=True, repr=False)
@@ -254,7 +261,19 @@ class SessionPlan:
             and bool(self.refusal(choice.refused, self.groups[choice.target][slot]))
         )
 
-    def settle(self, target: Datum, counts: Counter[str]) -> dict[Mention, Use]:
+    def settle_all(self, targets: Sequence[Datum], counts: Counter[str]) -> Iterator[tuple[Datum, dict[Mention, Use]]]:
+        """Index complete uses once. A missing answer cannot justify keeping a proposal."""
+        sites: dict[Slot, list[list[Mention]]] = {}
+        for target in targets:
+            for slot, mentions in self.groups[target].items():
+                if slot not in self.assigned:
+                    sites.setdefault(slot, []).append(mentions)
+        for target in targets:
+            yield target, self.settle(target, counts, sites)
+
+    def settle(
+        self, target: Datum, counts: Counter[str], sites: Mapping[Slot, Sequence[list[Mention]]] | None = None
+    ) -> dict[Mention, Use]:
         """Settle in source order. Only the first assignment can mint a durable placeholder.
         Later pointwise conflicts are marked locally. Composed masks never reserve a Session slot."""
         groups = self.groups[target]
@@ -295,6 +314,20 @@ class SessionPlan:
                 assert previous is not None
                 receipt = previous
             if reason := self.refusal(receipt, ms):
+                # Retained text is a Record-local restriction. If a different use can
+                # take the proposal, keep it provisional and mask this use locally.
+                # Only a delivered primary can later establish the Session assignment.
+                if (
+                    previous is None
+                    and reason == "own_text"
+                    and sites
+                    and any(other is not ms and not self.refusal(receipt, other) for other in sites[slot])
+                ):
+                    previous = self.assigned[slot] = receipt
+                    folded = normalize(receipt.value)
+                    self.reserved.add(folded)
+                    self.taken.add(folded, slot, None)
+                    fresh = False
                 alternative = self._alternative(receipt, ms) if fresh and self.fallback_pool else None
                 if alternative is not None:
                     receipt = alternative
@@ -346,56 +379,151 @@ class SessionPlan:
         return output
 
 
-def decisions_for_uses(plan: SessionPlan, uses: Mapping[Mention, Use]) -> tuple[Decision, ...]:
-    """Emit each final edit's own dependencies on its target, including uses of another target's answer."""
-    if not uses:
-        return ()
-    ordered = sorted(uses, key=lambda m: m.span.start)
-    delivered = {m: plan.receipts[m] for m in ordered if not plan.receipts[m].composed}
-    # An edited candidate with an unauthorized pool receipt must not seed future calls,
-    # even when its target remains available for inspection after verification fails.
-    if any(receipt.pool and not plan.valid_pool(receipt, m) for m, receipt in delivered.items()):
-        return ()
-    labels: dict[Slot, list[str]] = {}
-    originals: dict[Slot, list[str]] = {}
-    made: dict[Slot, Receipt] = {}
-    decisions: list[Decision] = []
-    for m, receipt in delivered.items():
-        slot = receipt.slot
-        if slot in made:
-            labels[slot].append(m.label)
-            continue
-        made[slot] = receipt
-        labels[slot] = [m.label]
-        originals[slot] = []
-    source = ordered[0].datum.text
-    for first, last in _name_pairs(source, ordered):
-        for component in (first, last):
-            if (support := delivered.get(component)) and not support.local:
-                originals[support.slot].append(source[first.span.start : last.span.end])
-                break
-    for slot, receipt in made.items():
-        if receipt.local:
-            folded = normalize(receipt.value)
-            decisions.append(Decision((FALLBACK, receipt.label, folded), folded))
-            continue
-        held = plan.reads.assignments[slot]
-        composed = tuple(originals[slot])
-        if held:
-            # One equal re-emission is the distinct reuse count, independent of metadata changes.
-            decisions.append(Decision(slot, held.value))
-            if held.kind == "generic":
-                if composed:
-                    decisions.append(CompositionDecision(slot, held.value, composed_originals=composed))
+@dataclass(frozen=True, slots=True, repr=False)
+class FrozenUse:
+    """The decision evidence of one applied occurrence, with an index local to its candidate."""
+
+    index: int
+    span: Span
+    label: str
+    rendered: str
+    slot: Slot
+    value: str
+    shaping_label: str
+    basis: Basis
+    local: bool
+    composed: bool
+    held: HeldAssignment | None
+    producer: tuple[str, int, str] | None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _NamePair:
+    first: int
+    last: int
+    original: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class FrozenUses:
+    """Candidate-local occurrence evidence without its mutable plan or unrelated source text."""
+
+    occurrences: tuple[FrozenUse, ...] = ()
+    _pairs: tuple[_NamePair, ...] = ()
+    _pool_authorized: bool = True
+
+    def select(self, indices: Iterable[int]) -> FrozenUses:
+        """Keep whole occurrences in source order, retaining their original candidate indices."""
+        selected = set(indices)
+        occurrences = tuple(use for use in self.occurrences if use.index in selected)
+        if len(occurrences) != len(selected):
+            raise ValueError("Selection refers to an unavailable occurrence")
+        return FrozenUses(
+            occurrences,
+            tuple(pair for pair in self._pairs if pair.first in selected and pair.last in selected),
+            self._pool_authorized,
+        )
+
+    def pieces(self, edits: Edits) -> Iterator[tuple[Gap | Edit, FrozenUse | None]]:
+        """Walk the candidate's corresponding edits and source gaps without materializing the pieces.
+
+        The caller supplies the already admitted edits for this candidate. This checks alignment
+        of the occurrences with those edits, while candidate and target identity stay with the caller.
+        """
+        occurrences = iter(self.occurrences)
+        for piece in edits.pieces():
+            if isinstance(piece, Gap):
+                yield piece, None
                 continue
-        decisions.append(
-            SubstituteDecision(
-                slot,
-                receipt.value,
+            use = next(occurrences, None)
+            if use is None or (piece.span, piece.label, piece.replacement) != (use.span, use.label, use.rendered):
+                raise ValueError("Edit differs from its frozen occurrence")
+            yield piece, use
+        if next(occurrences, None) is not None:
+            raise ValueError("Frozen occurrence has no corresponding edit")
+
+    def decisions(self) -> tuple[Decision, ...]:
+        """Reduce eligible occurrences after selection, including uses of another target's answer."""
+        if not self._pool_authorized:
+            return ()
+        delivered = {use.index: use for use in self.occurrences if not use.composed}
+        labels: dict[Slot, list[str]] = {}
+        originals: dict[Slot, list[str]] = {}
+        made: dict[Slot, FrozenUse] = {}
+        decisions: list[Decision] = []
+        for use in delivered.values():
+            slot = use.slot
+            if slot in made:
+                labels[slot].append(use.label)
+                continue
+            made[slot] = use
+            labels[slot] = [use.label]
+            originals[slot] = []
+        for pair in self._pairs:
+            for index in (pair.first, pair.last):
+                if (support := delivered.get(index)) and not support.local:
+                    originals[support.slot].append(pair.original)
+                    break
+        for slot, use in made.items():
+            if use.local:
+                folded = normalize(use.value)
+                decisions.append(Decision((FALLBACK, use.shaping_label, folded), folded))
+                continue
+            held = use.held
+            composed = tuple(originals[slot])
+            if held:
+                # One equal re-emission is the distinct reuse count, independent of metadata changes.
+                decisions.append(Decision(slot, held.value))
+                if held.kind == "generic":
+                    if composed:
+                        decisions.append(CompositionDecision(slot, held.value, composed_originals=composed))
+                    continue
+            decisions.append(
+                SubstituteDecision(
+                    slot,
+                    use.value,
+                    shaping_label=use.shaping_label,
+                    labels=tuple(labels[slot]),
+                    observe_only=held is not None,
+                    composed_originals=composed,
+                )
+            )
+        return tuple(decisions)
+
+
+def freeze_uses(plan: SessionPlan, uses: Mapping[Mention, Use]) -> FrozenUses:
+    """Freeze a target's admitted render and scope at the existing pool authorization boundary."""
+    if not uses:
+        return FrozenUses()
+    ordered = sorted(uses, key=lambda m: m.span.start)
+    occurrences = []
+    pool_authorized = True
+    for index, m in enumerate(ordered):
+        receipt = plan.receipts[m]
+        # An unauthorized candidate cannot seed future calls, including after partial selection.
+        if pool_authorized and not receipt.composed and receipt.pool:
+            pool_authorized = plan.valid_pool(receipt, m)
+        answer = receipt.answer
+        occurrences.append(
+            FrozenUse(
+                index=index,
+                span=m.span,
+                label=m.label,
+                rendered=uses[m][1],
+                slot=receipt.slot,
+                value=receipt.value,
                 shaping_label=receipt.label,
-                labels=tuple(labels[slot]),
-                observe_only=held is not None,
-                composed_originals=composed,
+                basis=receipt.basis,
+                local=receipt.local,
+                composed=receipt.composed,
+                held=None if receipt.local or receipt.composed else plan.reads.assignments[receipt.slot],
+                producer=(answer.request_id, answer.attempt, answer.alias) if answer else None,
             )
         )
-    return tuple(decisions)
+    source = ordered[0].datum.text
+    indices = {m: i for i, m in enumerate(ordered)}
+    pairs = tuple(
+        _NamePair(indices[first], indices[last], source[first.span.start : last.span.end])
+        for first, last in _name_pairs(source, ordered)
+    )
+    return FrozenUses(tuple(occurrences), pairs, pool_authorized)

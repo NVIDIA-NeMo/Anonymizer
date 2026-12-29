@@ -156,6 +156,26 @@ def test_conflicting_malformed_and_foreign_sources() -> None:
         data.resolve(infer_cross_record_identity=True)
 
 
+def test_selected_trace_paths_and_missing_answer() -> None:
+    class Detector:
+        def run(self, dataframe: pd.DataFrame, **_: object) -> a.DetectorResult:
+            assert dataframe[a.TEXT_COLUMN].tolist() == ["Alice"] * 4
+            ids = list(dataframe[RECORD_ID_COLUMN])
+            return a.DetectorResult(
+                tuple(a.DetectorRow(key, (a.DetectedSpan(0, 5, "first_name", "Alice"),)) for key in reversed(ids[:3]))
+            )
+
+    traces = [{"keep": "Alice", "tool": ["Alice", "", "Alice"], "drop": "private"}] * 2
+    bound = a.bind_traces(traces, select=[("tool",)], drop=[("drop",)])
+    sdk = a.Anonymizer(detection_workflow=Detector())
+    output = sdk.execute(bound.detect(_NAMES).replace(a.Redact()))
+    mask = "[REDACTED_FIRST_NAME]"
+    assert output.traces == [{"keep": "Alice", "tool": [mask, "", mask]}, None]
+    assert output.withheld == {1: {("tool", 2): "missing"}}
+    with pytest.raises(a.InvalidConfigError):
+        a.bind_traces(traces, select=[("tool",)], drop=[("tool",)])
+
+
 @pytest.mark.parametrize("combined", [False, True])
 def test_preservation_rule_withholds_paired_subject(combined: bool) -> None:
     address = "a@example.test"

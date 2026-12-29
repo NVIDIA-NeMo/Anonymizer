@@ -10,7 +10,7 @@ It is also the primary reference for AI agents that drive the Anonymizer skill: 
 `AnonymizerConfig`, everything inside it, `AnonymizerInput` and `TextRecordsInput` reject unknown keys: a misspelled or removed field raises a `ValidationError` that names the key and the model. A `TextRecord` ignores extra keys, so records can carry fields of their own.
 
 First decide which fields must be released together. Use [bound workflows](bound-workflows.md)
-for a multi-field ticket or ordered chunks of a book. One failed field
+for a multi-field ticket, ordered chunks of a book or selected trace leaves. One failed field
 can withhold the whole group. Use opaque row IDs and review any unselected data separately.
 For one independent text per row, follow the decision flow below.
 

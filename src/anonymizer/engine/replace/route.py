@@ -5,9 +5,11 @@
 
 Each row lowers to one target datum whose exact, non-overlapping entity spans are its mentions. A row is a transform
 (``replace``: the 0.4.0 per-row replacement) followed by a verifier (``verify-patches``: one patch per accepted
-mention, checked by source-plus-patches reconstruction). Except under Annotate, a second verifier
-(``verify-no-original``) reports the non-required check ``no_detected_value_added`` as an advisory, and a third
-(``verify-undetected-kept``) the advisory ``undetected_value_kept``. Substitute adds a fourth
+mention, checked by source-plus-patches reconstruction). When a detect step ran in the same invocation, and except
+under Annotate, a required verifier follows (``verify-admitted-covered``: every admitted regex match the overlap
+rule set aside lies under applied edits). Except under Annotate, a further verifier
+(``verify-no-original``) reports the non-required check ``no_detected_value_added`` as an advisory, and another
+(``verify-undetected-kept``) the advisory ``undetected_value_kept``. Substitute adds one more
 (``verify-placeholder-in-text``), the advisory ``placeholder_in_text``, read from the placeholders its map step placed.
 The legacy DataFrame projection derives from the
 canonical result without rerunning work; Annotate output is an annotation result and is never Protected.
@@ -25,6 +27,7 @@ over the whole frame (DataDesigner batches it); a row DataDesigner dropped gets 
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import time
@@ -49,6 +52,7 @@ from anonymizer.engine.constants import (
     COL_REPLACEMENT_MAP_SOURCE,
     COL_TEXT,
     RECORD_ID_COLUMN,
+    REGEX_SOURCE_KINDS,
 )
 from anonymizer.engine.detection.detect_step import (
     DetectionClaims,
@@ -124,12 +128,12 @@ from anonymizer.engine.replace.occurrence_plan import (
     values_in,
 )
 from anonymizer.engine.replace.replace_runner import ReplacementResult, _drop_malformed_entities
-from anonymizer.engine.replace.session_use import SessionPlan, decisions_for_uses
+from anonymizer.engine.replace.session_use import SessionPlan, freeze_uses
 from anonymizer.engine.replace.strategies import _build_local_replacement_map
 from anonymizer.engine.replace.substitute_text import _recase
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesByValueSchema, EntitiesSchema, EntitySchema
-from anonymizer.engine.spans import Span
+from anonymizer.engine.spans import Span, Spans
 from anonymizer.engine.value_matching import (
     FoldedValues,
     MatchMode,
@@ -265,11 +269,11 @@ def run_substitute_route(
     every = [True] * len(dataframe)
     graph = _lower(dataframe, COL_TEXT, COL_FINAL_ENTITIES)
     source = _standalone_map_frame(dataframe, graph)
-    guard = _project_guard(dataframe, at, every, dropped)
+    guard = _project_guard(dataframe, at, every, dropped, preview=map_arguments.get("preview_num_records"))
     call = _BoundCall(graph)
     if replace_method.fallback_pool:
         # Pre-detected rows can be dropped before lowering. Keep their text out of the pool too.
-        call.dropped_sources = tuple(cell_text(text) for _, text, _ in dropped)
+        call.dropped_sources = tuple(row.text for row in dropped)
     generate_uses = _slot_generator(
         llm_workflow,
         replace_method,
@@ -458,8 +462,7 @@ def _slot_generator(
             stable_outputs: dict[Datum, dict[str, Any]] = {}
             counts: Counter[str] = Counter()
             with stage_timer("LlmReplaceWorkflow.fold", consistency="session", input_row_count=len(owners)) as fields:
-                for d in kept:
-                    uses = plan.settle(d, counts)
+                for d, uses in plan.settle_all(kept, counts):
                     ordered = sorted(uses, key=lambda m: m.span.start)
                     stable_outputs[d] = _use_output(
                         ordered,
@@ -1093,11 +1096,21 @@ def run_replace_pipeline(
 
 
 # A row dropped from the input before the detect step: its input position, its text and its claims (``dropped_row_claims``).
-DroppedRow = tuple[int, object, DetectionClaims]
+@dataclasses.dataclass(frozen=True)
+class DroppedRow:
+    position: int
+    text: str
+    claims: DetectionClaims
+    malformed: bool
 
 
 def dropped_rows(
-    source: pd.DataFrame, returned: pd.DataFrame, positions: tuple[int, ...] | None, kept: Iterable[object]
+    source: pd.DataFrame,
+    returned: pd.DataFrame,
+    positions: tuple[int, ...] | None,
+    kept: Iterable[object],
+    *,
+    unsound: Iterable[object] = (),
 ) -> list[DroppedRow]:
     """The rows of ``returned`` (detection's output for ``source``) outside ``kept`` (index labels), each with its input
     position, text and claims. A result that cannot be placed puts them after every input row: the detect step then
@@ -1111,9 +1124,17 @@ def dropped_rows(
         placed: Sequence[int] = resolve_source_positions(source, returned, positions)
     except AnonymizerWorkflowError:
         placed = range(len(source), len(source) + len(returned))
-    rows = returned.iloc[gone]
-    texts = list(rows[COL_TEXT]) if COL_TEXT in rows.columns else [source[COL_TEXT].iloc[placed[row]] for row in gone]
-    return [(placed[row], text, claims) for row, text, claims in zip(gone, texts, dropped_row_claims(rows))]
+    unsound_rows = set(unsound)
+    source_text = source[COL_TEXT] if COL_TEXT in source else None
+    return [
+        DroppedRow(
+            placed[row],
+            cell_text(source_text.iloc[placed[row]]) if source_text is not None and placed[row] < len(source) else "",
+            claims,
+            row not in unsound_rows,
+        )
+        for row, claims in zip(gone, dropped_row_claims(returned.iloc[gone]), strict=True)
+    ]
 
 
 def _ready_mask(owners: Sequence[Datum], target: tuple[Datum, ...]) -> list[bool]:
@@ -1133,7 +1154,7 @@ def _project_guard(
     normalized: NormalizedDetection | None = None,
 ) -> _Guard:
     """Place all returned claims in source order, including withheld rows and salvaged drops.
-    Only a due target absent from detector output contributes its entire text.
+    A missing due target or a malformed due row with no usable identifier contributes its input text.
     """
     if len(positions) != len(frame) or len(ready) != len(frame):
         raise AnonymizerWorkflowError("Substitute evidence does not align with its input positions")
@@ -1155,10 +1176,14 @@ def _project_guard(
 
     for pos, item in zip(positions, evidence, strict=True):
         place(pos, item)
-    for pos, text, cell in dropped:
-        claims = cell if isinstance(cell, DetectionClaims) else DetectionClaims.from_claim_cell(cell)
-        place(pos, _IdentifierRow(cell_text(text), (claims,)))
-    absent = [d.text for i, d in enumerate(targets[:preview]) if rows[i] is None]
+    absent = []
+    # A returned malformed row with usable claims still restricts by those claims.
+    for row in dropped:
+        evidence_row = _IdentifierRow(row.text, (row.claims,))
+        place(row.position, evidence_row)
+        if row.malformed and (preview is None or row.position < preview) and not _identifier_values((evidence_row,)):
+            absent.append(row.text)
+    absent.extend(d.text for i, d in enumerate(targets[:preview]) if rows[i] is None)
     # An unanswered leaf still restricts its entire text. Its explicit identifiers may
     # also be substrings inside a longer token, beyond the whole-word missing-row check.
     if normalized is not None:
@@ -1381,7 +1406,7 @@ def _protect_rows(
                 and uses is not None
                 and _matches_scope(stable, sorted(mentions, key=lambda m: m.span.start), uses)
             )
-            out["decisions"] = decisions_for_uses(stable, row.plan) if exact else ()
+            out["decisions"] = freeze_uses(stable, row.plan).decisions() if exact else ()
         elif decisions:
             out["decisions"] = ()
         return out
@@ -1422,6 +1447,18 @@ def _protect_rows(
             bound=bound,
             candidate=row,
         )
+
+    def admitted_covered(
+        text: str,
+        source: str,
+        target: Datum,
+        mentions: tuple[Mention, ...],
+        replacement_map: dict,
+        assess: Assessor,
+        uses: dict | None = None,
+    ) -> Assessment:
+        row = current(source, target, mentions, replacement_map, uses)
+        return _verify_admitted_covered(text, source, claims.get(target), row.evidence, assess)
 
     def advisory(
         text: str,
@@ -1472,13 +1509,19 @@ def _protect_rows(
         session,
         replace=replace,
         verify_patches=verify_patches,
+        admitted_covered=admitted_covered,
         advisory=advisory,
         placeholder_in_output=placeholder_in_output,
     )
     workflow = _Projection.compose(graph, workflow)
     # The facade admits the workload it was given, as 0.4.0 did: its limits are sized to the input.
     limits = frame_limits(graph, workflow)
-    return run_invocation(graph, workflow, limits, session=session, on_empty=(detect_op,) if detect_op else ())
+    on_empty = (detect_op,) if detect_op else ()
+    # Bound and trace callers already own a projection. Flat Substitute can
+    # settle protected uses immediately, under the graph execution lock.
+    flat = decisions and route.map_step is not None and not _Projection.collecting_for(graph)
+    with _Projection(graph, session, flat=True).collecting() if flat else contextlib.nullcontext():
+        return run_invocation(graph, workflow, limits, session=session, on_empty=on_empty)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1508,6 +1551,7 @@ class ReplacementRoute:
         *,
         replace: Callable[..., Any] = unbound,
         verify_patches: Callable[..., Any] = unbound,
+        admitted_covered: Callable[..., Any] = unbound,
         advisory: Callable[..., Any] = unbound,
         placeholder_in_output: Callable[..., Any] = unbound,
     ) -> Workflow:
@@ -1529,6 +1573,20 @@ class ReplacementRoute:
                 subject=(TEXT,),
             ),
         )
+        requires: tuple[str, ...] = ("replacements_applied",)
+        # Only a detect step in this invocation carries the matches its overlap rule set aside. Annotate
+        # keeps each original inside its label by design, so it has no protective edit to require.
+        if detect_op is not None and not self.annotate:
+            operations += (
+                Operation.verifier(
+                    "verify-admitted-covered",
+                    admitted_covered,
+                    (*evidence, *uses, TARGET),
+                    checks=(ADMITTED_MATCHES_COVERED,),
+                    subject=(TEXT,),
+                ),
+            )
+            requires += (ADMITTED_MATCHES_COVERED,)
         if not self.annotate:  # Annotate keeps each original inside its label by design
             for name, kept, check in (
                 ("verify-no-original", False, "no_detected_value_added"),
@@ -1550,7 +1608,7 @@ class ReplacementRoute:
             operations = (*operations, placeholder)
         operations = (*(s for s in (detect_op, map_step) if s is not None), *operations)
         release = "annotation" if self.annotate else "protected"
-        return Workflow(self.name, operations, release=release, requires=("replacements_applied",))
+        return Workflow(self.name, operations, release=release, requires=requires)
 
 
 def _verify_patches(
@@ -1578,6 +1636,40 @@ def _verify_patches(
     if satisfied and _spells_identifier(source, mentions, edits, text, inventory):
         return assess(False, "identifier_in_output")
     return assess(satisfied, "" if satisfied else "reconstruction_mismatch")
+
+
+ADMITTED_MATCHES_COVERED = "admitted_matches_covered"
+
+
+def _verify_admitted_covered(
+    text: str, source: str, claims: DetectionClaims | None, evidence: EditEvidence, assess: Assessor
+) -> Assessment:
+    """Every admitted regex match the overlap rule set aside must lie under edits this candidate applied.
+
+    Reconciliation keeps one of two crossing matches and replaces only that one, so the other's remaining
+    characters would be released as they are. The matches set aside are read from the detection's own claims,
+    with their offsets: nothing is detected again and no text is searched. The edits are the candidate's exact
+    ones, they must rebuild ``text``, and one that leaves its span unchanged protects nothing. Adjacent edits
+    count together, so a match bridged by two kept neighbours passes and a one-character gap fails
+    (``uncovered_admitted_match``). The kept mentions, their labels and their identities are untouched.
+
+    Detection coverage says whether the detector answered and is not changed here. Claims without candidate
+    lineage (a caller's detector, whose crossing spans already fail at ``detect``, or an older claims cell)
+    name no match to check, and neither do matches from a model or the augmenter: those pass unexamined.
+    """
+    owed = [
+        candidate.span
+        for candidate in (claims.discarded if claims is not None else ())
+        if any(origin.source_kind in REGEX_SOURCE_KINDS for origin in candidate.accepted_origins)
+    ]
+    if not owed:
+        return assess(True)
+    edits = evidence.exact
+    if edits.apply() != text:
+        return assess(False, "reconstruction_mismatch")
+    protected = Spans(edit.span for edit in edits if edit.replacement != source[edit.span.slice]).merged()
+    covered = all(protected.container_of(span) is not None for span in owed)
+    return assess(covered, "" if covered else "uncovered_admitted_match")
 
 
 def _spells_identifier(

@@ -67,14 +67,13 @@ a single character of a script written without spaces (such as Chinese or Thai) 
 never matched, while a longer one in such a script also matches inside a word. Under
 `"session"`, the entity first falls back to the model's own proposal for that
 record. The same holds for a substitute that the text of another record in the
-call holds, when that record is missing from detection (its detection failed):
-nothing in it was detected, so its whole text counts, and its identifiers would
-otherwise restrict nothing. A record that detection returned adds nothing here.
-A record counts as missing whenever detection did not return it, whether or not
-a failure names it; a record a preview did not reach is not missing. A custom
-`replace_runner` whose `run()` override receives the detection frame gets the
-own-text rule but not this one: the frame holds only the records detection
-returned, so the missing records' text never reaches it.
+call holds when detection did not return that record or returned a malformed
+entity payload with no usable identifier claims. A malformed payload with usable
+claims restricts substitutes by those claims. An answered record with a valid,
+empty result contributes no whole-text restriction. Preview applies the whole-text check
+only to records due in the preview. A custom `replace_runner` with a `run()`
+override receives only the rows returned by detection, so it cannot apply the
+whole-text check to omitted records.
 These placeholders count under `placeholders_protected`.
 
 In `"record"`, a refused substitute is not given a placeholder at once. Every
@@ -397,7 +396,7 @@ After running `replace`, you can score detection recall and the quality of subst
 | `qualification` | Did every required check pass on the final text? | `met`, `not_met`, `not_assessed` |
 | `protected` | May the row's output be released? | `True`, `False` |
 
-A row that is not released stays in the output frame, so read its outcome before you use the row. `reasons` says
+A row that is not released stays in the output frame, so read its outcome before you use the row. When a required check did not pass (`not_met`), its replaced text is `None` in `result.dataframe`; the candidate stays in `result.trace_dataframe` for diagnosis. `result.delivery()` returns only the replaced text of released rows, with no id or source column, and raises `ValueError` for an Annotate result or a result without outcomes. Both tables are private working data. `reasons` says
 why a row is `not_met`, and `advisories` holds checks that are reported but never change release. A row position
 outside the result raises `IndexError`, as does a result from a custom `replace_runner` or `rewrite_runner`, which
 carries no outcomes.

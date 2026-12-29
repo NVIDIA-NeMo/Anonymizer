@@ -7,6 +7,13 @@ To export a ticket only when both its subject and body pass your checks, bind th
 Anonymizer makes one release decision per ticket. You can still inspect each field by its
 original row ID, even when a detector drops a field or returns results out of order.
 
+**Choose where working files go before processing real data.** The SDK and CLI can leave original values
+in Parquet files under `.anonymizer-artifacts` in the working directory, even with telemetry off.
+Use `artifact_path` in Python or `--artifact-path` on the CLI to select a directory with the same
+access and retention controls as the input. Check who can read it and whether it is shared, synced
+or backed up. Remove working files when you no longer need them. If you supply a DataDesigner
+instance, configure storage on that instance.
+
 These examples use a configured `Anonymizer` instance named `sdk`. Stock detection and generation can send
 selected text to your configured providers. Use synthetic inputs first and choose the labels, models and
 release policy for your data before using real records. The narrow name policy below leaves other identifiers
@@ -25,16 +32,18 @@ For typed callbacks and graph declarations, see `examples/graph_sdk/typed_workfl
 | Bound assessment | Fresh detection or `observation=`, then a check. Takes no Session. | Each field's `assessment` and `coverage`. Nothing is released. |
 | Bound Redact, Hash or Substitute | Fresh detection or `observation=`. Only Substitute accepts `proposer=` or identity resolution. | `released` for complete Records |
 | Bound Rewrite | Fresh detection, optionally with a detector callback. Both staged and combined workflows accept a local evaluator and repair function. A stable Session is unsupported. | `released` for complete Records and `field(...).rounds` for private review |
+| Selected trace leaves | Configured detection workflow, then Substitute or Redact. Redact takes no Session here. Compatible observations can be reused. | `traces` for reconstructed results |
 | Direct file or text records | Use `run` or `preview`. Bind the fields first for detection reuse, assessment or per-field callbacks. | Table results and failures |
 
 Use `sdk.stock(plan)` to add required checks or release dependencies to a bound protection plan.
 This requires the built-in runner. You can still supply the callbacks above.
 Custom runner interfaces may change in a later release. A custom runner that
-overrides execution cannot supply the same release guarantees. Annotate belongs on the table path and can retain original identifiers.
+overrides execution cannot supply the same release guarantees. Trace plans accept no per-field
+callbacks. Annotate belongs on the table path and can retain original identifiers.
 
 ## Protect a ticket
 
-Pass a sequence of dictionaries or a DataFrame. Give each row a unique integer or nonempty string ID.
+Pass a sequence of dictionaries or a DataFrame. Give each row a unique integer or nonblank string ID.
 Set `id_column` if the key has another name. Only the selected fields enter the transformation.
 Each row is one **Record** by default. Repeated values in its fields share a Substitute assignment,
 and both fields share a release decision.
@@ -85,6 +94,88 @@ A candidate may exist even when the Record is withheld. Use `body.associations` 
 `body.edits` for replacement changes and `body.rounds` for Rewrite history. Keep inspection data out of exports and logs.
 Unselected columns remain outside the transformation. Adding them back can expose identifiers.
 
+### Require a check on every final field
+
+Release means the required checks passed for the Record. A complete detector read can miss
+every occurrence of a name. Without independent reference evidence, detection recall is unknown.
+A successful edit tells you what changed at that site. It cannot tell you what remains elsewhere.
+
+From the source checkout, add a required verifier to the composed ticket plan above.
+For ticket t, reject Alice or the email address anywhere in either final field. For ticket u,
+reject Bob. The check runs even on fields with no detections.
+
+```python
+from examples.graph_sdk.bound_workflows import exclude_declared_values
+
+policy = exclude_declared_values(data, {"t": ("Alice", "a@example.test"), "u": ("Bob",)})
+checked = sdk.stock(plan).verify(policy)
+assert "declared_values_absent" in checked.inspect().requires
+result = sdk.execute(checked)
+export_rows = result.released
+```
+
+A missing policy withholds the ticket. An empty tuple explicitly declares no forbidden values.
+This example matches case-insensitive substrings, so it can flag longer words and miss
+reformatted addresses. Add another required verifier with `checked.verify(...)` for an
+independent assessment. Field edits on withheld tickets can show provisional replacements
+that the Session never commits. Never use them as an identity map.
+
+### Preserve external row IDs
+
+`bind` accepts built-in integers and strings containing at least one non-whitespace character.
+It preserves surrounding spaces and distinguishes `7` from `"7"`. Missing keys, nulls, booleans,
+floats, `""` and `" "` fail validation. Row IDs must be unique across the binding. Group and
+order keys follow the same type and nonblank rules. Within a group, order keys must be unique
+and all of one type.
+
+Decide what a blank ID means **before** binding. If it means missing or invalid, reject the
+input or quarantine it according to your policy. If your source defines blank strings as valid,
+distinct opaque IDs, give **every** row a fresh internal key. Validate external IDs first so
+renumbering cannot hide duplicates. This standalone example accepts blank strings only by
+explicit choice. Set `NEMO_TELEMETRY_ENABLED=false` before starting Python. The local rule
+covers email addresses only.
+
+```python
+import anonymizer as a
+
+
+def bind_notes(rows, *, allow_blank_ids=False):
+    original = {}
+    seen = set()
+    notes = []
+    for key, row in enumerate(rows):
+        value = row.get("id")
+        if type(value) not in (int, str) or (type(value) is str and not allow_blank_ids and not value.strip()):
+            raise ValueError("Invalid external ID")
+        if value in seen:
+            raise ValueError("Duplicate external ID")
+        seen.add(value)
+        original[key] = value
+        notes.append({"id": key, "note": row["note"]})
+    return a.bind(notes, fields=["note"]), original
+
+
+def review_rows(result, original):
+    return [{"id": original[key], "note": fields["note"]} for key, fields in result.released.items()]
+
+
+rows = [{"id": key, "note": "help@example.test"} for key in (7, "7", "", " ")]
+notes, original = bind_notes(rows, allow_blank_ids=True)
+local = a.Anonymizer(data_designer_run_config=a.RunConfig(otel_metrics_port=None))
+email = a.BuiltinRegex(label="email", validate_matches_with_llm=False, detect_additional_matches=False)
+policy = a.Detect(entity_labels=["email"], regex_rules=[email])
+masked = local.execute(notes.detect(policy).replace(a.Redact()))
+review = review_rows(masked, original)
+assert {row["id"] for row in review} == {7, "7", "", " "}
+assert all(row["note"] == "[REDACTED_EMAIL]" for row in review)
+```
+
+Use the same private map for this binding's diagnostics and review. Join by internal key
+even if a row is withheld. Keep IDs as typed values in rows.
+JSON object keys would turn both forms of `7` into strings. Never strip or stringify opaque IDs.
+Review whether the original IDs may leave the system. These temporary keys apply to this batch
+only and carry no subject identity.
+
 ## Redact a name or hash an email
 
 Choose the field and label together. The first function masks detected first names in biographies.
@@ -121,6 +212,13 @@ restored = g.Session.restore(g.SessionSnapshot.from_bytes(saved))
 Keep snapshot bytes private. They contain original values. Pass `session=restored` to continue later.
 The Session retains assignments used by released Records. Each new call checks whether a held assignment
 is still eligible. A collision can require a different local value.
+
+Suppose the proposer offers Maya for Alice. One Record says “Alice met Maya” with Maya
+left in the text. Another says “Alice left”. If the proposal passes the other checks,
+the first Record uses a local mask and the second can use Maya, in either input order.
+Only delivery of the second Record establishes Maya as the primary assignment.
+If only the first is delivered, a later call can ask for Alice again. When no Record
+can use the proposal, the usual pool and placeholder rules apply.
 
 ### Continue on a new batch
 
@@ -234,7 +332,7 @@ and a protection or assessment plan as `a.Plan[a.BoundInput]`. Declaring a plan 
 
 | Task | Callback | Input and return value |
 | --- | --- | --- |
-| Find mentions | `a.Detector` | Read one `a.DetectorInput` and return a sequence of `a.DetectedSpan` values. |
+| Find mentions | `a.Detector` | Read one `a.DetectorInput` and return a sequence of `a.DetectedSpan` values. An empty sequence means nothing was found. Strings, binary data, mappings, sets and iterators raise `InvalidDetectorResultError`. |
 | Propose substitutes | `a.Proposer` | Read one `a.Proposal` and map each entry's alias to a string. |
 | Inspect detection | `a.Check` | Read an `a.AssessmentInput` and return a report. Assessment releases nothing. |
 | Evaluate a rewrite | `a.RewriteEvaluator` | Return a finding issued by the current `a.RewriteReview`. |
@@ -246,7 +344,9 @@ A verifier can withhold a result. Use a Rewrite evaluator to request a change du
 ### Replace just the detector or proposer
 
 A detector returns exact source ranges and their text. Include each occurrence, since a missed
-repeat can fail a Replace field with `unspanned_value`. A proposer answers by request alias.
+repeat can fail a Replace field with `unspanned_value`. A missed case variant can survive release.
+See [the two outcomes side by side](../troubleshooting.md#a-name-survives-redact-despite-a-passed-check).
+A proposer answers by request alias.
 These toy callbacks recognize only Alice and propose a single name. Use them only on the
 one-name fixture below. You can supply either callback alone to keep the other built-in step.
 
@@ -401,6 +501,116 @@ The SDK orders the parts and shares the Record across them. It does not infer ov
 the parts or locate a name split across a boundary. Use the same type of order key throughout a book.
 Supply the full source when those boundaries matter.
 
+## Redact selected trace leaves
+
+Select paths as tuples of keys. A selected subtree can include lists. Drop sensitive subtrees you do
+not need. A missing result for one required leaf withholds the trace.
+
+```python
+events = [
+    {
+        "id": "x",
+        "tool": {"name": "lookup", "inputs": ["Alice", ""], "result": "Alice"},
+        "reasoning": "omit",
+    }
+]
+traces = a.bind_traces(events, select=[("tool", "inputs"), ("tool", "result")], drop=[("reasoning",)])
+trace_evidence = sdk.execute(traces.detect(names))
+leaf = trace_evidence.leaf(0, ("tool", "inputs", 0))
+result = sdk.execute(traces.detect(names).replace(a.Redact()), observation=trace_evidence)
+output = result.traces
+```
+
+The detection-only plan uses the configured workflow. Inspect selected strings by trace index and
+original path with `leaf`. Preserved and dropped paths have no detection entry. Reuse requires the
+same trace content, traversal order and path dispositions. Trace plans do not take per-field callbacks.
+
+Use `result.traces` for reconstructed traces. Here the empty input stays empty and `reasoning` disappears.
+The tool name passes through unchanged. Check every retained path, including IDs and structural strings,
+before sharing traces.
+
+### Protect values inside serialized tool arguments
+
+Some tools store their arguments as a JSON string. Use `TraceInput.structured` when a trusted schema
+tells you which string contains a JSON object or array. Here we label the whole order ID and supply
+the exact range of a first name inside a longer note. Both declarations apply only to trace 0.
+
+```python
+import json
+
+import anonymizer as a
+
+arguments = ("tool", "arguments")
+order = (*arguments, "order_id")
+note = (*arguments, "note")
+payload = r'{"order_id":"A-741","note":"Call Al\u0069ce today","retry":false}'
+events = [{"tool": {"name": "lookup", "arguments": payload}}]
+selected = a.bind_traces(events, select=[arguments])
+tool_calls = selected.structured(
+    position=0,
+    json_paths=[arguments],
+    labels={order: "order_id"},
+    spans={note: [a.DetectedSpan(5, 10, "first_name", "Alice")]},
+)
+policy = a.Detect(entity_labels=["first_name"], builtin_regexes=False)
+mask = a.AnonymizerConfig(detect=policy, replace=a.Redact())
+sample = sdk.preview(data=tool_calls, config=mask, num_records=1)
+```
+
+Review `sample.traces` and `sample.withheld` before continuing. Preview runs its own detection.
+The configured detector sees every selected nonblank string, even those with declarations. Your
+labels are independent of the detection policy. Here the order ID stays in scope even though the
+detector searches only for first names. Reuse the observation on the same structured input.
+
+```python
+evidence = sdk.observe(data=tool_calls, detect=policy)
+name_field = evidence.leaf(0, note)
+result = sdk.run(data=tool_calls, config=mask, observation=evidence)
+released = result.traces[0]
+protected_args = None
+if isinstance(released, dict):
+    protected_args = json.loads(released["tool"]["arguments"])
+```
+
+With these two findings, `protected_args` contains the ID `[REDACTED_ORDER_ID]`, the note
+`Call [REDACTED_FIRST_NAME] today` and the original Boolean `retry`. A missing detector answer still
+withholds the entire trace. Its entry in `result.traces` is `None`.
+
+If a trusted caller knows the name but has no offsets, it can mark every exact
+occurrence in the decoded note. Start from the original selection and observe again.
+
+```python
+by_value = selected.structured(
+    position=0,
+    json_paths=[arguments],
+    labels={order: "order_id"},
+    values={note: {"Alice": "first_name"}},
+)
+```
+
+The literal matches `Alice` even when JSON escapes the letter `i`. Matching is
+case-sensitive and includes adjacent repetitions and substrings inside longer
+words. Use spans to mark only one occurrence or distinguish people with the
+same name. Check the path carefully. A matching literal in the wrong field can
+pass validation. Missing literals and overlapping matches raise errors.
+
+To review the decision, compare `name_field.declared` with `name_field.detected`. For a retained
+mention matching a declaration, `name_field.origins(mention)` includes an origin with
+`stage="structured"`. Inspect evidence and `result.withheld` privately. Paths can contain sensitive keys.
+
+- `structured` returns a copy. Chain calls for different trace positions. Paths start at the trace
+  root and use original indices. Include each serialized object or array along the path in `json_paths`.
+  Omit `json_paths` for ordinary string fields. Malformed JSON and duplicate keys in marked JSON fail
+  validation.
+- For each string you want to mark, supply one kind of evidence per field, choosing
+  a whole-value label, exact literals or disjoint spans. Count
+  characters in the **decoded** string. Here `"Call Alice today"[5:10]` is `"Alice"`, even with an
+  escape in the JSON. Observe again after changing the input or declarations.
+- Object keys and non-string values pass through unchanged in marked JSON.
+  Without `json_paths`, the detector sees the entire serialized string. It can edit keys or
+  miss an escaped address. Drop sensitive subtrees or remove
+  sensitive keys before binding. Only use evidence from a trusted source.
+
 ## Assess without transforming
 
 To count detections without generating candidates, run a local check on the detected fields.
@@ -499,7 +709,7 @@ This can include a span that has no corresponding edit.
 Keep these diagnostics private, including when the enclosing Record is withheld.
 
 Inspect `observed.fields` in source order. Each `ObservedField` identifies its source by row ID and
-field name. Inspect `mentions` for occurrences with spans and
+field name or by a trace's `(position, path)`. Inspect `mentions` for occurrences with spans and
 `reported` for values and labels without an accepted span. Use `subject.origins(mention)` for supporting
 reads when available. A callback returning only spans supplies no origin details.
 
@@ -508,6 +718,7 @@ reads when available. A callback returning only spans supplies no origin details
 | `complete` | `answered` or `answered_empty` | The detector answered. An empty answer can still miss identifiers. |
 | `incomplete` | `incomplete` | The detector proposed a value it could not locate in the source. |
 | `missing` | `omitted` or `failed` | Inspect `failure` and `reason`. Reuse does not retry detection. |
+| `blank` | `blank` | A selected blank trace string required no detector call. |
 
 Check `observed.producer` before reuse.
 
@@ -527,7 +738,7 @@ the detector behavior changes.
 Reuse skips only detection. A proposer can still run, checks still apply and a failed field can withhold
 its whole Record. For bound fields, export only from `released`. A Session stores assignments separately.
 A detection-only plan takes neither a Session nor a prior observation. Use `observation=` with bound
-assessments or the stock Replace runner on bound fields. Preview, Rewrite
+assessments or the stock Replace runner on bound fields and selected trace leaves. Preview, Rewrite
 and ordinary file or table submissions do not accept reused detections. Bind a DataFrame first to use
 this feature.
 

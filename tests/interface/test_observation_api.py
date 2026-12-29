@@ -55,6 +55,25 @@ def test_observe_and_execute_detect_only_have_no_release_or_hidden_reuse() -> No
     assert len(detector.calls) == 3
 
 
+@pytest.mark.parametrize("blank", [True, False])
+def test_trace_detect_plan_keeps_blank_positions_and_requires_the_original_selection(blank: bool) -> None:
+    detector = _Detector()
+    client = a.Anonymizer(detection_workflow=detector)
+    source = a.bind_traces([[" ", "" if blank else "two"]], select=[()])
+    plan = source.detect(_POLICY)
+    observed = client.execute(plan)
+    assert isinstance(observed, Observation)
+    result = client.execute(plan.replace(a.Redact()), observation=observed)
+    assert result.traces == source.traces
+    assert not result.withheld
+    other = a.bind_traces(source.traces, select=[(1,)])
+    with pytest.raises(a.InvalidConfigError):
+        client.run(config=a.AnonymizerConfig(detect=_POLICY, replace=a.Redact()), data=other, observation=observed)
+    with pytest.raises(a.InvalidConfigError, match="bound fields"):
+        client.observe(data=source, detect=_POLICY, detector=Mock())
+    assert detector.calls == ([] if blank else [["1"]])
+
+
 def test_observe_registered_identities_without_implicitly_assessing_them() -> None:
     source = a.bind([{"id": "t", "name": "Alice"}], fields=["name"])
     name = g.Identity(source.datum("t", "name"), g.Span(0, 5), g.SubjectKey("owner"))

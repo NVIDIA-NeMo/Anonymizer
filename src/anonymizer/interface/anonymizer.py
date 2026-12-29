@@ -156,6 +156,8 @@ from anonymizer.interface.execution import execute_protection
 from anonymizer.interface.observation import Observation, create_observation, reuse_observation, validate_observation
 from anonymizer.interface.plan_admission import resolve_session, validate_plan
 from anonymizer.interface.results import AnonymizerResult, PreviewResult, SessionCallChanges
+from anonymizer.interface.trace_records import TraceInput, TraceResult, bind_replacement, trace_graph
+from anonymizer.interface.trace_records import bind as bind_trace
 from anonymizer.interface.workflows import DetectionWorkflow
 from anonymizer.logging import LOG_INDENT, configure_logging, reapply_log_levels
 from anonymizer.measurement import (
@@ -406,20 +408,26 @@ def _input_unit(count: int, *, bound: bool, trace: bool) -> str:
     return "records"
 
 
-def _log_release(output: BoundResult, processed: int, failures: int) -> None:
+def _log_release(output: BoundResult | TraceResult, processed: int, failures: int) -> None:
     """Count actual published groups. A Record may contain several source rows."""
     if not logger.isEnabledFor(logging.INFO):
         return
-    records = {field.record for field in output.fields}
-    withheld = {
-        field.record for field in output.fields if field.source.name not in output.released.get(field.source.row_id, {})
-    }
-    total, held = len(records), len(withheld)
-    group = "Record" if total == 1 else "Records"
+    if isinstance(output, BoundResult):
+        records = {field.record for field in output.fields}
+        withheld = {
+            field.record
+            for field in output.fields
+            if field.source.name not in output.released.get(field.source.row_id, {})
+        }
+        total, held = len(records), len(withheld)
+        group = "Record" if total == 1 else "Records"
+    else:
+        total, held = len(output.traces), len(output.withheld)
+        group = "trace" if total == 1 else "traces"
     logger.info(
         "🎉 Pipeline complete — %d %s processed, %d processing %s, %d %s (%d released, %d withheld)",
         processed,
-        _input_unit(processed, bound=True, trace=False),
+        _input_unit(processed, bound=isinstance(output, BoundResult), trace=isinstance(output, TraceResult)),
         failures,
         "failure" if failures == 1 else "failures",
         total,
@@ -695,11 +703,11 @@ class Anonymizer:
     def observe(
         self,
         *,
-        data: BoundInput,
+        data: BoundInput | TraceInput,
         detect: Detect,
         detector: Detector | None = None,
     ) -> Observation:
-        """Detect selected fields once, without protection or release.
+        """Detect selected fields or trace leaves once, without protection or release.
 
         Pass the result as ``observation`` to a compatible assessment or replacement.
         Use the same detection policy and, for custom field detection, the same callback.
@@ -723,7 +731,7 @@ class Anonymizer:
             _require_stock_replacement(self._replace_runner)
 
     @overload
-    def execute(self, plan: DetectionPlan[BoundInput]) -> Observation: ...
+    def execute(self, plan: DetectionPlan[BoundInput] | DetectionPlan[TraceInput]) -> Observation: ...
 
     @overload
     def execute(
@@ -734,14 +742,23 @@ class Anonymizer:
         observation: Observation | None = None,
     ) -> BoundResult: ...
 
+    @overload
+    def execute(
+        self, plan: Plan[TraceInput], *, session: Session | None = None, observation: Observation | None = None
+    ) -> TraceResult: ...
+
     @_in_copied_context
     def execute(
         self,
-        plan: Plan[BoundInput] | DetectionPlan[BoundInput] | StockWorkflow,
+        plan: Plan[BoundInput]
+        | Plan[TraceInput]
+        | DetectionPlan[BoundInput]
+        | DetectionPlan[TraceInput]
+        | StockWorkflow,
         *,
         session: Session | None = None,
         observation: Observation | None = None,
-    ) -> BoundResult | Observation:
+    ) -> BoundResult | TraceResult | Observation:
         """Execute the declared task, optionally reusing detection for assessment or replacement."""
         if isinstance(plan, StockWorkflow):
             if type(plan) is not StockWorkflow:
@@ -750,8 +767,8 @@ class Anonymizer:
             self._check_stock_runner(plan)
             return cast(BoundResult, self._submit(plan.plan, session=session, observation=observation, stock=plan))
         if isinstance(plan, DetectionPlan):
-            if not isinstance(plan.data, BoundInput) or not isinstance(plan.config, Detect):
-                raise InvalidConfigError("Expected bound fields and a detection policy.")
+            if not isinstance(plan.data, (BoundInput, TraceInput)) or not isinstance(plan.config, Detect):
+                raise InvalidConfigError("Expected bound fields or a trace and a detection policy.")
             if session is not None or observation is not None:
                 raise InvalidConfigError("Detection alone cannot take a Session or an observation.")
             return self.observe(data=plan.data, detect=plan.config, detector=plan.detector)
@@ -762,6 +779,8 @@ class Anonymizer:
             if session is not None or plan.check is None or not isinstance(plan.data, BoundInput):
                 raise InvalidConfigError("Assessment requires bound fields and a check, without a Session.")
             return self.assess(data=plan.data, detect=plan.detect, check=plan.check, detector=plan.detector, **options)
+        if isinstance(plan.data, TraceInput):
+            return self.run(data=plan.data, config=plan.config, session=session, **options)
         return self.run(
             data=plan.data,
             config=plan.config,
@@ -792,6 +811,8 @@ class Anonymizer:
         latent_goal: PrivacyGoal | None,
         bound: BoundCall | None,
         declared: Mapping[str, tuple[DetectedSpan, ...]] | None = None,
+        *,
+        keep_spans: bool = False,
     ) -> Callable[[pd.DataFrame], DetectionFrame]:
         def detect(frame: pd.DataFrame) -> DetectionFrame:
             # Resolve each answer against the unchanged input even when a custom workflow edits its copy.
@@ -802,9 +823,10 @@ class Anonymizer:
                     frame.copy(), options=detection, context=run_context, latent_goal=latent_goal
                 )
             validated = validate_detector_result(frame, returned)
+            capture_spans = keep_spans or bound is not None
             rendered = (
-                render_detector_result(frame, validated, declared=declared, keep_spans=bound is not None)
-                if declared or bound is not None
+                render_detector_result(frame, validated, declared=declared, keep_spans=capture_spans)
+                if declared or capture_spans
                 else render_detector_result(frame, validated)
             )
             return dataclasses.replace(rendered, labels=detection.ordered_labels, include_origins=bound is not None)
@@ -825,6 +847,16 @@ class Anonymizer:
         self,
         *,
         config: AnonymizerConfig,
+        data: TraceInput,
+        session: Session | None = None,
+        observation: Observation | None = None,
+    ) -> TraceResult: ...
+
+    @overload
+    def run(
+        self,
+        *,
+        config: AnonymizerConfig,
         data: BoundInput,
         session: Session | None = None,
         detector: Detector | None = None,
@@ -837,12 +869,12 @@ class Anonymizer:
         self,
         *,
         config: AnonymizerConfig,
-        data: AnonymizerInput | TextRecordsInput | BoundInput,
+        data: AnonymizerInput | TextRecordsInput | TraceInput | BoundInput,
         session: Session | None = None,
         detector: Detector | None = None,
         proposer: Proposer | None = None,
         observation: Observation | None = None,
-    ) -> AnonymizerResult | BoundResult:
+    ) -> AnonymizerResult | TraceResult | BoundResult:
         """Run the full anonymization pipeline (detection + replacement).
 
         No LLM evaluation judges run here — pass the result to
@@ -850,10 +882,10 @@ class Anonymizer:
 
         Args:
             config: Workflow behavior — replace strategy, entity labels, thresholds.
-            data: File-backed records, in-memory records, bound fields.
+            data: File-backed records, in-memory records, bound fields or selected traces.
             detector: Optional per-field detector for bound fields.
             proposer: Optional substitute proposals by alias for bound fields.
-            observation: Reuse compatible detection for bound replacement only.
+            observation: Reuse compatible detection for bound or trace replacement only.
             session: A ``Session`` from ``anonymizer.graph``. Pass the same
                 ``Session(stable_replacements=True)`` to several calls and Substitute gives each
                 normalized value (by subject and label too for bound mentions) the same substitute in every call; Redact,
@@ -867,7 +899,9 @@ class Anonymizer:
                 Its snapshot holds original values in plain text. See the Replace concepts page.
         """
         plan = Plan(data, config.detect, detector, config, proposer)
-        return cast(AnonymizerResult | BoundResult, self._submit(plan, session=session, **_provided(observation)))
+        return cast(
+            AnonymizerResult | TraceResult | BoundResult, self._submit(plan, session=session, **_provided(observation))
+        )
 
     def export_detection_config(
         self,
@@ -960,6 +994,16 @@ class Anonymizer:
         self,
         *,
         config: AnonymizerConfig,
+        data: TraceInput,
+        num_records: int = 10,
+        session: Session | None = None,
+    ) -> TraceResult: ...
+
+    @overload
+    def preview(
+        self,
+        *,
+        config: AnonymizerConfig,
         data: BoundInput,
         num_records: int = 10,
         session: Session | None = None,
@@ -972,12 +1016,12 @@ class Anonymizer:
         self,
         *,
         config: AnonymizerConfig,
-        data: AnonymizerInput | TextRecordsInput | BoundInput,
+        data: AnonymizerInput | TextRecordsInput | TraceInput | BoundInput,
         num_records: int = 10,
         session: Session | None = None,
         detector: Detector | None = None,
         proposer: Proposer | None = None,
-    ) -> PreviewResult | BoundResult:
+    ) -> PreviewResult | TraceResult | BoundResult:
         """Run the pipeline on a subset of records for quick inspection.
 
         No LLM evaluation judges run here — pass the result to
@@ -985,15 +1029,15 @@ class Anonymizer:
 
         Args:
             config: Workflow behavior — replace strategy, entity labels, thresholds.
-            data: File-backed records, in-memory records, bound fields.
+            data: File-backed records, in-memory records, bound fields or selected traces.
             detector: Optional per-field detector for bound fields.
             proposer: Optional substitute proposals by alias for bound fields.
-            num_records: Maximum whole Records to process (default 10).
+            num_records: Maximum whole Records or traces to process (default 10).
             session: A ``Session`` kept across calls, as in :meth:`run`.
         """
         plan = Plan(data, config.detect, detector, config, proposer)
         return cast(
-            PreviewResult | BoundResult,
+            PreviewResult | TraceResult | BoundResult,
             self._submit(plan, session=session, task=TaskEnum.PREVIEW, num_records=num_records),
         )
 
@@ -1007,7 +1051,7 @@ class Anonymizer:
         observing: bool = False,
         stock: StockWorkflow | None = None,
         observation: Observation | None = None,
-    ) -> AnonymizerResult | PreviewResult | BoundResult | Observation:
+    ) -> AnonymizerResult | PreviewResult | TraceResult | BoundResult | Observation:
         """Admit one declaration and bind whole Records before selecting the physical rows."""
         config = plan.config
         source = plan.data
@@ -1015,8 +1059,8 @@ class Anonymizer:
         if config is not None:
             session = self._admit_config(config, session)
         elif observing:
-            if not isinstance(source, BoundInput):
-                raise InvalidConfigError("Observation requires bound fields.")
+            if not isinstance(source, (BoundInput, TraceInput)):
+                raise InvalidConfigError("Observation requires bound fields or traces.")
         elif not isinstance(source, BoundInput):
             raise InvalidConfigError("Assessment requires bound fields.")
 
@@ -1024,8 +1068,8 @@ class Anonymizer:
         replay = None
         workflow = self._detection_workflow
         if observation is not None:
-            if preview or not isinstance(source, BoundInput):
-                raise InvalidConfigError("Observation reuse requires a full call on bound fields.")
+            if preview or not isinstance(source, (BoundInput, TraceInput)):
+                raise InvalidConfigError("Observation reuse requires a full call on bound fields or traces.")
             if config is not None and config.rewrite is not None:
                 raise InvalidConfigError("Rewrite cannot reuse an observation.")
             if config is not None:
@@ -1040,6 +1084,7 @@ class Anonymizer:
                 reused=True,
             )
 
+        trace = None
         bound = None
         data: AnonymizerInput | TextRecordsInput
         if isinstance(source, BoundInput):
@@ -1059,28 +1104,55 @@ class Anonymizer:
             data = TextRecordsInput(records=bound.records)
         elif plan.detector is not None or plan.proposer is not None:
             raise InvalidConfigError("Custom callbacks require bound fields.")
+        elif isinstance(source, TraceInput):
+            if observing:
+                trace = bind_trace(source)
+            else:
+                assert config is not None
+                trace = bind_replacement(
+                    config, source, self._replace_runner, session, num_records if preview else None
+                )
+            binding = trace
+            if not (records := binding.records):
+                if observing:
+                    context = self._run_context(data_summary=None, preview_num_records=None)
+                    return create_observation(
+                        trace.data, plan.detect, None, workflow, None, None, binding=trace, context=context
+                    )
+                check_cancelled()
+                empty = binding.release(())
+                _log_release(empty, 0, 0)
+                check_cancelled()
+                return empty
+            data = TextRecordsInput(records=records)
         else:
             binding = None
             data = source
 
-        # For selected Records the limit already applied to groups. Send all their members.
+        # For selected Records and traces the limit already applied to groups. Send all their members.
         limit = num_records if preview else None
         if preview and binding is not None and isinstance(data, TextRecordsInput):
             limit = len(data.records)
         resolved = read_input(data, nrows=limit)
+        if trace is not None and replay is None and ((declared := trace.evidence()) or observing):
+            context = self._run_context(data_summary=None, preview_num_records=limit)
+            replay = _DetectionCall(
+                context, self._detector(plan.detect.resolve(), context, None, None, declared, keep_spans=observing)
+            )
         if config is None:
             frame = with_record_ids(resolved.dataframe)
             context = replay.context if replay else self._run_context(data_summary=None, preview_num_records=None)
             observe = replay.detect if replay else self._detector(plan.detect.resolve(), context, None, bound)
             if observing:
-                assert isinstance(source, BoundInput)
+                assert isinstance(source, (BoundInput, TraceInput))
                 return create_observation(
-                    source,
+                    trace.data if trace is not None else source,
                     plan.detect,
                     plan.detector,
                     workflow,
                     frame,
                     observe,
+                    binding=trace,
                     context=context,
                 )
             assert bound is not None
@@ -1096,11 +1168,7 @@ class Anonymizer:
         # is sent, and not at all when either raises.
         with _session_changes_deferred(session):
             try:
-                with (
-                    binding.projection.collecting()
-                    if binding is not None and binding.projection is not None
-                    else contextlib.nullcontext(None)
-                ) as graph:
+                with trace_graph(binding) as graph:
                     result = self._run_internal(
                         config=config,
                         data=data,
@@ -1419,11 +1487,15 @@ class Anonymizer:
             renamed_trace, resolved_text_column=text_column, outcomes=outcomes, checks=advisory_checks
         )
         result = AnonymizerResult(
-            dataframe=_build_user_dataframe(
-                renamed_trace,
+            dataframe=_withhold_unmet(
+                _build_user_dataframe(
+                    renamed_trace,
+                    resolved_text_column=text_column,
+                    id_column=output.id_column,
+                    compute_detection_validity=evaluate_config.compute_detection_validity,
+                ),
                 resolved_text_column=text_column,
-                id_column=output.id_column,
-                compute_detection_validity=evaluate_config.compute_detection_validity,
+                outcomes=outcomes,
             ),
             trace_dataframe=renamed_trace,
             resolved_text_column=text_column,
@@ -1437,6 +1509,7 @@ class Anonymizer:
             data_summary=data_summary,
             _outcomes=outcomes,
             _outcome_ids=record_ids(judged_df),
+            _delivery=output._evaluated_delivery(judged_df, outcomes),
             _advisory_checks=advisory_checks,
         )
         result._occurrence_edits = placed_edits(judged_df)
@@ -1689,10 +1762,14 @@ class Anonymizer:
             validation_max_entities_per_call=getattr(detection.validator, "max_entities_per_call", None),
         )
         result = AnonymizerResult(
-            dataframe=_build_user_dataframe(
-                renamed_trace,
+            dataframe=_withhold_unmet(
+                _build_user_dataframe(
+                    renamed_trace,
+                    resolved_text_column=text_col,
+                    id_column=resolved.resolved_id_column,
+                ),
                 resolved_text_column=text_col,
-                id_column=resolved.resolved_id_column,
+                outcomes=outcomes,
             ),
             trace_dataframe=renamed_trace,
             resolved_text_column=text_col,
@@ -1998,6 +2075,24 @@ def _build_user_dataframe(
     if id_column is not None:
         allowed.add(id_column)
     return t[[col for col in t.columns if col in allowed]].copy()
+
+
+def _withhold_unmet(
+    frame: pd.DataFrame, *, resolved_text_column: str, outcomes: tuple[TargetOutcome, ...] | None
+) -> pd.DataFrame:
+    """A Replace table with the replaced text set to ``None`` on each row whose outcome is ``not_met``: a required
+    check failed, could not decide or gave no assessment. Rewrite already gives such a row no rewritten text. The
+    candidate stays in ``trace_dataframe`` for diagnosis. A table without outcomes (a custom runner's), with another
+    row count, or without the replaced column is returned as it is; so is a ``not_assessed`` row, which has no
+    required check to fail."""
+    column = f"{resolved_text_column}_replaced"
+    if outcomes is None or column not in frame.columns or len(outcomes) != len(frame):
+        return frame
+    unmet = [outcome.qualification == "not_met" for outcome in outcomes]
+    if not any(unmet):
+        return frame
+    frame[column] = frame[column].astype(object).mask(pd.Series(unmet, index=frame.index), None)
+    return frame
 
 
 def _recorded_checks(result: object) -> tuple[str, ...]:

@@ -43,6 +43,7 @@ PUBLIC_NAMES = {
     "GraphRejection",
     "GraphScope",
     "Identity",
+    "InspectionDiagnostic",
     "InspectionSummary",
     "Kind",
     "Limits",

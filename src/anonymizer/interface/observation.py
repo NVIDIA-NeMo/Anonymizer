@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import weakref
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -48,8 +49,9 @@ from anonymizer.interface.binding import (
 )
 from anonymizer.interface.binding import ObservedField as ObservedField
 from anonymizer.interface.errors import InvalidConfigError
+from anonymizer.interface.trace_records import Binding, Path, TraceInput, _validate_selection
 
-_Source = BoundInput
+_Source = BoundInput | TraceInput
 _ISSUER = object()
 _INSPECT = object()
 
@@ -84,6 +86,12 @@ class Observation:
         """Look up one selected field by row ID and column name."""
         return self._at(FieldSource(_key(row_id), name))
 
+    def leaf(self, position: int, path: Path) -> ObservedField:
+        """Look up a processed string by trace position and original JSON path."""
+        if type(position) is not int or type(path) is not tuple or any(type(i) not in (int, str) for i in path):
+            raise KeyError("Invalid trace coordinates.")
+        return self._at((position, path))
+
     def _at(self, source: _Location) -> ObservedField:
         if (item := self._index.get(source)) is None:
             raise KeyError("Unknown observation source.")
@@ -91,7 +99,21 @@ class Observation:
 
 
 def _source_key(source: _Source) -> object:
-    return validate_bound(source, snapshot=True)
+    if isinstance(source, BoundInput):
+        return validate_bound(source, snapshot=True)
+    # Explicit trace plans copy the JSON tree. Bind its exact traversal order and scalar types
+    # without retaining another copy of unrelated, preserved or discarded data.
+    _validate_selection(source)
+    try:
+        payload = json.dumps(source.traces, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (ValueError, TypeError, RecursionError):
+        raise InvalidConfigError("Expected JSON trace data.") from None
+    return (
+        hashlib.sha256(payload.encode("utf-8", "surrogatepass")).digest(),
+        frozenset(source.dispositions.items()),
+        source._json_paths,
+        source._spans,
+    )
 
 
 def _model_settings(context: RunContext | None, workflow: object) -> object:
@@ -216,12 +238,18 @@ def create_observation(
     frame: pd.DataFrame | None,
     detection: Callable[[pd.DataFrame], DetectionFrame] | None,
     *,
+    binding: Binding | None = None,
     context: RunContext | None = None,
 ) -> Observation:
     """Admit the detector alone. Save the answer before the consumer-specific span fold."""
     check_cancelled()
     locations: Mapping[Datum, _Location]
-    graph, locations = source.graph, source.sources
+    if isinstance(source, BoundInput):
+        graph, locations = source.graph, source.sources
+    elif binding is not None:
+        graph, locations = binding.detection_graph(), binding.targets
+    else:
+        raise InvalidConfigError("Expected a trace binding.")
     key = deepcopy(_source_key(source))
     policy = detect._snapshot()
     options = policy.resolve()

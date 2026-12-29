@@ -135,7 +135,8 @@ def test_a_name_left_with_no_substitute_to_replace_is_not_released(
     session = Session(stable_replacements=True) if stable else None
     output = _protect(tmp_path, texts, proposals, session=session, kept=kept)
     (result,) = kept
-    assert list(output["text_replaced"])[2] == f"Erin {P_LN} called."
+    assert output["text_replaced"].iloc[2] is None
+    assert result.trace_dataframe["text_replaced"].iloc[2] == f"Erin {P_LN} called."
     outcome = result.outcome(2)
     assert (outcome.qualification, outcome.protected) == ("not_met", False)
     assert [reason.cause for reason in outcome.reasons] == ["identifier_in_output"]

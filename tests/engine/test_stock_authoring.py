@@ -44,7 +44,7 @@ def test_inspect_stock_reads_without_effects() -> None:
     assert inspection.name == "substitute" and inspection.release == "protected"
     assert inspection.session_mode == session.mode and inspection.records == source.graph.records
     assert inspection.dependencies == (dependency,) and not recipe.inspect().dependencies
-    assert inspection.requires == ("replacements_applied", "safe")
+    assert inspection.requires == ("replacements_applied", "admitted_matches_covered", "safe")
     assert inspection.planned.value is None and inspection.planned.bound == "unknown"
     assert inspection.limits.max_operations == len(inspection.steps)
     steps = {step.name: step for step in inspection.steps}

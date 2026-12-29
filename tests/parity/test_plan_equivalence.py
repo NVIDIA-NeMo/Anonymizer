@@ -132,7 +132,7 @@ def test_bound_operations_and_session_publication(ambiguous: bool) -> None:
             assert [read.text for read in reads] == [d.text for d in data.graph.targets]
             expected = ["Alice"] if ambiguous and route != "graph" else []
             assert [e.value for p in proposals for e in p.entries] == (expected if restored else fresh)
-            assert graph.prepared.workflow.requires == ("replacements_applied",)
+            assert graph.prepared.workflow.requires == ("replacements_applied", "admitted_matches_covered")
             operations = dict(graph.prepared.workflow.flatten())
             assert g.DECISIONS in operations["replace"].outputs
             assert all("uses" in {port.name for port in op.inputs} for op in operations.values() if op.is_verifier)
