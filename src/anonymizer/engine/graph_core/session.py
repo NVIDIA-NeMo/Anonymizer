@@ -15,9 +15,9 @@ import json
 import threading
 from collections import Counter
 from collections.abc import Generator, Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.folds import label_key
@@ -29,13 +29,36 @@ _FORMAT, _VERSION = "anonymizer.session", 2
 _KEY_POLICY, _TABLE_VERSION = "unbound-value-bound-label", "identity-labels-v1"
 
 
-@dataclass(frozen=True)
+def _record_state(record: Any) -> dict[str, object]:
+    # Slotted frozen dataclasses otherwise pickle a list. Keep the earlier field
+    # names so that a dictionary from an older instance cannot be read as values.
+    # Include inherited fields and attributes of caller-defined subclasses.
+    state = object.__getstate__(record)
+    if not isinstance(state, tuple):
+        raise GraphRejection("snapshot_incompatible", "layout")
+    attributes, slots = state
+    return {**(attributes or {}), **slots}
+
+
+def _load_record(record: Any, state: dict[str, object]) -> None:
+    if any(hasattr(record, f.name) or f.name not in state for f in fields(record)):
+        raise GraphRejection("snapshot_incompatible", "layout")
+    for name, value in state.items():
+        object.__setattr__(record, name, value)
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class SubjectKey:
     """A subject declared by the caller and scoped to a Session; the SDK never derives one from text."""
 
     value: str = field(repr=False)
 
+    __getstate__ = _record_state
+    __setstate__ = _load_record
+
     def __post_init__(self) -> None:
+        if isinstance(self.value, str) and type(self.value) is not str:
+            object.__setattr__(self, "value", str.__str__(self.value))
         if not isinstance(self.value, str) or not self.value:
             raise GraphRejection("invalid_subject_key")
         if self.value in _RESERVED_SUBJECTS:
@@ -62,12 +85,15 @@ FALLBACK = SubjectKey._reserved("substitute-fallback")
 _RESERVED_SUBJECTS = {key.value: key for key in (BY_VALUE, FALLBACK)}
 
 
-def _check_value(value: object) -> None:
+def _check_value(value: object) -> str:
     if not isinstance(value, str):
         raise GraphRejection("invalid_value")
+    return str.__str__(value)
 
 
 def _check_slot(slot: object) -> Slot:
+    if isinstance(slot, tuple) and type(slot) is not tuple:
+        slot = tuple.__getitem__(slot, slice(None))
     if not (
         isinstance(slot, tuple)
         and len(slot) == 3
@@ -76,10 +102,17 @@ def _check_slot(slot: object) -> Slot:
         and isinstance(slot[2], str)
     ):
         raise GraphRejection("invalid_slot")
-    return slot
+    # A snapshot stores plain strings. Use their exact identity even if an
+    # extension supplies a subclass with different equality or hashing.
+    slot = cast(Slot, slot)
+    subject, label, value = slot
+    if type(subject) is SubjectKey and type(label) is str and type(value) is str:
+        return slot
+    key = subject if type(subject) is SubjectKey else SubjectKey(subject.value)
+    return key, str.__str__(label), str.__str__(value)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class SessionMode:
     """What a Session retains: ``stable_replacements`` keeps assignments across calls; ``identity_matching`` is not
     supported yet. ``normalization`` names the fold's policy and is part of snapshot compatibility."""
@@ -87,6 +120,9 @@ class SessionMode:
     stable_replacements: bool = False
     identity_matching: bool = False
     normalization: str = "casefold-dotless-i-whitespace-v2"
+
+    __getstate__ = _record_state
+    __setstate__ = _load_record
 
 
 def _mode_valid(stable: object, matching: object) -> bool:
@@ -103,9 +139,11 @@ class Decision:
     supersedes: bool = False
 
     def __post_init__(self) -> None:
-        _check_slot(self.slot)
+        object.__setattr__(self, "slot", _check_slot(self.slot))
         if not isinstance(self.value, str) or type(self.supersedes) is not bool:
             raise GraphRejection("invalid_decision")
+        if type(self.value) is not str:
+            object.__setattr__(self, "value", str.__str__(self.value))
 
     def __repr__(self) -> str:
         return f"Decision(label={self.slot[1]!r}, supersedes={self.supersedes})"
@@ -192,7 +230,7 @@ class SessionChanges:
     observed: int = 0  # previously retained slots that gained labels or supported compositions
 
 
-@dataclass(frozen=True, repr=False)
+@dataclass(frozen=True, repr=False, slots=True)
 class _Entry:
     assignment: str
     revision: int
@@ -202,6 +240,9 @@ class _Entry:
     shaping_label: str = ""
     labels: tuple[str, ...] = ()
     composed_originals: tuple[str, ...] = ()
+
+    __getstate__ = _record_state
+    __setstate__ = _load_record
 
     @classmethod
     def substitute(cls, decision: SubstituteDecision, revision: int, by: str) -> _Entry:
@@ -252,7 +293,10 @@ class SessionView:
         self._owners: dict[str, set[tuple[SubjectKey, str]]] = {}
         originals: set[str] = set()
         for slot, entry in assignments.items():
-            value = entry if isinstance(entry, str) else entry.assignment
+            if isinstance(entry, str):
+                slot, value = _check_slot(slot), _check_value(entry)
+            else:
+                value = entry.assignment
             folded = normalize(value)
             self._assigned.setdefault(folded, set()).add(slot)
             self._owners.setdefault(folded, set()).add((slot[0], normalize(slot[2])))
@@ -260,6 +304,8 @@ class SessionView:
                 continue
             originals.add(normalize(slot[2]))
             if isinstance(entry, str):
+                if slot in held:
+                    raise GraphRejection("invalid_slot")
                 held[slot] = HeldAssignment(value, "", (), "generic")
             else:
                 held[slot] = HeldAssignment(value, entry.shaping_label, entry.labels, entry.kind)
@@ -284,16 +330,16 @@ class SessionView:
 
     def assigned_elsewhere(self, value: str, slot: Slot) -> bool:
         """Whether ``value``, normalized, is the assignment of a slot other than ``slot``."""
-        _check_slot(slot)
-        _check_value(value)
+        slot = _check_slot(slot)
+        value = _check_value(value)
         return any(other != slot for other in self._assigned.get(normalize(value), ()))
 
     def assigned_to_other_value(self, value: str, slot: Slot) -> bool:
         """Whether ``value``, normalized, is the assignment of a slot for another subject or normalized source value
         than ``slot``'s; the same source value under another label does not count. A fallback slot always counts: it
         records a substitute used in place of some value's assignment, not whose."""
-        _check_slot(slot)
-        _check_value(value)
+        slot = _check_slot(slot)
+        value = _check_value(value)
         owners = self._owners.get(normalize(value))
         if not owners:
             return False
@@ -301,7 +347,7 @@ class SessionView:
 
     def is_original(self, value: str) -> bool:
         """Whether ``value``, normalized, is the source value of some slot; fallback slots hold none."""
-        _check_value(value)
+        value = _check_value(value)
         return normalize(value) in self._originals
 
     def __repr__(self) -> str:
@@ -400,29 +446,41 @@ class SessionSnapshot:
         self._check_layout()
         if type(self.version) is not int or self.version != _VERSION:
             raise GraphRejection("snapshot_incompatible", "version")
-        if self.key_policy != _KEY_POLICY or self.table_version != _TABLE_VERSION:
+        if (
+            type(self.key_policy) is not str
+            or type(self.table_version) is not str
+            or self.key_policy != _KEY_POLICY
+            or self.table_version != _TABLE_VERSION
+        ):
             raise GraphRejection("snapshot_incompatible", "policy")
-        if not isinstance(self.mode, SessionMode) or not _mode_valid(
-            self.mode.stable_replacements, self.mode.identity_matching
+        if (
+            type(self.mode) is not SessionMode
+            or any(not hasattr(self.mode, f.name) for f in fields(SessionMode))
+            or not _mode_valid(self.mode.stable_replacements, self.mode.identity_matching)
         ):
             raise GraphRejection("snapshot_incompatible", "mode")
-        if not isinstance(self.mode.normalization, str) or self.mode.normalization not in NORMALIZATIONS:
+        if type(self.mode.normalization) is not str or self.mode.normalization not in NORMALIZATIONS:
             raise GraphRejection("snapshot_incompatible", "normalization")
-        if type(self.revision) is not int or self.revision < 0 or not isinstance(self._slots, tuple):
+        if type(self.revision) is not int or self.revision < 0 or type(self._slots) is not tuple:
             raise GraphRejection("snapshot_incompatible", "revision")
         if not self.mode.stable_replacements and (self._slots or self.revision):
             raise GraphRejection("snapshot_incompatible", "mode")
         try:
+            latest = 0
             seen: set[Slot] = set()
             for pair in self._slots:
-                if not isinstance(pair, tuple):
+                if type(pair) is not tuple:
                     raise ValueError
                 slot, entry = pair
-                _check_slot(slot)
+                _validate_entry(slot, entry, self.revision)
                 if slot in seen:
                     raise ValueError
                 seen.add(slot)
-                _validate_entry(slot, entry, self.revision)
+                latest = max(latest, entry.revision)
+            # Every publishing invocation leaves at least one current slot at
+            # its high-water mark, including metadata-only changes.
+            if latest != self.revision:
+                raise ValueError
             _check_reservations(self._slots)
         except (ValueError, TypeError, AttributeError):
             raise GraphRejection("snapshot_incompatible", "slot") from None
@@ -472,37 +530,43 @@ def _parse_slot(raw: dict[str, Any]) -> tuple[Slot, _Entry]:
 
 
 def _check_entry_layout(entry: _Entry) -> None:
-    if (
-        not isinstance(entry, _Entry)
-        or not {"kind", "shaping_label", "labels", "composed_originals"} <= vars(entry).keys()
-    ):
+    if type(entry) is not _Entry or any(not hasattr(entry, name) for name in _Entry.__slots__):
         raise GraphRejection("snapshot_incompatible", "slot")
 
 
 def _validate_entry(slot: Slot, entry: _Entry, revision: int) -> None:
     _check_entry_layout(entry)
-    if not isinstance(entry.superseded, tuple):
+    if (
+        type(entry.superseded) is not tuple
+        or type(entry.labels) is not tuple
+        or type(entry.composed_originals) is not tuple
+        or type(entry.kind) is not str
+    ):
         raise ValueError
-    if not isinstance(slot[0].value, str) or not slot[0].value:
+    if _check_slot(slot) is not slot or not slot[0].value:
         raise ValueError
     # json.loads accepts unpaired surrogates. Reject them before they can make a restored snapshot unwritable.
     for text in (slot[0].value, slot[1], slot[2], entry.shaping_label, *entry.labels, *entry.composed_originals):
+        if type(text) is not str:
+            raise ValueError
         text.encode("utf-8")
     previous = 0
+    previous_value = None
     for item in (*entry.superseded, (entry.assignment, entry.revision, entry.by)):
-        if not isinstance(item, tuple):
+        if type(item) is not tuple:
             raise ValueError
         value, at, by = item
         if (
-            not isinstance(value, str)
-            or not isinstance(by, str)
+            type(value) is not str
+            or value == previous_value
+            or type(by) is not str
             or type(at) is not int
             or not previous < at <= revision
         ):
             raise ValueError
         value.encode("utf-8")
         by.encode("utf-8")
-        previous = at
+        previous, previous_value = at, value
     if entry.kind in ("generic", "fallback"):
         if entry.labels != () or entry.shaping_label != "":
             raise ValueError
@@ -523,7 +587,8 @@ def _validate_entry(slot: Slot, entry: _Entry, revision: int) -> None:
         labels=entry.labels,
         composed_originals=entry.composed_originals,
     )
-    if _Entry.substitute(decision, entry.revision, entry.by) != replace(entry, superseded=()):
+    current = replace(entry, superseded=()) if entry.superseded else entry
+    if _Entry.substitute(decision, entry.revision, entry.by) != current:
         raise ValueError
 
 
@@ -600,7 +665,7 @@ class Session:
     @classmethod
     def restore(cls, snapshot: SessionSnapshot) -> Session:
         """An independent live Session holding the snapshot's state."""
-        if not isinstance(snapshot, SessionSnapshot):
+        if type(snapshot) is not SessionSnapshot:
             raise GraphRejection("snapshot_incompatible", "not a snapshot")
         snapshot._validate()
         session = cls()
@@ -670,6 +735,8 @@ class Session:
         staged: dict[Slot, _Entry] = {}  # published only once every decision is read, so a failure changes nothing
         observed: set[Slot] = set()
         for d, by in decisions:
+            if isinstance(by, str) and type(by) is not str:
+                by = str.__str__(by)
             retained = earlier.slots.get(d.slot)
             current = staged.get(d.slot) or retained
             if isinstance(d, CompositionDecision) and (

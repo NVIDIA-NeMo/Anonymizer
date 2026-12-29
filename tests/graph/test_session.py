@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import dataclasses
 import json
 import pickle
 import subprocess
 import sys
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -712,10 +714,11 @@ def test_copied_marker_is_not_an_assignment_and_legacy_instances_cannot_inherit_
     assert clone.snapshot().to_bytes() == session.snapshot().to_bytes()
     # A Python object loaded from v1 lacks actual instance fields, even though defaults exist on the class.
     for old, attribute in ((snapshot, "version"), (snapshot._slots[0][1], "kind")):
-        vars(old).pop(attribute)
+        original = getattr(old, attribute)
+        object.__delattr__(old, attribute)
         assert rejection(lambda: graph.Session.restore(snapshot)) == "snapshot_incompatible"
         assert rejection(snapshot.to_bytes) == "snapshot_incompatible"
-        vars(old)[attribute] = getattr(old, attribute)
+        object.__setattr__(old, attribute, original)
 
 
 @pytest.mark.parametrize("field", ["assignment", "by", "value", "label", "subject"])
@@ -804,3 +807,24 @@ def test_a_narrower_projection_respects_records_groups_and_dependencies(partial:
     assert set(projection.projected_text(visible)) == (visible if partial else {e})
     assert projection.accept(visible) == (changes(1, 0, 0, 3) if partial else changes(1))
     assert session._view().lookup(SLOT) == ("answer-1" if partial else "answer-4")
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_copied_context_releases_a_projection_when_collection_ends(interrupt: bool) -> None:
+    session = graph.Session(stable_replacements=True)
+    plan = prepared(fold(), check(), session=session)
+    projection = _Projection(plan.graph, session)
+    reference = weakref.ref(projection)
+    with session._deferred():
+        try:
+            with projection.collecting():
+                copied = contextvars.copy_context()
+                assert copied.run(_Projection.collecting_for, plan.graph)
+                if interrupt:
+                    raise InterruptedError
+                graph.protect(plan, session=session)
+        except InterruptedError:
+            assert interrupt
+    assert not copied.run(_Projection.collecting_for, plan.graph)
+    del projection
+    assert reference() is None
