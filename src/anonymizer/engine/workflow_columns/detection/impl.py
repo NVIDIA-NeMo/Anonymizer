@@ -104,10 +104,10 @@ class ChunkedValidationGenerator(ColumnGeneratorWithModelRegistry[ChunkedValidat
             excluded_entity_labels=self.config.excluded_entity_labels,
         )
 
-    def generate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
+    def generate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[incompatible-method-override]
         raise NotImplementedError("ChunkedValidationGenerator is async-only; use agenerate().")
 
-    async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
+    async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[incompatible-method-override]
         models = {alias: self.get_model(alias) for alias in self.config.pool}
         return await chunked_validate_row_async(data, self._params(models), models)
 
@@ -119,7 +119,7 @@ class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]
     def get_generation_strategy() -> GenerationStrategy:
         return GenerationStrategy.CELL_BY_CELL
 
-    def generate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
+    def generate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[incompatible-method-override]
         raise NotImplementedError("AugmentationGenerator is async-only; use agenerate().")
 
     @cached_property
@@ -138,7 +138,7 @@ class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]
         provider = self.model_registry.get_model_provider(model_alias=alias)
         return reply_char_limit(effective_max_tokens(self.get_model_config(alias), provider.extra_body))
 
-    async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
+    async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[incompatible-method-override]
         return await augment_row_async(
             row=data,
             prompt_template=self.config.prompt_template,

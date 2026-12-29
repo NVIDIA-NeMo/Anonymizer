@@ -747,9 +747,11 @@ def test_wandb_output_allows_root_owned_group_writable_intermediate_directory(
             uid = wandb_setup_tool.os.geteuid()
         return SimpleNamespace(st_mode=directory_mode, st_uid=uid)
 
-    monkeypatch.setattr(wandb_setup_tool.os, "open", fake_open)
-    monkeypatch.setattr(wandb_setup_tool.os, "close", fake_close)
-    monkeypatch.setattr(wandb_setup_tool.os, "fstat", fake_fstat)
+    monkeypatch.setattr(
+        wandb_setup_tool,
+        "os",
+        SimpleNamespace(**{**vars(wandb_setup_tool.os), "open": fake_open, "close": fake_close, "fstat": fake_fstat}),
+    )
 
     descriptor = wandb_setup_tool._open_directory_no_follow(
         Path("/shared/projects/shared-project/users/test-user/wandb-output")

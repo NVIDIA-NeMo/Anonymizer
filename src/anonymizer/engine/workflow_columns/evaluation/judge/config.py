@@ -17,7 +17,7 @@ class JudgeKind(StrEnum):
 
 
 class JudgeColumnConfig(LLMTextColumnConfig):
-    column_type: Literal["anonymizer-evaluation-judge"] = "anonymizer-evaluation-judge"  # ty: ignore[invalid-attribute-override]
+    column_type: Literal["anonymizer-evaluation-judge"] = "anonymizer-evaluation-judge"  # ty: ignore[incompatible-attribute-override]
     judge_kind: JudgeKind
 
     @staticmethod

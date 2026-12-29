@@ -31,7 +31,7 @@ class ResponseColumnGenerator(ColumnGeneratorWithModelChatCompletion[ResponseCol
     """DataDesigner's structured generator, except that a response that never parses keeps the row."""
 
     @functools.cached_property
-    def response_recipe(self) -> StructuredResponseRecipe:  # ty: ignore[invalid-mutable-override]
+    def response_recipe(self) -> StructuredResponseRecipe:  # ty: ignore[incompatible-mutable-override]
         # DataDesigner picks the recipe by column type; this is the one it gives ``llm-structured``. The config's
         # validator has already turned a Pydantic ``output_format`` into its JSON schema.
         schema = cast(dict[str, Any], self.config.output_format)

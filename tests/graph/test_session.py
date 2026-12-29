@@ -398,7 +398,7 @@ def test_view_is_read_only() -> None:
     with pytest.raises(AttributeError):
         view.mode = graph.SessionMode(stable_replacements=True)  # ty: ignore[invalid-assignment]
     with pytest.raises(AttributeError):
-        view.extra = 1  # ty: ignore[unresolved-attribute]
+        view.extra = 1  # ty: ignore[missing-attribute]
     with pytest.raises(TypeError):
         view._assignments[SLOT] = "X"  # ty: ignore[invalid-assignment]
 

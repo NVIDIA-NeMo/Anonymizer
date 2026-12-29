@@ -227,7 +227,7 @@ def _completion(content: str, model: str) -> dict[str, Any]:
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server: StubEndpoint  # ty: ignore[invalid-mutable-override]
+    server: StubEndpoint  # ty: ignore[incompatible-mutable-override]
 
     def log_message(self, format: str, *args: Any) -> None:
         return

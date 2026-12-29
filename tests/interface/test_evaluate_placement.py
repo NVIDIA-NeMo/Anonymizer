@@ -78,8 +78,8 @@ def _anonymizer(tmp_path: Path, mode: str, texts: list[str], judges: _Judges) ->
             return ReplacementResult(judges.score("judge", dataframe, (COL_ENTITY_COVERAGE, COL_DETECTION_VALID)), [])
 
     class Rewriter(_StubRewriteRunner):
-        def evaluate(self, dataframe: pd.DataFrame, **_: object) -> RewriteResult:
-            return RewriteResult(judges.score("judge", dataframe, (COL_JUDGE_EVALUATION, COL_DETECTION_VALID)), [])
+        def evaluate(self, df: pd.DataFrame, **_: object) -> RewriteResult:
+            return RewriteResult(judges.score("judge", df, (COL_JUDGE_EVALUATION, COL_DETECTION_VALID)), [])
 
     anonymizer._replace_runner, anonymizer._rewrite_runner = Replace(), Rewriter(Mock())
     with patch.object(EntityCoverageWorkflow, "run_non_critical", lambda *a, **k: (a[1], [])):

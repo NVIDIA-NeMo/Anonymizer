@@ -1226,7 +1226,7 @@ def test_a_one_character_unspaced_value_is_kept_or_fails_the_row(mode: str, tmp_
 class _OldRunner(ReplacementWorkflow):
     """An override with the signature before ``detector`` and ``session``: no ``detector`` keyword, no ``**kwargs``."""
 
-    def run_with_detection(  # ty: ignore[invalid-method-override]
+    def run_with_detection(  # ty: ignore[incompatible-method-override]
         self,
         dataframe: pd.DataFrame,
         *,

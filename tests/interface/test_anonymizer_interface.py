@@ -1351,7 +1351,7 @@ def test_evaluate_rewrite_result_adds_detection_valid(stub_input: AnonymizerInpu
 
 
 def _assessments(result: object, row: int) -> dict[str, tuple[str, str]]:
-    outcome = result.outcome(row)  # ty: ignore[unresolved-attribute]
+    outcome = result.outcome(row)  # ty: ignore[missing-attribute]
     assert outcome.qualification == "not_assessed" and not outcome.protected
     assert outcome.reasons == ()
     return {advisory.check: (advisory.status, advisory.cause) for advisory in outcome.advisories}
@@ -2042,10 +2042,10 @@ class _StubRewriteRunner(RewriteWorkflow):
 
         return produce
 
-    def evaluate(self, dataframe: pd.DataFrame, **_: object) -> RewriteResult:  # ty: ignore[invalid-method-override]
-        kept = dataframe.iloc[[self.keep]].copy()
+    def evaluate(self, df: pd.DataFrame, **_: object) -> RewriteResult:
+        kept = df.iloc[[self.keep]].copy()
         kept[COL_JUDGE_EVALUATION] = [{"privacy": 1}]
-        return RewriteResult(kept, _dropped(dataframe, 1 - self.keep))
+        return RewriteResult(kept, _dropped(df, 1 - self.keep))
 
 
 def _two_row_anonymizer(
@@ -2278,8 +2278,8 @@ class _ReversingReplaceRunner(ReplacementWorkflow):
 class _ReversingRewriteRunner(_StubRewriteRunner):
     """``evaluate`` scores every row and returns them in reverse order."""
 
-    def evaluate(self, dataframe: pd.DataFrame, **_: object) -> RewriteResult:
-        return RewriteResult(_reversed(dataframe.assign(**{COL_JUDGE_EVALUATION: [{"privacy": 1}] * 2})), [])
+    def evaluate(self, df: pd.DataFrame, **_: object) -> RewriteResult:
+        return RewriteResult(_reversed(df.assign(**{COL_JUDGE_EVALUATION: [{"privacy": 1}] * 2})), [])
 
 
 @pytest.mark.parametrize("mode", list(_MODES))

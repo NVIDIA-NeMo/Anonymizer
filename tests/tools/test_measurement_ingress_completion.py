@@ -660,9 +660,13 @@ def test_completion_seal_allows_root_owned_group_writable_intermediate_directory
             uid = wandb_completion_tool.os.geteuid()
         return SimpleNamespace(st_mode=directory_mode, st_uid=uid)
 
-    monkeypatch.setattr(wandb_completion_tool.os, "open", fake_open)
-    monkeypatch.setattr(wandb_completion_tool.os, "close", fake_close)
-    monkeypatch.setattr(wandb_completion_tool.os, "fstat", fake_fstat)
+    monkeypatch.setattr(
+        wandb_completion_tool,
+        "os",
+        SimpleNamespace(
+            **{**vars(wandb_completion_tool.os), "open": fake_open, "close": fake_close, "fstat": fake_fstat}
+        ),
+    )
 
     descriptor = wandb_completion_tool._open_owned_directory_no_follow(
         Path("/shared/projects/shared-project/users/test-user/case")
