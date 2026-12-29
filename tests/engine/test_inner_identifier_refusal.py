@@ -22,6 +22,7 @@ from anonymizer.engine.constants import (
     COL_ENTITIES_FOR_REPLACE,
     COL_FINAL_ENTITIES,
     COL_REPLACEMENT_MAP,
+    COL_SLOTS_FOR_REPLACE,
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
@@ -36,6 +37,7 @@ from anonymizer.engine.replace.llm_replace_workflow import _call_identifiers
 from anonymizer.engine.schemas import EntitiesByValueSchema
 from anonymizer.graph import SessionSnapshot
 from anonymizer.interface.anonymizer import Anonymizer
+from tests.engine.slot_answers import by_id
 
 A_TEXT = "Apt ZX9917"
 B_TEXT = "QR3344"
@@ -63,7 +65,14 @@ class _Backend:
 
     def run(self, dataframe: pd.DataFrame, **_: Any) -> BackendRun:
         out = dataframe.copy()
-        rows = list(out[COL_ENTITIES_FOR_REPLACE])
+        rows: list[list[dict[str, Any]]]
+        if COL_SLOTS_FOR_REPLACE in out.columns:  # record mode's per-slot request: answered by id (``by_id``)
+            rows = [
+                [{"value": line["value"], "labels": str(line["labels_str"]).split(", ")} for line in lines]
+                for lines in out[COL_SLOTS_FOR_REPLACE]
+            ]
+        else:
+            rows = list(out[COL_ENTITIES_FOR_REPLACE])
         self.offered.append([[e["value"] for e in entities] for entities in rows])
         out[COL_REPLACEMENT_MAP] = [
             {
@@ -79,7 +88,7 @@ class _Backend:
             }
             for entities in rows
         ]
-        return BackendRun(out, [], tuple(range(len(out))), len(out))
+        return BackendRun(by_id(out), [], tuple(range(len(out))), len(out))
 
 
 class _Detector:

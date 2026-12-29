@@ -19,6 +19,23 @@ class EntityReplacementSchema(BaseModel):
     )
 
 
+class SlotReplacement(BaseModel):
+    """One answer of a per-slot request, addressed by the request-local alias of its slot."""
+
+    id: str = Field(min_length=1, description="The entity's id from the list, e.g. c1")
+    synthetic: str = Field(
+        min_length=1,
+        pattern=r"\S",
+        description="The synthetic replacement value; must contain a non-whitespace character",
+    )
+    original: str | None = Field(default=None, description="Optional: the original entity value")
+    label: str | None = Field(default=None, description="Optional: the entity label/type")
+
+
+class SlotReplacementMap(BaseModel):
+    replacements: list[SlotReplacement] = Field(default_factory=list, description="List of entity replacements")
+
+
 class EntityReplacementMapSchema(BaseModel):
     replacements: list[EntityReplacementSchema] = Field(default_factory=list, description="List of entity replacements")
 

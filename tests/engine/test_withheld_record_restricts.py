@@ -27,6 +27,7 @@ from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
 from anonymizer.graph import SessionSnapshot
 from anonymizer.interface.anonymizer import Anonymizer
+from anonymizer.interface.errors import InvalidConfigError
 from tests.engine.test_inner_identifier_refusal import _Backend, _Detector
 
 A_TEXT = "ZX9917 or ZX9917"
@@ -107,14 +108,14 @@ class _PreSessionMaps(LlmReplaceWorkflow):
         )
 
 
-def test_a_pre_session_map_override_runs_with_a_withheld_record_and_skips_its_restriction() -> None:
+def test_a_map_override_is_rejected_so_no_withheld_record_goes_unrestricted() -> None:
+    """A map workflow that overrides ``generate_validated_maps()`` is rejected under Substitute before detection, so no
+    such override runs without the withheld records' restriction."""
     detector = _Detector({A_TEXT: (FIRST,), B_TEXT: (B_SPAN,)}, {})
     base = Anonymizer(detection_workflow=detector)
     maps = _PreSessionMaps(adapter=cast(Any, base)._adapter)
     cast(Any, maps)._backend = _Backend(REPLIES)
     anonymizer = Anonymizer(detection_workflow=detector, replace_runner=ReplacementWorkflow(llm_workflow=maps))
     data = TextRecordsInput(records=[TextRecord(id="A", text=A_TEXT), TextRecord(id="B", text=B_TEXT)])
-    result = anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=data)
-    assert [(f.record_id, f.step, f.reason) for f in result.failed_records] == [("A", "detect", "unspanned_value")]
-    column = next(c for c in result.dataframe.columns if c.endswith("_replaced"))
-    assert result.dataframe[column].tolist() == ["ZX9917"]  # the documented limit: an override is not restricted
+    with pytest.raises(InvalidConfigError, match="generate_validated_maps"):
+        anonymizer.run(config=AnonymizerConfig(replace=Substitute()), data=data)

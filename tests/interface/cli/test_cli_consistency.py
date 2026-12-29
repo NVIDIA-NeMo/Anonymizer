@@ -18,6 +18,7 @@ from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkfl
 from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
 from anonymizer.interface.anonymizer import Anonymizer
 from anonymizer.interface.cli.app import app
+from tests.engine.slot_answers import by_id
 from tests.engine.test_replace_session import _Detector, _entities
 from tests.interface.cli.test_cli_config_file import _validated, _write
 
@@ -98,7 +99,7 @@ def _invoke(verb: str, source: Path, proposals: dict[str, str], *extra: str) -> 
             }
             for text in out[COL_TEXT]
         ]
-        return WorkflowRunResult(dataframe=out, failed_records=[], source_positions=tuple(range(len(out))))
+        return WorkflowRunResult(dataframe=by_id(out), failed_records=[], source_positions=tuple(range(len(out))))
 
     _Kept.texts = []
     with (

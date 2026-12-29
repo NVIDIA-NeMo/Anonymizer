@@ -33,6 +33,7 @@ from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.replace import llm_replace_workflow
 from anonymizer.engine.replace.llm_replace_workflow import LlmReplaceWorkflow
 from anonymizer.engine.replace.replace_runner import ReplacementResult, ReplacementWorkflow
+from anonymizer.engine.value_matching import FoldedValues
 from anonymizer.graph import SessionSnapshot
 from tests.engine.test_inner_identifier_refusal import _Backend
 
@@ -207,6 +208,14 @@ def test_the_fold_gets_one_inventory_of_ready_withheld_and_dropped_claims_in_inp
 ) -> None:
     """The detector returns its rows in reverse. The index includes the ready rows' values, the dropped
     row's and the withheld row's, ordered by input position rather than by class."""
+    built: list[tuple[str, ...]] = []
+    initialize = FoldedValues.__init__
+
+    def track(index: FoldedValues, *args: Any, **kwargs: Any) -> None:
+        initialize(index, *args, **kwargs)
+        built.append(index.values)
+
+    monkeypatch.setattr(FoldedValues, "__init__", track)
     seen: list[tuple[str, ...]] = []
     fold = llm_replace_workflow._fold_frame
 
@@ -216,6 +225,15 @@ def test_the_fold_gets_one_inventory_of_ready_withheld_and_dropped_claims_in_inp
         return fold(*args, **kwargs)
 
     monkeypatch.setattr(llm_replace_workflow, "_fold_frame", spy)
+    from anonymizer.engine.replace import route
+
+    plan = route.plan_uses
+
+    def slot_spy(*args: Any, **kwargs: Any) -> Any:  # record mode's per-slot path (#513)
+        seen.append(tuple(kwargs["call_identifiers"].values))
+        return plan(*args, **kwargs)
+
+    monkeypatch.setattr(route, "plan_uses", slot_spy)
 
     def span(value: str, start: int = 0) -> dict[str, object]:
         return {"value": value, "label": "account_number", "start_position": start, "end_position": start + 6}
@@ -243,6 +261,7 @@ def test_the_fold_gets_one_inventory_of_ready_withheld_and_dropped_claims_in_inp
     )
     assert sorted((f.record_id, f.step) for f in result.failed_records) == [("R2", "replace"), ("R3", "detect")]
     assert seen == [("ID1111", "ID2222", "ID3333", "ID4444")]
+    assert built == seen  # the fold, casing checks and verifier share the same index
 
 
 NAME_ENTRY = {"value": "Alice Stone", "start_position": 0, "end_position": 11}

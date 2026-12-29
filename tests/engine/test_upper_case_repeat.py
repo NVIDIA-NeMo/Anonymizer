@@ -26,6 +26,7 @@ from anonymizer.engine.constants import (
     COL_ENTITIES_FOR_REPLACE,
     COL_REPEAT_CASE_COPIES,
     COL_SEED_DETECTION_RESULT,
+    COL_SLOTS_FOR_REPLACE,
 )
 from anonymizer.engine.detection.detection_workflow import _case_copy_evidence, _validator_drops
 from anonymizer.engine.detection.ledger import build_ledger
@@ -251,7 +252,16 @@ class _Client:
         self._alias = alias
 
     def _response(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
-        return ChatCompletionResponse(message=AssistantMessage(content=_e2e_reply(self._alias, request)))
+        answer = _e2e_reply(self._alias, request)
+        # Record mode asks by slot id, stable mode by pair. Answer only the actual spelling shown for each slot.
+        messages = json.dumps(request.messages, default=str, ensure_ascii=False)
+        aliases = re.findall(r'- (c\d+) \\"(.*?)\\" \(', messages)
+        if aliases:
+            names = {r["original"]: r["synthetic"] for r in json.loads(answer)["replacements"]}
+            answer = json.dumps(
+                {"replacements": [{"id": a, "synthetic": names[value]} for a, value in aliases if value in names]}
+            )
+        return ChatCompletionResponse(message=AssistantMessage(content=answer))
 
     def completion(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         return self._response(request)
@@ -318,13 +328,15 @@ def test_the_copy_is_not_requested_and_takes_the_kept_replacement(
     module = __import__(__name__, fromlist=["_"])
     monkeypatch.setattr(module, "_E2E_OMITTED", frozenset({"DANA"}))
     requested: list[list[str]] = []
-    run_generation = LlmReplaceWorkflow._run_generation
+    method = "_run_generation" if stable else "_run_slot_generation"
+    column = COL_ENTITIES_FOR_REPLACE if stable else COL_SLOTS_FOR_REPLACE
+    run_generation = getattr(LlmReplaceWorkflow, method)
 
     def spy(self: LlmReplaceWorkflow, dataframe: pd.DataFrame, **kwargs: Any) -> Any:
-        requested.extend([e["value"] for e in cell] for cell in dataframe[COL_ENTITIES_FOR_REPLACE])
+        requested.extend([e["value"] for e in cell] for cell in dataframe[column])
         return run_generation(self, dataframe, **kwargs)
 
-    monkeypatch.setattr(LlmReplaceWorkflow, "_run_generation", spy)
+    monkeypatch.setattr(LlmReplaceWorkflow, method, spy)
     source = tmp_path / "in.csv"
     pd.DataFrame({"text": [_TEXT]}).to_csv(source, index=False)
     session: dict[str, Any] = {"session": Session(stable_replacements=True)} if stable else {}
@@ -621,11 +633,13 @@ def test_a_copy_never_writes_a_value_of_the_record_back(
         pytest.param("Dr Ayla Keskin", "DR AYLA KESKIN", id="safe-recase"),
     ],
 )
+@pytest.mark.parametrize("first", [False, True], ids=["source-first", "copy-first"])
 def test_a_copy_cannot_add_another_records_identifier(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool, substitute: str, copy_substitute: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stable: bool, substitute: str, copy_substitute: str, first: bool
 ) -> None:
     module = __import__(__name__, fromlist=["_"])
-    monkeypatch.setattr(module, "_E2E_DETECTED", [("Dana", "first_name", 0), ("DANA", "first_name", 19)])
+    before, after = ("DANA", "Dana") if first else ("Dana", "DANA")
+    monkeypatch.setattr(module, "_E2E_DETECTED", [(before, "first_name", 0), (after, "first_name", 19)])
     monkeypatch.setattr(module, "_E2E_KEPT_UPPER", frozenset({"IŞIK YILMAZ"}))
     reply = module._e2e_reply
 
@@ -645,7 +659,7 @@ def test_a_copy_cannot_add_another_records_identifier(
 
     monkeypatch.setattr(module, "_e2e_reply", scripted_map)
     source = tmp_path / "in.csv"
-    pd.DataFrame({"text": ["Dana spoke. Later: DANA.", "IŞIK YILMAZ arrived."]}).to_csv(source, index=False)
+    pd.DataFrame({"text": [f"{before} spoke. Later: {after}.", "IŞIK YILMAZ arrived."]}).to_csv(source, index=False)
     session: dict[str, Any] = {"session": Session(stable_replacements=True)} if stable else {}
     result = Anonymizer(artifact_path=tmp_path / "artifacts").run(
         config=AnonymizerConfig(replace=Substitute()),
@@ -654,8 +668,9 @@ def test_a_copy_cannot_add_another_records_identifier(
     )
 
     assert result.failed_records == []
+    expected = {"Dana": substitute, "DANA": copy_substitute}
     assert result.dataframe["text_replaced"].tolist() == [
-        f"{substitute} spoke. Later: {copy_substitute}.",
+        f"{expected[before]} spoke. Later: {expected[after]}.",
         "Erin Novak arrived.",
     ]
     assert result.outcome(0).qualification == "met"
