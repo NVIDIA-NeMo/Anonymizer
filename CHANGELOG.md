@@ -1054,6 +1054,20 @@ those, still raises.
 - What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
 - Changed in: #520.
 
+**A Record too long for one Substitute map request is a failed record, and the request is not sent.** The replacement
+map request holds the Record's whole tagged text, and DataDesigner's default (secure) rendering engine refuses to
+render a prompt longer than 512,000 characters. Under that engine, each map request now measures every Record's prompt
+first, prepared as `keep_template_scalar_strings` says. A Record over the limit is not sent and is listed in
+`failed_records` at `replace-map-generation`, with a reason giving the Record's size and the prompt's size in
+characters ("Replacement map request too long: … the record is too long for one map request", or "retry request"
+when the larger retry request is the one over). Before, such a Record failed with "generation failed", and a call
+holding only that Record raised `AnonymizerWorkflowError`. The other Records of the call are sent and released as
+before. This holds for Substitute under `"record"` and `"session"` consistency and for Rewrite's replacement map. A
+run whose `data_designer_run_config` selects the native rendering engine, which has no length limit, is not measured
+and sends the request as before.
+- What to do: read `failed_records` instead of catching `AnonymizerWorkflowError` for this case.
+- Changed in: #TBD.
+
 **Measurement records gain graph stages.** With a measurement session active, each run also records the stages
 `graph_prepare`, `graph_protect` and `graph_reconcile`, and the Replace stages `ReplacementWorkflow.run` and
 `LlmReplaceWorkflow.fold`. These records carry counts and timings only.

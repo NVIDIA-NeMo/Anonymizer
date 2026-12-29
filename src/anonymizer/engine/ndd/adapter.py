@@ -14,7 +14,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -24,14 +24,17 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 from data_designer.config.column_configs import CustomColumnConfig, LLMStructuredColumnConfig, LLMTextColumnConfig
 from data_designer.config.column_types import ColumnConfigT
 from data_designer.config.config_builder import DataDesignerConfigBuilder
-from data_designer.config.models import ModelConfig
+from data_designer.config.models import ModelConfig, ModelProvider
 from data_designer.config.run_config import RunConfig
 from data_designer.config.seed import PartitionBlock, SamplingStrategy
 from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.utils.constants import TRACE_COLUMN_POSTFIX
 from data_designer.config.utils.trace_type import TraceType
+from data_designer.engine.column_generators.utils.errors import CustomColumnGenerationError
 from data_designer.engine.dataset_builders.errors import DatasetGenerationError
+from data_designer.engine.models.clients.types import ChatCompletionRequest
 from data_designer.engine.models.errors import ModelContextWindowExceededError, ModelGenerationValidationFailureError
+from data_designer.engine.models.registry import ModelRegistry
 from data_designer.interface.errors import DataDesignerGenerationError
 
 from anonymizer.config.regex import REGEX_WALL_CEILING_FACTOR
@@ -49,9 +52,12 @@ from anonymizer.engine.detection.detector_reply import DETECTOR_REPLY_RETRIES
 from anonymizer.engine.detection.view_calls import ViewCallError
 from anonymizer.engine.errors import AnonymizerWorkflowError
 from anonymizer.engine.graph_core.observe import report_requests
-from anonymizer.engine.ndd._source_frame import WorkflowSourceFrame, designer_hook
+from anonymizer.engine.ndd._source_frame import WorkflowSourceFrame, _restore_attribute, designer_hook
+from anonymizer.engine.ndd.context_budget import has_deployments, install_guard, should_trace, trace_checked_calls
 from anonymizer.engine.ndd.failed_record import FailedRecord as FailedRecord
 from anonymizer.engine.ndd.model_response import STOPPED_EARLY, Refusals, RunStop, run_stop
+from anonymizer.engine.ndd.request_size import reply_limit, resolve_payload
+from anonymizer.engine.ndd.slot_column import SlotColumn, bind_slot_generators
 from anonymizer.engine.ndd.storage import prepare_json_storage_column, prepare_json_storage_seed
 from anonymizer.measurement import current_collector, record_ndd_workflow
 
@@ -181,7 +187,7 @@ _MODEL_TRACE_PURPOSE: ContextVar[str | None] = ContextVar("anonymizer_dd_model_t
 
 def _normalize_column_for_data_designer(column: ColumnConfigT) -> ColumnConfigT:
     """Prepare a column config for DataDesigner's JSON storage."""
-    return prepare_json_storage_column(column)
+    return prepare_json_storage_column(column.native() if isinstance(column, SlotColumn) else column)
 
 
 def _config_builder(
@@ -427,6 +433,12 @@ class NddAdapter:
         logger.debug("NDD adapter initialized")
 
     @property
+    def run_config(self) -> RunConfig | None:
+        """The DataDesigner run config this adapter's runs use; None for a stand-in designer without one."""
+        run_config = getattr(self._data_designer, "run_config", None)
+        return run_config if isinstance(run_config, RunConfig) else None
+
+    @property
     def total_input_tokens(self) -> int:
         """Cumulative input tokens across all run_workflow calls. 0 if none observed."""
         with self._input_tokens_lock:
@@ -498,9 +510,6 @@ class NddAdapter:
         source_frame = WorkflowSourceFrame.capture(workflow_input_df)
         logger.debug("NDD workflow starting with %d records", len(workflow_input_df))
         col_names = [c.name for c in columns]
-        providers = getattr(self._data_designer, "_model_providers", None) or ()
-        provider_extra_bodies = {getattr(p, "name", ""): getattr(p, "extra_body", None) for p in providers}
-        column_models = _column_models(columns, model_configs, provider_extra_bodies)
         logger.debug("NDD workflow column count: %d", len(col_names))
         available_model_aliases = [m.alias for m in model_configs]
         model_aliases = _extract_workflow_model_aliases(columns) or available_model_aliases
@@ -524,6 +533,7 @@ class NddAdapter:
             collector=collector,
             workflow_name=workflow_name,
             private_trace_columns=trace_plan.private_columns,
+            native_trace_columns=trace_plan.native_columns,
         )
         trace_plan.record_coverage(workflow_name=workflow_name, collector=collector)
         account = _RunAccount(
@@ -576,6 +586,10 @@ class NddAdapter:
             usage_probe.flush_private_trace_records()
 
         logger.debug("NDD workflow returned %d records", len(output_df))
+        column_models = None
+        if len(source_positions) < record_count:
+            providers = getattr(self._data_designer, "_model_providers", None) or ()
+            column_models = _column_models(columns, model_configs, {getattr(p, "name", ""): p for p in providers})
         failed_records = _missing_records(
             workflow_name=workflow_name,
             record_ids=workflow_input_df[RECORD_ID_COLUMN].astype(str).tolist()[:record_count],
@@ -623,7 +637,9 @@ class NddAdapter:
             usage_probe,
             _temporary_dd_task_trace(self._data_designer, collector=collector),
             source_frame.bind_generators(self._data_designer),
-            _captured_builders(self._data_designer, builders),
+            _captured_builders(
+                self._data_designer, builders, {c.name: c for c in columns if isinstance(c, SlotColumn)}
+            ),
             run_stop(stop) as refusals,
         ):
             try:
@@ -767,7 +783,7 @@ class NddAdapter:
 
 
 @contextmanager
-def _captured_builders(data_designer: Any, builders: list[Any]) -> Generator[None]:
+def _captured_builders(data_designer: Any, builders: list[Any], slots: Mapping[str, SlotColumn]) -> Generator[None]:
     """Append each dataset builder this run's ``create`` or ``preview`` makes to ``builders``."""
     if not callable(getattr(data_designer, "_create_dataset_builder", None)):
         yield
@@ -776,9 +792,11 @@ def _captured_builders(data_designer: Any, builders: list[Any]) -> Generator[Non
     def capture(original: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         builder = original(*args, **kwargs)
         builders.append(builder)
+        if slots:
+            bindings.enter_context(bind_slot_generators(builder, slots))
         return builder
 
-    with designer_hook(data_designer, "_create_dataset_builder", capture):
+    with ExitStack() as bindings, designer_hook(data_designer, "_create_dataset_builder", capture):
         yield
 
 
@@ -851,9 +869,9 @@ def _row_drop_cause(error: str, *, column: object) -> str | None:
 
 def _is_context_width_failure(cause: BaseException | None) -> bool:
     """Whether ``cause`` is the model refusing a request because its input exceeds the context width, raised by a
-    model column directly or as the cause of a custom column's cell error (the augmenter). Other provider errors
+    model column directly or as the cause of a custom column's cell error (e.g. the augmenter or repair). Other provider errors
     (authentication, a missing model, rate limits, timeouts) say nothing about one row and never match."""
-    if isinstance(cause, DatasetGenerationError):
+    if isinstance(cause, (DatasetGenerationError, CustomColumnGenerationError)):
         cause = cause.__cause__
     return isinstance(cause, ModelContextWindowExceededError)
 
@@ -1167,26 +1185,51 @@ class _ColumnModel:
         return f"{noun} {', '.join(self.aliases)}"
 
 
-def effective_max_tokens(model_config: object, provider_extra_body: object) -> int | None:
-    """The max_tokens a request for ``model_config`` carries: DataDesigner merges ``extra_body`` over the request body,
-    the provider's over the model's, so a ``max_tokens`` there wins over ``inference_parameters.max_tokens``."""
+def _configured_limits(model_config: object, provider: object) -> dict[str, Any]:
+    """Read only static cap fields. Materializing DD generation kwargs here would sample distributions."""
     parameters = getattr(model_config, "inference_parameters", None)
-    for body in (provider_extra_body, getattr(parameters, "extra_body", None)):
-        if isinstance(body, Mapping) and "max_tokens" in body:
-            value = body["max_tokens"]
-            return value if type(value) is int else None
-    value = getattr(parameters, "max_tokens", None)
-    return value if type(value) is int else None
+    limits = {}
+    if (limit := getattr(parameters, "max_tokens", None)) is not None:
+        limits["max_tokens"] = limit
+    for body in (getattr(parameters, "extra_body", None), getattr(provider, "extra_body", None)):
+        if isinstance(body, Mapping):
+            for field in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                if field in body:
+                    limits[field] = body[field]
+    return limits
+
+
+def configured_max_tokens(model_config: object, provider: object) -> int | None:
+    """Explicit max_tokens for the augmenter's quality ceiling. Omission retains its own parser default."""
+    limit = _configured_limits(model_config, provider).get("max_tokens")
+    return limit if type(limit) is int else None
+
+
+def effective_max_tokens(model_config: object, provider: object) -> int | None:
+    """The configured cap after provider translation, for failed-row diagnostics only."""
+    limits = _configured_limits(model_config, provider)
+    request = ChatCompletionRequest(
+        model=str(getattr(model_config, "model", "")),
+        messages=[{"role": "user", "content": "."}],
+        api="responses" if getattr(model_config, "api", None) == "responses" else "chat-completions",
+        max_tokens=limits.pop("max_tokens", None),
+        extra_body=limits or None,
+    )
+    try:
+        payload = resolve_payload(request, provider if isinstance(provider, ModelProvider) else None)
+        return reply_limit(payload)
+    except ValueError:
+        # No shared diagnostic limit can be inferred from conflicting fields.
+        return None
 
 
 def _column_models(
     columns: list[ColumnConfigT],
     model_configs: list[ModelConfig],
-    provider_extra_bodies: Mapping[str, object] | None = None,
+    providers: Mapping[str, object] | None = None,
 ) -> dict[str, _ColumnModel]:
-    """Each model-backed column's aliases and max_tokens (``effective_max_tokens``, given each provider's extra_body
-    by provider name); max_tokens is kept only when every alias shares it."""
-    provider_extra_bodies = provider_extra_bodies or {}
+    """Keep a model-backed column's diagnostic cap only when every alias shares it."""
+    providers = providers or {}
     configs = {config.alias: config for config in model_configs}
     models: dict[str, _ColumnModel] = {}
     for column in columns:
@@ -1194,9 +1237,7 @@ def _column_models(
         if not aliases:
             continue
         limits = {
-            effective_max_tokens(
-                configs.get(alias), provider_extra_bodies.get(getattr(configs.get(alias), "provider", None) or "")
-            )
+            effective_max_tokens(configs.get(alias), providers.get(getattr(configs.get(alias), "provider", None) or ""))
             for alias in aliases
         }
         shared = next(iter(limits)) if len(limits) == 1 else None
@@ -1239,16 +1280,18 @@ class _DataDesignerUsageProbe:
         collector: Any | None = None,
         workflow_name: str | None = None,
         private_trace_columns: list[_PrivateFacadeTraceColumn] | None = None,
+        native_trace_columns: list[_NativeTraceColumn] | None = None,
     ) -> None:
         self._data_designer = data_designer
         self._enabled = enabled
         self._collector = collector
         self._workflow_name = workflow_name
+        self._native_trace_column_names = {column.column_name for column in native_trace_columns or []}
         self._private_trace_column_names = {column.column_name for column in private_trace_columns or []}
         self._hook = ExitStack()
         self._resource_providers: list[Any] = []
-        self._model_registry_patches: list[tuple[Any, Any]] = []
-        self._facade_patches: dict[int, tuple[Any, dict[str, Any]]] = {}
+        self._guarded: set[int] = set()
+        self._traced: set[int] = set()
         self._private_trace_records: list[dict[str, Any]] = []
 
     def __enter__(self) -> _DataDesignerUsageProbe:
@@ -1261,15 +1304,23 @@ class _DataDesignerUsageProbe:
         def wrapper(original: Any, *args: Any, **kwargs: Any) -> Any:
             resource_provider = original(*args, **kwargs)
             self._resource_providers.append(resource_provider)
-            self._install_private_model_trace(resource_provider)
+            self._install_model_hooks(resource_provider)
             return resource_provider
 
-        self._hook.enter_context(designer_hook(self._data_designer, "_create_resource_provider", wrapper))
+        # __exit__ won't run if setup is interrupted after the trace binder is active.
+        with ExitStack() as installing:
+            if self._private_trace_enabled():
+                installing.enter_context(trace_checked_calls(self._bind_checked_trace))
+            installing.enter_context(designer_hook(self._data_designer, "_create_resource_provider", wrapper))
+            self._hook = installing.pop_all()
         return self
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
-        self._restore_private_trace_patches()
-        self._hook.close()
+        try:
+            self._hook.close()
+        finally:
+            self._guarded.clear()
+            self._traced.clear()
 
     def model_usage(self) -> dict[str, Any] | None:
         usage: dict[str, Any] = {}
@@ -1298,39 +1349,60 @@ class _DataDesignerUsageProbe:
             and self._private_trace_column_names
         )
 
-    def _install_private_model_trace(self, resource_provider: Any) -> None:
-        if not self._private_trace_enabled():
-            return
-        model_registry = getattr(resource_provider, "model_registry", None)
-        get_model = getattr(model_registry, "get_model", None)
-        if not callable(get_model):
-            return
+    def _install_model_hooks(self, resource_provider: Any) -> None:
+        """Guard the run's own facades before any plugin or native column can use one.
 
-        def wrapped_get_model(*args: Any, **kwargs: Any) -> Any:
-            facade = get_model(*args, **kwargs)
-            self._patch_model_facade(facade)
+        DD 1.2 constructs every alias through _create_model, including bulk lookups.
+        Existing models and test registries with only get_model share the same handler.
+        A worker creating a model must inherit the invocation's deployment contracts.
+        """
+        guard = has_deployments()
+        tracing = self._private_trace_enabled()
+        if not guard and not tracing:
+            return
+        registry = getattr(resource_provider, "model_registry", None)
+        name = "_create_model" if isinstance(registry, ModelRegistry) else "get_model"
+        original = getattr(registry, name, None)
+        if not callable(original):
+            return
+        context = copy_context() if guard else None
+
+        def install(facade: Any) -> Any:
+            if id(facade) not in self._guarded:
+                if context is not None:
+                    self._hook.callback(context.copy().run(install_guard, facade))
+                self._guarded.add(id(facade))
+                if tracing:
+                    self._patch_model_facade(facade)
             return facade
 
-        # Custom and plugin columns receive ModelFacade objects directly;
-        # DataDesigner has no public model-call event sink for those calls.
-        setattr(model_registry, "get_model", wrapped_get_model)
-        self._model_registry_patches.append((model_registry, get_model))
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            return install(original(*args, **kwargs))
+
+        if isinstance(registry, ModelRegistry):
+            for facade in registry.models.values():
+                install(facade)
+        self._patch(registry, name, wrapped)
+
+    def _patch(self, target: Any, name: str, method: Any) -> None:
+        # Each override needs its own undo even if a later method lookup or install raises.
+        attributes = vars(target)
+        self._hook.callback(_restore_attribute, target, name, attributes.get(name), owned=name in attributes)
+        setattr(target, name, method)
 
     def _patch_model_facade(self, facade: Any) -> None:
-        facade_id = id(facade)
-        if facade_id in self._facade_patches:
+        if id(facade) in self._traced:
             return
+        for name in ("completion", "acompletion", "generate", "agenerate"):
+            method = getattr(facade, name, None)
+            if callable(method):
+                self._patch(facade, name, self._wrap_facade_method(facade, name, method))
+                self._traced.add(id(facade))
 
-        originals: dict[str, Any] = {}
-        for method_name in ("completion", "acompletion", "generate", "agenerate"):
-            method = getattr(facade, method_name, None)
-            if not callable(method):
-                continue
-            originals[method_name] = method
-            setattr(facade, method_name, self._wrap_facade_method(facade, method_name, method))
-
-        if originals:
-            self._facade_patches[facade_id] = (facade, originals)
+    def _bind_checked_trace(self, original: Any, scoped: Any, dispatched: Callable[[], bool]) -> None:
+        if id(original) in self._traced:
+            scoped.agenerate = self._wrap_async_generate(scoped.agenerate)
+            scoped.acompletion = self._wrap_async_completion(scoped, scoped.acompletion, dispatched=dispatched)
 
     def _wrap_facade_method(self, facade: Any, method_name: str, method: Any) -> Any:
         if method_name == "acompletion":
@@ -1373,11 +1445,14 @@ class _DataDesignerUsageProbe:
                 error = exc
                 raise
             finally:
-                self._record_private_completion_trace(facade, args, kwargs, started, response, error, is_async=False)
+                if should_trace(facade):
+                    self._record_private_completion_trace(
+                        facade, args, kwargs, started, response, error, is_async=False
+                    )
 
         return wrapper
 
-    def _wrap_async_completion(self, facade: Any, method: Any) -> Any:
+    def _wrap_async_completion(self, facade: Any, method: Any, *, dispatched: Callable[[], bool] | None = None) -> Any:
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             started = time.perf_counter()
             error: Exception | None = None
@@ -1389,7 +1464,8 @@ class _DataDesignerUsageProbe:
                 error = exc
                 raise
             finally:
-                self._record_private_completion_trace(facade, args, kwargs, started, response, error, is_async=True)
+                if should_trace(facade) and (dispatched is None or dispatched()):
+                    self._record_private_completion_trace(facade, args, kwargs, started, response, error, is_async=True)
 
         return wrapper
 
@@ -1408,6 +1484,7 @@ class _DataDesignerUsageProbe:
             return
         column_name = _private_trace_column_name(
             column_names=self._private_trace_column_names,
+            native_names=self._native_trace_column_names,
             purpose=_purpose_from_kwargs(kwargs) or _MODEL_TRACE_PURPOSE.get(),
         )
         if column_name is None:
@@ -1429,16 +1506,6 @@ class _DataDesignerUsageProbe:
                 trace_mode=collector.dd_trace_mode,
             )
         )
-
-    def _restore_private_trace_patches(self) -> None:
-        for facade, originals in reversed(list(self._facade_patches.values())):
-            for method_name, original in originals.items():
-                setattr(facade, method_name, original)
-        self._facade_patches.clear()
-
-        for model_registry, get_model in reversed(self._model_registry_patches):
-            setattr(model_registry, "get_model", get_model)
-        self._model_registry_patches.clear()
 
 
 def _get_model_usage_snapshot(model_registry: object) -> Mapping[str, object] | None:
@@ -1509,7 +1576,7 @@ def _purpose_from_kwargs(kwargs: Mapping[str, Any]) -> str | None:
     return purpose if isinstance(purpose, str) and purpose else None
 
 
-def _private_trace_column_name(*, column_names: set[str], purpose: str | None) -> str | None:
+def _private_trace_column_name(*, column_names: set[str], native_names: set[str], purpose: str | None) -> str | None:
     context_column = _MODEL_TRACE_COLUMN.get()
     if context_column in column_names:
         return context_column
@@ -1522,6 +1589,9 @@ def _private_trace_column_name(*, column_names: set[str], purpose: str | None) -
     if purpose_column in column_names:
         return purpose_column
 
+    # A shared facade also sees native completions. Never attribute their calls to a lone private column.
+    if task_column in native_names or purpose_column in native_names:
+        return None
     if len(column_names) == 1:
         return next(iter(column_names))
     return None

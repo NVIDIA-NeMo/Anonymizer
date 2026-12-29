@@ -13,8 +13,7 @@ from pathlib import Path
 from typing import cast
 
 import pandas as pd
-from data_designer.config.base import SkipConfig
-from data_designer.config.column_configs import LLMStructuredColumnConfig, LLMTextColumnConfig
+from data_designer.config.column_configs import LLMStructuredColumnConfig
 from data_designer.config.column_types import ColumnConfigT
 from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.models import ModelConfig
@@ -46,7 +45,6 @@ from anonymizer.engine.constants import (
     COL_VALIDATION_DECISIONS,
     RECORD_ID_COLUMN,
     SEED_DETECTION_RESULT_ID,
-    _jinja,
 )
 from anonymizer.engine.detection.caller_validation import register_caller_validator
 from anonymizer.engine.detection.detection_prompts import (
@@ -498,6 +496,7 @@ def _validation_column(
     return ChunkedValidationConfig(
         name=COL_VALIDATION_DECISIONS,
         pool=list(aliases.validators),
+        enabled=bool(scope.model_labels) or any(rule.validate_matches_with_llm for rule in scope.regex_rules),
         max_entities_per_call=validator.max_entities_per_call,
         excerpt_window_chars=validator.excerpt_window_chars,
         allowed_entity_labels=scope.allowed,
@@ -544,10 +543,11 @@ def _detection_columns(
                 operation=DetectionTransformOperation.PARSE_DETECTED_ENTITIES,
                 detection_result_id=SEED_DETECTION_RESULT_ID,
                 source_instance=aliases.detector,
+                detector_skipped=not scope.model_labels,
                 reads_columns=[
                     f"{column.attempts_column}__reads"
                     for column in detector_columns
-                    if isinstance(column, ViewDetectionConfig)
+                    if isinstance(column, ViewDetectionConfig) and column.enabled
                 ],
                 regex_constrained_entity_labels=sorted(scope.regex_constrained_labels),
                 propagate_skip=False,
@@ -610,16 +610,9 @@ def _detector_columns(
     candidates are combined before validation, so the validator runs once per record on the union, exactly as for one
     detector call.
     """
-    if not scope.model_labels:
-        return [
-            LLMTextColumnConfig(
-                name=COL_RAW_DETECTED,
-                prompt=_jinja(COL_DETECTOR_SOURCE, key="text"),
-                model_alias=aliases.detector,
-                skip=SkipConfig(when=f"{{{{ {COL_DETECTOR_SOURCE} == {COL_DETECTOR_SOURCE} }}}}", value=""),
-            )
-        ]
-    if not aliases.additional_detectors:
+    if not scope.model_labels or not aliases.additional_detectors:
+        # Keep the raw column for downstream transforms. Even a skipped
+        # LLMText column triggers model readiness and tokenizer profiling.
         return cast(
             list[ColumnConfigT],
             [
@@ -628,6 +621,7 @@ def _detector_columns(
                     model_alias=aliases.detector,
                     view_chars=view_chars,
                     attempts_column=COL_DETECTOR_VIEW_ATTEMPTS,
+                    enabled=bool(scope.model_labels),
                 )
             ],
         )

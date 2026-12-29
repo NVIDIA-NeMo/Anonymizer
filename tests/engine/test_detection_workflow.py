@@ -1193,10 +1193,10 @@ def test_detection_workflow_plugins_are_discoverable() -> None:
         PluginRegistry.reset()
 
 
-def test_detection_workflow_uses_plugin_transform_columns(
-    stub_detector_model_configs: list[ModelConfig],
-    stub_detection_model_selection: DetectionModelSelection,
-) -> None:
+def _detection_columns(
+    configs: list[ModelConfig], selection: DetectionModelSelection, detect: Detect | None = None
+) -> list[Any]:
+    """Capture the actual plugin columns submitted for a single first name."""
     adapter = Mock()
     adapter.run_workflow.return_value = positional_run_result(
         dataframe=pd.DataFrame(
@@ -1210,10 +1210,21 @@ def test_detection_workflow_uses_plugin_transform_columns(
     workflow = EntityDetectionWorkflow(adapter=adapter)
     workflow.detect_frame(
         pd.DataFrame({COL_TEXT: ["Alice"]}),
-        options=Detect(gliner_threshold=0.5, excluded_entity_labels=["email"]).resolve(),
-        context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
+        options=(detect if detect is not None else Detect(gliner_threshold=0.5)).resolve(),
+        context=detection_context(configs, selection),
     )
-    columns = adapter.run_workflow.call_args.kwargs["columns"]
+    return adapter.run_workflow.call_args.kwargs["columns"]
+
+
+def test_detection_workflow_uses_plugin_transform_columns(
+    stub_detector_model_configs: list[ModelConfig],
+    stub_detection_model_selection: DetectionModelSelection,
+) -> None:
+    columns = _detection_columns(
+        stub_detector_model_configs,
+        stub_detection_model_selection,
+        Detect(gliner_threshold=0.5, excluded_entity_labels=["email"]),
+    )
     expected_operations = {
         COL_DETECTOR_SOURCE: DetectionTransformOperation.PREPARE_DETECTOR_SOURCE,
         COL_SEED_ENTITIES: DetectionTransformOperation.PARSE_DETECTED_ENTITIES,
@@ -1250,25 +1261,8 @@ def test_detection_workflow_columns_are_json_serializable(
     stub_detector_model_configs: list[ModelConfig],
     stub_detection_model_selection: DetectionModelSelection,
 ) -> None:
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
-    )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.detect_frame(
-        pd.DataFrame({COL_TEXT: ["Alice"]}),
-        options=Detect(gliner_threshold=0.5).resolve(),
-        context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
-    )
-    payload = json.dumps(
-        [column.model_dump(mode="json") for column in adapter.run_workflow.call_args.kwargs["columns"]]
-    )
+    columns = _detection_columns(stub_detector_model_configs, stub_detection_model_selection)
+    payload = json.dumps([column.model_dump(mode="json") for column in columns])
     assert "generator_function" not in payload
     assert "generator_params" not in payload
 
@@ -1277,23 +1271,7 @@ def test_validation_column_is_chunked_validation_plugin(
     stub_detector_model_configs: list[ModelConfig],
     stub_detection_model_selection: DetectionModelSelection,
 ) -> None:
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
-    )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.detect_frame(
-        pd.DataFrame({COL_TEXT: ["Alice"]}),
-        options=Detect(gliner_threshold=0.5).resolve(),
-        context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
-    )
-    columns = adapter.run_workflow.call_args.kwargs["columns"]
+    columns = _detection_columns(stub_detector_model_configs, stub_detection_model_selection)
     validation_col = _find_column(columns, COL_VALIDATION_DECISIONS)
     assert isinstance(validation_col, ChunkedValidationConfig)
     assert not isinstance(validation_col, LLMStructuredColumnConfig)
@@ -1316,25 +1294,11 @@ def test_validator_pool_kwargs_thread_through_to_plugin_config(
     stub_detection_model_selection: DetectionModelSelection,
 ) -> None:
     """Explicit ``Detect.validator`` settings propagate from ``run()`` to ``ChunkedValidationConfig``."""
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
+    columns = _detection_columns(
+        stub_detector_model_configs,
+        stub_detection_model_selection,
+        Detect(gliner_threshold=0.5, validator=LLMValidator(max_entities_per_call=17, excerpt_window_chars=42)),
     )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
-    workflow.detect_frame(
-        pd.DataFrame({COL_TEXT: ["Alice"]}),
-        options=Detect(
-            gliner_threshold=0.5, validator=LLMValidator(max_entities_per_call=17, excerpt_window_chars=42)
-        ).resolve(),
-        context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
-    )
-    columns = adapter.run_workflow.call_args.kwargs["columns"]
     config = _find_column(columns, COL_VALIDATION_DECISIONS)
     assert config.max_entities_per_call == 17
     assert config.excerpt_window_chars == 42
@@ -1368,23 +1332,8 @@ def test_pool_size_greater_than_one_emits_warning(
     selection = stub_detection_model_selection.model_copy(
         update={"entity_validator": [*stub_detection_model_selection.entity_validator, "extra-validator"]}
     )
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
-    )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
     with caplog.at_level("WARNING"):
-        workflow.detect_frame(
-            pd.DataFrame({COL_TEXT: ["Alice"]}),
-            options=Detect(gliner_threshold=0.5).resolve(),
-            context=detection_context(stub_detector_model_configs, selection),
-        )
+        _detection_columns(stub_detector_model_configs, selection)
     # caplog can attach handlers at both the target logger and root, so the
     # same record may appear twice in ``records``; dedupe by identity.
     pool_warnings = {
@@ -1403,26 +1352,11 @@ def test_pool_size_one_does_not_emit_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Default single-alias configurations must not spam the warning: it's a pool caveat, not advice for everyone."""
-    adapter = Mock()
-    adapter.run_workflow.return_value = positional_run_result(
-        dataframe=pd.DataFrame(
-            {
-                COL_TEXT: ["Alice"],
-                COL_DETECTED_ENTITIES: [{"entities": [{"value": "Alice", "label": "first_name"}]}],
-            }
-        ),
-        failed_records=[],
-    )
     assert len(stub_detection_model_selection.entity_validator) == 1, (
         "baseline default must be a single validator for this test to be meaningful"
     )
-    workflow = EntityDetectionWorkflow(adapter=adapter)
     with caplog.at_level("WARNING"):
-        workflow.detect_frame(
-            pd.DataFrame({COL_TEXT: ["Alice"]}),
-            options=Detect(gliner_threshold=0.5).resolve(),
-            context=detection_context(stub_detector_model_configs, stub_detection_model_selection),
-        )
+        _detection_columns(stub_detector_model_configs, stub_detection_model_selection)
     pool_warnings = [
         r
         for r in caplog.records

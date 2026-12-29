@@ -67,7 +67,7 @@ class ViewDetectionConfig(SingleColumnConfig):
 
     @property
     def side_effect_columns(self) -> list[str]:
-        return [self.attempts_column, self.reads_column]
+        return [self.attempts_column, self.reads_column] if self.enabled else []
 
     def get_model_aliases(self) -> list[str]:
         return [self.model_alias] if self.enabled else []
@@ -110,7 +110,7 @@ class AugmentationConfig(SingleColumnConfig):
         ]
 
     def get_model_aliases(self) -> list[str]:
-        return [self.model_alias]
+        return [self.model_alias] if self.enabled else []
 
 
 class DetectionTransformOperation(StrEnum):
@@ -132,6 +132,7 @@ class DetectionTransformConfig(SingleColumnConfig):
     regex_constrained_entity_labels: list[str] = Field(default_factory=list)
     detection_result_id: str = SEED_DETECTION_RESULT_ID
     source_instance: str = "gliner"
+    detector_skipped: bool = False
     reads_columns: list[str] = Field(default_factory=list)
     detector_raw_columns: list[str] = Field(default_factory=list)
     """COMBINE_DETECTOR_OUTPUTS only: each detector's raw output column, main detector first."""
@@ -217,6 +218,7 @@ class DetectionTransformConfig(SingleColumnConfig):
 
 class ChunkedValidationConfig(SingleColumnConfig):
     column_type: Literal["anonymizer-chunked-validation"] = "anonymizer-chunked-validation"  # ty: ignore[invalid-mutable-override]
+    enabled: bool = True
     pool: list[str] = Field(min_length=1)
     max_entities_per_call: int = Field(gt=0)
     excerpt_window_chars: int = Field(gt=0)
@@ -246,7 +248,31 @@ class ChunkedValidationConfig(SingleColumnConfig):
         return [COL_VALIDATION_INVENTORIES]
 
     def get_model_aliases(self) -> list[str]:
-        return list(self.pool)
+        return list(self.pool) if self.enabled else []
+
+
+class CallerValidationConfig(SingleColumnConfig):
+    """A caller's own EntityValidator, carried by an in-process id. It calls no model."""
+
+    column_type: Literal["anonymizer-caller-validation"] = "anonymizer-caller-validation"  # ty: ignore[invalid-mutable-override]
+    validator_id: str
+    allowed_entity_labels: list[str] | None = None
+    excluded_entity_labels: list[str] = Field(default_factory=list)
+
+    @staticmethod
+    def get_column_emoji() -> str:
+        return "A"
+
+    @property
+    def required_columns(self) -> list[str]:
+        return [COL_TEXT, COL_SEED_DETECTION_RESULT, COL_AUGMENTATION_DETECTION_RESULT, COL_REGEX_DETECTION_RESULTS]
+
+    @property
+    def side_effect_columns(self) -> list[str]:
+        return [COL_VALIDATION_INVENTORIES]
+
+    def get_model_aliases(self) -> list[str]:
+        return []
 
 
 class RegexDetectionConfig(SingleColumnConfig):
@@ -276,27 +302,3 @@ class RegexDetectionConfig(SingleColumnConfig):
     @property
     def side_effect_columns(self) -> list[str]:
         return [COL_REGEX_ACCEPTED_ENTITIES, COL_REGEX_VALIDATION_TRACE, COL_REGEX_DETECTION_RESULTS]
-
-
-class CallerValidationConfig(SingleColumnConfig):
-    """A caller's own EntityValidator, carried by an in-process id. It calls no model."""
-
-    column_type: Literal["anonymizer-caller-validation"] = "anonymizer-caller-validation"  # ty: ignore[invalid-mutable-override]
-    validator_id: str
-    allowed_entity_labels: list[str] | None = None
-    excluded_entity_labels: list[str] = Field(default_factory=list)
-
-    @staticmethod
-    def get_column_emoji() -> str:
-        return "A"
-
-    @property
-    def required_columns(self) -> list[str]:
-        return [COL_TEXT, COL_SEED_DETECTION_RESULT, COL_AUGMENTATION_DETECTION_RESULT, COL_REGEX_DETECTION_RESULTS]
-
-    @property
-    def side_effect_columns(self) -> list[str]:
-        return [COL_VALIDATION_INVENTORIES]
-
-    def get_model_aliases(self) -> list[str]:
-        return []

@@ -47,6 +47,32 @@ _SEMANTIC_PAYLOAD_COLUMNS = frozenset(
 )
 
 
+_ORDINALS: ContextVar[tuple[int, ...] | None] = ContextVar("anonymizer_seed_ordinals", default=None)
+_BY_KEY: ContextVar[tuple[str, dict[str, int]] | None] = ContextVar("anonymizer_ordinals_by_key", default=None)
+
+
+@contextmanager
+def source_ordinals(orders: tuple[int, ...] | None) -> Generator[None]:
+    """Carry host ordinals across one submission without adding a DataDesigner column."""
+    token = _ORDINALS.set(orders)
+    try:
+        yield
+    finally:
+        _ORDINALS.reset(token)
+
+
+def source_ordinal(row: Mapping[str, Any]) -> int | None:
+    """Resolve a custom column's row through this submission's private key, if ordinals were supplied."""
+    bound = _BY_KEY.get()
+    if bound is None:
+        return None
+    column, orders = bound
+    key = row.get(column)
+    if not isinstance(key, str) or key not in orders:
+        raise AnonymizerWorkflowError("Workflow row has invalid source correspondence")
+    return orders[key]
+
+
 @dataclass(frozen=True)
 class WorkflowSourceFrame:
     dataframe: pd.DataFrame
@@ -95,6 +121,19 @@ class WorkflowSourceFrame:
         return returned.iloc[order].drop(columns=self.key_column).reset_index(drop=True), positions
 
     @contextmanager
+    def _bind_ordinals(self) -> Generator[None]:
+        orders = _ORDINALS.get()
+        by_key = None if orders is None else dict(zip(self.keys, orders, strict=True))
+        with source_ordinals(None):  # a nested submission must supply its own ordinals
+            token = _BY_KEY.set(None if by_key is None else (self.key_column, by_key))
+            try:
+                yield
+            finally:
+                _BY_KEY.reset(token)
+                if by_key is not None:
+                    by_key.clear()  # worker contexts can outlive this run
+
+    @contextmanager
     def bind_generators(self, designer: Any) -> Generator[None]:
         """Carry source keys through DD's artifact storage without exposing them in public output."""
         from anonymizer.engine.ndd._graph_requests import (
@@ -103,8 +142,9 @@ class WorkflowSourceFrame:
         )
 
         if not _is_data_designer(designer) and not hasattr(designer, "_create_dataset_builder"):
-            # A caller's stand-in designer without DD's builder: nothing to bind.
-            yield
+            # A caller's stand-in designer without DD's builder needs no storage hooks.
+            with self._bind_ordinals():
+                yield
             return
         require_source_frame_capabilities(designer)
         storage_bindings = ExitStack()
@@ -131,7 +171,7 @@ class WorkflowSourceFrame:
             return result
 
         try:
-            with designer_hook(designer, "_create_dataset_builder", builder):
+            with self._bind_ordinals(), designer_hook(designer, "_create_dataset_builder", builder):
                 yield
         finally:
             storage_bindings.close()
@@ -225,29 +265,39 @@ def designer_hook(designer: Any, name: str, handler: Callable[..., Any]) -> Gene
     """
     key, run = (id(designer), name), object()
     outer = _RUN_HOOKS.get()
-    with _INSTALLED_LOCK:
-        if key not in _INSTALLED:
-            original, handlers = getattr(designer, name), {}
-            _INSTALLED[key] = (original, name in vars(designer), handlers)
-
-            def dispatch(*args: Any, **kwargs: Any) -> Any:
-                return handlers.get(_RUN_HOOKS.get().get(key), original)(*args, **kwargs)
-
-            object.__setattr__(designer, name, dispatch)
-        original, _, handlers = _INSTALLED[key]
-        handlers[run] = partial(handler, handlers.get(outer.get(key), original))
-    token = _RUN_HOOKS.set({**outer, key: run})
+    token = None
     try:
+        with _INSTALLED_LOCK:
+            if key not in _INSTALLED:
+                original, handlers = getattr(designer, name), {}
+                owned = name in vars(designer)
+
+                def dispatch(*args: Any, **kwargs: Any) -> Any:
+                    return handlers.get(_RUN_HOOKS.get().get(key), original)(*args, **kwargs)
+
+                try:
+                    object.__setattr__(designer, name, dispatch)
+                    _INSTALLED[key] = (original, owned, handlers)
+                except BaseException:
+                    # Keep concurrent runs from inheriting an interrupted install.
+                    _INSTALLED.pop(key, None)
+                    _restore_attribute(designer, name, original, owned=owned)
+                    raise
+            original, _, handlers = _INSTALLED[key]
+            handlers[run] = partial(handler, handlers.get(outer.get(key), original))
+        token = _RUN_HOOKS.set({**outer, key: run})
         yield
     finally:
-        _RUN_HOOKS.reset(token)
+        if token is not None:
+            _RUN_HOOKS.reset(token)
+        # Also unwind interrupted setup before this run had a handler or context token.
         with _INSTALLED_LOCK:
-            original, owned, handlers = _INSTALLED[key]
-            del handlers[run]
-            if not handlers:
-                del _INSTALLED[key]
-                # Restoring the class's bound method as an instance attribute would tie the designer to itself.
-                _restore_attribute(designer, name, original, owned=owned)
+            if key in _INSTALLED:
+                original, owned, handlers = _INSTALLED[key]
+                handlers.pop(run, None)
+                if not handlers:
+                    del _INSTALLED[key]
+                    _restore_attribute(designer, name, original, owned=owned)
 
 
 def _restore_attribute(target: Any, name: str, original: Any, *, owned: bool) -> None:

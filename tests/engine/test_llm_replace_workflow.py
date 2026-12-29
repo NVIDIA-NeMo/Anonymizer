@@ -6,17 +6,26 @@ from __future__ import annotations
 import logging
 import random
 from contextlib import nullcontext
-from typing import Literal
+from typing import Literal, cast
 from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 from data_designer.config.models import ModelConfig
+from data_designer.config.run_config import JinjaRenderingEngine, RunConfig
 
 from anonymizer.config.models import ReplaceModelSelection
-from anonymizer.engine.constants import COL_ENTITIES_BY_VALUE, COL_REPLACEMENT_MAP, COL_TEXT, RECORD_ID_COLUMN
+from anonymizer.engine.constants import (
+    COL_ENTITIES_BY_VALUE,
+    COL_REPLACEMENT_MAP,
+    COL_TAGGED_TEXT,
+    COL_TEXT,
+    RECORD_ID_COLUMN,
+)
 from anonymizer.engine.graph_core.session import BY_VALUE, SessionMode, SessionView
-from anonymizer.engine.ndd.adapter import WorkflowRunResult
+from anonymizer.engine.ndd.adapter import NddAdapter, WorkflowRunResult
+from anonymizer.engine.ndd.prompt_size import rendered_prompt_chars
+from anonymizer.engine.protection_policy import FailureStep
 from anonymizer.engine.replace.llm_replace_workflow import (
     _INTERNAL_COLUMNS,
     LlmReplaceWorkflow,
@@ -876,3 +885,101 @@ def test_map_log_lines_omit_model_written_labels(
     assert "Replacement map matched folded originals" in caplog.text
     assert "Substitution maps incomplete" in caplog.text
     assert label not in caplog.text.lower()
+
+
+def _pair_frame(tagged_text: str = "Alice met Bob.") -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            RECORD_ID_COLUMN: ["r1"],
+            COL_TEXT: ["Alice met Bob."],
+            COL_TAGGED_TEXT: [tagged_text],
+            COL_ENTITIES_BY_VALUE: [
+                {"entities_by_value": [{"value": v, "labels": ["first_name"]} for v in ("Alice", "Bob")]}
+            ],
+        }
+    )
+
+
+class _PairAdapter:
+    """A stub ``run_workflow`` answering Alice on the first call and Bob on the retry; it keeps each request."""
+
+    def __init__(self, run_config: object = None) -> None:
+        self.requests: list[tuple[str, dict[str, object]]] = []
+        self.run_config = run_config
+
+    def run_workflow(self, dataframe: pd.DataFrame, *, columns: list, **_: object) -> WorkflowRunResult:
+        call = len(self.requests)
+        self.requests.append((columns[0].prompt, dataframe.iloc[0].to_dict()))
+        entry = (
+            {"original": "Alice", "label": "first_name", "synthetic": "M" * 400}
+            if call == 0
+            else {"original": "Bob", "label": "first_name", "synthetic": "Noah"}
+        )
+        output = dataframe.copy()
+        output[COL_REPLACEMENT_MAP] = [{"replacements": [entry]}] * len(output)
+        return positional_run_result(dataframe=output, failed_records=[])
+
+
+def test_a_pair_retry_request_over_the_prompt_limit_fails_its_record_with_the_retry_reason(
+    stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
+) -> None:
+    session = SessionView(SessionMode(True, False), 1, {})
+    measured = _PairAdapter()
+    LlmReplaceWorkflow(adapter=cast(NddAdapter, measured)).generate_validated_maps(
+        _pair_frame(), model_configs=stub_model_configs, selected_models=stub_replace_model_selection, session=session
+    )
+    first, retry = (rendered_prompt_chars(prompt, row) for prompt, row in measured.requests)
+    assert first is not None and retry is not None and retry > first
+
+    adapter = _PairAdapter()
+    result = LlmReplaceWorkflow(adapter=cast(NddAdapter, adapter), max_prompt_chars=retry - 1).generate_validated_maps(
+        _pair_frame(), model_configs=stub_model_configs, selected_models=stub_replace_model_selection, session=session
+    )
+
+    assert len(adapter.requests) == 1
+    assert result.dataframe.empty
+    assert [(f.record_id, f.step, f.reason) for f in result.failed_records] == [
+        (
+            "r1",
+            FailureStep.REPLACE_MAP_GENERATION,
+            f"Replacement map retry request too long: the record has 14 characters and its prompt renders to "
+            f"{retry:,} characters, over the {retry - 1:,}-character prompt limit; the record is too long for one "
+            "map request",
+        )
+    ]
+
+
+@pytest.mark.parametrize("keep_scalar_strings", [False, True], ids=["coerced", "kept"])
+def test_the_map_request_is_measured_as_the_run_config_prepares_it(
+    keep_scalar_strings: bool,
+    stub_model_configs: list[ModelConfig],
+    stub_replace_model_selection: ReplaceModelSelection,
+) -> None:
+    # "1.10" renders one character longer when scalar strings are kept; the cap sits between the two sizes.
+    measured = _PairAdapter()
+    LlmReplaceWorkflow(adapter=cast(NddAdapter, measured)).generate_map_only(
+        _pair_frame("1.10"), model_configs=stub_model_configs, selected_models=stub_replace_model_selection
+    )
+    prompt, row = measured.requests[0]
+    coerced = rendered_prompt_chars(prompt, row)
+    assert coerced is not None and rendered_prompt_chars(prompt, row, keep_scalar_strings=True) == coerced + 1
+
+    adapter = _PairAdapter(RunConfig(keep_template_scalar_strings=keep_scalar_strings))
+    result = LlmReplaceWorkflow(adapter=cast(NddAdapter, adapter), max_prompt_chars=coerced).generate_map_only(
+        _pair_frame("1.10"), model_configs=stub_model_configs, selected_models=stub_replace_model_selection
+    )
+
+    assert len(adapter.requests) == (0 if keep_scalar_strings else 1)
+    assert [f.record_id for f in result.failed_records] == (["r1"] if keep_scalar_strings else [])
+
+
+def test_the_native_rendering_engine_sends_a_map_request_over_the_limit(
+    stub_model_configs: list[ModelConfig], stub_replace_model_selection: ReplaceModelSelection
+) -> None:
+    adapter = _PairAdapter(RunConfig(jinja_rendering_engine=JinjaRenderingEngine.NATIVE))
+    result = LlmReplaceWorkflow(adapter=cast(NddAdapter, adapter), max_prompt_chars=10).generate_map_only(
+        _pair_frame(), model_configs=stub_model_configs, selected_models=stub_replace_model_selection
+    )
+
+    assert len(adapter.requests) == 1
+    assert result.failed_records == []

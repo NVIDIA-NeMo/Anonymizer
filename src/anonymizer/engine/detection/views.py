@@ -31,9 +31,8 @@ from typing import Any
 
 import regex
 
-from anonymizer.engine.detection.backend import screen_raw_entity
+from anonymizer.engine.detection.backend import DetectorKey, RankedReport, rank_raw_entity
 from anonymizer.engine.detection.detector_reply import validate_detector_reply
-from anonymizer.folds import label_key
 
 _CUT_SEARCH_FRACTION = 0.2
 _OVERLAP_DIVISOR = 10
@@ -160,37 +159,31 @@ def merge_view_entities(
     Each entity is first screened against the Record ``text`` by ``screen_raw_entity``, the detector backend's own
     rule: one the backend would skip (blank text or label) is dropped here, so it cannot outrank a usable duplicate,
     and one whose text does not match its source span raises whatever its score. Two entities are duplicates when
-    they have the same span and the same label (compared case-insensitively); the one with the higher score is kept,
-    the earlier view on a tie. Different labels on one span are both kept.
+    they have the same trimmed span and the same label (compared case-insensitively). Keep the higher finite score,
+    preferring the earlier view on a tie. Different labels on one span are both kept.
     """
-    best: dict[tuple[int, int, str], dict[str, Any]] = {}
+    best: dict[DetectorKey, RankedReport] = {}
     duplicates = 0
-    origins: dict[tuple[int, int, str], set[int]] = {}
+    origins: dict[DetectorKey, set[int]] = {}
     for view_index, entities in enumerate(per_view):
         for entity in entities:
-            if screen_raw_entity(entity, text) is None:
+            report = rank_raw_entity(entity, text)
+            if report is None:
                 continue
-            key = (entity["start"], entity["end"], label_key(str(entity.get("label", ""))))
+            key = report.key
             origins.setdefault(key, set()).add(view_index)
             held = best.get(key)
-            if held is None:
-                best[key] = entity
-                continue
-            duplicates += 1
-            if _score(entity) > _score(held):
-                best[key] = entity
+            if held is not None:
+                duplicates += 1
+            if held is None or report.score > held.score:
+                best[key] = report
     keys = sorted(best)
     if support is not None:
         support.extend([] for _ in per_view)
         for index, key in enumerate(keys):
             for view_index in origins[key]:
                 support[view_index].append(index)
-    return [best[key] for key in keys], duplicates
-
-
-def _score(entity: dict[str, Any]) -> float:
-    score = entity.get("score")
-    return float(score) if isinstance(score, (int, float)) and not isinstance(score, bool) else float("-inf")
+    return [best[key].entity for key in keys], duplicates
 
 
 def view_overlap_chars(view_chars: int) -> int:

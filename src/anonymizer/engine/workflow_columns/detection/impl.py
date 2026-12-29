@@ -6,9 +6,10 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from functools import cached_property
-from typing import Any
+from typing import Any, TypeVar
 
 from data_designer.config.column_configs import GenerationStrategy
+from data_designer.config.scheduling import SchedulingMetadata
 from data_designer.engine.column_generators.generators.base import (
     ColumnGeneratorCellByCell,
     ColumnGeneratorWithModelRegistry,
@@ -58,8 +59,7 @@ from anonymizer.engine.detection.views import (
     parse_raw_entities,
     shift_view_entities,
 )
-from anonymizer.engine.ndd.adapter import effective_max_tokens
-from anonymizer.engine.ndd.context_budget import guarded_agenerate
+from anonymizer.engine.ndd.adapter import configured_max_tokens
 from anonymizer.engine.schemas import EntitiesSchema, SourceTextRef
 from anonymizer.engine.workflow_columns.detection.config import (
     AugmentationConfig,
@@ -96,6 +96,7 @@ class DetectionTransformGenerator(ColumnGeneratorCellByCell[DetectionTransformCo
                 detection_result_id=self.config.detection_result_id,
                 source_instance=self.config.source_instance,
                 reads_columns=self.config.reads_columns,
+                detector_skipped=self.config.detector_skipped,
                 regex_constrained_entity_labels=self.config.regex_constrained_entity_labels,
             )
         if operation == DetectionTransformOperation.ADMIT_VALIDATION_DECISIONS:
@@ -109,7 +110,17 @@ class DetectionTransformGenerator(ColumnGeneratorCellByCell[DetectionTransformCo
         return _TRANSFORMS[operation](data)
 
 
-class ViewDetectionGenerator(ColumnGeneratorWithModelRegistry[ViewDetectionConfig]):
+_ModelColumn = TypeVar("_ModelColumn", ViewDetectionConfig, AugmentationConfig, ChunkedValidationConfig)
+
+
+class _OptionalModelGenerator(ColumnGeneratorWithModelRegistry[_ModelColumn]):
+    """A statically disabled stage has no model endpoint for the scheduler."""
+
+    def get_scheduling_metadata(self) -> SchedulingMetadata:
+        return super().get_scheduling_metadata() if self.config.enabled else SchedulingMetadata.local()
+
+
+class ViewDetectionGenerator(_OptionalModelGenerator[ViewDetectionConfig]):
     """Call the detector once per view of the Record text and publish one raw reply at Record offsets.
 
     A Record at or under the view size is one view, sent and published exactly as the plain detector column does.
@@ -140,19 +151,18 @@ class ViewDetectionGenerator(ColumnGeneratorWithModelRegistry[ViewDetectionConfi
     async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
         if not self.config.enabled:
             data[self.config.name] = ""
-            data[self.config.attempts_column] = []
-            data[self.config.reads_column] = "[]"
             return data
         text = str(data[COL_TEXT])
         if not text:
             # As the plain detector column: an empty prompt fails the Record.
             raise ValueError(f"{self.config.name}: the Record text is empty")
         facade = self.get_model(self.config.model_alias)
-        views = plan_reads(text, self.config.view_chars, facade, self._request)
+        reads = plan_reads(text, self.config.view_chars, facade, self._request)
+        views = list(reads)
         max_parallel = max(1, int(getattr(facade, "max_parallel_requests", 1) or 1))
 
         async def one(view: ViewRange) -> tuple[str, list[dict[str, Any]]]:
-            output, _trace = await guarded_agenerate(facade, **self._request(text[view.read_start : view.read_end]))
+            output, _trace = await reads[view].send(facade)
             reply = self._RECIPE.serialize_output(output)
             try:
                 raw = parse_raw_entities(reply)
@@ -189,19 +199,7 @@ def _with_int_offsets(entity: dict[str, Any]) -> dict[str, Any]:
     return {**entity, "start": _coerce_int(entity.get("start")), "end": _coerce_int(entity.get("end"))}
 
 
-class CallerValidationGenerator(ColumnGeneratorCellByCell[CallerValidationConfig]):
-    """Run a caller's EntityValidator once per row with candidates. Sync, so the validator must be thread-safe."""
-
-    def generate(self, data: dict[str, Any]) -> dict[str, Any]:
-        return caller_validate_row(
-            data,
-            validator=resolve_caller_validator(self.config.validator_id),
-            allowed_entity_labels=self.config.allowed_entity_labels,
-            excluded_entity_labels=self.config.excluded_entity_labels,
-        )
-
-
-class ChunkedValidationGenerator(ColumnGeneratorWithModelRegistry[ChunkedValidationConfig]):
+class ChunkedValidationGenerator(_OptionalModelGenerator[ChunkedValidationConfig]):
     @staticmethod
     def get_generation_strategy() -> GenerationStrategy:
         return GenerationStrategy.CELL_BY_CELL
@@ -225,11 +223,23 @@ class ChunkedValidationGenerator(ColumnGeneratorWithModelRegistry[ChunkedValidat
         raise NotImplementedError("ChunkedValidationGenerator is async-only; use agenerate().")
 
     async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
-        models = {alias: self.get_model(alias) for alias in self.config.pool}
-        return await chunked_validate_row_async(data, self._params(models), models)
+        models = {alias: self.get_model(alias) for alias in self.config.get_model_aliases()}
+        return await chunked_validate_row_async(data, self._params(models), models if self.config.enabled else None)
 
 
-class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]):
+class CallerValidationGenerator(ColumnGeneratorCellByCell[CallerValidationConfig]):
+    """Run a caller's EntityValidator once per row with candidates. Sync, so the validator must be thread-safe."""
+
+    def generate(self, data: dict[str, Any]) -> dict[str, Any]:
+        return caller_validate_row(
+            data,
+            validator=resolve_caller_validator(self.config.validator_id),
+            allowed_entity_labels=self.config.allowed_entity_labels,
+            excluded_entity_labels=self.config.excluded_entity_labels,
+        )
+
+
+class AugmentationGenerator(_OptionalModelGenerator[AugmentationConfig]):
     """Generate and ground augmenter output before publishing the column, once per view of a long Record."""
 
     @staticmethod
@@ -253,14 +263,14 @@ class AugmentationGenerator(ColumnGeneratorWithModelRegistry[AugmentationConfig]
     def _max_reply_chars(self) -> int:
         alias = self.config.model_alias
         provider = self.model_registry.get_model_provider(model_alias=alias)
-        return reply_char_limit(effective_max_tokens(self.get_model_config(alias), provider.extra_body))
+        return reply_char_limit(configured_max_tokens(self.get_model_config(alias), provider))
 
     async def agenerate(self, data: dict[str, Any]) -> dict[str, Any]:  # ty: ignore[invalid-method-override]
         return await augment_row_async(
             row=data,
             prompt_template=self.config.prompt_template,
             model_alias=self.config.model_alias,
-            facade=self.get_model(self.config.model_alias),
+            facade=self.get_model(self.config.model_alias) if self.config.enabled else None,
             allowed_entity_labels=self.config.allowed_entity_labels,
             excluded_entity_labels=self.config.excluded_entity_labels,
             system_prompt=self.config.system_prompt,

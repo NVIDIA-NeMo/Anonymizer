@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from typing import Any, Literal
+from unittest.mock import Mock
 
 import pytest
 from data_designer.config.models import ModelConfig
@@ -15,6 +16,7 @@ from data_designer.engine.models.facade import ModelFacade
 from data_designer.errors import DataDesignerError
 
 from anonymizer.engine.detection import augmentation
+from anonymizer.engine.ndd.adapter import _DataDesignerUsageProbe, _PrivateFacadeTraceColumn
 from anonymizer.engine.ndd.context_budget import (
     ContextBudgetExceeded,
     DeploymentBudget,
@@ -200,3 +202,42 @@ def test_counter_cannot_modify_the_request_or_receive_headers() -> None:
     )
     assert DeploymentBudget(2, counter).fits(request)
     assert request.messages and request.extra_headers
+
+
+@pytest.mark.parametrize("api", ["chat-completions", "responses"])
+def test_private_tracing_checks_corrections_and_records_only_sent_messages(
+    api: Literal["chat-completions", "responses"],
+) -> None:
+    facade, sent = _model(api=api, malformed=True)
+    collector = Mock(dd_trace_enabled=True, dd_trace_mode="all_messages")
+    designer = Mock()
+    probe = _DataDesignerUsageProbe(
+        designer,
+        enabled=True,
+        collector=collector,
+        workflow_name="detection",
+        private_trace_columns=[_PrivateFacadeTraceColumn(column_name=_ALIAS)],
+    )
+    before = set(vars(facade))
+    checked = []
+
+    def count(request: ChatCompletionRequest) -> int:
+        checked.append(request)
+        return 1 if len(request.messages) == 2 else 2
+
+    with deployment_budgets({_ALIAS: DeploymentBudget(26, count)}):
+        with probe:
+            probe._patch_model_facade(facade)
+            asyncio.run(guarded_agenerate(facade, **_request(), max_conversation_restarts=1))
+            probe.flush_private_trace_records()
+        assert set(vars(facade)) == before
+        assert len(checked) == 3 and checked[0] == checked[2]
+        assert sent == [checked[0], checked[2]]
+        assert facade.usage_stats.request_usage.total_requests == 2
+        traces = collector.record_dd_message_trace.call_args_list
+        assert len(traces) == 2
+        assert all(call.kwargs["status"] == "completed" and call.kwargs["column_name"] == _ALIAS for call in traces)
+
+    with deployment_budgets({_ALIAS: DeploymentBudget(1, count)}), pytest.raises(ContextBudgetExceeded):
+        asyncio.run(guarded_agenerate(facade, **_request()))
+    assert len(sent) == 2

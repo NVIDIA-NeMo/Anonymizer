@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, assert_never
 import pandas as pd
 from data_designer.config.column_configs import LLMStructuredColumnConfig
 from data_designer.config.models import ModelConfig
+from data_designer.config.run_config import RunConfig
 from pydantic import BaseModel
 
 from anonymizer.config.models import ReplaceModelSelection
@@ -45,6 +46,7 @@ from anonymizer.engine.graph_core.session import normalize as _fold
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter
 from anonymizer.engine.ndd.backend import BackendRun, DataDesignerBackend
 from anonymizer.engine.ndd.model_loader import resolve_model_alias
+from anonymizer.engine.ndd.prompt_size import PROMPT_CHAR_LIMIT, prompt_char_limit, rendered_prompt_chars
 from anonymizer.engine.prompt_utils import jinja_literal, substitute_placeholders
 from anonymizer.engine.protection_policy import FailureStep
 from anonymizer.engine.replace.occurrence_plan import (
@@ -139,9 +141,14 @@ def answered_positions(dataframe: pd.DataFrame, preview_num_records: int | None)
 class LlmReplaceWorkflow:
     """Generate replacement maps via LLM workflow."""
 
-    def __init__(self, adapter: NddAdapter) -> None:
+    def __init__(self, adapter: NddAdapter, *, max_prompt_chars: int = PROMPT_CHAR_LIMIT) -> None:
+        """``max_prompt_chars`` is the longest map prompt sent, in characters, while the adapter's run renders with
+        DataDesigner's secure engine; a record whose prompt renders longer is a failed record. Under the native engine,
+        which has no length limit, nothing is measured. Engine-internal: the default is the longest prompt the secure
+        engine renders."""
         self._adapter = adapter
         self._backend = DataDesignerBackend(adapter)
+        self._max_prompt_chars = max_prompt_chars
 
     def generate_validated_maps(
         self,
@@ -545,21 +552,29 @@ class LlmReplaceWorkflow:
             preview_num_records=preview_num_records,
         )
         output_df = run_result.dataframe.copy()
-        # Drop any LLM-returned replacements that were not requested for this row.
-        output_df[COL_REPLACEMENT_MAP] = output_df.apply(
-            lambda row: _filter_replacement_map_to_input_entities(
-                raw_map=row.get(COL_REPLACEMENT_MAP, {"replacements": []}),
-                parsed_entities=EntitiesByValueSchema.from_raw(row.get(entities_column, {})),
-            ),
-            axis=1,
+        # Drop any LLM-returned replacements that were not requested for this row. With no row (every entity row
+        # failed) there is nothing to filter, and ``apply`` would call the filter once on an empty row.
+        output_df[COL_REPLACEMENT_MAP] = (
+            pd.Series(dtype=object)
+            if output_df.empty
+            else output_df.apply(
+                lambda row: _filter_replacement_map_to_input_entities(
+                    raw_map=row.get(COL_REPLACEMENT_MAP, {"replacements": []}),
+                    parsed_entities=EntitiesByValueSchema.from_raw(row.get(entities_column, {})),
+                ),
+                axis=1,
+            )
         )
         output_df[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
 
         # Input positions of the rows that came back, in output order: the rows the LLM dropped are absent.
         positions = tuple(sorted((*passthrough_rows[ROW_ORDER_COL], *output_df[ROW_ORDER_COL])))
-        combined = merge_and_reorder(output_df, passthrough_rows)
+        # A part with no rows is left out: every entity row may have failed (a record too long for one map request).
+        combined = merge_and_reorder(*([part for part in (output_df, passthrough_rows) if len(part)] or [output_df]))
         # Rewrite's map: no call-wide identifier set (the fold refuses only the record's own values here).
         combined[COL_REPLACEMENT_MAP], _, _, _ = _fold_frame(combined, entities_column, consistency)
+        if combined.empty:  # an empty fold result would make the column float64
+            combined[COL_REPLACEMENT_MAP] = combined[COL_REPLACEMENT_MAP].astype(object)
         return LlmReplaceResult(
             dataframe=combined.drop(columns=list(_INTERNAL_COLUMNS), errors="ignore"),
             failed_records=run_result.failed_records,
@@ -576,23 +591,18 @@ class LlmReplaceWorkflow:
         preview_num_records: int | None,
         retry: bool = False,
     ) -> BackendRun:
-        return self._backend.run(
-            dataframe,
-            model_configs=model_configs,
-            columns=[
-                LLMStructuredColumnConfig(
-                    name=COL_REPLACEMENT_MAP,
-                    prompt=_get_replacement_mapping_prompt(
-                        entities_column=COL_ENTITIES_FOR_REPLACE,
-                        instructions=instructions,
-                        retry=retry,
-                    ),
-                    model_alias=resolve_model_alias("replacement_generator", selected_models),
-                    output_format=EntityReplacementMapSchema,
-                )
-            ],
-            workflow_name="replace-map-generation",
-            preview_num_records=min(preview_num_records, len(dataframe)) if preview_num_records is not None else None,
+        column = LLMStructuredColumnConfig(
+            name=COL_REPLACEMENT_MAP,
+            prompt=_get_replacement_mapping_prompt(
+                entities_column=COL_ENTITIES_FOR_REPLACE,
+                instructions=instructions,
+                retry=retry,
+            ),
+            model_alias=resolve_model_alias("replacement_generator", selected_models),
+            output_format=EntityReplacementMapSchema,
+        )
+        return self._run_request(
+            dataframe, column, model_configs=model_configs, preview_num_records=preview_num_records, retry=retry
         )
 
     def _run_slot_generation(
@@ -605,26 +615,93 @@ class LlmReplaceWorkflow:
         preview_num_records: int | None,
         retry: bool,
     ) -> BackendRun:
-        return self._backend.run(
-            dataframe,
-            model_configs=model_configs,
-            columns=[
-                LLMStructuredColumnConfig(
-                    name=COL_REPLACEMENT_MAP,
-                    prompt=_get_replacement_mapping_prompt(
-                        entities_column=COL_SLOTS_FOR_REPLACE,
-                        instructions=instructions,
-                        retry=retry,
-                        entity_heading=_SLOT_HEADING,
-                        entity_line=_SLOT_LINE,
-                    ),
-                    model_alias=resolve_model_alias("replacement_generator", selected_models),
-                    output_format=SlotReplacementMap,
-                )
-            ],
-            workflow_name="replace-map-generation",
-            preview_num_records=min(preview_num_records, len(dataframe)) if preview_num_records is not None else None,
+        column = LLMStructuredColumnConfig(
+            name=COL_REPLACEMENT_MAP,
+            prompt=_get_replacement_mapping_prompt(
+                entities_column=COL_SLOTS_FOR_REPLACE,
+                instructions=instructions,
+                retry=retry,
+                entity_heading=_SLOT_HEADING,
+                entity_line=_SLOT_LINE,
+            ),
+            model_alias=resolve_model_alias("replacement_generator", selected_models),
+            output_format=SlotReplacementMap,
         )
+        return self._run_request(
+            dataframe, column, model_configs=model_configs, preview_num_records=preview_num_records, retry=retry
+        )
+
+    def _run_request(
+        self,
+        dataframe: pd.DataFrame,
+        column: LLMStructuredColumnConfig,
+        *,
+        model_configs: list[ModelConfig],
+        preview_num_records: int | None,
+        retry: bool,
+    ) -> BackendRun:
+        """Send one map request over ``dataframe``'s rows, less each row whose prompt renders longer than
+        ``self._max_prompt_chars``: that row is a failed record at ``REPLACE_MAP_GENERATION`` and is not sent. With no
+        row left, nothing is sent. A preview measures only the rows it runs, its first ``preview_num_records``. A run
+        under DataDesigner's native engine, which renders any length, is not measured; the adapter's run config also
+        says how the row's columns are prepared (``keep_template_scalar_strings``)."""
+        if preview_num_records is not None:
+            dataframe = dataframe.iloc[:preview_num_records]
+        run_config = getattr(self._adapter, "run_config", None)
+        run_config = run_config if isinstance(run_config, RunConfig) else None
+        measured = prompt_char_limit(run_config) is not None
+        keep_scalar_strings = run_config is not None and run_config.keep_template_scalar_strings
+        failed: list[FailedRecord] = []
+        sent: list[int] = []
+        for position, record in enumerate(dataframe.to_dict("records")):
+            prompt_chars = (
+                rendered_prompt_chars(column.prompt, record, keep_scalar_strings=keep_scalar_strings)
+                if measured
+                else None
+            )
+            if prompt_chars is None or prompt_chars <= self._max_prompt_chars:
+                sent.append(position)
+                continue
+            failed.append(
+                FailedRecord(
+                    record_id=str(record.get(RECORD_ID_COLUMN, "")),
+                    step=FailureStep.REPLACE_MAP_GENERATION,
+                    reason=_too_long_reason(record.get(COL_TEXT), prompt_chars, self._max_prompt_chars, retry=retry),
+                )
+            )
+        if failed:
+            # Counts only: the rows hold record text.
+            logger.warning(
+                "%d record(s) too long for one replacement map request; each is listed as a failed record", len(failed)
+            )
+        if not sent:
+            empty = dataframe.iloc[0:0].copy()
+            empty[COL_REPLACEMENT_MAP] = pd.Series(dtype=object)
+            return BackendRun(empty, failed, (), 0)
+        batch = dataframe if len(sent) == len(dataframe) else dataframe.iloc[sent]
+        run = self._backend.run(
+            batch,
+            model_configs=model_configs,
+            columns=[column],
+            workflow_name="replace-map-generation",
+            preview_num_records=len(batch) if preview_num_records is not None else None,
+        )
+        return BackendRun(
+            run.dataframe,
+            [*failed, *run.failed_records],
+            tuple(sent[position] for position in run.source_positions),
+            run.observed_requests,
+        )
+
+
+def _too_long_reason(text: object, prompt_chars: int, limit: int, *, retry: bool) -> str:
+    """The failure reason of a record whose map request renders longer than ``limit``: counts only."""
+    request = "retry request" if retry else "request"
+    record = f"the record has {len(text):,} characters and " if isinstance(text, str) else ""
+    return (
+        f"Replacement map {request} too long: {record}its prompt renders to {prompt_chars:,} characters, over the "
+        f"{limit:,}-character prompt limit; the record is too long for one map request"
+    )
 
 
 def entity_pairs(entities: EntitiesByValueSchema) -> set[tuple[str, str]]:

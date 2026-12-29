@@ -43,7 +43,9 @@ if TYPE_CHECKING:
     from anonymizer.config.rewrite import PrivacyGoal
     from anonymizer.config.validator import EntityDecision, EntityValidator, LLMValidator, ValidationCandidate
     from anonymizer.engine.detection.result import DetectedSpan, DetectorResult, DetectorRow
+    from anonymizer.engine.ndd.context_budget import deployment_budgets
     from anonymizer.engine.ndd.failed_record import FailedRecord
+    from anonymizer.engine.ndd.request_size import DeploymentBudget, RequestSize
     from anonymizer.engine.protection_policy import ReviewFinding
     from anonymizer.engine.value_matching import Leftover, MatchKey
     from anonymizer.interface.anonymizer import Anonymizer as Anonymizer
@@ -86,6 +88,9 @@ _EXPORTS = {
     "PrivacyGoal": "anonymizer.config.rewrite",
     "EntityDecision": "anonymizer.config.validator",
     "EntityValidator": "anonymizer.config.validator",
+    "DeploymentBudget": "anonymizer.engine.ndd.request_size",
+    "RequestSize": "anonymizer.engine.ndd.request_size",
+    "deployment_budgets": "anonymizer.engine.ndd.context_budget",
     "LLMValidator": "anonymizer.config.validator",
     "ValidationCandidate": "anonymizer.config.validator",
     "AnonymizerError": "anonymizer.interface.errors",
@@ -152,6 +157,9 @@ __all__ = [
     "InvalidInputError",
     "EntityDecision",
     "EntityValidator",
+    "DeploymentBudget",
+    "RequestSize",
+    "deployment_budgets",
     "LLMValidator",
     "ValidationCandidate",
     "Leftover",
