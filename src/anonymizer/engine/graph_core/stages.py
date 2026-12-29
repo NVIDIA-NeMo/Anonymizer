@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from anonymizer.engine.graph_core.authoring import (
-    DATUM,
     GraphScope,
     Limits,
     Operation,
@@ -17,9 +16,10 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+from anonymizer.engine.graph_core.ports import TARGET, OperationIO
 from anonymizer.engine.graph_core.public_kernel import register_kind
 
-STAGE_DONE = register_kind("stage-done", lambda v: v is True)
+STAGE_DONE = OperationIO("done", register_kind("stage-done", bool, lambda v: v is True))
 
 
 def run_stages(name: str, stages: Sequence[tuple[str, Callable[[], None]]]) -> ProtectionResult:
@@ -35,7 +35,7 @@ def run_stages(name: str, stages: Sequence[tuple[str, Callable[[], None]]]) -> P
             stage()
             return True
 
-        return Operation(stage_name, run, {"target": DATUM}, {"done": STAGE_DONE}, Requests.opaque())
+        return Operation(stage_name, run, (TARGET,), (STAGE_DONE,), Requests.opaque())
 
     scope = GraphScope()
     graph = ProtectionGraph(scope, (scope.datum(""),))

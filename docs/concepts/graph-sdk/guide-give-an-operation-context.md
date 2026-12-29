@@ -17,7 +17,7 @@ Context is read, never released. It helps a step decide what to change in a targ
 A `ContextScope(target, items)` lists what one target may read. An item is one of:
 
 - another `Datum` from the same scope, delivered whole;
-- a `ContextView(target, over, start, end)`: the span `[start, end)` of another datum;
+- a `ContextView(target, over, Span(start, end))`: the span `[start, end)` of another datum;
 - a `ContextSource(name, provider, max_items)`: a function you supply, called once per run, returning items.
 
 A step reads context by declaring the `context` input. It receives a tuple of context items, each with the
@@ -47,9 +47,9 @@ def redact_known(text: str, context: tuple) -> str:
     return text
 
 
-workflow = g.Workflow("message", (g.Operation("redact", redact_known, {"text": "text", "context": "context"}),))
+workflow = g.Workflow("message", (g.Operation("redact", redact_known, (g.TEXT, g.CONTEXT)),))
 result = g.protect(g.prepare(graph, workflow))
-print(result.value(message, "text"))
+print(result.value(message, g.TEXT))
 print(result.retrievals)
 ```
 
@@ -87,7 +87,7 @@ graph = g.ProtectionGraph(
     scope, (message,), context=(g.ContextScope(message, (g.ContextSource("history", down, max_items=10),)),)
 )
 workflow = g.Workflow(
-    "message", (g.Operation("redact", lambda text, context: text, {"text": "text", "context": "context"}),)
+    "message", (g.Operation("redact", lambda text, context: text, (g.TEXT, g.CONTEXT)),)
 )
 result = g.protect(g.prepare(graph, workflow))
 outcome = result.outcome(message)
@@ -120,7 +120,7 @@ step's `context` input. The value arrives in the item's `text` field with its ow
 from anonymizer import graph as g
 
 PERSONA = g.register_kind(
-    "persona", lambda v: isinstance(v, dict) and "role" in v, lambda v: len(repr(v).encode("utf-8"))
+    "persona", dict, lambda v: "role" in v, lambda v: len(repr(v).encode("utf-8"))
 )
 
 scope = g.GraphScope()
@@ -133,11 +133,11 @@ def generalize_site(text: str, context: tuple) -> str:
     return text.replace(context[0].text["site"], "[SITE]")
 
 
-workflow = g.Workflow("persona", (g.Operation("generalize", generalize_site, {"text": "text", "context": PERSONA}),))
-print(g.protect(g.prepare(graph, workflow)).value(message, "text"))
+workflow = g.Workflow("persona", (g.Operation("generalize", generalize_site, (g.TEXT, g.context_of(PERSONA))),))
+print(g.protect(g.prepare(graph, workflow)).value(message, g.TEXT))
 
 text_reader = g.Workflow(
-    "w", (g.Operation("reader", lambda text, context: text, {"text": "text", "context": "context"}),)
+    "w", (g.Operation("reader", lambda text, context: text, (g.TEXT, g.CONTEXT)),)
 )
 try:
     g.prepare(graph, text_reader)
@@ -147,13 +147,15 @@ except g.GraphRejection as exc:
 
 ```text
 Thanks Dana, see you in [SITE].
-input_kind_mismatch | reader.context: persona != context
+io_kind_conflict | reader.context: context[persona] != context[text]
 ```
 
 The second workflow declares its `context` input as plain text context, so `prepare` refuses it with
-`input_kind_mismatch` before the provider is ever called.
+`io_kind_conflict` before the provider is ever called.
 
-`register_kind(name, check, measure=None, copy=None)` takes:
+`register_kind(name, type_, check=None, measure=None, copy=None)` takes:
+
+- `type_` specifies the runtime class that values must satisfy.
 
 - `check(value) -> bool`: is this value of the kind;
 - `measure(value) -> int`: its size in bytes, needed only when a byte ceiling applies; without one, `prepare` refuses

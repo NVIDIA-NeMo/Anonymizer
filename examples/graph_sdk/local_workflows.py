@@ -27,8 +27,8 @@ def main() -> None:
     graph = g.ProtectionGraph(scope, (alice, bob))
 
     # Compose: one transform, then one verifier over the transform's output answering the required check.
-    inputs = {"text": "text", "assess": "assessor"}
-    verifier = g.Operation.verifier("check-names", check_names, inputs, checks=("names_removed",), subject=("text",))
+    inputs = (g.TEXT,)
+    verifier = g.Operation.verifier("check-names", check_names, inputs, checks=("names_removed",), subject=(g.TEXT,))
     steps = (g.Operation("redact-alice", redact_alice), verifier)
     workflow = g.Workflow("redact-names", steps, requires=("names_removed",))
 

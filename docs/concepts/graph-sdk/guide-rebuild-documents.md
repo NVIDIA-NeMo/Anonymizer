@@ -105,7 +105,7 @@ steps:
 from anonymizer import graph as g
 
 NAME = "Dana"
-CHECK = {"text": "text", "assess": "assessor"}
+CHECK = (g.TEXT,)
 
 
 def redact(text: str) -> str:
@@ -117,7 +117,7 @@ def no_name(text: str, assess: g.Assessor) -> g.Assessment:
 
 
 def checked(name: str, steps: tuple[g.Operation, ...]) -> g.Workflow:
-    verifier = g.Operation.verifier("no-name", no_name, CHECK, checks=("no_name",), subject=("text",))
+    verifier = g.Operation.verifier("no-name", no_name, CHECK, checks=("no_name",), subject=(g.TEXT,))
     return g.Workflow(name, (*steps, verifier), requires=("no_name",))
 
 

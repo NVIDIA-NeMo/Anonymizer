@@ -27,7 +27,7 @@ from anonymizer.engine.constants import (
     COL_TEXT,
     RECORD_ID_COLUMN,
 )
-from anonymizer.engine.detection.detect_step import accepted_mentions
+from anonymizer.engine.detection.detect_step import mention_entries
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.evaluation.detection_judge import DetectionJudgeWorkflow
 from anonymizer.engine.evaluation.entity_coverage_judge import EntityCoverageWorkflow
@@ -94,7 +94,7 @@ def _drop_unsound_spans(dataframe: pd.DataFrame) -> tuple[pd.DataFrame, list[Fai
     scope = GraphScope()
     texts = dataframe[COL_TEXT] if COL_TEXT in dataframe.columns else repeat("", len(dataframe))
     problems = [
-        mention_problem(accepted_mentions(scope.datum(cell_text(text)), EntitiesSchema.from_raw(raw, strict=True)))
+        mention_problem(mention_entries(scope.datum(cell_text(text)), EntitiesSchema.from_raw(raw, strict=True)))
         for text, raw in zip(texts, dataframe[COL_FINAL_ENTITIES])
     ]
     failed = [

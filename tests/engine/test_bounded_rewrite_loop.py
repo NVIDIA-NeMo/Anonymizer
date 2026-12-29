@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.constants import (
     COL_ANY_HIGH_LEAKED,
     COL_ENTITIES_BY_VALUE,
@@ -70,7 +71,7 @@ class _Loop:
                 report_requests(self.requests)
             return [ValueError("x") if i == self.fail else v for i, v in enumerate(values)]
 
-        return Operation.per_invocation("loop", body, requests=Requests.opaque())
+        return Operation.phase_scoped("loop", body, requests=Requests.opaque())
 
 
 def _verifier(seen: list[str]) -> Operation:
@@ -78,7 +79,7 @@ def _verifier(seen: list[str]) -> Operation:
         seen.append(text)
         return assess("BAD" not in text)
 
-    return Operation.verifier("assess", check, None, Requests.none(), ("assess",), ("text",))
+    return Operation.verifier("assess", check, (sdk.TEXT,), Requests.none(), ("assess",), (sdk.TEXT,))
 
 
 _METRICS = {

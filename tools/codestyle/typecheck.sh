@@ -20,6 +20,7 @@ require_tool ty
 
 if [[ $# -eq 0 ]]; then
     ty check --error-on-warning
+    ty check --error-on-warning tests/graph/test_operation_io.py
 else
     ty check --error-on-warning "$@"
 fi

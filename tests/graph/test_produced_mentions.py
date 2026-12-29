@@ -12,6 +12,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.config.replace_strategies import Redact
 from anonymizer.engine.constants import (
     COL_AUGMENTATION_DETECTION_RESULT,
@@ -25,8 +26,6 @@ from anonymizer.engine.detection.augmentation import augment_row_async
 from anonymizer.engine.detection.detect_step import DetectState, detect_step
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.graph_core.authoring import (
-    DATUM,
-    MENTIONS,
     GraphScope,
     Limits,
     Mention,
@@ -35,6 +34,7 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
+from anonymizer.engine.graph_core.span import Span
 from anonymizer.engine.replace.route import run_replace_pipeline
 from anonymizer.engine.schemas import AugmentedEntitiesSchema, DetectionResult
 
@@ -46,28 +46,28 @@ def _ids(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(**{RECORD_ID_COLUMN: [f"r{i}" for i in range(len(frame))]})
 
 
-def _run(produce: Any, *, per_invocation: bool = False, texts: tuple[str, ...] = TEXTS, **prepare_kwargs: Any):
+def _run(produce: Any, *, phase_scoped: bool = False, texts: tuple[str, ...] = TEXTS, **prepare_kwargs: Any):
     """``produce(target, position, targets)`` returns the mentions published for a target; a consumer reads them."""
     scope = GraphScope()
     targets = tuple(scope.datum(t) for t in texts)
     position = {d: i for i, d in enumerate(targets)}
     consumed: list[int] = []
-    if per_invocation:
-        producer = Operation.per_invocation(
+    if phase_scoped:
+        producer = Operation.phase_scoped(
             "produce",
             lambda target: [produce(d, position[d], targets) for d in target],
-            {"target": DATUM},
-            {"mentions": MENTIONS},
+            (sdk.TARGET,),
+            (sdk.MENTIONS,),
         )
     else:
         producer = Operation(
             "produce",
             lambda target: produce(target, position[target], targets),
-            {"target": DATUM},
-            {"mentions": MENTIONS},
+            (sdk.TARGET,),
+            (sdk.MENTIONS,),
         )
     consumer = Operation(
-        "consume", lambda text, mentions: consumed.append(len(mentions)) or text, {"text": "text", "mentions": MENTIONS}
+        "consume", lambda text, mentions: consumed.append(len(mentions)) or text, (sdk.TEXT, sdk.MENTIONS)
     )
     g = ProtectionGraph(scope, targets)
     r = protect(prepare(g, Workflow("w", (producer, consumer)), **prepare_kwargs))
@@ -90,7 +90,7 @@ def _redact(texts: list[str], entities: list[list[dict]]) -> Any:
 
 
 def test_slice_mismatch_fails_that_target_only() -> None:
-    r, ts, consumed = _run(lambda d, i, ts: (Mention(d, 10, 14, "name", "Bob"),) if i == 0 else ())
+    r, ts, consumed = _run(lambda d, i, ts: (Mention(d, Span(10, 14), "name", "Bob"),) if i == 0 else ())
     assert _outcomes(r, ts) == [("failed", "mention_slice_mismatch"), ("success", "")]
     assert consumed == [0]
 
@@ -98,23 +98,27 @@ def test_slice_mismatch_fails_that_target_only() -> None:
 @pytest.mark.parametrize(
     ("reason", "make"),
     [
-        ("mention_out_of_range", lambda d, ts: (Mention(d, 10, 99, "name"),)),
-        ("overlapping_output_ownership", lambda d, ts: (Mention(d, 0, 5, "a"), Mention(d, 3, 8, "b"))),
-        ("mention_not_on_target", lambda d, ts: (Mention(ts[1], 0, 5, "name"),)),
+        ("mention_out_of_range", lambda d, ts: (Mention(d, Span(10, 99), "name"),)),
+        ("overlapping_output_ownership", lambda d, ts: (Mention(d, Span(0, 5), "a"), Mention(d, Span(3, 8), "b"))),
+        ("mention_not_on_target", lambda d, ts: (Mention(ts[1], Span(0, 5), "name"),)),
         ("invalid_output", lambda d, ts: ("Alice",)),
     ],
 )
 def test_bad_mention_fails_with_its_own_reason(reason: str, make: Any) -> None:
-    r, ts, _ = _run(lambda d, i, ts: make(d, ts) if i == 0 else (), per_invocation=True)
+    r, ts, _ = _run(lambda d, i, ts: make(d, ts) if i == 0 else (), phase_scoped=True)
     assert _outcomes(r, ts) == [("failed", reason), ("success", "")]
 
 
 def test_over_mention_limit_fails_every_target_in_either_order() -> None:
     def three(d: Any, i: int, ts: tuple) -> tuple:
-        return (Mention(d, 0, 5, "a"), Mention(d, 10, 13, "b")) if d.text == TEXTS[0] else (Mention(d, 0, 5, "c"),)
+        return (
+            (Mention(d, Span(0, 5), "a"), Mention(d, Span(10, 13), "b"))
+            if d.text == TEXTS[0]
+            else (Mention(d, Span(0, 5), "c"),)
+        )
 
-    forward, fts, _ = _run(three, per_invocation=True, limits=Limits(max_mentions=2))
-    backward, bts, _ = _run(three, per_invocation=True, texts=TEXTS[::-1], limits=Limits(max_mentions=2))
+    forward, fts, _ = _run(three, phase_scoped=True, limits=Limits(max_mentions=2))
+    backward, bts, _ = _run(three, phase_scoped=True, texts=TEXTS[::-1], limits=Limits(max_mentions=2))
     assert _outcomes(forward, fts) == [("failed", "over_limit")] * 2
     assert _outcomes(backward, bts)[::-1] == [("failed", "over_limit")] * 2
 
@@ -137,7 +141,7 @@ def test_detector_nested_spans_resolve_and_straddling_spans_fail() -> None:
     step = detect_step(frame, detect, DetectState())
     r = protect(prepare(ProtectionGraph(scope, targets), Workflow("w", (step,))))
     assert _outcomes(r, targets) == [("success", ""), ("failed", "overlapping_output_ownership"), ("success", "")]
-    assert [(m.start, m.end, m.label) for m in r.value(targets[0], "mentions") or ()] == [(0, 22, "b")]
+    assert [(m.span.start, m.span.end, m.label) for m in r.value(targets[0], sdk.MENTIONS) or ()] == [(0, 22, "b")]
 
 
 def test_augmenter_value_not_in_source_is_rejected() -> None:

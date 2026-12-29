@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
     ContextScope,
     ContextSource,
@@ -21,7 +22,7 @@ from anonymizer.engine.graph_core.authoring import (
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from tests.graph.helpers import run
 
-PERSONA = register_kind("sp28-persona", lambda v: isinstance(v, dict) and "role" in v, lambda v: len(repr(v)))
+PERSONA = register_kind("sp28-persona", dict, lambda v: "role" in v, lambda v: len(repr(v)))
 
 
 def _bound(provider: Callable[[], list[str]], max_items: int = 2, max_bytes: int | None = None) -> tuple:
@@ -35,7 +36,7 @@ def _bound(provider: Callable[[], list[str]], max_items: int = 2, max_bytes: int
 
     src = ContextSource("history", provider, max_items=max_items, max_bytes=max_bytes)
     g = ProtectionGraph(scope, (t,), context=(ContextScope(t, (src,)),))
-    r = run(g, Operation("transform", op, {"text": "text", "context": "context"}))
+    r = run(g, Operation("transform", op, (sdk.TEXT, sdk.CONTEXT)))
     return r, r.outcome(t), seen
 
 
@@ -80,7 +81,7 @@ def _two(a_items: list[str], b_provider: Callable[[], list[str]], a_max: int = 1
     a = ContextSource("A", lambda: a_items, max_items=a_max)
     b = ContextSource("B", b_provider, max_items=2)
     g = ProtectionGraph(scope, (t,), context=(ContextScope(t, (a, b)),))
-    r = run(g, Operation("op", op, {"text": "text", "context": "context"}))
+    r = run(g, Operation("op", op, (sdk.TEXT, sdk.CONTEXT)))
     return r, r.outcome(t), seen
 
 
@@ -125,7 +126,7 @@ class Unprintable:
         raise ValueError("no measure")
 
 
-def _bind(kind: str, items: list[Any], calls: list[str], seen: list[tuple], consumer: str = PERSONA) -> Any:
+def _bind(kind: sdk.Kind, items: list[Any], calls: list[str], seen: list[tuple], consumer: sdk.Kind = PERSONA) -> Any:
     def provider() -> list[Any]:
         calls.append("provider")
         return items
@@ -138,7 +139,7 @@ def _bind(kind: str, items: list[Any], calls: list[str], seen: list[tuple], cons
     t = scope.datum("Alice met Bob.")
     source = ContextSource("persona", provider, max_items=2, kind=kind)
     g = ProtectionGraph(scope, (t,), context=(ContextScope(t, (source,)),))
-    return run(g, Operation("op", op, {"text": "text", "context": consumer}), limits=Limits())
+    return run(g, Operation("op", op, (sdk.TEXT, sdk.context_of(consumer))), limits=Limits())
 
 
 def test_typed_context_is_delivered_with_its_kind() -> None:
@@ -153,8 +154,8 @@ def test_typed_context_is_delivered_with_its_kind() -> None:
 def test_kind_mismatch_is_rejected_before_retrieval() -> None:
     calls: list[str] = []
     with pytest.raises(GraphRejection) as info:
-        _bind(PERSONA, [{"role": "nurse"}], calls, [], consumer="context")
-    assert info.value.code == "input_kind_mismatch"
+        _bind(PERSONA, [{"role": "nurse"}], calls, [], consumer=sdk.TEXT.kind)
+    assert info.value.code == "io_kind_conflict"
     assert not calls
 
 

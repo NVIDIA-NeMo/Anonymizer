@@ -36,10 +36,10 @@ from anonymizer.engine.constants import (
     COL_UTILITY_SCORE,
     COL_WEIGHTED_LEAKAGE_RATE,
 )
-from anonymizer.engine.detection.detect_step import _with_entities, accepted_mentions, covered_spans
+from anonymizer.engine.detection.detect_step import _with_entities, accepted_mentions, covered_spans, mention_entries
 from anonymizer.engine.detection.detection_workflow import EntityDetectionWorkflow
 from anonymizer.engine.detection.result import DetectionFrame, DetectorResult, _build_entities_by_value
-from anonymizer.engine.graph_core.authoring import GraphScope
+from anonymizer.engine.graph_core.authoring import GraphScope, Refusal
 from anonymizer.engine.ndd.adapter import FailedRecord, NddAdapter, WorkflowRunResult
 from anonymizer.engine.ndd.workflow_utils import select_seed_cols
 from anonymizer.engine.replace.replace_runner import ReplacementWorkflow
@@ -84,6 +84,7 @@ SHAPES: dict[str, tuple[list[dict[str, Any]], str]] = {
     "whitespace": ([NAME, _e("Paris ", "city", 21, 26)], "mention_slice_mismatch"),
     "empty_value": ([NAME, _e("", "city", 21, 26)], "mention_slice_mismatch"),
     "out_of_range": ([NAME, _e("Paris.", "city", 21, 28)], "mention_out_of_range"),
+    "inverted": ([NAME, _e("Paris", "city", 5, 2)], "mention_out_of_range"),
     "negative": ([NAME, _e("Paris", "city", -1, 4)], "mention_out_of_range"),
     "zero_width_empty": ([NAME, _e("", "city", 21, 21), CITY], "mention_out_of_range"),
     "zero_width_valued": ([NAME, _e("Paris", "city", 21, 21)], "mention_out_of_range"),
@@ -203,7 +204,8 @@ def test_custom_detector_span_shape(shape: str, tmp_path: Path, caplog: pytest.L
 def _kept(entities: list[dict[str, Any]]) -> list[tuple[int, int, str]]:
     datum = GraphScope().datum(TEXT)
     return [
-        (m.start, m.end, m.label) for m in accepted_mentions(datum, EntitiesSchema.from_raw({"entities": entities}))
+        (m.span.start, m.span.end, m.label)
+        for m in accepted_mentions(datum, EntitiesSchema.from_raw({"entities": entities}))
     ]
 
 
@@ -222,7 +224,12 @@ def test_partial_and_bad_spans_are_left_for_acceptance_to_reject() -> None:
     partial = _e("Smith lives", "other", 6, 17)
     assert _kept([NAME, partial]) == [(0, 11, "full_name"), (6, 17, "other")]
     zero = _e("", "city", 21, 21)
-    assert _kept([NAME, CITY, zero]) == [(0, 11, "full_name"), (21, 26, "city"), (21, 21, "city")]
+    datum = GraphScope().datum(TEXT)
+    entries = mention_entries(datum, EntitiesSchema.from_raw({"entities": [NAME, CITY, zero]}))
+    assert entries == [
+        *accepted_mentions(datum, EntitiesSchema.from_raw({"entities": [NAME, CITY]})),
+        Refusal("mention_out_of_range"),
+    ]
 
 
 ACCEPTED = [shape for shape, (_, expected) in SHAPES.items() if expected.startswith("[")]

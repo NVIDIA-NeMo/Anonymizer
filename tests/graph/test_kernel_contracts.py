@@ -20,10 +20,12 @@ def _run(fn: Callable[[str], str], cancel: graph.CancelToken | None = None) -> s
 
 
 def test_raising_output_check_fails_only_its_target() -> None:
-    kind = graph.register_kind("test-raising-check", lambda value: value["ok"])
+    kind = graph.register_kind("test-raising-check", dict, lambda value: value["ok"])
     scope = graph.GraphScope()
     bad, good = scope.datum("bad"), scope.datum("good")
-    op = graph.Operation("produce", lambda text: {} if text == "bad" else {"ok": True}, outputs={"out": kind})
+    op = graph.Operation(
+        "produce", lambda text: {} if text == "bad" else {"ok": True}, outputs=(graph.OperationIO("out", kind),)
+    )
     result = graph.protect(graph.prepare(graph.ProtectionGraph(scope, (bad, good)), graph.Workflow("w", (op,))))
     assert (result.outcome(bad).terminal, result.outcome(bad).reason) == ("failed", "invalid_output")
     assert result.outcome(good).terminal == "success"
@@ -34,9 +36,7 @@ def test_retrieved_context_counts_on_top_of_static_context() -> None:
     target = scope.datum("hello")
     source = graph.ContextSource("src", lambda: ["RRRRRR"], max_items=1)
     calls: list[str] = []
-    op = graph.Operation(
-        "read", lambda text, context: calls.append(text) or text, inputs={"text": "text", "context": "context"}
-    )
+    op = graph.Operation("read", lambda text, context: calls.append(text) or text, inputs=(graph.TEXT, graph.CONTEXT))
 
     def protect(*items: graph.Datum | graph.ContextSource) -> graph.ProtectionResult:
         g = graph.ProtectionGraph(scope, (target,), context=(graph.ContextScope(target, items),))
@@ -51,7 +51,7 @@ def test_retrieved_context_counts_on_top_of_static_context() -> None:
 
 def _bind_with_copy(name: str, copy: Callable[[Any], Any]) -> tuple[graph.ProtectionResult, list[str]]:
     """Source A hands over a shared dict; source B, retrieved after A was checked and measured, mutates it."""
-    kind = graph.register_kind(name, lambda v: isinstance(v, dict), lambda v: len(v["text"].encode()), copy=copy)
+    kind = graph.register_kind(name, dict, measure=lambda v: len(v["text"].encode()), copy=copy)
     shared = {"text": "safe"}
 
     def source_b() -> list[dict[str, str]]:
@@ -62,7 +62,7 @@ def _bind_with_copy(name: str, copy: Callable[[Any], Any]) -> tuple[graph.Protec
     op = graph.Operation(
         "consume",
         lambda text, context: seen.extend(item.text["text"] for item in context) or text,
-        inputs={"text": "text", "context": kind},
+        inputs=(graph.TEXT, graph.context_of(kind)),
     )
     scope = graph.GraphScope()
     target = scope.datum("hello")
@@ -130,9 +130,9 @@ def test_verifier_only_release_maps_target_to_its_source_text() -> None:
     check = graph.Operation.verifier(
         "v",
         lambda text, assess: assess(True),
-        {"text": "text", "assess": "assessor"},
+        (graph.TEXT,),
         checks=("c",),
-        subject=("text",),
+        subject=(graph.TEXT,),
     )
     result = graph.protect(
         graph.prepare(graph.ProtectionGraph(scope, (target,)), graph.Workflow("w", (check,), requires=("c",)))
@@ -143,34 +143,34 @@ def test_verifier_only_release_maps_target_to_its_source_text() -> None:
 def test_static_context_is_not_encoded_without_a_byte_ceiling() -> None:
     scope = graph.GraphScope()
     target = scope.datum("hello")
-    op = graph.Operation("read", lambda text, context: text, inputs={"text": "text", "context": "context"})
+    op = graph.Operation("read", lambda text, context: text, inputs=(graph.TEXT, graph.CONTEXT))
     g = graph.ProtectionGraph(scope, (target,), context=(graph.ContextScope(target, (scope.datum("\ud800"),)),))
     assert graph.protect(graph.prepare(g, graph.Workflow("w", (op,)))).outcome(target).terminal == "success"
 
 
 def test_final_text_of_another_kind_is_rejected() -> None:
-    kind = graph.register_kind("test-dict-text", lambda value: isinstance(value, dict))
+    kind = graph.register_kind("test-dict-text", dict)
     scope = graph.GraphScope()
     g = graph.ProtectionGraph(scope, (scope.datum("Alice"),))
     check = graph.Operation.verifier(
         "v",
         lambda text, assess: assess(True),
-        {"text": kind, "assess": "assessor"},
+        (graph.OperationIO("text", kind),),
         checks=("c",),
-        subject=("text",),
+        subject=(graph.TEXT,),
     )
-    wrap = graph.Operation("wrap", lambda text: {"value": text}, outputs={"text": kind})
+    wrap = graph.Operation("wrap", lambda text: {"value": text}, outputs=(graph.OperationIO("text", kind),))
     with pytest.raises(graph.GraphRejection) as rejected:
         graph.prepare(g, graph.Workflow("w", (wrap, check), requires=("c",)))
-    assert rejected.value.code == "final_text_not_text"
+    assert rejected.value.code == "io_kind_conflict"
 
 
 def test_final_text_of_another_kind_names_the_lowest_node_first() -> None:
-    kind = graph.register_kind("test-alt-text", lambda value: isinstance(value, str))
-    pick = graph.Operation("pick", lambda text: "a", outputs={"arm": "arm"})
+    kind = graph.register_kind("test-alt-text", str)
+    pick = graph.Operation("pick", lambda text: "a", outputs=(graph.ARM,))
 
     def bad(name: str) -> graph.Operation:
-        return graph.Operation(name, lambda text: text, outputs={"text": kind})
+        return graph.Operation(name, lambda text: text, outputs=(graph.OperationIO("text", kind),))
 
     scope = graph.GraphScope()
     g = graph.ProtectionGraph(scope, (scope.datum("t"),))
@@ -179,19 +179,22 @@ def test_final_text_of_another_kind_names_the_lowest_node_first() -> None:
         with pytest.raises(graph.GraphRejection) as rejected:
             graph.prepare(g, graph.Workflow("w", (graph.Branch("b", pick, steps),)))
         first = "b/a/x" if next(iter(arms)) == "a" else "b/b/y"
-        assert (rejected.value.code, rejected.value.detail) == ("final_text_not_text", first)
+        assert (rejected.value.code, rejected.value.detail) == (
+            "io_kind_conflict",
+            f"{first}.text: text != test-alt-text",
+        )
 
 
-SEED_KINDS = {
-    "text": "text",
-    "source": "text",
-    "mentions": "mentions",
-    "context": "context",
-    "target": "datum",
-    "session": "session-view",
-    "identities": "identities",
-    "record": "record",
-}
+SEED_KINDS = (
+    graph.TEXT,
+    graph.SOURCE,
+    graph.MENTIONS,
+    graph.CONTEXT,
+    graph.TARGET,
+    graph.SESSION,
+    graph.IDENTITIES,
+    graph.RECORD,
+)
 
 
 def test_every_seed_has_a_value_of_its_kind() -> None:
@@ -208,12 +211,12 @@ def test_every_seed_has_a_value_of_its_kind() -> None:
     scope = graph.GraphScope()
     t = scope.datum("Alice")
     g = graph.ProtectionGraph(scope, (t,))
-    reader = graph.Operation("read", read, SEED_KINDS, {"text": "text"})
-    verifier = graph.Operation.verifier("v", check, {"assess": "assessor"})
+    reader = graph.Operation("read", read, SEED_KINDS, (graph.TEXT,))
+    verifier = graph.Operation.verifier("v", check, ())
     result = graph.protect(graph.prepare(g, graph.Workflow("w", (reader, verifier))))
     assert result.outcome(t).terminal == "success"
-    assert set(seen) == {*SEED_KINDS, "assess"}
-    assert (seen["text"], seen["source"], seen["target"], seen["record"]) == ("Alice", "Alice", t, g.record_of(t))
+    assert set(seen) == {*(p.name for p in SEED_KINDS), "assess"}
+    assert (seen["text"], seen["source"], seen["target"], seen["record"]) == ("Alice", "Alice", t, g.record_of(t).ref)
     assert isinstance(seen["assess"], graph.Assessor)
 
 
@@ -224,9 +227,9 @@ def test_nested_release_other_than_protected_is_rejected(release: str) -> None:
     check = graph.Operation.verifier(
         "v",
         lambda text, assess: assess(True),
-        {"text": "text", "assess": "assessor"},
+        (graph.TEXT,),
         checks=("c",),
-        subject=("text",),
+        subject=(graph.TEXT,),
     )
     inner = graph.Workflow("tag", (graph.Operation("wrap", lambda text: f"<{text}>"), check), release=release)  # ty: ignore[invalid-argument-type]
     outer = graph.Workflow("w", (inner,), requires=("c",))
@@ -271,9 +274,9 @@ def test_annotation_nested_in_protected_workflow_is_rejected() -> None:
     check = graph.Operation.verifier(
         "v",
         lambda text, assess: assess(True),
-        {"text": "text", "assess": "assessor"},
+        (graph.TEXT,),
         checks=("c",),
-        subject=("text",),
+        subject=(graph.TEXT,),
     )
     inner = graph.Workflow("tag", (graph.Operation("wrap", lambda text: f"<{text}>"), check), release="annotation")
     with pytest.raises(graph.GraphRejection) as rejected:

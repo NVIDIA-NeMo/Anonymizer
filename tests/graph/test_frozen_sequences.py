@@ -9,14 +9,15 @@ from __future__ import annotations
 from typing import Any
 
 import anonymizer.graph as graph
+from anonymizer.engine.graph_core import ports
 
 IDENTITY = graph.Operation("identity", lambda text: text)
 
 
 def verifier(name: str, passes: Any, checks: Any) -> graph.Operation:
     return graph.Operation(name, lambda text, target, assess: assess(passes(target)),
-                           {"text": "text", "target": "datum", "assess": "assessor"}, {"assessment": "assessment"},
-                           checks=checks, subject=("text",))  # fmt: skip
+                           (graph.TEXT, graph.TARGET, ports.ASSESS), (ports.ASSESSMENT,),
+                           checks=checks, subject=(graph.TEXT,))  # fmt: skip
 
 
 def failing_for(*failing: graph.Datum) -> graph.Operation:
@@ -27,9 +28,11 @@ def requiring_privacy(*steps: graph.Operation) -> graph.Workflow:
     return graph.Workflow("w", steps, requires=("privacy",))
 
 
-def recorder(seen: list[Any], input_name: str) -> graph.Operation:
+def recorder(seen: list[Any], port: graph.OperationIO) -> graph.Operation:
     return graph.Operation(
-        "op", lambda text, **kw: seen.append(kw[input_name]) or text, {"text": "text", input_name: input_name}
+        "op",
+        lambda text, **kw: seen.append(kw[port.name]) or text,
+        (graph.TEXT, port),
     )
 
 
@@ -88,12 +91,14 @@ def test_mention_appended_after_construction_is_not_delivered() -> None:
     scope = graph.GraphScope()
     a = scope.datum("Alice")
     seen: list[Any] = []
-    mentions = [graph.Mention(a, 0, 5, "first_name")]
+    mentions = [graph.Mention(a, graph.Span(0, 5), "first_name")]
     g = graph.ProtectionGraph(scope, (a,), mentions=mentions)  # ty: ignore[invalid-argument-type]
-    prepared = graph.prepare(g, graph.Workflow("w", (recorder(seen, "mentions"),)))
-    mentions.append(graph.Mention(a, 2, 999, "bogus"))  # out of range and overlapping: rejected at construction
+    prepared = graph.prepare(g, graph.Workflow("w", (recorder(seen, graph.MENTIONS),)))
+    mentions.append(
+        graph.Mention(a, graph.Span(2, 999), "bogus")
+    )  # out of range and overlapping: rejected at construction
     graph.protect(prepared)
-    assert [(m.start, m.end) for m in seen[-1]] == [(0, 5)]
+    assert [(m.span.start, m.span.end) for m in seen[-1]] == [(0, 5)]
 
 
 def test_context_scope_appended_after_construction_is_not_delivered() -> None:
@@ -103,7 +108,7 @@ def test_context_scope_appended_after_construction_is_not_delivered() -> None:
     seen: list[Any] = []
     context: list[graph.ContextScope] = []
     g = graph.ProtectionGraph(scope, (a,), context=context)  # ty: ignore[invalid-argument-type]
-    prepared = graph.prepare(g, graph.Workflow("w", (recorder(seen, "context"),)))
+    prepared = graph.prepare(g, graph.Workflow("w", (recorder(seen, graph.CONTEXT),)))
     context.append(graph.ContextScope(a, (foreign,)))  # a foreign datum: rejected at construction
     graph.protect(prepared)
     assert not any("SECRET" in str(item.text) for item in seen[-1])
@@ -116,7 +121,7 @@ def test_context_item_appended_after_construction_is_not_delivered() -> None:
     seen: list[Any] = []
     items: list[Any] = []
     g = graph.ProtectionGraph(scope, (a,), context=(graph.ContextScope(a, items),))  # ty: ignore[invalid-argument-type]
-    prepared = graph.prepare(g, graph.Workflow("w", (recorder(seen, "context"),)))
+    prepared = graph.prepare(g, graph.Workflow("w", (recorder(seen, graph.CONTEXT),)))
     items.append(foreign)
     graph.protect(prepared)
     assert not any("SECRET" in str(item.text) for item in seen[-1])

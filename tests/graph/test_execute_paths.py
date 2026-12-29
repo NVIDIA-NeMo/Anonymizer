@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import Assessor, Branch, Operation, Workflow
 from anonymizer.engine.graph_core.execution import prepare, protect
 from anonymizer.engine.graph_core.kernel import (
@@ -35,7 +36,7 @@ def _select(rec: Recorder, choose: Any = None) -> Operation:
         rec.calls.append(("pick", text, 0))
         return choose(text) if choose else ("rewrite" if NAME in text else "keep")
 
-    return Operation("pick", call, outputs={"arm": "arm"})
+    return Operation("pick", call, outputs=(sdk.ARM,))
 
 
 def _branch(rec: Recorder, choose: Any = None, rewrite: tuple = ()) -> Branch:
@@ -177,8 +178,13 @@ def test_branch_declaration_rejections() -> None:
     assert rejected(lambda: Branch("b", _select(rec), {})) == "invalid_branch"
     assert rejected(lambda: Branch("b", rec.transform(), {"k": Workflow("k", ())})) == "invalid_branch"
     g, _ = graph("x")
-    w = Workflow("w", (_branch(rec, rewrite=(Operation("m", lambda text: (), outputs={"mentions": "mentions"}),)),))
-    bad = Branch("route", _select(rec), {"a": Workflow("a", ()), "b": Workflow("b", ())}, outputs=("mentionz",))
+    w = Workflow("w", (_branch(rec, rewrite=(Operation("m", lambda text: (), outputs=(sdk.MENTIONS,)),)),))
+    bad = Branch(
+        "route",
+        _select(rec),
+        {"a": Workflow("a", ()), "b": Workflow("b", ())},
+        outputs=(sdk.OperationIO("mentionz", sdk.TEXT.kind),),
+    )
     assert rejected(lambda: prepare(g, Workflow("w", (bad,)))) == "branch_output_unbound"
     assert prepare(g, w).planned_requests.bound == "upper"
 
@@ -186,8 +192,8 @@ def test_branch_declaration_rejections() -> None:
 def test_branch_local_outputs_do_not_leak() -> None:
     rec = Recorder()
     g, _ = graph("x")
-    note = Operation("note", lambda text: "n", outputs={"note": "text"})
-    reader = Operation("reader", lambda note: note, inputs={"note": "text"})
+    note = Operation("note", lambda text: "n", outputs=(sdk.OperationIO("note", sdk.TEXT.kind),))
+    reader = Operation("reader", lambda note: note, inputs=(sdk.OperationIO("note", sdk.TEXT.kind),))
     w = Workflow("w", (_branch(rec, rewrite=(note,)), reader))
     assert rejected(lambda: prepare(g, w)) == "unbound_input"
 
@@ -199,22 +205,26 @@ def test_accessors_expose_producer() -> None:
     assert result.producer(a) == "first"
     assert result.producer(b) == "route/rewrite/redact"
     assert result.value(b, producer="first") == NAME
-    assert result.producer(a, "source") is None
+    assert result.producer(a, sdk.SOURCE) is None
 
 
 def _two_note_writers() -> tuple[Any, Any]:
     """Two operations that each write the non-default output ``note`` beside a pass-through of ``text``."""
     g, (a,) = graph("x")
-    first = Operation("first", lambda text: {"text": text, "note": "one"}, outputs={"text": "text", "note": "text"})
-    second = Operation("second", lambda text: {"text": text, "note": "two"}, outputs={"text": "text", "note": "text"})
+    first = Operation(
+        "first", lambda text: {"text": text, "note": "one"}, outputs=(sdk.TEXT, sdk.OperationIO("note", sdk.TEXT.kind))
+    )
+    second = Operation(
+        "second", lambda text: {"text": text, "note": "two"}, outputs=(sdk.TEXT, sdk.OperationIO("note", sdk.TEXT.kind))
+    )
     return protect(prepare(g, Workflow("w", (first, second)))), a
 
 
 def test_accessors_take_io_by_keyword() -> None:
     result, a = _two_note_writers()
-    assert result.value(a, io="note") == "two"
-    assert result.value(a, io="note", producer="first") == "one"
-    assert result.producer(a, io="note") == "second"
+    assert result.value(a, io=sdk.OperationIO("note", sdk.TEXT.kind)) == "two"
+    assert result.value(a, io=sdk.OperationIO("note", sdk.TEXT.kind), producer="first") == "one"
+    assert result.producer(a, io=sdk.OperationIO("note", sdk.TEXT.kind)) == "second"
 
 
 @pytest.mark.parametrize("accessor", ["value", "producer"])
@@ -247,7 +257,7 @@ def test_cancel_before_arm_dispatch() -> None:
         (
             Branch(
                 "route",
-                Operation("pick", pick, outputs={"arm": "arm"}),
+                Operation("pick", pick, outputs=(sdk.ARM,)),
                 {"rewrite": Workflow("r", (rec.transform("redact"),))},
             ),
         ),
@@ -264,7 +274,7 @@ def test_selector_scope(scope: str) -> None:
     g, (a, b) = graph("plain", f"{NAME}")
     if scope == "phase_scoped":
         pick = Operation.phase_scoped(
-            "pick", lambda text: ["rewrite" if NAME in t else "keep" for t in text], outputs={"arm": "arm"}
+            "pick", lambda text: ["rewrite" if NAME in t else "keep" for t in text], outputs=(sdk.ARM,)
         )
     else:
         pick = _select(rec)
@@ -283,7 +293,7 @@ def test_verifier_inside_arm_counts_only_for_its_candidate() -> None:
     def check(text: str, assess: Assessor) -> Any:
         return assess(NAME not in text)
 
-    v = Operation.verifier("v", check, checks=("v",), subject=("text",))
+    v = Operation.verifier("v", check, checks=("v",), subject=(sdk.TEXT,))
     w = Workflow(
         "w",
         (
@@ -291,7 +301,7 @@ def test_verifier_inside_arm_counts_only_for_its_candidate() -> None:
                 "route",
                 _select(rec),
                 {
-                    "keep": Workflow("k", (Operation.verifier("v0", check, checks=("v",), subject=("text",)),)),
+                    "keep": Workflow("k", (Operation.verifier("v0", check, checks=("v",), subject=(sdk.TEXT,)),)),
                     "rewrite": Workflow("r", (rec.transform("redact"), v)),
                 },
             ),
@@ -312,15 +322,15 @@ def test_evidence_on_a_nested_arm_candidate_does_not_cover_the_source() -> None:
     on (``outputs=()``)."""
     g, (a,) = graph(f"{NAME} wrote this")
     redact = Operation("redact", lambda text: text.replace(NAME, "[NAME]"))
-    v = Operation.verifier("v", _check, checks=("v",), subject=("text",))
+    v = Operation.verifier("v", _check, checks=("v",), subject=(sdk.TEXT,))
     inner = Branch(
         "inner",
-        Operation("ipick", lambda text: "i1", outputs={"arm": "arm"}),
+        Operation("ipick", lambda text: "i1", outputs=(sdk.ARM,)),
         {"i1": Workflow("i1", (redact,)), "i2": Workflow("i2", ())},
     )
     outer = Branch(
         "outer",
-        Operation("opick", lambda text: "a1", outputs={"arm": "arm"}),
+        Operation("opick", lambda text: "a1", outputs=(sdk.ARM,)),
         {"a1": Workflow("a1", (inner, v)), "a2": Workflow("a2", ())},
         outputs=(),
     )
@@ -333,8 +343,8 @@ def test_multi_input_subject_resolves_each_input_on_the_path() -> None:
     """A second subject input that derives from an arm-local candidate does not make the verdict about the source."""
     g, (a,) = graph(f"{NAME} wrote this")
     redact = Operation("redact", lambda text: text.replace(NAME, "[NAME]"))
-    n1 = Operation("n1", lambda text: text, outputs={"note": "text"})
-    n2 = Operation("n2", lambda text: text, outputs={"note": "text"})
+    n1 = Operation("n1", lambda text: text, outputs=(sdk.OperationIO("note", sdk.TEXT.kind),))
+    n2 = Operation("n2", lambda text: text, outputs=(sdk.OperationIO("note", sdk.TEXT.kind),))
 
     def check(text: str, note: str, assess: Assessor) -> Any:
         return assess(NAME not in note)
@@ -342,15 +352,15 @@ def test_multi_input_subject_resolves_each_input_on_the_path() -> None:
     v = Operation.verifier(
         "v",
         check,
-        inputs={"text": "text", "note": "text", "assess": "assessor"},
+        inputs=(sdk.TEXT, sdk.OperationIO("note", sdk.TEXT.kind)),
         checks=("v",),
-        subject=("text", "note"),
+        subject=(sdk.TEXT, sdk.OperationIO("note", sdk.TEXT.kind)),
     )
     b = Branch(
         "b",
-        Operation("pick", lambda text: "a1", outputs={"arm": "arm"}),
+        Operation("pick", lambda text: "a1", outputs=(sdk.ARM,)),
         {"a1": Workflow("a1", (redact, n1)), "a2": Workflow("a2", (n2,))},
-        outputs=("note",),
+        outputs=(sdk.OperationIO("note", sdk.TEXT.kind),),
     )
     result = protect(prepare(g, Workflow("w", (b, v), requires=("v",))))
     assert result.protected == {}
@@ -368,7 +378,7 @@ def test_arm_keys_are_checked_at_declaration() -> None:
 
 def test_non_string_selection_has_no_eligible_path() -> None:
     g, (a,) = graph("x")
-    pick = Operation("pick", lambda text: 1, outputs={"arm": "arm"})
+    pick = Operation("pick", lambda text: 1, outputs=(sdk.ARM,))
     result = protect(prepare(g, Workflow("w", (Branch("b", pick, {"k": Workflow("k", ())}),))))
     assert result.outcome(a).reason == "no_eligible_path"
 
@@ -382,7 +392,7 @@ def test_cancel_between_targets_keeps_a_completed_choice() -> None:
         return "k"
 
     other = Workflow("o", (Operation("x", lambda text: text),))
-    br = Branch("b", Operation("pick", pick, outputs={"arm": "arm"}), {"k": Workflow("k", ()), "o": other})
+    br = Branch("b", Operation("pick", pick, outputs=(sdk.ARM,)), {"k": Workflow("k", ()), "o": other})
     g, (one, two) = graph("one", "two")
     result = run_in_frame(protect, prepare(g, Workflow("w", (br,))), token=token)
     assert result.selections(one) == {"b/pick": "k"}
@@ -395,7 +405,7 @@ def _source_final_workflows(rec: Recorder) -> list[Workflow]:
     an empty arm."""
     keep = Branch(
         "route",
-        Operation("pick", lambda text: "keep", outputs={"arm": "arm"}),
+        Operation("pick", lambda text: "keep", outputs=(sdk.ARM,)),
         {"keep": Workflow("keep", ()), "rewrite": Workflow("rw", (rec.transform("redact"),))},
     )
     return [
@@ -433,7 +443,7 @@ def test_prepare_is_linear_in_sequential_branches_that_leave_text_alone(monkeypa
     preparation walks each ``KChoice`` once, not once per path."""
     import time
 
-    from anonymizer.engine.graph_core import execution as ex
+    from anonymizer.engine.graph_core import evidence as ex
 
     def chain(n: int) -> Workflow:
         rec = Recorder()
@@ -452,6 +462,7 @@ def test_prepare_is_linear_in_sequential_branches_that_leave_text_alone(monkeypa
     monkeypatch.setattr(ex, "_versions", counting)
     g, _ = graph("x")
     prepare(g, chain(30))
+    assert calls > 0
     monkeypatch.undo()
     start = time.perf_counter()
     prepare(g, chain(22))  # unmemoized: about 6 s, in ``_covering``'s walk

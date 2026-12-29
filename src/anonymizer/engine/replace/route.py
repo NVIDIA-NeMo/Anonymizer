@@ -46,10 +46,6 @@ from anonymizer.engine.detection.detect_step import DetectState, accepted_mentio
 from anonymizer.engine.detection.result import DetectionFrame
 from anonymizer.engine.edits import Edit, Edits
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
-    DATUM,
-    MENTIONS,
-    TEXT,
     Assessment,
     Assessor,
     Datum,
@@ -62,8 +58,9 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult
+from anonymizer.engine.graph_core.ports import DECISIONS, MENTIONS, SESSION, SOURCE, TARGET, TEXT, OperationIO, Ports
 from anonymizer.engine.graph_core.public_kernel import register_kind
-from anonymizer.engine.graph_core.session import DECISIONS, SESSION_VIEW, Decision, Session, SessionView
+from anonymizer.engine.graph_core.session import Decision, Session, SessionView
 from anonymizer.engine.ndd.adapter import FailedRecord
 from anonymizer.engine.ndd.backend import (
     call_on_empty_input,
@@ -88,19 +85,23 @@ from anonymizer.engine.replace.strategies import (
 )
 from anonymizer.engine.row_partitioning import cell_text, resolve_source_positions
 from anonymizer.engine.schemas import EntitiesSchema, EntitySchema
-from anonymizer.engine.spans import Span
 from anonymizer.engine.value_matching import Leftover, MatchMode, count_values, format_cause
 from anonymizer.logging import ProgressTracker
 from anonymizer.measurement import record_stage
 
 logger = logging.getLogger("anonymizer")
 
-REPLACEMENT_MAP = register_plain_kind("replacement-map")
-REPLACEMENT_APPLICATION = register_plain_kind("replacement-application")
+REPLACEMENT_MAP = OperationIO("replacement_map", register_plain_kind("replacement-map"))
+REPLACEMENT_APPLICATION = OperationIO("application", register_plain_kind("replacement-application"))
 # The placeholders the Substitute map step placed in a row's map: the one record ``placeholder_in_text`` reads.
 # None when the map workflow kept no such record: the advisory then could not assess.
-PLACEHOLDERS = register_kind(
-    "placed-placeholders", lambda v: v is None or (isinstance(v, tuple) and all(isinstance(p, str) for p in v))
+PLACEHOLDERS = OperationIO(
+    "placeholders",
+    register_kind(
+        "placed-placeholders",
+        object,
+        lambda v: v is None or (isinstance(v, tuple) and all(isinstance(p, str) for p in v)),
+    ),
 )
 
 
@@ -127,10 +128,10 @@ def run_local_route(
         isinstance(strategy, Annotate),
         label_rule=label_rule(strategy),
     )
-    output_df[COL_REPLACEMENT_MAP] = [result.value(d, "replacement_map") for d in graph.targets]
+    output_df[COL_REPLACEMENT_MAP] = [result.value(d, REPLACEMENT_MAP) for d in graph.targets]
     _log_stats(output_df[COL_REPLACEMENT_MAP])
     output_df[COL_REPLACED_TEXT] = [result.value(d) for d in graph.targets]
-    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, "application") for d in graph.targets]
+    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, REPLACEMENT_APPLICATION) for d in graph.targets]
     tracker.log_final()
     return output_df
 
@@ -156,10 +157,10 @@ def run_substitute_route(
     kept = [position for position, target in enumerate(graph.targets) if result.outcome(target).available]
     output_df = dataframe.iloc[kept].reset_index(drop=True)
     targets = [graph.targets[position] for position in kept]
-    output_df[COL_REPLACEMENT_MAP] = [result.value(d, "replacement_map") for d in targets]
+    output_df[COL_REPLACEMENT_MAP] = [result.value(d, REPLACEMENT_MAP) for d in targets]
     output_df[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
     output_df[COL_REPLACED_TEXT] = [result.value(d) for d in targets]
-    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, "application") for d in targets]
+    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, REPLACEMENT_APPLICATION) for d in targets]
     _flag_placeholders(output_df)
     return ReplacementResult(
         output_df, failures, session_changes=result.session_changes, placeholder_counts=dict(placeholders)
@@ -265,8 +266,8 @@ def _substitute_map_step(
     return Operation.phase_scoped(
         "substitute-map",
         generate_maps,
-        {"target": DATUM, "session": SESSION_VIEW},
-        {"replacement_map": REPLACEMENT_MAP, "decisions": DECISIONS, "placeholders": PLACEHOLDERS},
+        (TARGET, SESSION),
+        (REPLACEMENT_MAP, DECISIONS, PLACEHOLDERS),
         Requests.opaque(),
     )
 
@@ -347,7 +348,7 @@ def run_replace_pipeline(
         if a.status == "failed" and a.reason != "missing_output" and a.target in row_of and a.target not in available:
             failures.append(FailedRecord(detection.rows[row_of[a.target]].record_id, a.operation, a.reason))
     output_df = frame.iloc[[row_of[d] for d in targets]].reset_index(drop=True)
-    output_df[COL_REPLACEMENT_MAP] = [result.value(d, "replacement_map") for d in targets]
+    output_df[COL_REPLACEMENT_MAP] = [result.value(d, REPLACEMENT_MAP) for d in targets]
     if map_step:
         output_df[COL_REPLACEMENT_MAP_SOURCE] = REPLACEMENT_MAP_SOURCE_LLM
     else:
@@ -355,7 +356,7 @@ def run_replace_pipeline(
     shown = output_df[COL_TEXT] if COL_TEXT in output_df.columns else repeat("", len(targets))
     # A row whose detected text is missing keeps the detection frame's own stringification (``<NA>`` for ``pd.NA``).
     output_df[COL_REPLACED_TEXT] = [str(text) if missing(text) else result.value(d) for d, text in zip(targets, shown)]
-    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, "application") for d in targets]
+    output_df[COL_REPLACEMENT_APPLICATION] = [result.value(d, REPLACEMENT_APPLICATION) for d in targets]
     if map_step:  # only Substitute mints placeholders
         _flag_placeholders(output_df)
     tracker.log_final()
@@ -431,7 +432,7 @@ def _protect_rows(
     ) -> dict[str, Any]:
         entities = EntitiesSchema(
             entities=[
-                EntitySchema(value=m.text or "", label=m.label, start_position=m.start, end_position=m.end)
+                EntitySchema(value=m.text or "", label=m.label, start_position=m.span.start, end_position=m.span.end)
                 for m in mentions
             ]
         )
@@ -446,12 +447,12 @@ def _protect_rows(
         out = {"text": replaced, "replacement_map": rmap, "application": application.to_metrics()}
         return {**out, "decisions": ()} if local_under_session else out
 
-    replace_outputs = {"text": TEXT, "replacement_map": REPLACEMENT_MAP, "application": REPLACEMENT_APPLICATION}
+    replace_outputs: Ports = (TEXT, REPLACEMENT_MAP, REPLACEMENT_APPLICATION)
     if local_under_session:
-        replace_outputs["decisions"] = DECISIONS
-    replace_inputs = {"text": TEXT, "target": DATUM, "mentions": MENTIONS}
+        replace_outputs += (DECISIONS,)
+    replace_inputs: Ports = (TEXT, TARGET, MENTIONS)
     if map_step is not None:
-        replace_inputs["replacement_map"] = REPLACEMENT_MAP
+        replace_inputs += (REPLACEMENT_MAP,)
     operations = (
         Operation(
             "replace",
@@ -462,60 +463,56 @@ def _protect_rows(
         Operation.verifier(
             "verify-patches",
             _verify_patches,
-            {
-                "text": TEXT,
-                "source": TEXT,
-                "mentions": MENTIONS,
-                "replacement_map": REPLACEMENT_MAP,
-                "application": REPLACEMENT_APPLICATION,
-                "assess": ASSESSOR,
-            },
+            (
+                TEXT,
+                SOURCE,
+                MENTIONS,
+                REPLACEMENT_MAP,
+                REPLACEMENT_APPLICATION,
+            ),
             checks=("replacements_applied",),
-            subject=("text",),
+            subject=(TEXT,),
         ),
     )
     if not annotate:  # Annotate keeps each original inside its label by design
         no_original = Operation.verifier(
             "verify-no-original",
             partial(_verify_no_original, rule=label_rule),
-            {
-                "text": TEXT,
-                "source": TEXT,
-                "mentions": MENTIONS,
-                "replacement_map": REPLACEMENT_MAP,
-                "assess": ASSESSOR,
-            },
+            (
+                TEXT,
+                SOURCE,
+                MENTIONS,
+                REPLACEMENT_MAP,
+            ),
             checks=("no_detected_value_added",),
-            subject=("text",),
+            subject=(TEXT,),
         )
         kept = Operation.verifier(
             "verify-undetected-kept",
             partial(_verify_undetected_kept, rule=label_rule),
-            {
-                "text": TEXT,
-                "source": TEXT,
-                "mentions": MENTIONS,
-                "replacement_map": REPLACEMENT_MAP,
-                "assess": ASSESSOR,
-            },
+            (
+                TEXT,
+                SOURCE,
+                MENTIONS,
+                REPLACEMENT_MAP,
+            ),
             checks=(ReviewFlag.UNDETECTED_VALUE_KEPT.value,),
-            subject=("text",),
+            subject=(TEXT,),
         )
         operations = (*operations, no_original, kept)
     if map_step is not None:  # only Substitute mints placeholders
         placeholder = Operation.verifier(
             "verify-placeholder-in-text",
             _verify_placeholder_in_text,
-            {
-                "text": TEXT,
-                "source": TEXT,
-                "mentions": MENTIONS,
-                "replacement_map": REPLACEMENT_MAP,
-                "placeholders": PLACEHOLDERS,
-                "assess": ASSESSOR,
-            },
+            (
+                TEXT,
+                SOURCE,
+                MENTIONS,
+                REPLACEMENT_MAP,
+                PLACEHOLDERS,
+            ),
             checks=(ReviewFlag.PLACEHOLDER_IN_TEXT.value,),
-            subject=("text",),
+            subject=(TEXT,),
         )
         operations = (*operations, placeholder)
     operations = (*(s for s in (detect_op, map_step) if s is not None), *operations)
@@ -544,7 +541,7 @@ def _verify_patches(
     if any(synthetic is None for synthetic in patches):
         return assess(False, "unpatched_mention")
     # The kernel admits only in-range mentions that do not overlap, so these edits always stand together.
-    edits = Edits(source, (Edit(Span(m.start, m.end), p, m.label) for m, p in zip(mentions, patches) if p is not None))
+    edits = Edits(source, (Edit(m.span, p, m.label) for m, p in zip(mentions, patches) if p is not None))
     satisfied = edits.apply() == text and application.get("skipped_span_count") == 0
     return assess(satisfied, "" if satisfied else "reconstruction_mismatch")
 
@@ -553,7 +550,7 @@ def _patches(source: str, mentions: tuple[Mention, ...], replacement_map: dict) 
     """Each mention's substitute in ``replacement_map`` (``None`` when the map has none): the verifiers' one read of
     the map."""
     patches = {(r.original, r.label): r.synthetic for r in _parse_replacements(replacement_map)}
-    return [patches.get((source[m.start : m.end], m.label)) for m in mentions]
+    return [patches.get((source[m.span.start : m.span.end], m.label)) for m in mentions]
 
 
 def _leftovers(
@@ -561,7 +558,7 @@ def _leftovers(
 ) -> tuple[Leftover, ...]:
     """``count_values`` over the row, folded, less the output matches inside a label a patch spells (``label_spans``):
     a detected "Court" is not added by ``[REDACTED_COURT_NAME]``."""
-    entities = [(Span(m.start, m.end), m.label) for m in sorted(mentions, key=lambda m: m.start)]
+    entities = [(m.span, m.label) for m in sorted(mentions, key=lambda m: m.span.start)]
     skip = label_spans(source, entities, replacement_map, text, rule)
     return count_values(source, entities, text, mode=MatchMode.FOLDED, skip_output=skip)
 
@@ -612,14 +609,14 @@ def _verify_placeholder_in_text(
     source: str,
     mentions: tuple[Mention, ...],
     replacement_map: dict,
-    placeholders: tuple[str, ...] | None,
+    placeholders: object,
     assess: Assessor,
 ) -> Assessment:
     """Whether no accepted mention's substitute is a placeholder the map step placed in the row (``placeholders``, the
     fold's record). It reads that record and the patches, never ``text``, the rendered candidate, so a
     placeholder-shaped string the input already holds, or one the model proposed, does not fail it. Without that record it could not assess. Edits
     nothing; the cause counts the mentions. Never raises: an error could not be assessed."""
-    if placeholders is None:
+    if not isinstance(placeholders, tuple):
         return assess(None, "no_placeholder_record")
     try:
         placed = set(placeholders)

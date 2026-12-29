@@ -361,7 +361,5 @@ class Session:
         return SessionChanges(accepted, reused, revised, ignored, fallbacks)
 
 
-SESSION_VIEW = register_kind("session-view", lambda v: isinstance(v, SessionView))
-DECISIONS = register_kind(
-    "decisions", lambda v: isinstance(v, tuple) and all(isinstance(d, Decision) for d in v), copy=tuple
-)
+SESSION_VIEW = register_kind("session-view", SessionView)
+DECISIONS = register_kind("decisions", tuple, lambda v: all(isinstance(d, Decision) for d in v), copy=tuple)

@@ -9,6 +9,43 @@ v1.0.0 may break compatibility with v0.6.0. Each entry says what changed, where 
 
 ## Breaking and behaviour changes since v0.6.0
 
+### Graph SDK
+
+**Graph declarations reject altered datum copies.** Create a new datum for changed text. An altered copy
+now raises `datum_text_conflict` when declaring a graph. Identity comparisons and result lookups are unchanged.
+
+**Repair loops can use the candidate directly.** Omit `findings` to expose only `TEXT` after a loop. Body steps
+can request `REMAINING` for the number of later repairs. Remove synthetic `/bound` names from capability lists.
+The expanded operation count drops by one for each allowed repair.
+
+**One handle name has one kind throughout a workflow.** `prepare` reports `io_kind_conflict` for conflicts,
+including those previously reported as `final_text_not_text`. Use `result.producer(target)` to find the step
+that produced the selected text. The plan no longer has a `final_text` field.
+
+**Operation callbacks are checked at construction.** `signature_mismatch` means a declared input cannot bind
+to a keyword, a required parameter has no input, or a resolved annotation rejects the declared input class.
+
+**Graph inputs and outputs require handles.** String maps and name-only reads now raise `io_not_handle`.
+Use `Operation.verifier(..., scope="phase_scoped")` for a verifier that checks a batch of targets.
+
+**Operations use typed handles.** Declare inputs, outputs, verifier subjects and branch outputs with
+tuples such as `(g.TEXT,)`. Use `(g.ARM,)` for a selector. Omit `assess` from verifier inputs.
+Pass the same handle to `value` and `producer`. For a custom output, declare `g.OperationIO("name", kind)`.
+Supply a registered kind to `ContextSource` and read it with `g.context_of(kind)`.
+
+**Operation scopes are checked at construction.** Replace `Operation.per_invocation` with `Operation.phase_scoped`
+and `scope="invocation"` with `scope="phase_scoped"`. Only `target` and `phase_scoped` are valid.
+
+**Graph ranges use `Span`.** Pass `Span(start, end)` to `Mention`, `Identity` and `ContextView` in place of
+the two offsets. Read offsets with `.span.start` and `.span.end`. Invalid detector offsets still fail the affected
+row with `mention_out_of_range`.
+
+**The record input supplies a `RecordRef`.** Use it as a grouping key. To read each target's text in a
+phase-scoped call, declare the text input. The authored `Record` retains its members and exposes the key as `.ref`.
+
+**Register a runtime class with each kind.** Call `register_kind(name, type_, check=None, measure=None, copy=None)`
+to get a `Kind`. Reuse the same definition or choose a new name. Conflicting registrations now raise `kind_conflict`.
+
 ### Configuration
 
 **Config models are immutable.** `AnonymizerConfig`, `Detect`, `Rewrite`, `PrivacyGoal`, `Substitute`, `Redact`,

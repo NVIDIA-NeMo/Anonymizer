@@ -22,12 +22,12 @@ from anonymizer.engine.protection_policy import (
 from anonymizer.interface.anonymizer import _KNOWN_FAILURE_REASONS, _UNPLACED_CAUSE
 
 _GRAPH_CORE = Path(anonymizer.engine.graph_core.__file__).parent
-_PROBLEM_FUNCTIONS = {"mention_problem", "span_problem"}
+_PROBLEM_FUNCTIONS = {"mention_problem", "span_problem", "_claim_problem"}
 
 
 def _graph_reasons() -> set[str]:
-    """The record failure reasons the graph package writes, read from its source: the reason of every ``KFailed(...)``
-    event, every code ``mention_problem`` and ``span_problem`` return, and a ``failed.get(unit, <code>)`` default."""
+    """Collect literal reasons from ``KFailed`` events, the mention and span validators including their shared
+    ``_claim_problem`` helper, and the ``failed.get(unit, <code>)`` default."""
     found: set[str] = set()
     for path in _GRAPH_CORE.glob("*.py"):
         tree = ast.parse(path.read_text())

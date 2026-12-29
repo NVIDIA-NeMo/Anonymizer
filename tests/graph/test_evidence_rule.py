@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+import anonymizer.graph as sdk
+from anonymizer.engine.graph_core import ports
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
@@ -24,8 +26,6 @@ from anonymizer.engine.graph_core.authoring import (
 from anonymizer.engine.graph_core.execution import PreparedProtection, Reason, prepare, protect
 from tests.graph.helpers import NAME, graph, rejected
 
-ASSESS = {"assess": "assessor"}
-
 
 def _verifier(name: str, reads: str = "text", checks: tuple[str, ...] | None = None) -> Operation:
     """A verifier passing when ``reads`` holds no name, answering the check named after itself unless given."""
@@ -34,7 +34,11 @@ def _verifier(name: str, reads: str = "text", checks: tuple[str, ...] | None = N
         return assess(NAME not in inputs[reads])
 
     return Operation.verifier(
-        name, fn, {reads: "text", **ASSESS}, checks=(name,) if checks is None else checks, subject=(reads,)
+        name,
+        fn,
+        (sdk.OperationIO(reads, sdk.TEXT.kind),),
+        checks=(name,) if checks is None else checks,
+        subject=(sdk.OperationIO(reads, sdk.TEXT.kind),),
     )
 
 
@@ -53,7 +57,7 @@ def _redact(name: str = "redact") -> Operation:
 def _two_paths() -> Workflow:
     """Verifiers before, inside and after a branch whose ``keep`` arm leaves the source text final and whose
     ``rewrite`` arm makes ``redact``'s text final. No check is required, so every verdict is advisory."""
-    pick = Operation("pick", lambda text: "rewrite" if NAME in text else "keep", outputs={"arm": "arm"})
+    pick = Operation("pick", lambda text: "rewrite" if NAME in text else "keep", outputs=(sdk.ARM,))
     route = Branch(
         "route",
         pick,
@@ -101,16 +105,17 @@ def test_admission_counts_a_verifier_no_path_can_count() -> None:
     assert _covered(p) - counted == {"route/rewrite/v_src"}
 
 
-def test_final_text_names_the_last_text_operation_on_any_path() -> None:
-    g, _ = graph("plain")
-    p = prepare(g, _two_paths())
-    assert p.final_text is not None and p.names[p.final_text] == "route/rewrite/redact"
-    assert prepare(g, Workflow("w", (_verifier("v"),))).final_text is None
-    # Each arm ends in its own text operation: the last one in node order is named.
-    pick = Operation("pick", lambda text: "a", outputs={"arm": "arm"})
+def test_producer_names_the_selected_text_operation() -> None:
+    g, (plain, rewrite) = graph("plain", f"{NAME} wrote")
+    result = protect(prepare(g, _two_paths()))
+    assert result.producer(plain) is None
+    assert result.producer(rewrite) == "route/rewrite/redact"
+    assert protect(prepare(g, Workflow("w", (_verifier("v"),)))).producer(plain) is None
+    # Both arms end in a text operation. The selected arm supplies the result.
+    pick = Operation("pick", lambda text: "a", outputs=(sdk.ARM,))
     arms = {k: Workflow(k, (Operation(f"t{k}", lambda text: text),)) for k in ("a", "b")}
     p = prepare(g, Workflow("w", (Branch("b", pick, arms),)))
-    assert p.final_text is not None and p.names[p.final_text] == "b/b/tb"
+    assert protect(p).producer(plain) == "b/a/ta"
 
 
 def test_a_required_check_only_an_off_path_verifier_answers_is_rejected() -> None:
@@ -130,7 +135,7 @@ def _with_note(note_from_source: bool) -> Operation:
         redacted = text.replace(NAME, "[NAME]")
         return {"text": redacted, "note": text if note_from_source else redacted}
 
-    return Operation("redact_note", fn, outputs={"text": "text", "note": "text"})
+    return Operation("redact_note", fn, outputs=(sdk.TEXT, sdk.OperationIO("note", sdk.TEXT.kind)))
 
 
 @pytest.mark.parametrize("note_from_source", [False, True])
@@ -152,7 +157,7 @@ def test_the_interim_rule_holds_on_a_branch_path() -> None:
     g, (a,) = graph(f"{NAME} wrote")
     route = Branch(
         "route",
-        Operation("pick", lambda text: "x", outputs={"arm": "arm"}),
+        Operation("pick", lambda text: "x", outputs=(sdk.ARM,)),
         {"x": Workflow("x", (_with_note(True), _verifier("v", reads="note"))), "y": Workflow("y", (_redact(),))},
     )
     result = protect(prepare(g, Workflow("w", (route, _verifier("v", reads="text")), requires=("v",))))
@@ -162,7 +167,12 @@ def test_the_interim_rule_holds_on_a_branch_path() -> None:
 
 
 def _summary(reads: str) -> Operation:
-    return Operation(f"sum_{reads}", lambda **kw: kw[reads], inputs={reads: "text"}, outputs={"note": "text"})
+    return Operation(
+        f"sum_{reads}",
+        lambda **kw: kw[reads],
+        inputs=(sdk.OperationIO(reads, sdk.TEXT.kind),),
+        outputs=(sdk.OperationIO("note", sdk.TEXT.kind),),
+    )
 
 
 def test_an_output_of_another_operation_is_about_what_it_read() -> None:
@@ -187,14 +197,15 @@ def _unattributed(how: str) -> Operation:
     def fn(text: str, assess: Assessor) -> Assessment:
         return Assessment(True) if how == "direct" else Assessor(stranger)(True)
 
-    return Operation.verifier("v", fn, checks=("v",), subject=("text",))
+    return Operation.verifier("v", fn, checks=("v",), subject=(sdk.TEXT,))
 
 
 @pytest.mark.parametrize("how", ["direct", "foreign_assessor"])
 def test_a_verdict_with_no_target_makes_the_invocation_inconsistent(how: str) -> None:
     g, (a, b) = graph("plain", "also plain")
     result = protect(prepare(g, Workflow("w", (_unattributed(how),), requires=("v",))))
-    assert result.value(a, "assessment").target is None
+    assessment = result.value(a, ports.ASSESSMENT)
+    assert assessment is not None and assessment.target is None
     assert not result.consistent
     assert result.protected == {}
     for t in (a, b):

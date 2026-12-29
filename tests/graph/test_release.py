@@ -10,9 +10,8 @@ from typing import Any
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
-    TEXT,
     Dependency,
     GraphScope,
     Limits,
@@ -29,9 +28,9 @@ from tests.graph.helpers import Recorder, graph, run
 CHECK = Operation.verifier(
     "check",
     lambda text, assess: assess("bad" not in text),
-    {"text": TEXT, "assess": ASSESSOR},
+    (sdk.TEXT,),
     checks=("check",),
-    subject=("text",),
+    subject=(sdk.TEXT,),
 )
 
 
@@ -192,12 +191,12 @@ def test_later_failure_makes_target_absent_but_earlier_text_stays_readable() -> 
     assert not o.available
     assert o.reason == "raised"
     assert r.content() == ((t, None),)
-    assert r.value(t, "text", producer="A") == "a-text"
+    assert r.value(t, sdk.TEXT, producer="A") == "a-text"
 
 
 def test_consumer_of_failed_output_is_blocked() -> None:
     g, _ = graph("Alice")
-    consumer = Operation("C", lambda text: text, {"text": TEXT})
+    consumer = Operation("C", lambda text: text, (sdk.TEXT,))
     ledger = dict((op, s) for _, op, s in run(g, Operation("A", str), Operation("B", _boom), consumer).ledger())
     assert ledger["C"] == "blocked"
 

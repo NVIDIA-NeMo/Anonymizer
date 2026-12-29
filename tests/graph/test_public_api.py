@@ -13,6 +13,20 @@ from pathlib import Path
 import anonymizer.graph as graph
 
 PUBLIC_NAMES = {
+    "TEXT",
+    "SOURCE",
+    "MENTIONS",
+    "CONTEXT",
+    "TARGET",
+    "SESSION",
+    "IDENTITIES",
+    "RECORD",
+    "DECISIONS",
+    "ARM",
+    "REMAINING",
+    "OperationIO",
+    "context_of",
+    "ContextItem",
     "Advisory",
     "Assessment",
     "Assessor",
@@ -28,6 +42,7 @@ PUBLIC_NAMES = {
     "GraphScope",
     "Identity",
     "InspectionSummary",
+    "Kind",
     "Limits",
     "Mention",
     "Operation",
@@ -37,12 +52,14 @@ PUBLIC_NAMES = {
     "ProtectionResult",
     "Reason",
     "Record",
+    "RecordRef",
     "Repair",
     "Requests",
     "Session",
     "SessionMode",
     "SessionSnapshot",
     "SessionView",
+    "Span",
     "SubjectKey",
     "TargetOutcome",
     "Workflow",
@@ -87,7 +104,6 @@ def test_prepared_protection_public_fields_are_pinned() -> None:
         "planned_requests",
         "covering_verifiers",
         "capabilities",
-        "final_text",
         "seal",
         "session_mode",
         "partial_release",
@@ -143,9 +159,7 @@ def test_required_check_must_be_answered_by_a_final_text_verifier() -> None:
             ok = ("Alice" not in text and "Smith" not in text) if verdict is None else verdict
             return assess(ok, "" if ok else "name_present")
 
-        return graph.Operation.verifier(
-            name, check_text, {"text": "text", "assess": "assessor"}, checks=(check,), subject=("text",)
-        )
+        return graph.Operation.verifier(name, check_text, (graph.TEXT,), checks=(check,), subject=(graph.TEXT,))
 
     def attempt(steps: tuple, requires: tuple[str, ...]) -> tuple[str, str]:
         scope = graph.GraphScope()

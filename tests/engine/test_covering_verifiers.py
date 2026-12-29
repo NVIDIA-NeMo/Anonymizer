@@ -14,6 +14,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.constants import (
     COL_DETECTION_VALID,
     COL_ENTITY_COVERAGE,
@@ -21,8 +22,6 @@ from anonymizer.engine.constants import (
     RECORD_ID_COLUMN,
 )
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
-    DATUM,
     Assessment,
     Assessor,
     Operation,
@@ -30,13 +29,14 @@ from anonymizer.engine.graph_core.authoring import (
     Workflow,
 )
 from anonymizer.engine.graph_core.execution import Reason, prepare
+from anonymizer.engine.graph_core.ports import OperationIO
 from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
 from anonymizer.engine.ndd.failed_record import FailedRecord
 from anonymizer.interface.anonymizer import COVERAGE_METRICS, REWRITE_METRICS, _evaluate_on_graph, _Judge
 from tests.graph.helpers import graph, rejected, run
 
 TEXTS = ("alpha", "beta", "gamma")
-METRICS = register_kind("sp17-metrics", lambda v: isinstance(v, dict))
+METRICS = register_kind("sp17-metrics", dict)
 
 
 def _upper() -> Operation:
@@ -50,14 +50,14 @@ def _verifier(name: str, verdicts: dict[str, bool | None], reason: str) -> Opera
         verdict = verdicts[text.lower()]
         return assess(verdict, "" if verdict else reason)
 
-    return Operation.verifier(name, check, checks=(name,), subject=("text",))
+    return Operation.verifier(name, check, checks=(name,), subject=(sdk.TEXT,))
 
 
 def _body(name: str, output: str, tag: str) -> Operation:
     def rows(target: tuple) -> list[dict[str, str]]:
         return [{"v": f"{tag}-{i}"} for i, _ in enumerate(target)]
 
-    return Operation.per_invocation(name, rows, {"target": DATUM}, {output: METRICS}, Requests.opaque())
+    return Operation.phase_scoped(name, rows, (sdk.TARGET,), (sdk.OperationIO(output, METRICS),), Requests.opaque())
 
 
 def _reader(name: str, input_name: str, seen: list[str]) -> Operation:
@@ -67,7 +67,7 @@ def _reader(name: str, input_name: str, seen: list[str]) -> Operation:
         seen.append(inputs[input_name]["v"])
         return assess(True)
 
-    return Operation.verifier(name, check, {input_name: METRICS, "assess": ASSESSOR})
+    return Operation.verifier(name, check, (sdk.OperationIO(input_name, METRICS),))
 
 
 def _keep(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[FailedRecord]]:
@@ -116,7 +116,7 @@ def test_only_final_text_verifiers_cover() -> None:
     g, _ = graph(*TEXTS)
     early = _verifier("early", dict.fromkeys(("alpha", "beta", "gamma"), True), "")
     tail = Operation("tail", lambda text: text + "!")
-    no_text = Operation.verifier("no-text", lambda assess: assess(True), {"assess": ASSESSOR})
+    no_text = Operation.verifier("no-text", lambda assess: assess(True), ())
     late = _verifier("late", dict.fromkeys(("alpha!", "beta!", "gamma!"), True), "")
     assert prepare(g, Workflow("w", (_upper(), early, tail, no_text))).covering_verifiers == frozenset()
     assert prepare(g, Workflow("w", (_upper(), early, tail, no_text, late))).covering_verifiers == {4}
@@ -164,7 +164,7 @@ def test_bodies_feed_verifiers_through_their_own_outputs() -> None:
 
 def test_coverage_verdicts_per_row_qualify_nothing() -> None:
     nan = float("nan")
-    coverage = _Judge("coverage-judge", "metrics", COVERAGE_METRICS, (COL_ENTITY_COVERAGE,), _keep)
+    coverage = _Judge("coverage-judge", OperationIO("metrics", COVERAGE_METRICS), (COL_ENTITY_COVERAGE,), _keep)
     # Rows carry record ids: a judge's rows are placed only by id.
     frame = _frame(**{COL_ENTITY_COVERAGE: [1.0, 0.5, None, nan], RECORD_ID_COLUMN: ["r0", "r1", "r2", "r3"]})
     _, _, r = _evaluate_on_graph(frame, "t", [coverage])
@@ -180,7 +180,10 @@ def test_coverage_verdicts_per_row_qualify_nothing() -> None:
 
 def test_non_covering_verdicts_never_change_qualification() -> None:
     wide = _Judge(
-        "wide", "metrics", COVERAGE_METRICS, (COL_ENTITY_COVERAGE, COL_DETECTION_VALID, COL_JUDGE_EVALUATION), _keep
+        "wide",
+        OperationIO("metrics", COVERAGE_METRICS),
+        (COL_ENTITY_COVERAGE, COL_DETECTION_VALID, COL_JUDGE_EVALUATION),
+        _keep,
     )
     frame = _frame(
         **{
@@ -213,8 +216,8 @@ def test_judge_bodies_chain_frames_and_failures() -> None:
         return frame.assign(last=2), [fail_b]
 
     chain = [
-        _Judge("first", "one", REWRITE_METRICS, (), first),
-        _Judge("second", "two", REWRITE_METRICS, (), second),
+        _Judge("first", OperationIO("one", REWRITE_METRICS), (), first),
+        _Judge("second", OperationIO("two", REWRITE_METRICS), (), second),
     ]
     out, failed, _ = _evaluate_on_graph(_frame(x=[1, 2]), "t", chain)
     assert seen == [["t", "x", "added"]]
@@ -227,7 +230,7 @@ def test_judge_body_error_is_raised_unchanged() -> None:
         raise ValueError("x")
 
     with pytest.raises(ValueError) as info:
-        _evaluate_on_graph(_frame(x=[1]), "t", [_Judge("boom", "p", REWRITE_METRICS, (), boom)])
+        _evaluate_on_graph(_frame(x=[1]), "t", [_Judge("boom", OperationIO("p", REWRITE_METRICS), (), boom)])
     assert str(info.value) == "x"
 
 
@@ -239,13 +242,16 @@ def test_each_judge_body_runs_once_on_an_empty_frame() -> None:
         return frame, []
 
     empty = _frame(x=[1]).iloc[0:0]
-    judges = [_Judge("c1", "p", REWRITE_METRICS, (), counting), _Judge("c2", "q", REWRITE_METRICS, (), counting)]
+    judges = [
+        _Judge("c1", OperationIO("p", REWRITE_METRICS), (), counting),
+        _Judge("c2", OperationIO("q", REWRITE_METRICS), (), counting),
+    ]
     _evaluate_on_graph(empty, "t", judges)
     assert sizes == [0, 0]
 
 
 def test_row_without_candidate_text_becomes_an_empty_text_target() -> None:
     _, _, r = _evaluate_on_graph(
-        pd.DataFrame({"t": ["a", None]}), "t", [_Judge("keep", "p", REWRITE_METRICS, (), _keep)]
+        pd.DataFrame({"t": ["a", None]}), "t", [_Judge("keep", OperationIO("p", REWRITE_METRICS), (), _keep)]
     )
     assert [r.state.rows[i].seeds["text"] for i in range(2)] == ["a", ""]

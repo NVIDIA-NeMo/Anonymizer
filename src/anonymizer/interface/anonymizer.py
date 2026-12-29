@@ -81,9 +81,6 @@ from anonymizer.engine.evaluation.replace.attribute_fidelity_judge import Attrib
 from anonymizer.engine.evaluation.replace.relational_consistency_judge import RelationalConsistencyJudgeWorkflow
 from anonymizer.engine.evaluation.replace.type_fidelity_judge import TypeFidelityJudgeWorkflow
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSOR,
-    DATUM,
-    TEXT,
     Assessment,
     Assessor,
     Limits,
@@ -97,6 +94,7 @@ from anonymizer.engine.graph_core.execution import (
     TargetOutcome,
 )
 from anonymizer.engine.graph_core.kernel import KStatus
+from anonymizer.engine.graph_core.ports import TARGET, TEXT, OperationIO
 from anonymizer.engine.graph_core.public_kernel import register_kind
 from anonymizer.engine.graph_core.session import Session
 from anonymizer.engine.io.output_shape import from_output_shape, to_output_shape
@@ -147,8 +145,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("anonymizer")
 
 
-REPLACE_METRICS = register_kind("replace-metrics", lambda v: isinstance(v, dict), copy=dict)
-COVERAGE_METRICS = register_kind("coverage-metrics", lambda v: isinstance(v, dict), copy=dict)
+REPLACE_METRICS = register_kind("replace-metrics", dict, copy=dict)
+COVERAGE_METRICS = register_kind("coverage-metrics", dict, copy=dict)
 
 # Verifiers by verdict column: (verifier name, reason when the verdict is not 1.0).
 _ASSESSMENTS = {
@@ -165,8 +163,7 @@ class _Judge(NamedTuple):
     the ``context`` columns that output also carries for the verifiers, which judge nothing themselves."""
 
     name: str
-    output: str
-    kind: str
+    io: OperationIO[dict]
     columns: tuple[str, ...]
     run: Callable[[pd.DataFrame], tuple[pd.DataFrame, list[FailedRecord]]]
     context: tuple[str, ...] = ()
@@ -229,29 +226,23 @@ def _evaluate_on_graph(
 
         return judge_rows
 
-    bodies = [
-        Operation.phase_scoped(j.name, body(j), {"target": DATUM}, {j.output: j.kind}, Requests.opaque())
-        for j in judges
-    ]
+    bodies = [Operation.phase_scoped(j.name, body(j), (TARGET,), (j.io,), Requests.opaque()) for j in judges]
     verifiers: list[Operation] = []
     for judge in judges:
         for column in judge.columns:
-            inputs = {judge.output: judge.kind, "assess": ASSESSOR}
-            subject = (judge.output,)
+            inputs = (judge.io,)
             if column == COL_ENTITY_COVERAGE:
-                verify = _verdict(judge.output, column, "entities_leaked")
-                coverage = Operation.verifier(
-                    "coverage", verify, {"text": TEXT, **inputs}, checks=("coverage",), subject=subject
-                )
+                verify = _verdict(judge.io.name, column, "entities_leaked")
+                coverage = Operation.verifier("coverage", verify, (TEXT, *inputs), checks=("coverage",), subject=inputs)
                 verifiers.insert(0, coverage)
             else:
                 name, reason = _ASSESSMENTS[column]
                 verify = (
-                    _verdict(judge.output, column, reason, graded=False, applies=_judged_by_rewrite_judge)
+                    _verdict(judge.io.name, column, reason, graded=False, applies=_judged_by_rewrite_judge)
                     if column == COL_JUDGE_EVALUATION
-                    else _verdict(judge.output, column, reason)
+                    else _verdict(judge.io.name, column, reason)
                 )
-                verifiers.append(Operation.verifier(name, verify, inputs, checks=(name,), subject=subject))
+                verifiers.append(Operation.verifier(name, verify, inputs, checks=(name,), subject=inputs))
     operations = (*bodies, *verifiers)
     workflow = Workflow("evaluate", operations)
     limits = Limits(max_operations=len(operations), max_targets=len(graph.targets), max_mentions=0, max_context_items=0)
@@ -888,14 +879,16 @@ class Anonymizer:
                 [
                     _Judge(
                         "rewrite-judges",
-                        "rewrite_metrics",
-                        REWRITE_METRICS,
+                        OperationIO("rewrite_metrics", REWRITE_METRICS),
                         rewrite_columns,
                         run_rewrite_judges,
                         context=(COL_ENTITIES_BY_VALUE, COL_LATENT_ENTITIES),
                     ),
                     _Judge(
-                        "coverage-judge", "coverage_metrics", COVERAGE_METRICS, (COL_ENTITY_COVERAGE,), run_coverage
+                        "coverage-judge",
+                        OperationIO("coverage_metrics", COVERAGE_METRICS),
+                        (COL_ENTITY_COVERAGE,),
+                        run_coverage,
                     ),
                 ],
             )
@@ -946,8 +939,7 @@ class Anonymizer:
                 [
                     _Judge(
                         "replace-judges",
-                        "replace_metrics",
-                        REPLACE_METRICS,
+                        OperationIO("replace_metrics", REPLACE_METRICS),
                         tuple(column for _, column, _ in replace_checks),
                         run_replace_judges,
                     )

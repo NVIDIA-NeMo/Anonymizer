@@ -400,7 +400,7 @@ def test_no_original_check_compiles_no_pattern_per_value(monkeypatch: pytest.Mon
         spans.append((start, start + len(name)))
     scope = GraphScope()
     target = scope.datum(source)
-    mentions = tuple(Mention(target, a, b, "first_name") for a, b in spans)
+    mentions = tuple(Mention(target, Span(a, b), "first_name") for a, b in spans)
     text = source
     for j, (a, b) in reversed(list(enumerate(spans))):
         text = text[:a] + f"P{j}" + text[b:]

@@ -1,61 +1,54 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Workflow operations, seed declarations and limits."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, cast
 
-from anonymizer.engine.graph_core.public_kernel import GraphRejection, register_kind
-from anonymizer.engine.graph_core.session import SESSION_VIEW
-from anonymizer.engine.graph_core.values import TEXT, Datum, Identity, Record, _reject_bare_string
-from anonymizer.engine.graph_core.verdicts import Assessment, Assessor
-
-MENTIONS = register_kind("mentions", lambda v: isinstance(v, tuple))
-
-CONTEXT = register_kind("context", lambda v: isinstance(v, tuple))
-
-DATUM = register_kind("datum", lambda v: isinstance(v, Datum))
-
-ASSESSMENT = register_kind("assessment", lambda v: isinstance(v, Assessment))
-
-ASSESSOR = register_kind("assessor", lambda v: isinstance(v, Assessor))
-
-ARM = register_kind("arm", lambda v: isinstance(v, str))
-
-COUNT = register_kind("count", lambda v: type(v) is int)
-
-IDENTITIES = register_kind("identities", lambda v: isinstance(v, tuple) and all(isinstance(i, Identity) for i in v))
-
-RECORD = register_kind("record", lambda v: isinstance(v, Record))
+from anonymizer.engine.graph_core.ports import (
+    ARM,
+    ASSESS,
+    ASSESSMENT,
+    CONTEXT,
+    IDENTITIES,
+    MENTIONS,
+    RECORD,
+    SESSION,
+    SOURCE,
+    TARGET,
+    TEXT,
+    OperationIO,
+    Ports,
+    _names,
+    _ports,
+)
+from anonymizer.engine.graph_core.public_kernel import GraphRejection
+from anonymizer.engine.graph_core.signatures import check_signature
+from anonymizer.engine.graph_core.values import _reject_bare_string
 
 
 class _Seed(NamedTuple):
-    """A value every target starts with, readable by name: its kind; whether evidence about it is about the source
-    text (a candidate version), or about no candidate; whether an operation may not shadow it with an output."""
-
-    name: str
-    kind: str
+    io: OperationIO[Any]
     about_source: bool
     reserved: bool
 
 
 _SEED_TABLE = (
-    _Seed("text", TEXT, True, False),
-    _Seed("source", TEXT, True, False),
-    _Seed("mentions", MENTIONS, True, False),
-    _Seed("context", CONTEXT, False, False),
-    _Seed("target", DATUM, True, False),
-    _Seed("session", SESSION_VIEW, False, True),
-    _Seed("identities", IDENTITIES, False, True),
-    _Seed("record", RECORD, False, True),
-    _Seed("assess", ASSESSOR, False, True),
+    _Seed(TEXT, True, False),
+    _Seed(SOURCE, True, False),
+    _Seed(MENTIONS, True, False),
+    _Seed(CONTEXT, False, False),
+    _Seed(TARGET, True, False),
+    _Seed(SESSION, False, True),
+    _Seed(IDENTITIES, False, True),
+    _Seed(RECORD, False, True),
+    _Seed(ASSESS, False, True),
 )
-# Seeds an operation may not shadow with an output.
-
-_RESERVED_SEED_OUTPUTS = tuple(s.name for s in _SEED_TABLE if s.reserved)
+_RESERVED_SEED_OUTPUTS = tuple(s.io.name for s in _SEED_TABLE if s.reserved)
 
 
 RequestBound = Literal["none", "exact", "upper", "unknown", "opaque"]
@@ -100,93 +93,73 @@ class Requests:
 class Operation:
     """A caller-supplied local operation with typed inputs and outputs and declared requests.
 
-    Inputs bind by name to the latest earlier output, else to the per-target seeds ``text`` (current candidate),
-    ``source`` (original text), ``mentions``, ``context``, ``target``, ``session`` (a read-only Session view),
-    ``identities`` (the target's declarations, by start and end), ``record`` (the target's Record) and ``assess`` (a
-    verifier's :class:`Assessor`). An operation whose output kind is ``assessment`` is a verifier; ``checks`` names
-    the workflow requirements its assessment answers and ``subject`` names the inputs the assessment is about
-    (required with ``checks``; there is no default). A verifier's outputs are exactly
-    ``{"assessment": "assessment"}`` and its inputs include ``{"assess": "assessor"}``; any other layout with an
-    ``assessment`` kind or output name, or an ``assess`` input on any other operation, is rejected with
-    ``GraphRejection("verifier_io")``.
+    Inputs bind by handle name to the latest earlier output or the target's seeds. The function receives
+    those names as keyword arguments. A verifier answers the named checks about its subject inputs.
+    Use ``verifier`` to supply its assessor and declare its single assessment output automatically.
     """
 
     name: str
     fn: Callable[..., Any] = field(repr=False, compare=False)
-    inputs: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({"text": TEXT}))
-    outputs: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({"text": TEXT}))
+    inputs: Ports = (TEXT,)
+    outputs: Ports = (TEXT,)
     requests: Requests = Requests()
     scope: Literal["target", "phase_scoped"] = "target"
     checks: tuple[str, ...] = ()
-    subject: tuple[str, ...] = ()
+    subject: Ports = ()
 
     def __post_init__(self) -> None:
         _reject_bare_string("checks", self.checks, "check names")
-        _reject_bare_string("subject", self.subject, "input names")
-        object.__setattr__(self, "subject", tuple(self.subject))
+        _reject_bare_string("subject", self.subject, "input handles")
         object.__setattr__(self, "checks", tuple(self.checks))
-        if self.scope == "invocation":  # older spelling of "phase_scoped"
-            object.__setattr__(self, "scope", "phase_scoped")
-        # The caller keeps its own mappings; the admitted inputs and outputs cannot change after preparation.
-        object.__setattr__(self, "inputs", MappingProxyType(dict(self.inputs)))
-        object.__setattr__(self, "outputs", MappingProxyType(dict(self.outputs)))
-        # Reconciliation reads the output named "assessment" as an Assessment, so a verifier declares only that output.
-        standard = {"assessment": ASSESSMENT}
-        if (ASSESSMENT in self.outputs.values() or "assessment" in self.outputs) and self.outputs != standard:
-            raise GraphRejection("verifier_io", f"{self.name}: outputs must be {standard}; got {dict(self.outputs)}")
-        # These seeds carry caller declarations, Session state and the verifier's ``assess``; an output of the same
-        # name would replace them.
-        if reserved := [p for p in _RESERVED_SEED_OUTPUTS if p in self.outputs]:
+        if self.scope not in ("target", "phase_scoped"):
+            raise GraphRejection("invalid_scope", self.name)
+        object.__setattr__(self, "inputs", _ports(self.inputs, "inputs"))
+        object.__setattr__(self, "outputs", _ports(self.outputs, "outputs"))
+        object.__setattr__(self, "subject", _ports(self.subject, "subject"))
+        if any(p.name == "assessment" or p.kind == ASSESSMENT.kind for p in self.outputs) and not self.is_verifier:
+            raise GraphRejection("verifier_io", f"{self.name}: expected only assessment, got {_names(self.outputs)}")
+        if reserved := [p for p in _RESERVED_SEED_OUTPUTS if p in _names(self.outputs)]:
             raise GraphRejection("seed_output_reserved", f"{self.name}: {', '.join(reserved)}")
-        # A verdict counts only if the verifier's own ``assess`` made it, so every verifier reads that seed, and
-        # nothing else does.
-        if self.is_verifier and self.inputs.get("assess") != ASSESSOR:
-            raise GraphRejection("verifier_io", f"{self.name}: inputs must include 'assess': {ASSESSOR!r}")
-        if not self.is_verifier and "assess" in self.inputs:
-            raise GraphRejection("verifier_io", f"{self.name}: only a verifier reads 'assess'")
+        if self.is_verifier and ASSESS not in self.inputs:
+            raise GraphRejection("verifier_io", f"{self.name}: verifier must read assess")
+        if not self.is_verifier and "assess" in _names(self.inputs):
+            raise GraphRejection("verifier_io", f"{self.name}: only a verifier reads assess")
+        check_signature(self.name, self.fn, self.inputs, phase=self.scope == "phase_scoped")
 
     @classmethod
     def verifier(
         cls,
         name: str,
         fn: Callable[..., Any],
-        inputs: Mapping[str, str] | None = None,
+        inputs: Ports = (TEXT,),
         requests: Requests = Requests(),
         checks: tuple[str, ...] = (),
-        subject: tuple[str, ...] = (),
+        subject: Ports = (),
+        *,
+        scope: Literal["target", "phase_scoped"] = "target",
     ) -> Operation:
-        inputs = MappingProxyType(dict(inputs or {"text": TEXT, "assess": ASSESSOR}))
-        _reject_bare_string("checks", checks, "check names")
-        return cls(name, fn, inputs, {"assessment": ASSESSMENT}, requests, checks=tuple(checks), subject=subject)
+        ports = _ports(inputs, "inputs")
+        return cls(name, fn, (*ports, ASSESS), (ASSESSMENT,), requests, scope=scope, checks=checks, subject=subject)
 
     @classmethod
     def phase_scoped(
         cls,
         name: str,
         fn: Callable[..., Any],
-        inputs: Mapping[str, str] | None = None,
-        outputs: Mapping[str, str] | None = None,
+        inputs: Ports = (TEXT,),
+        outputs: Ports = (TEXT,),
         requests: Requests = Requests(),
     ) -> Operation:
-        """An operation called once over every ready target; each input is a tuple of per-target values.
+        """Call once over every ready target with a tuple of per-target values for each input.
 
-        ``fn`` returns one entry per target in that order: an output value, ``None`` (no output) or an
-        ``Exception`` instance (that target failed). Its declared requests count once per invocation.
+        Return one entry per target in that order, either an output value, ``None`` for no output
+        or an ``Exception`` instance for a failed target. Count requests once per invocation.
         """
-        return cls(
-            name,
-            fn,
-            MappingProxyType(dict(inputs or {"text": TEXT})),
-            MappingProxyType(dict(outputs or {"text": TEXT})),
-            requests,
-            "phase_scoped",
-        )
-
-    per_invocation = phase_scoped  # older name
+        return cls(name, fn, inputs, outputs, requests, "phase_scoped")
 
     @property
     def is_verifier(self) -> bool:
-        return ASSESSMENT in self.outputs.values()
+        return self.outputs == (ASSESSMENT,)
 
 
 @dataclass(frozen=True)
@@ -224,7 +197,7 @@ class Workflow:
 class Branch:
     """A choice between arms, made per target by ``select``.
 
-    ``select`` is an operation with one output of kind ``arm`` (``{"arm": "arm"}``); it returns the key of the arm
+    ``select`` is an operation with one output of kind ``arm`` (``(ARM,)``); it returns the key of the arm
     the target takes, and any other value fails the target as ``no_eligible_path``. The other arms do not run for
     that target; their operations are ``skipped``. Each arm reads what was bound before the branch. What an arm
     produces stays inside it, except the outputs named in ``outputs``: after the branch they read the selected arm's
@@ -236,7 +209,7 @@ class Branch:
     name: str
     select: Operation
     arms: Mapping[str, Workflow] | tuple[tuple[str, Workflow], ...]
-    outputs: tuple[str, ...] = ("text",)
+    outputs: Ports = (TEXT,)
 
     def __post_init__(self) -> None:
         _reject_bare_string("outputs", self.outputs, "output names")
@@ -247,10 +220,10 @@ class Branch:
             )
         if len({k for k, _ in arms}) != len(arms):
             raise GraphRejection("invalid_branch", f"{self.name}: duplicate arm key")
-        if dict(self.select.outputs) != {"arm": ARM}:
-            raise GraphRejection("invalid_branch", f"{self.name}: select outputs must be {{'arm': {ARM!r}}}")
+        if self.select.outputs != (ARM,):
+            raise GraphRejection("invalid_branch", f"{self.name}: select outputs must be (ARM,)")
         object.__setattr__(self, "arms", arms)
-        object.__setattr__(self, "outputs", tuple(self.outputs))
+        object.__setattr__(self, "outputs", _ports(self.outputs, "outputs"))
 
     def flatten(self, prefix: str = "") -> tuple[tuple[str, Operation], ...]:
         out: list[tuple[str, Operation]] = [(f"{prefix}{self.name}/{self.select.name}", self.select)]
@@ -263,19 +236,21 @@ class Branch:
 class Repair:
     """A bounded evaluate, decide and repair loop, run per target.
 
-    ``evaluate`` (an operation, or a workflow) reads the current candidate and produces the output ``findings``.
-    ``decide`` is an operation with outputs ``{"arm": "arm"}`` that returns ``"pass"`` or ``"repair"``; any other
+    ``evaluate`` (an operation, or a workflow) reads the current candidate and may produce the output ``findings``.
+    ``decide`` is an operation with outputs ``(ARM,)`` that returns ``"pass"`` or ``"repair"``; any other
     value fails the target as ``no_eligible_path``. On ``"repair"``, ``body`` runs on the prior candidate
     (``text``), the ``findings`` about it and ``remaining`` (the repairs left after this one, kind ``count``), and
     its new candidate is evaluated again. ``evaluate`` runs at most ``max_iterations + 1`` times (once at a limit of
     0), ``body`` and ``decide`` at most ``max_iterations`` times: after the last evaluation no decision is asked.
 
-    After the loop, ``text`` and ``findings`` are the last evaluated candidate's; what else an iteration produces
+    With no findings handle, ``decide`` can read ``text`` directly and only ``text`` leaves the loop.
+    Otherwise, ``text`` and ``findings`` are the last evaluated candidate's, and what else an iteration produces
     stays inside it. A verifier counts only for the candidate it read, so the last candidate qualifies on its own
     iteration's evidence only. Reaching the bound is not a reason to withhold anything.
 
     The loop is expanded once per iteration before anything runs, so admission counts the worst case: operation
-    names are ``<repair>/<iteration>/<operation>``, with ``<repair>/<i>/bound`` the node that supplies ``remaining``.
+    names are ``<repair>/<iteration>/<operation>``. Body operations can declare ``REMAINING`` to read the
+    number of repairs left after the current round.
     """
 
     name: str
@@ -283,7 +258,7 @@ class Repair:
     evaluate: Operation | Workflow
     decide: Operation
     max_iterations: int
-    findings: str = "findings"
+    findings: OperationIO[Any] | None = None
 
     def __post_init__(self) -> None:
         if type(self.max_iterations) is not int or self.max_iterations < 0:
@@ -292,25 +267,19 @@ class Repair:
             raise GraphRejection(
                 "invalid_repair", f"{self.name}: body must be a Workflow, evaluate an Operation or Workflow"
             )
-        if dict(self.decide.outputs) != {"arm": ARM}:
-            raise GraphRejection("invalid_repair", f"{self.name}: decide outputs must be {{'arm': {ARM!r}}}")
-        if not isinstance(self.findings, str) or not self.findings:
+        if self.decide.outputs != (ARM,):
+            raise GraphRejection("invalid_repair", f"{self.name}: decide outputs must be (ARM,)")
+        if self.findings is not None and not isinstance(self.findings, OperationIO):
             raise GraphRejection("invalid_repair", f"{self.name}: findings must name an output")
         # Without a new candidate every round would evaluate the same one, and earlier verdicts would count for it.
-        if not any("text" in op.outputs for _, op in self.body.flatten()):
+        if not any(TEXT in op.outputs for _, op in self.body.flatten()):
             raise GraphRejection("invalid_repair", f"{self.name}: body must output 'text'")
-
-    def bound(self, iteration: int) -> Operation:
-        """The node of ``iteration`` that supplies ``remaining``."""
-        left = self.max_iterations - iteration
-        return Operation("bound", lambda: left, inputs={}, outputs={"remaining": COUNT})
 
     def flatten(self, prefix: str = "") -> tuple[tuple[str, Operation], ...]:
         out: list[tuple[str, Operation]] = []
         for i in range(self.max_iterations + 1):
             at = f"{prefix}{self.name}/{i}/"
             if i:
-                out.append((f"{at}bound", self.bound(i)))
                 out.extend(self.body.flatten(at))
             if isinstance(self.evaluate, Workflow):
                 out.extend(self.evaluate.flatten(at))

@@ -5,7 +5,7 @@
 
 Declare datums and the relations between them, compose operations into a workflow, call :func:`prepare` to
 admit the workflow before any operation runs, then call :func:`protect` to run it synchronously on the calling
-thread. The kernel registers the kinds ``text``, ``mentions``, ``context``, ``datum``, ``assessment``,
+thread. The kernel registers the kinds ``text``, ``mentions``, ``context[text]``, ``datum``, ``assessment``,
 ``assessor``, ``session-view``, ``decisions``, ``identities`` and ``record``; callers register any other kind their
 operations produce with :func:`register_kind`. A :class:`Session` passed as ``session=`` keeps assignments across
 calls.
@@ -30,6 +30,7 @@ from anonymizer.engine.graph_core.authoring import (
     OutputGroup,
     ProtectionGraph,
     Record,
+    RecordRef,
     Repair,
     Requests,
     Workflow,
@@ -44,7 +45,22 @@ from anonymizer.engine.graph_core.execution import (
     prepare,
     protect,
 )
-from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, register_kind
+from anonymizer.engine.graph_core.ports import (
+    ARM,
+    CONTEXT,
+    DECISIONS,
+    IDENTITIES,
+    MENTIONS,
+    RECORD,
+    REMAINING,
+    SESSION,
+    SOURCE,
+    TARGET,
+    TEXT,
+    OperationIO,
+    context_of,
+)
+from anonymizer.engine.graph_core.public_kernel import CancelToken, GraphRejection, Kind, register_kind
 from anonymizer.engine.graph_core.session import (
     Decision,
     Session,
@@ -53,8 +69,24 @@ from anonymizer.engine.graph_core.session import (
     SessionView,
     SubjectKey,
 )
+from anonymizer.engine.graph_core.span import Span
+from anonymizer.engine.graph_core.values import ContextItem
 
 __all__ = [
+    "TEXT",
+    "SOURCE",
+    "MENTIONS",
+    "CONTEXT",
+    "TARGET",
+    "SESSION",
+    "IDENTITIES",
+    "RECORD",
+    "DECISIONS",
+    "ARM",
+    "REMAINING",
+    "OperationIO",
+    "context_of",
+    "ContextItem",
     "Advisory",
     "Assessment",
     "Assessor",
@@ -70,6 +102,7 @@ __all__ = [
     "GraphScope",
     "Identity",
     "InspectionSummary",
+    "Kind",
     "Limits",
     "Mention",
     "Operation",
@@ -79,12 +112,14 @@ __all__ = [
     "ProtectionResult",
     "Reason",
     "Record",
+    "RecordRef",
     "Repair",
     "Requests",
     "Session",
     "SessionMode",
     "SessionSnapshot",
     "SessionView",
+    "Span",
     "SubjectKey",
     "TargetOutcome",
     "Workflow",

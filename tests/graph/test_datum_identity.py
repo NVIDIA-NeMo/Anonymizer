@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
     Assessor,
     Datum,
@@ -22,6 +23,7 @@ from anonymizer.engine.graph_core.authoring import (
 )
 from anonymizer.engine.graph_core.execution import ProtectionResult, prepare, protect
 from anonymizer.engine.graph_core.public_kernel import GraphRejection
+from anonymizer.engine.graph_core.span import Span
 from tests.graph.helpers import Recorder, run
 
 
@@ -68,14 +70,14 @@ def test_equal_text_does_not_make_equal_identities() -> None:
     scope = GraphScope()
     d1, d2 = scope.datum("Alice"), scope.datum("Alice")
     assert d1 != d2
-    assert Mention(d1, 0, 5, "first_name") != Mention(d2, 0, 5, "first_name")
+    assert Mention(d1, Span(0, 5), "first_name") != Mention(d2, Span(0, 5), "first_name")
 
 
 def _no_alice(text: str, assess: Assessor) -> Any:
     return assess("Alice" not in text)
 
 
-_VERIFIER = Operation.verifier("no_alice", _no_alice, checks=("no_alice",), subject=("text",))
+_VERIFIER = Operation.verifier("no_alice", _no_alice, checks=("no_alice",), subject=(sdk.TEXT,))
 _UPPER = Operation("upper", lambda text: text.upper())
 
 
@@ -101,3 +103,45 @@ def test_reads_return_the_graphs_text_for_an_equal_copy(ops: tuple[Operation, ..
     want = (expected, expected, f"<<{expected}>>")
     assert _reads(res, t) == want
     assert _reads(res, changed) == want
+
+
+@pytest.mark.parametrize("path", ["scope", "view", "context", "mention", "identity", "record", "group", "dependency"])
+def test_declarations_cannot_disagree_on_the_text_of_one_identity(path: str) -> None:
+    scope = GraphScope()
+    left, right, extra = (scope.datum(value) for value in ("first", "second", "context"))
+    changed = dataclasses.replace(left, text="different")
+    other = dataclasses.replace(extra, text="different")
+    assert left == changed and hash(left) == hash(changed)
+    declarations: dict[str, dict[str, Any]] = {
+        "scope": {"context": (sdk.ContextScope(changed, (extra,)),)},
+        "view": {"context": (sdk.ContextScope(right, (sdk.ContextView(right, changed, Span(0, 1)),)),)},
+        "context": {"context": (sdk.ContextScope(left, (extra,)), sdk.ContextScope(right, (other,)))},
+        "mention": {"mentions": (sdk.Mention(changed, Span(0, 1), "identifier"),)},
+        "identity": {"identities": (sdk.Identity(changed, Span(0, 1), sdk.SubjectKey("subject")),)},
+        "record": {"records": (scope.record((changed, right)),)},
+        "group": {"groups": (sdk.OutputGroup((right, changed)),)},
+        "dependency": {"dependencies": (sdk.Dependency(right, changed),)},
+    }
+    with pytest.raises(GraphRejection, match="datum_text_conflict") as error:
+        ProtectionGraph(scope, (left, right), **declarations[path])
+    assert "first" not in str(error.value) and "different" not in str(error.value)
+
+
+@pytest.mark.parametrize("slot", ["target", "context", "view"])
+def test_a_lone_altered_copy_cannot_define_the_graph_text(slot: str) -> None:
+    scope = GraphScope()
+    original = scope.datum("original")
+    target = scope.datum("another")
+    changed = dataclasses.replace(original, text="tampered")
+
+    def declare(datum: Datum) -> ProtectionGraph:
+        if slot == "target":
+            return ProtectionGraph(scope, (datum,))
+        item = datum if slot == "context" else sdk.ContextView(target, datum, Span(0, 1))
+        return ProtectionGraph(scope, (target,), context=(sdk.ContextScope(target, (item,)),))
+
+    assert declare(dataclasses.replace(original)) == declare(original)
+    assert declare(copy.deepcopy(original)) == declare(original)
+    with pytest.raises(GraphRejection, match="datum_text_conflict"):
+        declare(changed)
+    assert scope.datum(original.text) != original

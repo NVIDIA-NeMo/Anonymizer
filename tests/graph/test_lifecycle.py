@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core.authoring import (
     Assessment,
     Assessor,
@@ -51,7 +52,7 @@ def _nested(
         seen["verifier_var"] = VAR.get()
         return assess(NAME not in text)
 
-    verifier = Operation.verifier("verifier", inner_verify, checks=("name",), subject=("text",))
+    verifier = Operation.verifier("verifier", inner_verify, checks=("name",), subject=(sdk.TEXT,))
     inner_ops = (Operation("transform", inner_transform), verifier)
     inner = prepare(inner_g, Workflow("inner", inner_ops, requires=("name",)))
 
@@ -221,7 +222,7 @@ def test_caller_owned_resource_is_never_closed(fail: bool) -> None:
     src = ContextSource("client", lambda: [repr(client)], max_items=1)
     run(
         ProtectionGraph(scope, (t,), context=(ContextScope(t, (src,)),)),
-        Operation("op", op, {"text": "text", "context": "context"}),
+        Operation("op", op, (sdk.TEXT, sdk.CONTEXT)),
     )
     assert client.closed is False
 
@@ -249,7 +250,7 @@ def test_verifier_finding_keyed_to_another_target_does_not_qualify() -> None:
     r = run(
         g,
         Operation("transform", lambda text: text),
-        Operation.verifier("verify", verify, {"text": "text", "target": "datum", "assess": "assessor"}),
+        Operation.verifier("verify", verify, (sdk.TEXT, sdk.TARGET)),
     )
     assert "met" not in [r.outcome(t).qualification for t in (t1, t2)]
     assert not r.protected

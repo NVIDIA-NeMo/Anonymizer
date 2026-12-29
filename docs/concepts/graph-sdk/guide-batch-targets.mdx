@@ -60,7 +60,7 @@ workflow = g.Workflow(
     "batch",
     (
         g.Operation.phase_scoped("redact-all", redact_all, requests=g.Requests.exact(1)),
-        g.Operation.verifier("check", check, {"text": "text", "assess": "assessor"}, checks=("clean",), subject=("text",)),
+        g.Operation.verifier("check", check, (g.TEXT,), checks=("clean",), subject=(g.TEXT,)),
     ),
     requires=("clean",),
 )
@@ -76,8 +76,7 @@ exact 1
 ```
 
 The client was called once for three targets. The verifier stays per target, so each target gets its own verdict.
-A verifier can also be phase-scoped; build it with the `Operation` constructor
-(`outputs={"assessment": "assessment"}, scope="phase_scoped"`). Its `assess` input is then a tuple with one entry
+Use `g.Operation.verifier("check", check, scope="phase_scoped")` for a grouped verifier. Its `assess` input is then a tuple with one entry
 per target, so it returns `[a(ok) for a, ok in zip(assess, oks)]`: target `i`'s verdict made by `assess[i]`.
 
 ## Declare the requests

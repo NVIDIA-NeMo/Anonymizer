@@ -8,16 +8,13 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Any
 
 import pytest
 
+import anonymizer.graph as sdk
 from anonymizer.engine.graph_core import stages
 from anonymizer.engine.graph_core.authoring import (
-    ASSESSMENT,
-    ASSESSOR,
-    TEXT,
     Assessment,
     Operation,
     Requests,
@@ -129,15 +126,14 @@ def test_request_forecast_counts_invocation_once() -> None:
     def forecast(*ops: Operation, request_budget: int | None = None) -> Any:
         return prepare(g, Workflow("w", ops), request_budget=request_budget).summary().planned_requests
 
-    inv = Operation.per_invocation("inv", rec.invocation_transform().fn, requests=Requests.exact(1))
+    inv = Operation.phase_scoped("inv", rec.invocation_transform().fn, requests=Requests.exact(1))
     per_target = Operation("call", rec.transform().fn, requests=Requests.exact(2))
     only, both = forecast(inv), forecast(inv, per_target)
-    odd = Operation("odd", rec.transform().fn, requests=Requests.exact(2), scope="Invocation")  # ty: ignore[invalid-argument-type]
-    odd_only, odd_both = forecast(odd), forecast(odd, inv)
+    single, reversed_steps = forecast(per_target), forecast(per_target, inv)
     assert (only.bound, only.value) == ("exact", 1)
     assert (both.bound, both.value) == ("exact", 7)
-    assert (odd_only.bound, odd_only.value) == ("exact", 6)
-    assert (odd_both.bound, odd_both.value) == ("exact", 7)
+    assert (single.bound, single.value) == ("exact", 6)
+    assert (reversed_steps.bound, reversed_steps.value) == ("exact", 7)
     assert rejected(lambda: forecast(inv, per_target, request_budget=6)) == "over_request_budget"
     assert rec.count() == 0
 
@@ -147,10 +143,7 @@ def _verify(swap: bool) -> Operation:
         blamed = (*assess[1:], assess[0]) if swap else assess
         return [a(NAME not in t) for t, a in zip(text, blamed)]
 
-    op = Operation.per_invocation(
-        "verify", call, {"text": TEXT, "assess": ASSESSOR}, {"assessment": ASSESSMENT}, Requests.none()
-    )
-    return replace(op, checks=("verify",), subject=("text",))
+    return Operation.verifier("verify", call, checks=("verify",), subject=(sdk.TEXT,), scope="phase_scoped")
 
 
 def test_phase_scoped_verifier_attributes_assessments_per_target() -> None:
@@ -265,7 +258,7 @@ def _invocation_reporting(text: tuple[str, ...]) -> list[str]:
             id="opaque-without-report",
         ),
         pytest.param(
-            Operation.per_invocation("inv", _invocation_reporting, requests=Requests.exact(4)),
+            Operation.phase_scoped("inv", _invocation_reporting, requests=Requests.exact(4)),
             "exact 4",
             [4, None, None],
             id="invocation-once",
@@ -328,7 +321,7 @@ def test_invocation_failures_keep_count(shape: Callable[[tuple[str, ...]], list[
         report_requests(4)
         return shape(text)
 
-    assert _observed(run(g, Operation.per_invocation("inv", call, requests=Requests.opaque()))) == (
+    assert _observed(run(g, Operation.phase_scoped("inv", call, requests=Requests.opaque()))) == (
         "exact 4",
         [4, None, None],
     )
@@ -365,15 +358,19 @@ def test_adapter_helper_reports_request_usage() -> None:
     assert _observed(r3) == ("exact 0", [None, None, None])
 
 
-def test_phase_scoped_name_and_old_spelling() -> None:
+def test_phase_scoped_name() -> None:
     g, _ = graph(*TEXTS)
     rec = Recorder()
     r = run(g, Operation.phase_scoped("transform", rec.invocation_transform().fn))
-    old = Operation("old", rec.invocation_transform().fn, scope="invocation")  # ty: ignore[invalid-argument-type]
     assert rec.count() == 1
     assert len(rec.calls[0][1]) == 3
     assert [t for _, t in r.content()] == _replace(TEXTS)
-    assert old.scope == "phase_scoped"
+    assert not hasattr(Operation, "per_invocation")
+
+
+@pytest.mark.parametrize("scope", ["invocation", "Invocation", "unknown", None])
+def test_unknown_scope_rejected_before_dispatch(scope: Any) -> None:
+    assert rejected(lambda: Operation("bad", lambda text: text, scope=scope)) == "invalid_scope"
 
 
 def _stages(order: list[str], tids: list[int], behaviours: dict[str, Callable[[], None]] | None = None) -> list:

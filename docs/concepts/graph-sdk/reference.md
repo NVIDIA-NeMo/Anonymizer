@@ -25,6 +25,7 @@ Import the module as `from anonymizer import graph as g`.
 | `ContextSource` | A named provider of context items, with item and byte bounds, called once per run. |
 | `Dependency` | Withhold `dependent` when `on` is withheld. |
 | `OutputGroup` | Release `members` together or not at all. |
+| `RecordRef` | A hashable grouping key. The `record` input supplies `record.ref`, which has no member data. |
 | `Record` | A group of targets that belong together. Made only by `GraphScope.record`. Released all together or not at all; `prepare(..., partial_release=True)` releases each member on its own checks. |
 | `ProtectionGraph` | The targets of one run and their relations. |
 | `Operation` | One step. Also `Operation.verifier` and `Operation.phase_scoped`. |
@@ -45,6 +46,7 @@ Import the module as `from anonymizer import graph as g`.
 | `Advisory` | The verdict on a check the workflow does not require. |
 | `InspectionSummary` | Content-free counts for a plan or a run. |
 | `GraphRejection` | The error raised for invalid declarations and workflows. |
+| `Kind` | Registered value name and runtime type. |
 | `register_kind` | Register a value kind for operation inputs and outputs. |
 | `Session` | Caller-held state that keeps assignments across runs (provisional). |
 | `SessionMode` | The mode of a `Session`. |
@@ -64,15 +66,20 @@ Import the module as `from anonymizer import graph as g`.
   a target in no declared record is its own one-member record.
 
 **`Datum`**: field `text`. Equality and hashing use identity only; two datums with the same text are not equal. Its
-`repr` hides the text.
+`repr` hides the text. A graph accepts copies with the original text. A changed copy raises
+`datum_text_conflict` at declaration, even if the graph never sees the original. Result lookups use identity
+and read the text held by the graph.
 
-**`Mention(datum, start, end, label, text=None)`**: `[start, end)` is a character range of `datum.text`. `label`
+`Span` (**`Span(start, end)`**) holds a half-open character range with integer bounds. Negative or inverted bounds raise
+`ValueError`. Boolean bounds raise `TypeError`. Read the offsets as `span.start` and `span.end`.
+
+**`Mention(datum, Span(start, end), label, text=None)`**: `[start, end)` is a character range of `datum.text`. `label`
 must not be empty (`mention_unlabelled`). When `text` is given it must equal that slice.
 
-**`ContextView(target, over, start, end)`**: the span `[start, end)` of datum `over`, delivered as context to
+**`ContextView(target, over, Span(start, end))`**: the span `[start, end)` of datum `over`, delivered as context to
 `target`.
 
-**`ContextSource(name, provider, max_items, max_bytes=None, kind="text")`**: `provider()` returns an iterable of
+**`ContextSource(name, provider, max_items, max_bytes=None, kind=TEXT.kind)`**: `provider()` returns an iterable of
 items of kind `kind`. More than `max_items` items closes the retrieval as `overflow`; never truncated. `max_bytes`
 is an optional UTF-8 ceiling on this source's items. One name is one source across the graph.
 
@@ -93,7 +100,12 @@ delivered.
 
 ## Composing the workflow
 
-**`Operation(name, fn, inputs={"text": "text"}, outputs={"text": "text"}, requests=Requests(), scope="target", checks=(), subject=())`**
+Declare a tuple of `OperationIO` handles for each operation's inputs, outputs and verifier subject.
+Built-in handles include `TEXT`, `SOURCE`, `MENTIONS`, `CONTEXT`, `TARGET`, `SESSION`, `IDENTITIES`,
+`RECORD`, `DECISIONS`, `ARM` and `REMAINING`. Use `context_of` with a registered item kind to receive
+a tuple of `ContextItem` values. A verifier receives its assessor automatically.
+
+**`Operation(name, fn, inputs=(TEXT,), outputs=(TEXT,), requests=Requests(), scope="target", checks=(), subject=())`**
 
 - `fn` is called with one keyword argument per input.
 - With one output, `fn` returns the value; with several, a mapping with exactly those output names.
@@ -102,12 +114,12 @@ delivered.
 - `is_verifier`: `True` when an output has kind `"assessment"`.
 - An output named `session`, `identities`, `record` or `assess` raises `seed_output_reserved`. An `assessment` output
   alongside other outputs or under another output name, an output named `assessment` of another kind, a verifier
-  without the input `{"assess": "assessor"}`, or another operation with an `assess` input, raises
+  without the assessor input, or another operation with an `assess` input, raises
   `GraphRejection("verifier_io")`.
 
-**`Branch(name, select, arms, outputs=("text",))`**: a step of a `Workflow` that sends each target down one arm.
+**`Branch(name, select, arms, outputs=(TEXT,))`**: a step of a `Workflow` that sends each target down one arm.
 
-- `select` is an operation with outputs `{"arm": "arm"}`. It returns the key of the arm the target takes; a value that
+- `select` is an operation with outputs `(ARM,)`. It returns the key of the arm the target takes; a value that
   is not one of the keys, including one that is not a string, fails the target as `no_eligible_path`.
 - `arms` maps each key to a `Workflow` (it may be empty); a tuple of `(key, workflow)` pairs is accepted too. Keys
   are non-empty, distinct and contain no `/`. The other arms' operations are `skipped` for that target.
@@ -123,47 +135,45 @@ delivered.
 - Each requirement must be answerable on every path's final candidate (`required_check_not_final`). The planned
   request count adds every arm and becomes an upper bound.
 - `invalid_branch`: no arms; an arm that is not a `Workflow`; an empty, repeated or `/`-containing key; or `select`
-  outputs other than `{"arm": "arm"}`.
-  `branch_output_unbound`: a name in `outputs` that some arm leaves unbound, or that arms give different kinds.
+  outputs other than `(ARM,)`.
+  `branch_output_unbound`: a name in `outputs` that some arm leaves unbound.
 
-**`Repair(name, body, evaluate, decide, max_iterations, findings="findings")`**: a step of a `Workflow` that evaluates
+**`Repair(name, body, evaluate, decide, max_iterations, findings=None)`**: a step of a `Workflow` that evaluates
 each target's candidate and repairs it until `decide` passes it or the bound is reached.
 
-- `evaluate` is an operation, or a `Workflow`, that reads the current `text` and produces the output `findings`.
-- `decide` has outputs `{"arm": "arm"}` and returns `"pass"` or `"repair"`; any other value fails the target as
+- `evaluate` is an operation or a `Workflow` over the candidate. Pass a `findings` handle to expose its
+  findings to `decide`, the next repair and later operations. Without that handle, `decide` can read `TEXT`
+  directly and only `TEXT` leaves the loop.
+- `decide` has outputs `(ARM,)` and returns `"pass"` or `"repair"`; any other value fails the target as
   `no_eligible_path`. Replacing `decide` changes routing without touching `evaluate`, and the reverse.
-- On `"repair"`, `body` (a `Workflow`) reads the prior candidate `text`, the `findings` about it and `remaining`
-  (kind `count`: the repairs left after this one), and its new `text` is evaluated again.
+- On `"repair"`, `body` (a `Workflow`) reads the prior candidate `text`, any declared findings and `REMAINING`
+  if requested. With two repairs allowed, `remaining` is 1 then 0. A grouped body receives one integer
+  per ready target. The new `text` is then evaluated again.
 - `evaluate` runs at most `max_iterations + 1` times (once at a limit of 0); `body` and `decide` at most
   `max_iterations` times. No decision is asked after the last evaluation.
-- After the loop, `text` and `findings` are the last evaluated candidate's, and nothing else any round produces is
+- After the loop, `text` and any declared findings are the last evaluated candidate's, and nothing else any round produces is
   bound (a later reader of another `evaluate` output is `unbound_input`). A verifier counts only for the candidate
   it read, so that candidate qualifies on its own iteration's evidence; a verdict returned from another iteration is
   `stale_assessment`. Reaching the bound never withholds anything by itself: release comes from the required checks.
-- The loop is expanded before anything runs, one round per iteration on `Branch`: operation names are
-  `<repair>/<i>/<operation>`, plus `<repair>/<i>/bound` (no requests), which supplies `remaining`. So `Limits`,
-  `capabilities` and `request_budget` see the worst case at `prepare`: `max_iterations` bodies and decisions and
-  `max_iterations + 1` evaluations per target. A phase-scoped operation in `body` or `evaluate` is called once per
-  iteration over the targets that reach it, in target order.
-- `body` and `evaluate` operations share the names `<repair>/<i>/<operation>`, so two with one name, or one named
-  `bound`, are rejected (`duplicate_operation_name`). `capabilities=` must list every expanded name except the
-  `bound` nodes, which run no caller code and are always admitted.
+- Expanded names follow `<repair>/<i>/<operation>`. The limit counts one initial evaluation, then a decision,
+  body and evaluation per allowed repair. Supplying `REMAINING` adds no operation. A grouped body runs once
+  per iteration over the targets that reach it, in target order.
+- Operation names must be unique within a round. List each expanded name in `capabilities` if supplied.
 - `invalid_repair`: `max_iterations` not an `int` of at least 0, `body` not a `Workflow` or without an operation that outputs `text` (one inside a nested `Branch` arm counts, so a
   body whose selected arm produces no new text still passes this check; the check is conservative and only catches a
   body that can never produce one), `evaluate` neither an
-  operation nor a `Workflow`, `decide` without outputs `{"arm": "arm"}`, or an empty `findings`.
+  operation nor a `Workflow`, `decide` without outputs `(ARM,)`, or a `findings` value other than a handle or `None`.
 
-**`Operation.verifier(name, fn, inputs=None, requests=Requests(), checks=(), subject=())`**: an operation with
-outputs `{"assessment": "assessment"}`. `inputs` defaults to `{"text": "text", "assess": "assessor"}`, and must
-include `"assess": "assessor"`.
+**`Operation.verifier(name, fn, inputs=(TEXT,), requests=Requests(), checks=(), subject=(), *, scope="target")`**
+adds an `assess` input and a single `assessment` output. Declare the inputs that the verifier checks.
 
-**`Operation.phase_scoped(name, fn, inputs=None, outputs=None, requests=Requests())`**: `fn` receives each input as a
+**`Operation.phase_scoped(name, fn, inputs=(TEXT,), outputs=(TEXT,), requests=Requests())`**: `fn` receives each input as a
 tuple of per-target values in target order and returns a sequence of one entry per target: a value, `None`
 (`missing_output`) or an `Exception` instance (`raised`). If `fn` raises, every target it was given fails with
 `raised`. If it returns something that is not a sequence of one entry per target, every target it was given fails
 with `invalid_output`, and the error is kept on each outcome's `error`. Targets that failed an earlier step are not
-passed in and stay blocked. Declared requests count once per run. The older name
-`Operation.per_invocation` is an alias.
+passed in and stay blocked. Declared requests count once per run.
+Use `scope="target"` for individual calls or `scope="phase_scoped"` for grouped calls. Other scopes raise `invalid_scope`.
 
 **`Workflow(name, steps, release="protected", requires=())`**
 
@@ -202,14 +212,13 @@ can be pickled to a worker process. A phase-scoped verifier receives a tuple and
 `Assessor(target)` builds one for calling a verifier function outside a run; its verdicts have no `target`, and in a
 run they do not count.
 
-**`register_kind(name, check, measure=None, copy=None) -> str`**: registers a kind for the whole process and returns
-its name. Registering a name again returns it unchanged and keeps the first definition. `check(value) -> bool`;
-`measure(value) -> int`, a UTF-8 byte size, needed under a byte ceiling; `copy(value)`, applied to each accepted
-value.
+**`register_kind(name, type_, check=None, measure=None, copy=None) -> Kind`** registers a runtime class and
+optional value check, byte measure and copy function. Reusing the same name requires the same class and
+callables. A conflicting registration raises `kind_conflict`. Byte ceilings require a measure.
 
 ### Built-in kinds and seeds
 
-The built-in kinds are `text`, `mentions`, `context`, `datum`, `assessment`, `assessor`, `session-view`, `decisions`,
+The built-in kinds are `text`, `mentions`, `context[text]`, `datum`, `assessment`, `assessor`, `session-view`, `decisions`,
 `identities`, `record`, `arm` and `count`.
 
 | Seed | Kind | Value |
@@ -217,11 +226,11 @@ The built-in kinds are `text`, `mentions`, `context`, `datum`, `assessment`, `as
 | `text` | `text` | The current candidate (the original text before any step outputs `text`) |
 | `source` | `text` | The original text |
 | `mentions` | `mentions` | Mentions declared on the graph for the target, by start offset |
-| `context` | `context`, or the structured kind of the graph's context sources | Tuple of context items |
+| `context` | `context[text]` for text, otherwise `context[item_kind]` | Tuple of context items |
 | `target` | `datum` | The target |
 | `session` | `session-view` | A read-only view of the run's Session (see [Session](#session-provisional)) |
 | `identities` | `identities` | The target's identity declarations |
-| `record` | `record` | The target's record |
+| `record` | `record` | The target's `RecordRef` |
 | `assess` | `assessor` | The `Assessor` for this verifier call; verifiers only |
 
 An input binds to the latest earlier output of the same name, else to the seed of that name.
@@ -318,7 +327,7 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
   `Session` raises `not_a_session`. Without `session=`, `protect` runs with a fresh Session that retains nothing.
 - A Session cannot be pickled; `s.snapshot().to_bytes()` and `Session.restore(SessionSnapshot.from_bytes(data))`
   move it between processes (`snapshot_incompatible` otherwise), and the bytes hold original values in plain text.
-- `ProtectionGraph(..., identities=(Identity(target, start, end, subject_key), ...))` declares that mentions inside a
+- `ProtectionGraph(..., identities=(Identity(target, Span(start, end), subject_key), ...))` declares that mentions inside a
   span of a target are that subject's; operations read a target's declarations from the `identities` seed, and spans
   of different subjects on one target may not overlap (`identity_conflict`). `identities` is not copied: it must be
   a tuple of `Identity` values whose subject is a `SubjectKey` (`invalid_identity`), each span inside its target
@@ -336,12 +345,12 @@ change. Pass the same object to `prepare(..., session=s)` and `protect(prepared,
 | `consistent` | `False` when a verifier returned an assessment for another target or none |
 | `protected` | `dict[Datum, str]` of released targets to final candidates; the original text when no step outputs `text` |
 | `content()` | `((target, final candidate or None), ...)`; `None` when the last step on the target's path that outputs `text` produced nothing for the target, and an earlier candidate is never substituted; a released target with no step that outputs `text` gives its source text; no protection claim |
-| `value(target, io="text", producer=None)` | The latest value of `io`, or the value from the step named `producer`; `None` if never produced or when no step is named `producer`. A raw read: an `assessment` read this way may be one that did not count, and without `producer` the latest `text` can differ from the final candidate `producer()` names (for example a branch that does not pass `text` on) |
+| `value(target, io=TEXT, producer=None)` | The latest value of `io`, or the value from the step named `producer`; `None` if never produced or when no step is named `producer`. A raw read: an `assessment` read this way may be one that did not count, and without `producer` the latest `text` can differ from the final candidate `producer()` names (for example a branch that does not pass `text` on) |
 | `compose(parts)` | Final candidates of `parts` joined in the given order |
 | `reconstruct(parts, source)` | Final candidates joined in the order of the positions `source` maps them to |
 | `assemble_regions(source, regions)` | `source` with each `(start, end, target)` range replaced by that target's final candidate |
 | `ledger(iterations=False)` | `((target, operation, status), ...)` for every target and step, with the step's `Repair` iteration as a fourth item when `iterations=True`; `skipped` for an arm its branch did not select |
-| `producer(target, io="text")` | The name of the step whose `io` output the target ends with, following its selected arms; `None` for a seed value or an unselected path |
+| `producer(target, io=TEXT)` | The name of the step whose `io` output the target ends with, following its selected arms; `None` for a seed value or an unselected path |
 | `iterations(target)` | `dict` of each `Repair` the target entered to the last iteration it reached (0: evaluated once); a `Repair` on an arm it did not take is left out |
 | `exhausted(target)` | The `Repair` names whose every allowed repair the target used; a path fact, never a reason |
 | `selections(target)` | `dict` of each branch selector's name to the arm key it chose for the target |
@@ -453,7 +462,15 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `empty_record` | `GraphScope.record`, `ProtectionGraph` | A record has no members. |
 | `invalid_request_count` | `Requests` | Count is negative or not an integer. |
 | `names_not_tuple` | `Operation`, `Workflow`, `prepare` | `checks`, `subject`, `requires` or `capabilities` given as a string. |
-| `verifier_io` | `Operation` | An `assessment` output alongside other outputs or under another name, an output named `assessment` of another kind, a verifier without `{"assess": "assessor"}` among its inputs, or another operation with an `assess` input. |
+| `io_not_handle` | Operation declarations and reads | Supply typed input or output handles. |
+| `duplicate_io` | Operation declarations | Each tuple must have distinct names. |
+| `kind_conflict` | `register_kind` | The name already has a different definition. |
+| `invalid_kind` | `register_kind` | Provide a nonempty name, a runtime type and callable hooks. |
+| `invalid_scope` | `Operation` | Use `target` or `phase_scoped`. |
+| `signature_mismatch` | `Operation` | A declared keyword or required parameter cannot bind, or a resolved input annotation rejects its runtime class. Grouped inputs receive tuples. |
+| `input_not_a_parameter`, `parameter_not_an_input` | Details of `signature_mismatch` | An input has no matching keyword or a required parameter has no input. |
+| `phase_param_not_tuple`, `input_type_mismatch` | Details of `signature_mismatch` | A grouped input cannot receive a tuple or an input cannot receive its declared value class. |
+| `verifier_io` | `Operation` | An `assessment` output alongside other outputs or under another name, an output named `assessment` of another kind, a verifier without `assess` among its inputs, or another operation with an `assess` input. |
 | `seed_output_reserved` | `Operation` | An output named `session`, `identities`, `record` or `assess`. |
 | `invalid_subject_key`, `reserved_subject_key` | `SubjectKey` | An empty key, or `by-value` or `substitute-fallback`. |
 | `invalid_slot`, `invalid_value` | `SessionView` | A slot that is not `(SubjectKey, str, str)`, or a value that is not a `str`. |
@@ -465,6 +482,7 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 
 | Code | Cause |
 |---|---|
+| `datum_text_conflict` | A declared datum carries different text from the one its scope issued. Create a new datum for changed text. |
 | `duplicate_target` | A datum listed twice as a target. |
 | `foreign_datum` | A datum or record member from another scope. `detail` says where. |
 | `unknown_reference` | A relation names a datum that is not a target. Also raised by `outcome` for any datum that is not a target, and by `record_of` for a datum of this scope that is not a target (another scope's datum: `foreign_datum`). |
@@ -494,13 +512,13 @@ fails that target with the refusal's reason (`unspanned_value`); it is not part 
 | `hard_budget_without_visibility` | `request_budget` given but the plan is unknown. |
 | `over_request_budget` | The plan is above `request_budget`. |
 | `unbound_input` | An input has no earlier output or seed of its name. |
-| `input_kind_mismatch` | An input's kind differs from the value it would receive. |
-| `final_text_not_text` | The last `text` output has a kind other than `text`. |
+| `io_kind_conflict` | Two declarations use the same name for different kinds, including seeds, unused outputs and skipped arms. |
+| `input_kind_mismatch` | Internal binding validation found a mismatch between a producer and consumer. |
 | `verifier_subject_invalid` | A verifier with `checks` but no `subject`; a subject name that is not an input or traces to no text; or `subject` on a non-verifier. |
 | `required_check_not_final` | A required check with no verifier of the final candidate on some path. `detail` names it. |
 | `invalid_repair` | A `Repair` with a bad `max_iterations`, `body`, `evaluate`, `decide` or `findings`. |
-| `invalid_branch` | A `Branch` with no arms, an arm that is not a `Workflow`, an empty, repeated or `/`-containing arm key, or a selector without outputs `{"arm": "arm"}`. |
-| `branch_output_unbound` | A name in `Branch.outputs` that some arm leaves unbound or that arms give different kinds. |
+| `invalid_branch` | A `Branch` with no arms, an arm that is not a `Workflow`, an empty, repeated or `/`-containing arm key, or a selector without outputs `(ARM,)`. |
+| `branch_output_unbound` | A name in `Branch.outputs` that some arm leaves unbound. |
 | `not_a_session` | `session=` is not a `Session` (also at `protect`). |
 | `session_without_resolution` | A stable Session with no `decisions` output in the workflow. |
 | `invalid_partial_release` | `partial_release` is not a bool. |
