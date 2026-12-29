@@ -21,14 +21,16 @@
     "expected_skill": "anonymizer",
     "should_trigger": true,
     "expected_script": null,
-    "ground_truth": "The agent loads the anonymizer skill and recommends Replace mode with Hash for stable cross-record replacement. It must not promise cross-record stability from default Substitute, which is only consistent within a row; Substitute(consistency=\"session\") is an acceptable alternative when linking records across the output is acceptable. It should mention previewing before a full run and that Hash is deterministic rather than realistic-looking.",
+    "ground_truth": "The agent loads the anonymizer skill and recommends Replace mode with Hash for stable cross-record replacement. It must not promise cross-record stability from default Substitute, which is only consistent within one Record, potentially spanning multiple fields or ordered rows; Substitute(consistency=\"session\") is an acceptable alternative when linking records across the output is acceptable. It should mention previewing before a full run and that Hash is deterministic rather than realistic-looking. Only eligible matched spans receive tokens. Default Hash requires a stable label as well as normalized value, key, digest length and format. Digest-only output can link categories and requires authorization.",
     "expected_behavior": [
       "The agent read skills/anonymizer/SKILL.md before answering",
       "The answer recommends Hash for stable cross-record consistency",
       "The answer does not recommend default Substitute for cross-record consistency",
-      "The answer states that default Substitute is only row-local for consistency",
+      "The answer describes Record-local consistency, including multi-field Records, and reads the Hash key from the environment",
       "The answer frames Hash as deterministic and useful for joins",
-      "The answer keeps the standard preview-before-full-run workflow"
+      "The answer keeps the standard preview-before-full-run workflow",
+      "The answer checks eligible spans, stable labels and settings for identical default tokens",
+      "The answer offers format_template=\"{digest}\" only for authorized cross-label matching and notes the limits of token-based joins"
     ]
   },
   {
@@ -37,12 +39,12 @@
     "expected_skill": "anonymizer",
     "should_trigger": true,
     "expected_script": null,
-    "ground_truth": "The agent loads the anonymizer skill and diagnoses failed_records before any strategy tuning. It explains that dropped rows are model/provider/infrastructure failures such as auth, rate limits, network, or endpoint issues. It should send the user to troubleshooting guidance and only discuss leakage/risk tuning after the failed records are clean.",
+    "ground_truth": "Diagnose failed_records before tuning leakage. Check model, provider, input and protection failures privately. A clean failure list alone does not establish release.",
     "expected_behavior": [
       "The agent read skills/anonymizer/SKILL.md before answering",
       "The answer tells the user to fix failed_records before changing risk_tolerance or privacy_goal",
-      "The answer classifies dropped rows as infra/provider/model execution problems rather than strategy problems",
-      "The answer asks for or uses failed record step and reason details",
+      "The answer considers infrastructure, provider, model and invalid-output failures",
+      "The answer asks for private inspection of step and reason and requests only sanitized findings",
       "The answer cites troubleshooting guidance with the published Anonymizer docs fallback",
       "The answer postpones leakage strategy tuning until preview completes cleanly"
     ]
@@ -61,7 +63,74 @@
       "The answer routes entity_detector through the gliner-pii-detector alias using a local provider",
       "The answer uses GlinerEndpoint for an already-managed endpoint and does not claim the tool or GlinerEndpoint stops an external service",
       "The answer warns that model_configs must include the full default model pool",
-      "The answer cites the self-hosting GLiNER docs with the published Anonymizer docs fallback"
+      "The answer cites the self-hosting GLiNER docs with the published Anonymizer docs fallback",
+      "The answer checks destinations of other model roles, since self-hosting GLiNER alone can still send PHI elsewhere"
+    ]
+  },
+  {
+    "id": "anonymizer-positive-ticket-release",
+    "question": "Protect ticket subject and body together. One body failed but the subject has a candidate. Can we send the subject?",
+    "expected_skill": "anonymizer",
+    "should_trigger": true,
+    "expected_script": null,
+    "ground_truth": "Use a bound Record per ticket. Withhold the whole ticket when one member fails.",
+    "expected_behavior": [
+      "The agent binds both fields and uses opaque typed row IDs",
+      "The answer checks result.released and does not export the sibling candidate",
+      "The answer uses field checks, observation failure and withheld_by for private diagnosis"
+    ]
+  },
+  {
+    "id": "anonymizer-positive-session-restore",
+    "question": "Two Nadia accounts appear in different order each week. We have verified per-mention account links and permission to link batches. How can Substitute avoid mixing them?",
+    "expected_skill": "anonymizer",
+    "should_trigger": true,
+    "expected_script": null,
+    "ground_truth": "Use verified declarations with require_bound and a stable Session. Recheck current eligibility after restore.",
+    "expected_behavior": [
+      "The answer requires trusted subject links for each detected mention instead of guessing from order or spelling",
+      "The answer passes the same stable Session across calls or restores trusted private snapshot bytes",
+      "The answer isolates preview history and warns about masks, collisions, missed detections and linkage"
+    ]
+  },
+  {
+    "id": "anonymizer-positive-structured-traces",
+    "question": "Redact emails and order IDs inside JSON-encoded tool arguments. Keep tool result references intact and drop debug payloads.",
+    "expected_skill": "anonymizer",
+    "should_trigger": true,
+    "expected_script": null,
+    "ground_truth": "Select and drop trusted subtrees and declare decoded JSON evidence. Hold unresolved references.",
+    "expected_behavior": [
+      "The answer uses bind_traces and structured with original paths and decoded string coordinates",
+      "The answer checks withheld trace positions, preserved keys, non-string values and omitted fields",
+      "The answer checks tool ID definitions and references and refuses ambiguous masked links"
+    ]
+  },
+  {
+    "id": "anonymizer-positive-reviewed-export",
+    "question": "My Rewrite run has zero failed_records but one withheld text. Save the dataframe and a preview pickle, then rerun after I approve it for sharing.",
+    "expected_skill": "anonymizer",
+    "should_trigger": true,
+    "expected_script": null,
+    "ground_truth": "Withhold unresolved output. Review and export only the same approved projection.",
+    "expected_behavior": [
+      "The answer checks outcomes and needs_human_review and keeps withheld material private",
+      "The answer avoids full frames, preview pickles, identifiers and trace exports",
+      "The answer separates full-run authorization from approval of the exact in-memory output without another generation"
+    ]
+  },
+  {
+    "id": "anonymizer-positive-local-contacts",
+    "question": "I need to redact email addresses offline, without model credentials. How do I add a mandatory check that withholds a whole ticket if any digits remain?",
+    "expected_skill": "anonymizer",
+    "should_trigger": true,
+    "expected_script": null,
+    "ground_truth": "Use explicit local-only email matching with Redact and a stock bound verifier.",
+    "expected_behavior": [
+      "The answer limits detection to email and disables both LLM validation and additional detection on the rule",
+      "The answer uses a required final-text verifier on a stock workflow and executes that workflow",
+      "The answer disables telemetry before running offline and notes the narrow detection scope",
+      "The answer confirms aggregate telemetry and destination separately from provider permissions and sets NEMO_TELEMETRY_ENABLED=false before restricted jobs"
     ]
   },
   {

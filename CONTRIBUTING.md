@@ -197,7 +197,9 @@ Every PR should include:
 - A summary of user-visible behavior, developer-facing behavior, or policy changed by the PR.
 - Relevant tests or a brief explanation for why tests do not apply.
 - Documentation updates when public behavior, CLI behavior, examples, notebooks, or contributor workflow changes.
-- A public API impact check. If a public symbol or default changes, check whether [`skills/anonymizer/SKILL.md`](skills/anonymizer/SKILL.md) also needs an update.
+- A public API impact check. For changes to calls, defaults, release behavior or diagnostics, check
+  [the bundled skill](skills/anonymizer/SKILL.md), [public examples](examples/graph_sdk/) and CLI.
+  See [focused validation](DEVELOPMENT.md#public-workflows-and-the-bundled-skill).
 - A PII fixture check. Do not add real PII to tests, docs, notebooks, or artifacts. Use synthetic examples.
 - Documentation changes must follow the [authoring and validation guidance](DEVELOPMENT.md#documentation).
   During the MkDocs / Fern migration, update paired `.md` and `.mdx` pages and
@@ -218,6 +220,12 @@ CODEOWNERS:
 ## Agent-Assisted Development
 
 Coding agents can help with implementation, review, tests, and documentation, but contributors remain responsible for the final change.
+
+Use [AGENTS.md](AGENTS.md) for repository work. The [Anonymizer skill](skills/anonymizer/SKILL.md)
+guides users protecting data. For changes to a shared workflow, show which public calls you
+exercised. A small synthetic example with expected releases and withheld Records is more useful
+to a reviewer than a dump of internal frames. Describe applicable migration steps and any change
+in provider calls, Session linkage or review flags. Keep raw requests and snapshots private.
 
 For non-trivial changes, draft a plan first. Non-trivial includes:
 

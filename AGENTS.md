@@ -16,87 +16,115 @@ If you are an agent helping a user **anonymize data**, use the [product document
 - Do not rely on vendor-specific include syntax, slash commands, MCP names, or IDE-only behavior.
 - Put tool-specific adapter instructions in thin wrapper files such as `CLAUDE.md`.
 
-## Module Map
+## Find the implementation
 
-`nemo-anonymizer` is a single package with three primary subpackages plus top-level public utilities:
+Start with the public call the user made. Reproduce it with synthetic inputs through
+[`anonymizer`](src/anonymizer/__init__.py) or [`anonymizer.graph`](src/anonymizer/graph/__init__.py).
+Keep application examples on these public imports. See [bound workflows](docs/concepts/bound-workflows.md)
+and the [graph SDK](docs/concepts/graph-sdk.md).
 
-- **`anonymizer.config`** — user-facing configuration: `AnonymizerConfig`, `AnonymizerInput`, replace strategies (`Substitute`, `Redact`, `Annotate`, `Hash`), and rewrite config (`Rewrite`, `EvaluationCriteria`, `RiskTolerance`). New user-facing knobs go here.
-- **`anonymizer.engine`** — internal pipeline implementation: detection, replacement, and rewrite sub-workflows, the NDD adapter, prompt utilities, and all `COL_*` column constants. Never imported directly by users.
-- **`anonymizer.interface`** — user-facing entry points: the `Anonymizer` class, CLI, `AnonymizerResult`, `PreviewResult`, and canonical error types. Thin layer that wires config → engine and exposes results.
-- **`anonymizer.logging`** — public logging configuration (`LoggingConfig`, `configure_logging`) used by the API, CLI, and examples.
+| Area | Where to look |
+| --- | --- |
+| User options, validators, strategies, goals and local Rewrite callbacks | [config](src/anonymizer/config/) |
+| File and in-memory records, preview, execution, evaluation and CLI | [Anonymizer](src/anonymizer/interface/anonymizer.py), [results](src/anonymizer/interface/results.py), [CLI](src/anonymizer/interface/cli/) |
+| Selected fields and Records, source handles and plans | [binding](src/anonymizer/interface/binding.py), [admission](src/anonymizer/interface/plan_admission.py), [projection](src/anonymizer/interface/bound_run.py) |
+| Detection evidence and selected trace leaves | [observation](src/anonymizer/interface/observation.py), [trace binding](src/anonymizer/interface/trace_records.py), [serialized JSON](src/anonymizer/interface/trace_json.py) |
+| Stock plan extensions and graph execution | [stock workflow](src/anonymizer/graph/stock.py), [graph internals](src/anonymizer/engine/graph_core/) |
+| Detection, replacement, Rewrite, judges, adapters and column constants | [engine](src/anonymizer/engine/), internal to the package |
+| Public logging configuration and run telemetry | [logging](src/anonymizer/logging.py), [telemetry](src/anonymizer/telemetry.py) |
 
-NeMo Anonymizer wraps [DataDesigner](https://github.com/NVIDIA-NeMo/DataDesigner) (NDD) for LLM column generation. `NddAdapter.run_workflow()` is the engine boundary for *executing* DataDesigner workflows — engine sub-workflows may declare DataDesigner column configs (e.g. `LLMStructuredColumnConfig`), but they do not call `DataDesigner.create()` or `preview()` directly.
+## Follow one execution
 
-Public-API changes (re-exports, signatures, kwargs, default values) may require a matching update to the bundled agent skill at [`skills/anonymizer/SKILL.md`](skills/anonymizer/SKILL.md), whose output template imports and instantiates these symbols. Check the template before shipping a change to anything in `anonymizer/__init__.py` or the public surface of `Detect`, `Substitute`, `Redact`, `Annotate`, `Hash`, `Rewrite`, `PrivacyGoal`, or `AnonymizerInput`.
+- **Task API.** `preview` and `run` take an `AnonymizerConfig` and a file, independent texts,
+  bound fields or a trace binding. A bound preview selects whole Records. A trace preview selects
+  whole traces. Processing counts can count individual fields or leaves.
+- **Composition.** `data.detect(...)` builds a plan. `sdk.execute(...)` runs it. For bound protection,
+  `sdk.stock(plan).verify(...)` adds required final checks and `.depend(...)` adds release prerequisites.
+  `.inspect(observation=...)` validates compatibility and reports intended reuse alongside the
+  declarations. Read evidence on the observation itself. Inspection does not execute the workflow.
+  Use the returned workflow when executing. A plain config cannot carry those additions.
+- **Shared route.** Follow `Anonymizer._submit` and [`execute_protection`](src/anonymizer/interface/execution.py).
+  Stock runners execute detection inside the protection graph. A legacy runner overriding `run`
+  receives the detected frame and needs placement by record ID. Its result can lack outcomes.
+  Keep compatibility logic at that boundary. Do not duplicate policy in a wrapper, CLI or reader.
+- **Graph authoring.** For custom workflows use `g.prepare(graph, workflow, ...)` before
+  `g.protect(prepared, ...)`. Preparation admits declarations without running operations. Keep
+  prepared plans separate from observations and live Sessions. Pass the same Session mode for
+  execution. Keep [graph internals](src/anonymizer/engine/graph_core/) independent of domain
+  workflows and provider clients.
 
-## Core Concepts
+### Detection and source identity
 
-- **Entity** — a detected span of text with a label (e.g. `"Alice"` → `first_name`) and character offsets
-- **Latent entity** — an entity detected in rewrite mode that is sensitive but not directly named; used to guide rewriting without explicit replacement
-- **Replacement map** — a per-record dict mapping entity text → substitute value, built by `LlmReplaceWorkflow` and injected into rewrite prompts
-- **Leakage mass** — a weighted score measuring how much sensitive information survives in a rewritten record; drives the repair loop
-- **Utility score** — a 0–1 score measuring how much semantic content the rewritten record preserves
-- **RiskTolerance** — a preset (`minimal` / `low` / `moderate` / `high`) that bundles the leakage threshold, repair behaviour, and human-review flags into a single user-facing knob
-- **Repair loop** — the evaluate → repair → re-evaluate cycle in `RewriteWorkflow`; runs up to `max_repair_iterations` times on failing rows
-- **FailedRecord** — a record that was dropped by an NDD workflow; surfaced explicitly rather than silently lost
+[Stock detection](src/anonymizer/engine/detection/detection_workflow.py) combines in-scope regex
+and GLiNER results with augmentation. Augmentation proposes values from plain source text **before**
+validation. Located occurrences and detector candidates can be judged together. Locally accepted
+regex matches bypass model validation. `Detect.augmenter_values` defaults to `protect` with the LLM
+validator and `validate` with a caller's `EntityValidator`. Check exclusions and exact evidence
+for regex-only labels. Preserve accepted provenance through [reconciliation](src/anonymizer/engine/detection/candidates.py).
+An exact repeat can receive protection even after a drop. A custom detector must cover its own repeats.
 
-## Pipelines
+Use original field coordinates and half-open character spans. Preserve typed row IDs, distinct
+source handles for equal text, overlapping read origins, and original trace positions. A Record
+groups selected fields or ordered rows for consistency and release. It grants no additional
+permission to send context. Serialized JSON spans refer to decoded strings. Keys and preserved
+siblings can contain identifiers.
 
-### Replace mode — `AnonymizerConfig(replace=...)`
+`sdk.observe` and executed detection plans produce process-local evidence. Reuse explicitly with
+`observation=` on compatible assessment or replacement. Preserve source, detector identity, policy
+and model checks. A fresh binding of rows needs fresh detection. Rewrite needs fresh detection too.
+An assessment releases nothing. Distinguish blank, missing and incomplete reads from a complete
+answer with no mentions. Complete coverage does not establish recall.
 
-```
-input_df
-  → one graph invocation: run_replace_pipeline()   # engine/replace/route.py
-      detect (phase-scoped step)              → mentions per row
-        EntityDetectionWorkflow.run()              # engine/detection/detection_workflow.py
-            GLiNER detection
-            → parse + tag
-            → LLM augmentation  (values GLiNER missed, located in the text)
-            → validation        (LLM or caller judges detector and augmenter candidates together)
-            → merge + finalize  → COL_DETECTED_ENTITIES, COL_FINAL_ENTITIES
-      substitute-map (Substitute only)             → LlmReplaceWorkflow → NddAdapter
-      replace → verify-patches (per row)           # Redact / Annotate / Hash apply locally, no LLM
-        → verify-no-original (not Annotate)        # advisory check, not required
-  → output: {text_col}_replaced, {text_col}_with_spans, final_entities
-```
+### Replace and Session state
 
-Augmentation runs before validation: the augmenter reads the plain source text and proposes values with labels, Anonymizer locates each value in the text, and the located occurrences join GLiNER's candidates in one validation pass. An unset `Detect.augmenter_values` resolves to `protect` with the LLM validator and `validate` with a caller's `EntityValidator`. Under `protect`, an exactly located augmenter value with an in-scope label whose context matches one of its occurrences stays protected even when the validator drops it. `reconcile_candidates()` in `engine/detection/candidates.py` resolves conflicting spans (values kept only by protect after all others, then longer spans first, then earlier starts; a later overlapping candidate is discarded).
+[ReplacementRoute](src/anonymizer/engine/replace/route.py) declares replacement and verification
+for inspection and execution. Redact, Hash and Annotate apply locally after detection. Annotate keeps
+the original text. Substitute resolves [occurrences](src/anonymizer/engine/replace/occurrence_plan.py)
+and eligible held assignments before requesting unresolved slots. Keep request aliases scoped to
+their request. Verify actual edits and retain collision, identity and current-use checks on reuse.
 
-### Rewrite mode — `AnonymizerConfig(rewrite=...)`
+Default Substitute consistency is per Record. `consistency="session"` without a supplied Session
+creates fresh stable history for that call. Pass the same stable Session across calls to retain
+assignments. A preview can mutate it. For bound Substitute, `require_bound=True` requires an
+association for every detected mention. Names alone cannot prove identity. Keep local exceptions
+distinct from durable assignments. Test release and Session changes together, including restore.
+Bound and trace projections accept uses from released outputs. Direct `g.protect` can retain
+decisions from available but withheld candidates. See the [Session contract](docs/concepts/graph-sdk/reference.md#session).
 
-```
-input_df
-  → one graph invocation: RewriteWorkflow.run_with_detection()   # engine/rewrite/rewrite_workflow.py
-      detect (phase-scoped step)          # engine/detection/detect_step.py; EntityDetectionWorkflow.run(),
-                                          # same as above, plus latent entity tagging
-      rewrite (rows with an explicit or latent entity only; the rest keep default metrics)
-        LlmReplaceWorkflow.generate_map_only() # build replacement map for prompt
-        → single NDD adapter call (pipeline_columns):
-              DomainClassificationWorkflow    → _domain, _domain_supplement
-              SensitivityDispositionWorkflow  → _sensitivity_disposition
-              QAGenerationWorkflow            → _quality_qa, _privacy_qa
-              RewriteGenerationWorkflow       → _rewritten_text
-        → evaluate-repair loop (up to max_repair_iterations):
-              EvaluateWorkflow                → leakage_mass, utility_score, _needs_repair
-              RepairWorkflow                  → _rewritten_text (failing rows only)
-  → output: {text_col}_rewritten, utility_score, leakage_mass, needs_human_review, …
+### Rewrite and evaluation
 
-Later, `Anonymizer.evaluate()` runs the non-critical judge steps:
-  → EntityCoverageWorkflow                  → entity_coverage, leaked_entities   (always)
-  → FinalJudgeWorkflow                      → judge_evaluation                    (always)
-  → DetectionJudgeWorkflow                  → detection_valid, detection_invalid_entities
-                                              (only when EvaluateConfig.compute_detection_validity=True)
-```
+[Staged](src/anonymizer/engine/rewrite/rewrite_workflow.py) and
+[combined](src/anonymizer/engine/rewrite/combined_rewrite_workflow.py) workflows handle explicit
+and latent entities. Rows without either can pass through unchanged with default metrics.
+Use `Rewrite.evaluation` for risk thresholds and repair limits. The engine also receives the
+Rewrite config where local callbacks, targeted repair or bound execution need it.
 
-Records with neither explicit nor latent entities skip all LLM sub-workflows and pass through with default metrics (utility=1.0, leakage=0.0); a record with only latent entities is rewritten under the privacy goal. A runner that overrides `run()` keeps the older path: the facade calls `EntityDetectionWorkflow.run()` and then that `run()` with the detection frame.
+Keep findings tied to the evaluated candidate and re-evaluate every repair within the existing
+budget. Missing or contradictory privacy evidence cannot qualify a candidate. A withheld text can
+still have metrics. Review flags can coexist with release. Separately, `sdk.evaluate(result)` adds
+optional table judges, including coverage and `missed_entities`, and can update review flags.
+Judges do not change the run's release decision.
 
-## Config Pattern
+## Verify release and privacy
 
-`AnonymizerConfig.rewrite` is the user-facing `Rewrite` model. The engine never receives `Rewrite` directly — it receives `EvaluationCriteria` via the `Rewrite.evaluation` property. See that property's docstring for the sync contract (how `risk_tolerance` and `max_repair_iterations` flow into the engine, why production code should not duplicate the mapping).
+- Test success and withholding through the public caller. Separate execution, qualification,
+  availability, release and advisory findings. A successful operation can deny a check.
+- For tables inspect `failed_records` and `outcome(i)` by output position. Use
+  `resolved_text_column` after input column collisions. For bound results read `released`.
+  Resolve `outcome.withheld_by` through `data.sources[datum]`. For traces check `withheld`
+  and reconstructed `traces`. For low-level graphs use `protected`. Assembly reads available
+  candidates and does not itself enforce release.
+- Never use full dataframes, observations, diagnostic traces, candidates or Session snapshots as
+  sanitized exports. Use synthetic fixtures and report only non-sensitive evidence. Review the
+  exact released projection before export. Rerunning creates a different result.
+- When changing public calls, defaults, output or failure handling, check the
+  [skill](skills/anonymizer/SKILL.md), [interactive flow](skills/anonymizer/references/interactive.md),
+  [examples](examples/graph_sdk/) and [tests](tests/skills/). Follow the
+  [focused checks](DEVELOPMENT.md#public-workflows-and-the-bundled-skill).
 
-## NDD Adapter
+## DataDesigner (NDD) adapter
 
-`NddAdapter.run_workflow()` (`engine/ndd/adapter.py`) is the engine boundary for *executing* DataDesigner workflows. See its docstring for the contract (input/output shapes, `FailedRecord` semantics).
+`NddAdapter.run_workflow()` ([`adapter.py`](src/anonymizer/engine/ndd/adapter.py)) is the engine boundary for *executing* DataDesigner workflows. See its docstring for the contract (input/output shapes, `FailedRecord` semantics).
 
 ## Prompt Conventions
 
@@ -106,13 +134,13 @@ NDD prompts are inline triple-quoted strings in the workflow file that uses them
 
 Code conventions enforced in review (future-annotations import, absolute imports, type annotations, SPDX headers, column-name constants) live in [STYLEGUIDE.md](STYLEGUIDE.md).
 
-One pipeline-specific fact worth knowing: `COL_TEXT` is the internal name for the input text column; it's renamed to the user's original column name in final output.
+One pipeline-specific fact worth knowing: `COL_TEXT` is the internal name for the input text column; it's renamed to the resolved user column in final output.
 
 ## What NOT To Do
 
 - **Don't duplicate the `Rewrite` → `EvaluationCriteria` mapping** when production code starts from a `Rewrite`; route it through `Rewrite.evaluation`.
 - **Don't execute DataDesigner workflows directly** — call `DataDesigner.create()` / `.preview()` only via `NddAdapter.run_workflow()`. Declaring column configs (`LLMStructuredColumnConfig`, etc.) is fine.
-- **Don't use string literals for column names** — use `COL_*` constants from `engine/constants.py`
+- **Use `COL_*` constants** from `engine/constants.py` for shared pipeline columns. Public callers use documented result names.
 - **Don't add a domain to only one supplement map** — see `engine/rewrite/domain_classification.py` for the sync invariant
 - **Don't hardcode `gliner_threshold`** — it belongs in `Detect` config (default 0.3)
 

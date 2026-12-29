@@ -6,7 +6,7 @@
 <!-- For non-trivial changes, link the plan document path or URL. Otherwise write: "No plan required: <reason>". -->
 
 ## Summary
-<!-- Briefly describe what changed and why. -->
+<!-- Briefly describe what changed and why. For SDK changes, identify affected callers and any migration steps. -->
 
 ## Type of Change
 - [ ] Bug fix
@@ -26,6 +26,7 @@
 
 ## Validation
 <!-- Choose from the relevant commands below and list what you actually ran. If a relevant check was skipped, explain why. -->
+<!-- For workflow changes, summarize synthetic release, withholding and Session effects where relevant. Keep raw diagnostics private. For skill examples, include tests/skills. -->
 <!-- Common options: mise run check ::: test, mise run test:coverage, mise run test:e2e, mise run docs:build, mise run notebooks:execute -->
 - Commands run:
 - Skipped checks or known failures:

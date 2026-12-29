@@ -17,6 +17,11 @@ EXPECTED_EVAL_IDS = {
     "anonymizer-positive-hash-cross-record-consistency",
     "anonymizer-positive-failed-records-first",
     "anonymizer-positive-self-hosted-gliner",
+    "anonymizer-positive-ticket-release",
+    "anonymizer-positive-session-restore",
+    "anonymizer-positive-structured-traces",
+    "anonymizer-positive-reviewed-export",
+    "anonymizer-positive-local-contacts",
     "anonymizer-negative-general-privacy-explainer",
     "anonymizer-negative-repository-source-development",
 }
@@ -50,9 +55,9 @@ def test_skill_routes_to_renamed_interactive_reference() -> None:
 def test_eval_cases_have_activation_shape() -> None:
     evals = _load_evals()
 
-    assert len(evals) == 6
+    assert len(evals) == len(EXPECTED_EVAL_IDS)
     assert {case["id"] for case in evals} == EXPECTED_EVAL_IDS
-    assert sum(1 for case in evals if case["should_trigger"]) == 4
+    assert sum(1 for case in evals if case["should_trigger"]) == 9
     assert sum(1 for case in evals if not case["should_trigger"]) == 2
 
     for case in evals:
