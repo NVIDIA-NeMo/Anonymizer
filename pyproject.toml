@@ -67,7 +67,7 @@ docs = [
     "jupytext",
     "markdownify>=1.2,<2",
     "beautifulsoup4>=4,<5",
-    "nbconvert>=7,<8",
+    "nbconvert>=7.18,<8",
     "nbformat>=5,<6",
 ]
 [build-system]
